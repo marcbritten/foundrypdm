@@ -136,7 +136,7 @@ test("on wide screens the menu button folds the sidebar to an icon rail, with to
   assert.equal(d.ids.menubtn.title, "Show only icons in the sidebar");
   // The rail hides labels from sight only, and a folded group opens in the rail.
   assert.equal(rule("#sidebar.rail .sb-tx").get("clip-path"), "inset(50%)");
-  assert.equal(rule("#sidebar.rail .sb-section .sb-link:not([hidden])").get("display"), "flex");
+  assert.equal(rule("#sidebar.rail .sb-link:not([hidden])").get("display"), "flex");
   assert.match(app, /wireSidebar\(document, localStorage\);/);
 });
 
@@ -279,7 +279,7 @@ test("the account button opens the account menu and says when it is open, and a 
   });
   const trigger = node();
   ctx.showUserMenu({ stopPropagation(){}, currentTarget: trigger });
-  assert.deepEqual([...shown[0].labels], ["Change password", "Change appearance", "-", "Sign out"]);
+  assert.deepEqual([...shown[0].labels], ["Change password", "Change appearance", "Arrange my menu", "-", "Sign out"]);
   assert.equal(shown[0].trigger, trigger, "Escape returns focus to the account button");
   assert.equal(trigger.getAttribute("aria-expanded"), "true");
   menu._trigger = trigger;
