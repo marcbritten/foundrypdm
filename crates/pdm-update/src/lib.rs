@@ -750,21 +750,6 @@ pub fn cad_cli_interval() -> Duration {
     Duration::from_secs(hours.saturating_mul(3600))
 }
 
-/// Keep the CLI current without a reboot: check now, then on an interval.
-pub async fn loop_cad_cli_update(dest: std::path::PathBuf) {
-    loop {
-        let current = tokio::process::Command::new(&dest)
-            .arg("--version")
-            .output()
-            .await
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .unwrap_or_default();
-        boot_cad_cli_update(&current, &dest).await;
-        tokio::time::sleep(cad_cli_interval()).await;
-    }
-}
-
 // ── Dutchman (dutchman-cad/dutchman): native CAD → SolidCraft with a feature
 //    tree. The PDM converts with the newest published release: the image bakes
 //    one in at build, the server keeps it current on an interval, and a
@@ -1235,9 +1220,22 @@ pub fn sha256_sums_entry(sums: &[u8], file: &str) -> Option<String> {
 /// `solidcraft-web-<tag>/` root, and returning that root once it is verified
 /// to carry a web build (`index.html` + `build.json`).
 pub fn extract_web_zip(bytes: &[u8], tag: &str, work: &Path) -> Result<std::path::PathBuf, Error> {
+    let top = format!("solidcraft-web-{tag}");
+    extract_web_zip_root(bytes, &top, work, true)
+}
+
+/// Unpack a web release zip under `work`, refusing entries outside the `top/`
+/// root (and symlink / `..` entries), returning that root once it is verified
+/// to carry a web build: always `index.html`, and `build.json` too when
+/// `require_build_json`.
+fn extract_web_zip_root(
+    bytes: &[u8],
+    top: &str,
+    work: &Path,
+    require_build_json: bool,
+) -> Result<std::path::PathBuf, Error> {
     use zip::ZipArchive;
     const MAX_UNCOMPRESSED: u64 = 512 * 1024 * 1024;
-    let top = format!("solidcraft-web-{tag}");
     let mut archive = ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| Error::Parse(format!("bad zip: {e}")))?;
     let mut total: u64 = 0;
@@ -1252,14 +1250,14 @@ pub fn extract_web_zip(bytes: &[u8], tag: &str, work: &Path) -> Result<std::path
             return Err(Error::Parse(format!("zip entry is a symlink: {name}")));
         }
         let rel = name
-            .strip_prefix(&top)
+            .strip_prefix(top)
             .ok_or_else(|| Error::Parse(format!("zip entry outside {top}/: {name}")))?
             .trim_start_matches('/');
         if rel.split('/').any(|c| c == "..") {
             return Err(Error::Parse(format!("zip entry with .. segment: {name}")));
         }
         if file.is_dir() {
-            let dir = work.join(&top).join(rel);
+            let dir = work.join(top).join(rel);
             std::fs::create_dir_all(&dir)
                 .map_err(|e| Error::Parse(format!("mkdir {dir:?}: {e}")))?;
             continue;
@@ -1267,7 +1265,7 @@ pub fn extract_web_zip(bytes: &[u8], tag: &str, work: &Path) -> Result<std::path
         if rel.is_empty() {
             continue;
         }
-        let out = work.join(&top).join(rel);
+        let out = work.join(top).join(rel);
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| Error::Parse(format!("mkdir {parent:?}: {e}")))?;
@@ -1292,10 +1290,15 @@ pub fn extract_web_zip(bytes: &[u8], tag: &str, work: &Path) -> Result<std::path
         saw_index |= rel == "index.html";
         saw_build |= rel == "build.json";
     }
-    if !saw_index || !saw_build {
-        return Err(Error::Parse(
-            "zip holds no web build (index.html and build.json required)".into(),
-        ));
+    if !saw_index || (require_build_json && !saw_build) {
+        return Err(Error::Parse(format!(
+            "zip holds no web build ({required} required)",
+            required = if require_build_json {
+                "index.html and build.json"
+            } else {
+                "index.html"
+            }
+        )));
     }
     Ok(work.join(top))
 }
@@ -1451,11 +1454,238 @@ pub async fn boot_solidcraft_web_update(dest: &Path) {
     }
 }
 
-/// Keep the web build current without a reboot: check now, then on an interval.
-pub async fn loop_solidcraft_web_update(dest: std::path::PathBuf) {
-    loop {
-        boot_solidcraft_web_update(&dest).await;
-        tokio::time::sleep(sc_web_interval()).await;
+// ── ArtCraft web editors (the bundled PdfCraft / CadCraft apps, installed
+//    under <portal>/editors/ and published by the Craft editor line,
+//    getartcraft.com). The image bakes a pin in at build; at runtime the
+//    server tracks the newest release of each, like the SolidCraft web build. ──
+
+/// GitHub org publishing the Craft editor line.
+pub const CRAFT_GITHUB: &str = "storytold";
+/// Set to `0` to skip pulling the newest Craft editor releases.
+pub const CRAFT_UPDATE_ENV: &str = "PDM_CRAFT_UPDATE";
+/// The bundled Craft web editors: (directory / repo name, display name).
+pub const CRAFT_APPS: [(&str, &str); 2] = [("pdfcraft", "PdfCraft"), ("cadcraft", "CadCraft")];
+
+pub fn craft_update_disabled() -> bool {
+    std::env::var(CRAFT_UPDATE_ENV).is_ok_and(|v| v == "0")
+}
+
+/// Hours between Craft editor release checks (default 6).
+/// `PDM_CRAFT_UPDATE_HOURS`.
+pub fn craft_interval() -> Duration {
+    let hours = std::env::var("PDM_CRAFT_UPDATE_HOURS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|h| *h > 0)
+        .unwrap_or(6);
+    Duration::from_secs(hours.saturating_mul(3600))
+}
+
+/// The directories of the bundled Craft editors, when the server runs with a
+/// portal directory (`PDM_PORTAL_DIR/editors/<app>`, as the image does);
+/// `None` in source-tree dev runs, where there is nothing to update in place.
+pub fn craft_editor_dirs() -> Option<Vec<(String, std::path::PathBuf)>> {
+    let portal = std::env::var("PDM_PORTAL_DIR").ok()?;
+    Some(
+        CRAFT_APPS
+            .iter()
+            .map(|(app, _)| {
+                (
+                    (*app).to_string(),
+                    std::path::PathBuf::from(&portal).join("editors").join(app),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// What an installed Craft editor build came from, recorded in the info file
+/// inside the editor directory (the release zips carry no version manifest).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CraftInfo {
+    pub version: String,
+    pub tag: String,
+    pub sha256: String,
+}
+
+pub fn craft_info_path(dir: &Path) -> std::path::PathBuf {
+    dir.join(".pdm-craft-info")
+}
+
+pub fn read_craft_info(dir: &Path) -> Option<CraftInfo> {
+    let bytes = std::fs::read(craft_info_path(dir)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The version of the installed Craft editor, from its info file; `None` when
+/// the directory holds an image-baked build that has never been updated at
+/// runtime.
+pub fn installed_craft_version(dir: &Path) -> Option<String> {
+    read_craft_info(dir).map(|i| i.version)
+}
+
+/// Latest Craft editor release on GitHub (public; no token).
+pub async fn fetch_craft_latest(app: &str) -> Result<Release, Error> {
+    let url = format!("https://api.github.com/repos/{CRAFT_GITHUB}/{app}/releases/latest");
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(&url)
+        .header("User-Agent", "foundry-pdm")
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| Error::Network(e.to_string()))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err(Error::NoReleases);
+    }
+    if !status.is_success() {
+        return Err(Error::Network(format!("HTTP {status} from {url}")));
+    }
+    let body = read_capped(resp, MAX_RELEASE_BYTES).await?;
+    parse_release(&body)
+}
+
+/// The release asset that carries the editor's web build:
+/// `<app>-web-<version>.zip`, the highest version in the release.
+pub fn craft_web_asset<'a>(app: &'a str, rel: &'a Release) -> Option<&'a Asset> {
+    let prefix = format!("{app}-web-");
+    let mut best: Option<(&Asset, VersionKey)> = None;
+    for a in &rel.assets {
+        let name = a.name.to_ascii_lowercase();
+        let Some(ver) = name
+            .strip_prefix(&prefix)
+            .and_then(|v| v.strip_suffix(".zip"))
+        else {
+            continue;
+        };
+        let Some(key) = parse_version(ver) else {
+            continue;
+        };
+        match &best {
+            None => best = Some((a, key)),
+            Some((_, cur)) => {
+                if key > *cur {
+                    best = Some((a, key));
+                }
+            }
+        }
+    }
+    best.map(|(a, _)| a)
+}
+
+/// Unpack a Craft web release zip under `work`, refusing entries outside the
+/// `<app>-web-<tag>/` root, and returning that root once it is verified to
+/// carry a web build (`index.html`).
+pub fn extract_craft_zip(bytes: &[u8], app: &str, tag: &str, work: &Path) -> Result<std::path::PathBuf, Error> {
+    extract_web_zip_root(bytes, &format!("{app}-web-{tag}"), work, false)
+}
+
+/// Download the newest Craft editor release's web build (verified against the
+/// release's `SHA256SUMS.txt`) and install it at `dest` in place. Returns the
+/// installed version.
+pub async fn apply_craft_editor(app: &str, dest: &Path) -> Result<String, Error> {
+    static CRAFT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = CRAFT_LOCK.lock().await;
+    let rel = fetch_craft_latest(app).await?;
+    let tag = rel.tag_name.trim_start_matches('v').to_string();
+    if parse_version(&tag).is_none() {
+        return Err(Error::Parse(format!("release tag {tag} is not a version")));
+    }
+    let asset = craft_web_asset(app, &rel).ok_or_else(|| {
+        Error::Parse(format!("no {app}-web-*.zip asset in the {app} release"))
+    })?;
+    let zip_name = asset.name.clone();
+    if !zip_name.eq_ignore_ascii_case(&format!("{app}-web-{tag}.zip")) {
+        return Err(Error::Parse(format!(
+            "release {tag} carries an unexpected {app} web asset {zip_name}"
+        )));
+    }
+    let url = asset
+        .download_url()
+        .ok_or_else(|| Error::Parse("release asset has no download URL".into()))?;
+    if !url.starts_with(&format!(
+        "https://github.com/{CRAFT_GITHUB}/{app}/releases/download/"
+    )) {
+        return Err(Error::Parse(
+            "refusing download URL outside the Craft editor's GitHub releases".into(),
+        ));
+    }
+    let Some(base) = url.rfind('/') else {
+        return Err(Error::Parse("cannot derive the SHA256SUMS.txt URL".into()));
+    };
+    let sums_url = format!("{}/SHA256SUMS.txt", &url[..base]);
+    let sums = download(&sums_url, 256 * 1024).await?;
+    let want = sha256_sums_entry(&sums, &zip_name)
+        .ok_or_else(|| Error::Parse("SHA256SUMS.txt has no entry for the web zip".into()))?;
+    let zip_bytes = download(url, MAX_DOWNLOAD_BYTES).await?;
+    let got = sha256_hex(&zip_bytes);
+    if !got.eq_ignore_ascii_case(&want) {
+        return Err(Error::Parse(format!(
+            "{app} web zip sha256 mismatch (SHA256SUMS {want}, got {got})"
+        )));
+    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| Error::Parse("install destination has no parent".into()))?;
+    std::fs::create_dir_all(parent).map_err(|e| Error::Parse(format!("create {parent:?}: {e}")))?;
+    let work = tempfile::Builder::new()
+        .prefix(&format!(".pdm-craft-{app}-"))
+        .tempdir_in(parent)
+        .map_err(|e| Error::Parse(format!("create work directory in {parent:?}: {e}")))?;
+    let built = extract_craft_zip(&zip_bytes, app, &tag, work.path())?;
+    if let Err(e) = install_web_build(&built, dest, work.path(), |from, to| {
+        std::fs::rename(from, to)
+    }) {
+        // Preserve the backup if rollback could not be completed.
+        if work.path().join("previous-build").exists() {
+            let _ = work.keep();
+        }
+        return Err(e);
+    }
+    let info = CraftInfo {
+        version: tag.clone(),
+        tag: rel.tag_name.clone(),
+        sha256: got,
+    };
+    if let Err(e) = std::fs::write(
+        craft_info_path(dest),
+        serde_json::to_vec(&info).unwrap_or_else(|_| b"{}".to_vec()),
+    ) {
+        tracing::debug!(%e, "could not write the Craft info file");
+    }
+    Ok(tag)
+}
+
+/// If GitHub has a newer Craft editor build than the installed one, install
+/// it. An image-baked build without an info file is treated as stale and is
+/// replaced by the newest release on the first check.
+pub async fn boot_craft_update(app: &str, dest: &Path) {
+    if craft_update_disabled() {
+        return;
+    }
+    let Some(current) = installed_craft_version(dest) else {
+        tracing::info!("{app} has no version marker; installing the newest release");
+        match apply_craft_editor(app, dest).await {
+            Ok(installed) => tracing::info!("{app} updated to {installed}"),
+            Err(e) => tracing::warn!("{app} update failed: {e}"),
+        }
+        return;
+    };
+    match fetch_craft_latest(app).await {
+        Ok(rel) => {
+            let tag = rel.tag_name.trim_start_matches('v').to_string();
+            if !is_newer(&tag, &current) {
+                tracing::info!("{app} is current ({current})");
+                return;
+            }
+            tracing::info!("{app} {current} → {tag}; downloading from GitHub");
+            match apply_craft_editor(app, dest).await {
+                Ok(installed) => tracing::info!("{app} updated to {installed}"),
+                Err(e) => tracing::warn!("{app} update failed: {e}"),
+            }
+        }
+        Err(e) => tracing::debug!(%e, "{app} release check failed (boot continues)"),
     }
 }
 
@@ -1949,6 +2179,92 @@ mod tests {
             Err(Error::Parse(_))
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn craft_asset(name: &str) -> Asset {
+        Asset {
+            name: name.into(),
+            browser_download_url: Some(format!("https://github.com/storytold/x/releases/download/v0/{name}")),
+            url: None,
+            size: None,
+        }
+    }
+
+    #[test]
+    fn picks_the_newest_craft_web_zip() {
+        let rel = Release {
+            tag_name: "v0.22.0".into(),
+            assets: vec![
+                craft_asset("pdfcraft-0.22.0-linux-x86_64.tar.gz"),
+                craft_asset("pdfcraft-web-0.15.0.zip"),
+                craft_asset("pdfcraft-web-0.22.0.zip"),
+                craft_asset("SHA256SUMS.txt"),
+            ],
+            ..Default::default()
+        };
+        let got = craft_web_asset("pdfcraft", &rel).unwrap();
+        assert_eq!(got.name, "pdfcraft-web-0.22.0.zip");
+        // No web zip at all.
+        let rel2 = Release {
+            assets: vec![craft_asset("pdfcraft-0.22.0-linux-x86_64.tar.gz")],
+            ..Default::default()
+        };
+        assert!(craft_web_asset("pdfcraft", &rel2).is_none());
+        // One app's web zip is not the other app's.
+        assert!(craft_web_asset("cadcraft", &rel).is_none());
+    }
+
+    #[test]
+    fn extracts_a_craft_web_build_without_a_build_json() {
+        let zip = make_zip(&[
+            ("pdfcraft-web-0.22.0/index.html", b"<html></html>"),
+            ("pdfcraft-web-0.22.0/pdfcraft-web-abc.js", b"console.log(1)"),
+            ("pdfcraft-web-0.22.0/pdfcraft-web-abc_bg.wasm", b"wasm"),
+        ]);
+        let dir = std::env::temp_dir().join(format!("pdm-craft-x-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = extract_craft_zip(&zip, "pdfcraft", "0.22.0", &dir).unwrap();
+        assert_eq!(out, dir.join("pdfcraft-web-0.22.0"));
+        assert!(out.join("index.html").is_file());
+        assert!(out.join("pdfcraft-web-abc_bg.wasm").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn craft_extract_refuses_out_of_root_and_missing_index() {
+        let zip = make_zip(&[
+            ("pdfcraft-web-0.22.0/index.html", b"i"),
+            ("other/app.js", b"x"),
+        ]);
+        let dir = std::env::temp_dir().join(format!("pdm-craft-y-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(
+            extract_craft_zip(&zip, "pdfcraft", "0.22.0", &dir),
+            Err(Error::Parse(_))
+        ));
+        // No index.html.
+        let zip = make_zip(&[("pdfcraft-web-0.22.0/app.js", b"x")]);
+        assert!(matches!(
+            extract_craft_zip(&zip, "pdfcraft", "0.22.0", &dir),
+            Err(Error::Parse(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn craft_info_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = CraftInfo {
+            version: "0.22.0".into(),
+            tag: "v0.22.0".into(),
+            sha256: "a".repeat(64),
+        };
+        std::fs::write(craft_info_path(dir.path()), serde_json::to_vec(&info).unwrap()).unwrap();
+        assert_eq!(read_craft_info(dir.path()), Some(info.clone()));
+        assert_eq!(installed_craft_version(dir.path()), Some("0.22.0".to_string()));
+        // A directory without the marker (an image-baked build) reads as unknown.
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(installed_craft_version(empty.path()), None);
     }
 
     #[test]

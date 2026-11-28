@@ -639,6 +639,76 @@ pub async fn set_host_dutchman_channel(pool: &PgPool, channel: &str) -> Result<(
     set_host_setting_str(pool, HOST_DUTCHMAN_CHANNEL, channel).await
 }
 
+// ── Server-wide auto-update switches (host_settings) ────────────────────
+
+/// A product whose runtime auto-update a host admin can switch on or off from
+/// the System panel. The env vars (`PDM_CLI_UPDATE`, `PDM_WEB_UPDATE`,
+/// `PDM_DUTCHMAN_UPDATE`, `PDM_CRAFT_UPDATE`) remain the deployment-level
+/// override: where one forces the update off, the saved switch cannot turn it
+/// back on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoUpdateTarget {
+    CadCli,
+    SolidcraftWeb,
+    Dutchman,
+    Craft,
+}
+
+impl AutoUpdateTarget {
+    fn key(self) -> &'static str {
+        match self {
+            AutoUpdateTarget::CadCli => "auto_update_cad_cli",
+            AutoUpdateTarget::SolidcraftWeb => "auto_update_solidcraft_web",
+            AutoUpdateTarget::Dutchman => "auto_update_dutchman",
+            AutoUpdateTarget::Craft => "auto_update_craft",
+        }
+    }
+}
+
+async fn get_host_setting_bool(pool: &PgPool, key: &str) -> Result<Option<bool>, PdmError> {
+    let v: Option<bool> = sqlx::query_scalar(
+        "SELECT value = 'true'::jsonb FROM host_settings WHERE key = $1",
+    )
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(v)
+}
+
+async fn set_host_setting_bool(pool: &PgPool, key: &str, value: bool) -> Result<(), PdmError> {
+    sqlx::query(
+        "INSERT INTO host_settings (key, value) VALUES ($1, to_jsonb($2::bool))
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+    )
+    .bind(key)
+    .bind(value)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// The saved auto-update switch for a product: `true` until a host admin turns
+/// it off (a missing row reads as enabled).
+pub async fn host_auto_update_enabled(
+    pool: &PgPool,
+    target: AutoUpdateTarget,
+) -> Result<bool, PdmError> {
+    Ok(get_host_setting_bool(pool, target.key())
+        .await?
+        .unwrap_or(true))
+}
+
+/// Set the saved auto-update switch (callers check for a host admin).
+pub async fn set_host_auto_update(
+    pool: &PgPool,
+    target: AutoUpdateTarget,
+    enabled: bool,
+) -> Result<(), PdmError> {
+    set_host_setting_bool(pool, target.key(), enabled).await
+}
+
 /// Set a boolean flag in the org's `settings` JSONB. It is stored as a JSON boolean, which
 /// [`org_setting_bool`] reads back as the same value.
 pub async fn set_org_setting_bool(

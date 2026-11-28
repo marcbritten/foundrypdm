@@ -2,6 +2,35 @@
 
 Foundry PDM server. Dates are UTC.
 
+## V.01-82 — auto-update control and ArtCraft editor tracking
+
+### Added
+- **System panel auto-update switches** (System › host admin): one on/off
+  switch per product — SolidCraft CAD CLI, SolidCraft web editor, Dutchman,
+  ArtCraft editors — stored server-wide (`host_settings`) and read by the
+  update loops on every iteration, so a toggle applies without a restart. The
+  deployment-level env overrides (`PDM_CLI_UPDATE`, `PDM_WEB_UPDATE`,
+  `PDM_DUTCHMAN_UPDATE`, new `PDM_CRAFT_UPDATE`, each `=0` to force off) still
+  win; the panel shows when a switch is forced off by the environment. Manual
+  "Update now" buttons are unaffected. New API: `PUT /settings/auto-update`
+  (`{target: "cad-cli" | "solidcraft-web" | "dutchman" | "artcraft", enabled}`),
+  and `auto_update` / `auto_update_env_off` / `auto_update_setting` fields on
+  `GET /settings/cad-cli`, `GET /settings/solidcraft-web` and
+  `GET /settings/dutchman`.
+- **ArtCraft editors kept current** (System › *ArtCraft editors*): PdfCraft and
+  CadCraft — served from `PDM_PORTAL_DIR/editors/<app>` in the image — are now
+  tracked against the newest `storytold/pdfcraft` / `storytold/cadcraft`
+  GitHub releases (default every 6 h, `PDM_CRAFT_UPDATE_HOURS`;
+  `PDM_CRAFT_UPDATE=0` opts out). Each download is matched against the release's
+  `SHA256SUMS.txt` and swapped in atomically with the previous build kept for
+  rollback; the installed version is recorded in `.pdm-craft-info` (a dir with
+  no marker — the image's pinned build — pulls the newest release on its first
+  check). `GET /settings/artcraft` reports each editor's installed/latest
+  version; `POST /settings/artcraft/update` pulls the newest releases now.
+- **Dutchman on-demand pulls honor the switch**: conversion and Onshape-import
+  jobs skip pulling the referenced release when auto-update is off (env or
+  System panel) and fall back to the installed binary.
+
 ## V.01-77 — sheet metal, laser nesting and tool library
 
 ### Added

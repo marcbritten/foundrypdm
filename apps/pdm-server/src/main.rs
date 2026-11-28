@@ -122,11 +122,33 @@ async fn main() -> Result<(), MainError> {
             pdm_update::boot_check(update, marker.as_deref(), &current).await;
         });
     }
+    // The runtime auto-update loops. The env vars (PDM_CLI_UPDATE,
+    // PDM_WEB_UPDATE, PDM_DUTCHMAN_UPDATE, PDM_CRAFT_UPDATE) stay the
+    // deployment-level override, read once at boot; the System panel's
+    // host-admin switches (host_settings) are read on every iteration, so a
+    // toggle applies without a restart.
     if !pdm_update::cad_cli_update_disabled() {
         let dest = std::env::var("PDM_SOLVECRAFT_CLI")
             .unwrap_or_else(|_| pdm_update::CAD_CLI_DEFAULT_PATH.to_string());
+        let dest = std::path::PathBuf::from(dest);
+        let pool = pool.clone();
         tokio::spawn(async move {
-            pdm_update::loop_cad_cli_update(std::path::PathBuf::from(dest)).await;
+            loop {
+                let enabled = pdm_db::host_auto_update_enabled(&pool, pdm_db::AutoUpdateTarget::CadCli)
+                    .await
+                    .unwrap_or(true);
+                if enabled {
+                    let current = tokio::process::Command::new(&dest)
+                        .arg("--version")
+                        .output()
+                        .await
+                        .ok()
+                        .and_then(|o| String::from_utf8(o.stdout).ok())
+                        .unwrap_or_default();
+                    pdm_update::boot_cad_cli_update(&current, &dest).await;
+                }
+                tokio::time::sleep(pdm_update::cad_cli_interval()).await;
+            }
         });
     }
     // Keep Dutchman (native CAD → SolidCraft with a feature tree) on the release
@@ -143,14 +165,20 @@ async fn main() -> Result<(), MainError> {
             .filter(|s| !s.trim().is_empty());
         tokio::spawn(async move {
             loop {
-                let channel = env_channel
-                    .clone()
-                    .or(pdm_db::host_dutchman_channel(&pool).await.ok().flatten());
-                let channel = match channel {
-                    Some(c) if !c.trim().is_empty() => c,
-                    _ => "latest".to_string(),
-                };
-                pdm_update::boot_dutchman_update(&dest, &channel).await;
+                let enabled =
+                    pdm_db::host_auto_update_enabled(&pool, pdm_db::AutoUpdateTarget::Dutchman)
+                        .await
+                        .unwrap_or(true);
+                if enabled {
+                    let channel = env_channel
+                        .clone()
+                        .or(pdm_db::host_dutchman_channel(&pool).await.ok().flatten());
+                    let channel = match channel {
+                        Some(c) if !c.trim().is_empty() => c,
+                        _ => "latest".to_string(),
+                    };
+                    pdm_update::boot_dutchman_update(&dest, &channel).await;
+                }
                 tokio::time::sleep(pdm_update::dutchman_interval()).await;
             }
         });
@@ -162,8 +190,39 @@ async fn main() -> Result<(), MainError> {
     if !pdm_update::sc_web_update_disabled()
         && let Some(dest) = pdm_update::solidcraft_web_dir()
     {
+        let pool = pool.clone();
         tokio::spawn(async move {
-            pdm_update::loop_solidcraft_web_update(dest).await;
+            loop {
+                let enabled = pdm_db::host_auto_update_enabled(&pool, pdm_db::AutoUpdateTarget::SolidcraftWeb)
+                    .await
+                    .unwrap_or(true);
+                if enabled {
+                    pdm_update::boot_solidcraft_web_update(&dest).await;
+                }
+                tokio::time::sleep(pdm_update::sc_web_interval()).await;
+            }
+        });
+    }
+    // Keep the bundled ArtCraft editors (PdfCraft / CadCraft) on the newest
+    // GitHub releases, the way the SolidCraft web build is kept current. Only
+    // where the portal actually ships them (the image's PDM_PORTAL_DIR);
+    // PDM_CRAFT_UPDATE=0 opts out.
+    if !pdm_update::craft_update_disabled()
+        && let Some(dirs) = pdm_update::craft_editor_dirs()
+    {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            loop {
+                let enabled = pdm_db::host_auto_update_enabled(&pool, pdm_db::AutoUpdateTarget::Craft)
+                    .await
+                    .unwrap_or(true);
+                if enabled {
+                    for (app, dir) in &dirs {
+                        pdm_update::boot_craft_update(app, dir).await;
+                    }
+                }
+                tokio::time::sleep(pdm_update::craft_interval()).await;
+            }
         });
     }
 

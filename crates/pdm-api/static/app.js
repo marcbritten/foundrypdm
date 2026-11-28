@@ -5552,11 +5552,12 @@ function viewSystem(v){
     "<div class='skel'><span class='spinner'></span> loading…</div>";
   const load = async () => {
     try {
-      const [d, cad, scweb, dm] = await Promise.all([
+      const [d, cad, scweb, dm, ac] = await Promise.all([
         api("GET", "/system-info"),
         api("GET", "/settings/cad-cli").catch(() => ({})),
         api("GET", "/settings/solidcraft-web").catch(() => ({})),
-        api("GET", "/settings/dutchman").catch(() => ({}))
+        api("GET", "/settings/dutchman").catch(() => ({})),
+        api("GET", "/settings/artcraft").catch(() => ({}))
       ]);
       const row = (k, val) =>
         "<tr><td class='dim'>" + k + "</td><td class='mono'>" +
@@ -5564,6 +5565,12 @@ function viewSystem(v){
       // The server's answer decides, so a stale role in this browser shows nothing extra.
       const host = d.host_details === true;
       const hostDis = host ? "" : " disabled";
+      const autoRow = (id, o) =>
+        "<div class='row'><label for='" + id + "'><input type='checkbox' id='" + id + "'" +
+        (o.auto_update_setting !== false ? " checked" : "") + hostDis +
+        "> Keep this up to date automatically</label>" +
+        (o.auto_update_env_off ? "<span class='dim'> forced off for this deployment (env)</span>" : "") +
+        "</div>";
       const pdm = d.pdm || {}, cli = d.solidcraft_cli || {}, pg = d.postgres || {},
             st = d.storage || {}, c = d.counts || {}, gpu = d.gpu || {};
       const survey = gpu.survey || {};
@@ -5596,7 +5603,9 @@ function viewSystem(v){
           (host ? row("GitHub latest", cad.latest || "—") : "") +
           "</table>" +
           (cli.error ? "<p class='dim errtext'>" + esc(cli.error) + "</p>" : "") +
-          "<p class='dim'><a href='https://github.com/tangency-labs/solidcraft/releases/latest' target='_blank' rel='noreferrer'>tangency-labs/solidcraft</a></p>" +
+          "<p class='dim'>Re-checks " + (cad.auto_update ? "every 6 h" : "manually") +
+          " · <a href='https://github.com/tangency-labs/solidcraft/releases/latest' target='_blank' rel='noreferrer'>tangency-labs/solidcraft</a></p>" +
+          autoRow("cli-auto", cad) +
           "<div class='row'><button id='cli-upd' class='primary'" + hostDis + ">" +
             (cad.update_available ? "Update CLI" : "Check / reinstall CLI") + "</button></div>" + hostOnlyNote(host) +
           "</div>" +
@@ -5614,8 +5623,9 @@ function viewSystem(v){
             (dm.auto_update
               ? "Tracks the selected release channel automatically (boot + hourly; PDM_DUTCHMAN_UPDATE=0 opts out)."
               : "Auto-update is off (PDM_DUTCHMAN_UPDATE=0).") +
-          " <a href='https://github.com/dutchman-cad/dutchman/releases' target='_blank' rel='noreferrer'>dutchman-cad/dutchman releases</a></p>" +
-          "<div class='row'><label for='dm-channel'>Release channel</label>" +
+           " <a href='https://github.com/dutchman-cad/dutchman/releases' target='_blank' rel='noreferrer'>dutchman-cad/dutchman releases</a></p>" +
+           autoRow("dm-auto", dm) +
+           "<div class='row'><label for='dm-channel'>Release channel</label>" +
           "<select id='dm-channel'" + hostDis + ">" +
             ((dm.channels || []).map(c =>
               "<option value='" + esc(c.value) + "'" +
@@ -5656,10 +5666,28 @@ function viewSystem(v){
               ? "Tracks the newest release automatically (every 6 h; PDM_WEB_UPDATE=0 opts out)."
               : "Auto-update is off (PDM_WEB_UPDATE=0).") +
           " Open editors pick up a new build on the next open.</p>" +
-          "<div class='row'><button id='scweb-upd' class='primary'" + hostDis + ">" +
-            (scweb.update_available ? "Update web editor" : "Check / reinstall web editor") + "</button></div>" + hostOnlyNote(host) +
-          "</div>" +
-        "<div class='card'><h2 class='sec'>Preview renderer</h2><table>" +
+           autoRow("scweb-auto", scweb) +
+           "<div class='row'><button id='scweb-upd' class='primary'" + hostDis + ">" +
+             (scweb.update_available ? "Update web editor" : "Check / reinstall web editor") + "</button></div>" + hostOnlyNote(host) +
+           "</div>" +
+         "<div class='card'><h2 class='sec'>ArtCraft editors (PdfCraft / CadCraft)</h2><table>" +
+           (ac.editors || []).map(e =>
+             "<tr><td class='dim'>" + esc(String(e.name || e.app)) + "</td><td class='mono'>" +
+             (e.installed
+               ? esc(String(e.installed)) + (e.update_available ? " · <span style='color:var(--ok)'>update available</span>" : "")
+               : "<span class='dim'>unmarked (image pin)</span>") +
+             (e.latest ? " · newest " + esc(String(e.latest)) : "") + "</td></tr>").join("") +
+           "</table>" +
+           (ac.error ? "<p class='dim errtext'>" + esc(ac.error) + "</p>" : "") +
+           "<p class='dim'>The CAD- and PDF-based editors served to “Edit in …” windows. " +
+             (ac.auto_update
+               ? "Tracks the newest PdfCraft / CadCraft releases automatically (every 6 h; PDM_CRAFT_UPDATE=0 opts out)."
+               : "Auto-update is off (PDM_CRAFT_UPDATE=0).") +
+           " Open editors pick up a new build on the next open.</p>" +
+           autoRow("craft-auto", ac) +
+           "<div class='row'><button id='craft-upd' class='primary'" + hostDis + ">Update editors now</button></div>" + hostOnlyNote(host) +
+           "</div>" +
+         "<div class='card'><h2 class='sec'>Preview renderer</h2><table>" +
           row("Policy", gpu.policy) +
           (host
             ? row("Lands on", lands) +
@@ -5713,8 +5741,31 @@ function viewSystem(v){
           load();
         } catch(e){ toast("Dutchman update: " + e.message, "err"); dup.disabled = false; dup.textContent = "Update Dutchman"; }
       };
-      const dsave = $("dm-save");
-      if (dsave) dsave.onclick = async () => {
+       const cup = $("craft-upd");
+       if (cup) cup.onclick = async () => {
+         cup.disabled = true; cup.textContent = "Downloading…";
+         try {
+           const r = await api("POST", "/settings/artcraft/update", {});
+           toast("ArtCraft editors " + (r.installed || "updated"), "ok");
+           load();
+         } catch(e){ toast("ArtCraft update: " + e.message, "err"); cup.disabled = false; cup.textContent = "Update editors now"; }
+       };
+      const wireAuto = (id, target, label) => {
+        const el = $(id);
+        if (!el) return;
+        el.onchange = async () => {
+          try {
+            await api("PUT", "/settings/auto-update", { target, enabled: el.checked });
+            toast(label + " auto-update " + (el.checked ? "on" : "off"), "ok");
+          } catch(e){ toast(label + " auto-update: " + e.message, "err"); el.checked = !el.checked; }
+        };
+      };
+      wireAuto("cli-auto", "cad-cli", "CLI");
+      wireAuto("scweb-auto", "solidcraft-web", "SolidCraft web");
+      wireAuto("dm-auto", "dutchman", "Dutchman");
+      wireAuto("craft-auto", "artcraft", "ArtCraft");
+       const dsave = $("dm-save");
+       if (dsave) dsave.onclick = async () => {
         dsave.disabled = true;
         try {
           await api("PUT", "/settings/dutchman", {
