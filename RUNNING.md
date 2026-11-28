@@ -243,16 +243,34 @@ interval — no reboot, no image rebuild:
   `solidcraft-web-<version>.zip` from
   [tangency-labs/solidcraft](https://github.com/tangency-labs/solidcraft)
   releases, checks its SHA-256 against the release's `SHA256SUMS.txt`, and
-  swaps it into the portal's `editors/solidcraft/`. `PDM_WEB_UPDATE=0` opts
-  out; `PDM_WEB_UPDATE_HOURS` (default 6). It only ever moves *up* (a
-  same-or-older release is a no-op), so a bad release is retried, not
-  downgraded. Open editors pick up a new build on the next open.
+   swaps it into the portal's `editors/solidcraft/`. `PDM_WEB_UPDATE=0` opts
+   out; `PDM_WEB_UPDATE_HOURS` (default 6). It only ever moves *up* (a
+   same-or-older release is a no-op), so a bad release is retried, not
+   downgraded. Open editors pick up a new build on the next open.
+- **ArtCraft editors** — the bundled PdfCraft and CadCraft web apps
+  (getartcraft.com, published as
+  [storytold/pdfcraft](https://github.com/storytold/pdfcraft) /
+  [storytold/cadcraft](https://github.com/storytold/cadcraft)) are tracked the
+  same way: the newest `<app>-web-<version>.zip` is checked against the
+  release's `SHA256SUMS.txt` and swapped into the portal's `editors/<app>/`,
+  with the installed version recorded in a `.pdm-craft-info` file inside the
+  editor directory (the release zips carry no version manifest; an
+  image-baked build without the marker is replaced by the newest release on
+  the first check). `PDM_CRAFT_UPDATE=0` opts out; `PDM_CRAFT_UPDATE_HOURS`
+  (default 6). Open editors pick up a new build on the next open.
+
+Every product can also be switched on/off at runtime from the **System
+panel** (host admin, `PUT /settings/auto-update`): the switch is stored
+server-wide (`host_settings`) and applies without a restart. The env vars
+stay the deployment-level override — where one forces the update off, the
+panel's switch cannot turn it back on (the panel says so).
 
 The System panel shows installed vs latest for each, with a check/update
 button. `GET /settings/solidcraft-web` (and `POST /settings/solidcraft-web/update`)
-expose the same; `GET /settings/cad-cli` (and `.../update`) for the CLI, and
+expose the same; `GET /settings/cad-cli` (and `.../update`) for the CLI,
 `GET/PUT /settings/dutchman` (and `POST .../update`) for Dutchman's channel
-and conversion settings. The image still
+and conversion settings, and `GET /settings/artcraft` (and
+`POST /settings/artcraft/update`) for the ArtCraft editors. The image still
 pins known-good starting builds (`docker/install-web-editors.sh`,
 `docker/install-dutchman.sh`), so a fresh container is functional even with
 GitHub unreachable.

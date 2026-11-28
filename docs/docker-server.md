@@ -42,8 +42,9 @@ docker compose -f solidcraft-pdm/docker/pdm-dev.yml exec pdm pdm-cli create-user
 Open http://localhost:8080/ and sign in.
 
 This first admin is also the server's **host admin**: the account that changes what every
-organization on the server shares (System › CAD CLI, SolidCraft web editor and Dutchman release
-channel; Settings › Preview renderer) and makes other admins host admins (Administration › Users).
+organization on the server shares (System › CAD CLI, SolidCraft web editor, ArtCraft editors and
+Dutchman release channel, including each product's auto-update switch; Settings › Preview
+renderer) and makes other admins host admins (Administration › Users).
 Other admins, in this organization or another, manage only their own organization until a host
 admin makes them host admins. On an upgraded server, see who holds it with `host-admin list`. To
 hand over or recover access:
@@ -74,6 +75,12 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_DUTCHMAN_UPDATE_HOURS` | `1` | Hours between Dutchman release checks |
 | `PDM_DUTCHMAN_CHANNEL` | — | Host-level channel override for the update loop (`latest`, `nightly`, or a tag); the server's System › Dutchman channel (set by a host admin) otherwise wins |
 | `PDM_DUTCHMAN_TIMEOUT_SECS` | `1800` | Wall-clock limit for one Dutchman conversion (the org can override it) |
+| `PDM_CLI_UPDATE` | `1` | Auto-update the bundled SolidCraft CLI (boot + every 6 h); `0` opts out |
+| `PDM_CLI_UPDATE_HOURS` | `6` | Hours between SolidCraft CLI release checks |
+| `PDM_WEB_UPDATE` | `1` | Auto-update the bundled SolidCraft web editor (boot + every 6 h); `0` opts out |
+| `PDM_WEB_UPDATE_HOURS` | `6` | Hours between SolidCraft web release checks |
+| `PDM_CRAFT_UPDATE` | `1` | Auto-update the bundled ArtCraft editors (PdfCraft / CadCraft, boot + every 6 h); `0` opts out |
+| `PDM_CRAFT_UPDATE_HOURS` | `6` | Hours between ArtCraft editor release checks |
 | `PDM_WORKER` | `0` on API, `1` on worker | Whether this process claims jobs |
 | `PDM_WORKER_CONCURRENCY` | `4` | Parallel jobs on the worker |
 | `PDM_LOCK_LEASE_HOURS` | `24` | Check-out lease |
@@ -234,9 +241,16 @@ The `cad.solidcraft` job:
    conversion (the org's Settings field overrides it).
 - Meshes (`.stl`/`.obj`/`.3mf`/`.glb`/`.gltf`) and IGES (`.igs`/`.iges`)
   restate through the SolidCraft CLI (`PDM_SOLVECRAFT_CLI`) as geometry only.
-- System › **Dutchman (feature-tree converter)** shows the channel menu,
-  installed build and conversion settings, with a check/update button
-  (`GET/PUT /settings/dutchman`, `POST /settings/dutchman/update`).
+ - System › **Dutchman (feature-tree converter)** shows the channel menu,
+   installed build and conversion settings, with a check/update button
+   (`GET/PUT /settings/dutchman`, `POST /settings/dutchman/update`).
+ - System › **ArtCraft editors (PdfCraft, CadCraft)** shows the bundled
+   getartcraft.com web apps, installed vs latest for each, with an update
+   button (`GET /settings/artcraft`, `POST /settings/artcraft/update`).
+ - Every auto-updating product (SolidCraft CLI, SolidCraft web, Dutchman,
+   ArtCraft editors) has an **Auto-update** switch in the System panel
+   (`PUT /settings/auto-update`, host admin). It applies without a restart;
+   the env vars above stay the deployment-level override.
 
 The source version is never modified: the conversion is stored as a derived
 artifact and can be checked in as a new version.

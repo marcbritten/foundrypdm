@@ -1618,19 +1618,25 @@ async fn convert_to_solidcraft(
                 .clone()
                 .unwrap_or_else(pdm_update::dutchman_cli_path);
             // No binary, or the wrong release channel: pull what the org's
-            // settings reference before converting (a disabled
-            // PDM_DUTCHMAN_UPDATE keeps the fallback).
-            match pdm_update::ensure_dutchman_for(
-                std::path::Path::new(&dutchman),
-                &settings.channel,
-            )
-            .await
-            {
-                Ok(Some(tag)) => {
-                    info!(channel = %settings.channel, tag = %tag, "pulled the referenced Dutchman release for conversion");
+            // settings reference before converting. Updates are off when
+            // PDM_DUTCHMAN_UPDATE=0 or the System panel's host-admin switch is
+            // off (either keeps the fallback below).
+            let updates_enabled = !pdm_update::dutchman_update_disabled()
+                && pdm_db::host_auto_update_enabled(pool, pdm_db::AutoUpdateTarget::Dutchman)
+                    .await?;
+            if updates_enabled {
+                match pdm_update::ensure_dutchman_for(
+                    std::path::Path::new(&dutchman),
+                    &settings.channel,
+                )
+                .await
+                {
+                    Ok(Some(tag)) => {
+                        info!(channel = %settings.channel, tag = %tag, "pulled the referenced Dutchman release for conversion");
+                    }
+                    Ok(None) => {}
+                    Err(e) => debug!(%e, "Dutchman release pull failed"),
                 }
-                Ok(None) => {}
-                Err(e) => debug!(%e, "Dutchman release pull failed"),
             }
             if std::path::Path::new(&dutchman).exists() {
                 run_dutchman(cfg, &dutchman, &input, &output, &settings).await?;
@@ -1794,17 +1800,22 @@ async fn onshape_import(
         .dutchman_cli
         .clone()
         .unwrap_or_else(pdm_update::dutchman_cli_path);
-    match pdm_update::ensure_dutchman_for(std::path::Path::new(&dutchman), &settings.channel).await
-    {
-        Ok(Some(tag)) => {
-            info!(channel = %settings.channel, tag = %tag, "pulled the referenced Dutchman release for the Onshape import");
-        }
-        Ok(None) => {}
-        Err(e) => {
-            return Err(PdmError::Internal(format!(
-                "pulling Dutchman for channel {channel} failed: {e}",
-                channel = settings.channel
-            )));
+    let updates_enabled = !pdm_update::dutchman_update_disabled()
+        && pdm_db::host_auto_update_enabled(pool, pdm_db::AutoUpdateTarget::Dutchman)
+            .await?;
+    if updates_enabled {
+        match pdm_update::ensure_dutchman_for(std::path::Path::new(&dutchman), &settings.channel).await
+        {
+            Ok(Some(tag)) => {
+                info!(channel = %settings.channel, tag = %tag, "pulled the referenced Dutchman release for the Onshape import");
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(PdmError::Internal(format!(
+                    "pulling Dutchman for channel {channel} failed: {e}",
+                    channel = settings.channel
+                )));
+            }
         }
     }
     if !std::path::Path::new(&dutchman).exists() {

@@ -1076,8 +1076,17 @@ pub async fn onshape_import_request(
     Ok(serde_json::json!({ "item": item, "job": job }).into())
 }
 
+/// The saved host-admin auto-update switch for a product (a missing row reads
+/// as enabled; a DB hiccup reads as enabled so the status endpoints stay up).
+async fn auto_update_setting(state: &AppState, target: pdm_db::AutoUpdateTarget) -> bool {
+    pdm_db::host_auto_update_enabled(&state.pool, target)
+        .await
+        .unwrap_or(true)
+}
+
 /// GET /settings/cad-cli — installed SolidCraft CLI vs GitHub latest.
 pub async fn get_cad_cli(
+    State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let path = std::env::var("PDM_SOLVECRAFT_CLI")
@@ -1103,11 +1112,16 @@ pub async fn get_cad_cli(
         (Some(_), None) => true,
         _ => false,
     };
+    let env_off = pdm_update::cad_cli_update_disabled();
+    let setting = auto_update_setting(&state, pdm_db::AutoUpdateTarget::CadCli).await;
     Ok(serde_json::json!({
         "path": host_path(&authed, path),
         "installed": installed,
         "latest": latest,
         "update_available": update_available,
+        "auto_update": !env_off && setting,
+        "auto_update_env_off": env_off,
+        "auto_update_setting": setting,
         "source": "https://github.com/tangency-labs/solidcraft/releases/latest",
     })
     .into())
@@ -1174,15 +1188,19 @@ pub async fn get_dutchman(
             },
         )
     };
+    let env_off = pdm_update::dutchman_update_disabled();
+    let setting = auto_update_setting(&state, pdm_db::AutoUpdateTarget::Dutchman).await;
     Ok(serde_json::json!({
-        "path": host_path(&authed, path),
+        "path": path,
         "installed": installed,
         "info": info,
         "settings": settings,
         "latest": latest,
         "update_available": update_available,
         "channels": channels,
-        "auto_update": !pdm_update::dutchman_update_disabled(),
+        "auto_update": !env_off && setting,
+        "auto_update_env_off": env_off,
+        "auto_update_setting": setting,
         "source": "https://github.com/dutchman-cad/dutchman/releases/latest",
     })
     .into())
@@ -1301,6 +1319,7 @@ fn solidcraft_web_dir() -> Option<std::path::PathBuf> {
 /// GET /settings/solidcraft-web — the installed "Edit in SolidCraft web" build
 /// vs the newest SolidCraft release on GitHub.
 pub async fn get_solidcraft_web(
+    State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let dir = solidcraft_web_dir();
@@ -1320,15 +1339,140 @@ pub async fn get_solidcraft_web(
         (Some(tag), Some(cur)) => pdm_update::is_newer(tag, cur),
         _ => false,
     };
+    let env_off = pdm_update::sc_web_update_disabled();
+    let setting = auto_update_setting(&state, pdm_db::AutoUpdateTarget::SolidcraftWeb).await;
     Ok(serde_json::json!({
         "dir": dir.and_then(|d| host_path(&authed, d.to_string_lossy().into_owned())),
         "installed": installed,
         "latest": latest,
         "update_available": update_available,
-        "auto_update": !pdm_update::sc_web_update_disabled(),
+        "auto_update": !env_off && setting,
+        "auto_update_env_off": env_off,
+        "auto_update_setting": setting,
         "source": "https://github.com/tangency-labs/solidcraft/releases/latest",
     })
     .into())
+}
+
+/// The ArtCraft editor dirs this deployment serves (the portal's
+/// `editors/<app>` when it ships them, otherwise the source-tree copies for a
+/// dev checkout, so the panel can still show what is installed).
+fn artcraft_editor_dirs() -> Vec<(String, std::path::PathBuf)> {
+    pdm_update::craft_editor_dirs()
+        .unwrap_or_else(|| {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("static")
+                .join("editors");
+            pdm_update::CRAFT_APPS
+                .iter()
+                .map(|(app, _)| {
+                    (app.to_string(), root.join(app))
+                })
+                .collect()
+        })
+}
+
+/// GET /settings/artcraft — the bundled ArtCraft editors (PdfCraft / CadCraft)
+/// vs the newest GitHub releases, plus the shared auto-update switch.
+pub async fn get_artcraft(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let host = caller_is_host_admin(&authed);
+    let mut editors = Vec::new();
+    for (app, name) in pdm_update::CRAFT_APPS {
+        let dir = artcraft_editor_dirs()
+            .iter()
+            .find(|(a, _)| a == app)
+            .map(|(_, d)| d.clone())
+            .unwrap_or_else(|| std::path::PathBuf::from(app));
+        let installed = pdm_update::installed_craft_version(&dir);
+        let latest = if host {
+            pdm_update::fetch_craft_latest(app)
+                .await
+                .ok()
+                .map(|r| r.tag_name)
+        } else {
+            None
+        };
+        let update_available = match (&latest, &installed) {
+            (Some(l), Some(i)) => pdm_update::is_newer(l, i),
+            (Some(_), None) => true,
+            _ => false,
+        };
+        editors.push(serde_json::json!({
+            "app": app,
+            "name": name,
+            "dir": host_path(&authed, dir.to_string_lossy().into_owned()),
+            "installed": installed,
+            "latest": latest,
+            "update_available": update_available,
+        }));
+    }
+    let env_off = pdm_update::craft_update_disabled();
+    let setting = auto_update_setting(&state, pdm_db::AutoUpdateTarget::Craft).await;
+    Ok(serde_json::json!({
+        "editors": editors,
+        "auto_update": !env_off && setting,
+        "auto_update_env_off": env_off,
+        "auto_update_setting": setting,
+        "source": "https://github.com/storytold",
+    })
+    .into())
+}
+
+/// POST /settings/artcraft/update — pull the newest release of each editor
+/// now (host admin).
+pub async fn update_artcraft(
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_host_admin(&authed)?;
+    let dirs = pdm_update::craft_editor_dirs().ok_or_else(|| {
+        AppError(PdmError::BadRequest(
+            "no ArtCraft editor directory on this server (PDM_PORTAL_DIR)".into(),
+        ))
+    })?;
+    let mut installed = Vec::new();
+    let mut failed = Vec::new();
+    for (app, dir) in dirs {
+        match pdm_update::apply_craft_editor(&app, &dir).await {
+            Ok(tag) => installed.push(serde_json::json!({ "app": app, "installed": tag })),
+            Err(e) => failed.push(serde_json::json!({ "app": app, "error": e.to_string() })),
+        }
+    }
+    if installed.is_empty() {
+        return Err(AppError(PdmError::Internal("no ArtCraft editor updated".into())));
+    }
+    Ok(serde_json::json!({ "ok": true, "installed": installed, "failed": failed }).into())
+}
+
+/// PUT /settings/auto-update — the host-admin auto-update switch for one
+/// product ("cad-cli" | "solidcraft-web" | "dutchman" | "artcraft").
+#[derive(serde::Deserialize)]
+pub struct AutoUpdateReq {
+    target: String,
+    enabled: bool,
+}
+
+pub async fn save_auto_update(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Json(body): Json<AutoUpdateReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_host_admin(&authed)?;
+    let target = match body.target.as_str() {
+        "cad-cli" => pdm_db::AutoUpdateTarget::CadCli,
+        "solidcraft-web" => pdm_db::AutoUpdateTarget::SolidcraftWeb,
+        "dutchman" => pdm_db::AutoUpdateTarget::Dutchman,
+        "artcraft" => pdm_db::AutoUpdateTarget::Craft,
+        _ => {
+            return Err(AppError(PdmError::BadRequest(
+                "unknown auto-update target".into(),
+            )))
+        }
+    };
+    pdm_db::set_host_auto_update(&state.pool, target, body.enabled).await?;
+    Ok(serde_json::json!({ "ok": true, "target": body.target, "enabled": body.enabled }).into())
 }
 
 /// POST /settings/solidcraft-web/update — download the newest web build onto
@@ -6292,6 +6436,9 @@ pub fn api_router() -> Router<AppState> {
             "/settings/solidcraft-web/update",
             post(update_solidcraft_web),
         )
+        .route("/settings/artcraft", get(get_artcraft))
+        .route("/settings/artcraft/update", post(update_artcraft))
+        .route("/settings/auto-update", put(save_auto_update))
         .route(
             "/settings/mail",
             get(get_mail_settings).put(put_mail_settings),
