@@ -50,10 +50,10 @@ test("server-wide settings are read-only with a note for an org admin", () => {
 
 test("the System page disables the shared update controls for non-host admins", () => {
   const sys = app.slice(app.indexOf("function viewSystem("), app.indexOf("async function viewSettings("));
-  for (const id of ["cli-upd", "dm-upd", "scweb-upd"])
+  for (const id of ["cli-upd", "dm-upd", "scweb-upd", "craft-upd"])
     assert.match(sys, new RegExp("id='" + id + "' class='primary'\" \\+ hostDis \\+"), id);
   assert.match(sys, /<select id='dm-channel'" \+ hostDis \+/);
-  assert.equal((sys.match(/hostOnlyNote\(host\)/g) || []).length, 3);
+  assert.equal((sys.match(/hostOnlyNote\(host\)/g) || []).length, 4);
 });
 
 const users = [

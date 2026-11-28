@@ -85,8 +85,8 @@ test("the page follows the server's answer, not the browser's idea of the role",
   // offer the host admin's controls.
   const html = await renderSystem("org", true);
   assert.match(html, /Infrastructure<\/h2><p class='dim host-only'>Only a host admin can see this\.<\/p>/);
-  for (const id of ["cli-upd", "dm-upd", "scweb-upd"])
+  for (const id of ["cli-upd", "dm-upd", "scweb-upd", "craft-upd"])
     assert.match(html, new RegExp("id='" + id + "' class='primary' disabled>"), id);
   assert.match(html, /<select id='dm-channel' disabled>/);
-  assert.equal((html.match(/Only a host admin can change this/g) || []).length, 3);
+  assert.equal((html.match(/Only a host admin can change this/g) || []).length, 4);
 });
