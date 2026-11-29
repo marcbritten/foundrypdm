@@ -3627,7 +3627,44 @@ pub async fn list_pending_approvals(
 const OWN_ITEM_REQUEST: &str = "(ar.item_id IS NULL OR EXISTS (SELECT 1 FROM items it
       WHERE it.id = ar.item_id AND it.org_id = ar.org_id))";
 
+/// SQL expression on `approval_requests ar`: its assignees as JSON text, in the order they were
+/// named, without ids that are not users of the request's organization. An older server stored
+/// assignees unchecked, so a stored list can name another organization's users.
+const OWN_ASSIGNEES: &str = "COALESCE((SELECT jsonb_agg(a.id ORDER BY a.n)
+      FROM jsonb_array_elements_text(ar.assignees) WITH ORDINALITY AS a(id, n)
+      JOIN users au ON au.id::text = a.id AND au.org_id = ar.org_id), '[]'::jsonb)::text";
+
+/// BadRequest unless every assignee is an active user of the organization. The message is the
+/// same for another organization's user, a deactivated user and an id that is no user.
+async fn require_active_assignees(
+    pool: &PgPool,
+    org_id: Uuid,
+    assignees: &[Uuid],
+) -> Result<(), PdmError> {
+    if assignees.is_empty() {
+        return Ok(());
+    }
+    let refused: Option<Uuid> = sqlx::query_scalar(
+        "SELECT a.id FROM unnest($2::uuid[]) WITH ORDINALITY AS a(id, n)
+          WHERE NOT EXISTS (SELECT 1 FROM users u
+                             WHERE u.id = a.id AND u.org_id = $1 AND u.active)
+          ORDER BY a.n LIMIT 1",
+    )
+    .bind(org_id)
+    .bind(assignees)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    match refused {
+        Some(id) => Err(PdmError::BadRequest(format!(
+            "assignee {id} is not an active user of this organization. Name active users only."
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Raise an approval request for one of the organization's items; NotFound for any other item.
+/// Assignees must be active users of the organization (BadRequest otherwise).
 pub async fn create_approval_request(
     pool: &PgPool,
     org_id: Uuid,
@@ -3635,6 +3672,7 @@ pub async fn create_approval_request(
     requested_by: Option<Uuid>,
     assignees: &[Uuid],
 ) -> Result<pdm_core::ApprovalRequest, PdmError> {
+    require_active_assignees(pool, org_id, assignees).await?;
     let assignees_json = serde_json::to_string(assignees).unwrap_or_else(|_| "[]".to_string());
     type CreatedRow = (Uuid, Uuid, Uuid, Option<Uuid>, String, DateTime<Utc>);
     let row: Option<CreatedRow> = sqlx::query_as(
@@ -3695,13 +3733,14 @@ pub async fn list_approval_requests(
     let limit_ph = param;
     let offset_ph = param + 1;
 
+    // The requester and assignees are shown only when they are users of this organization.
     let data_sql = format!(
-        "SELECT ar.id, ar.item_id, i.part_number, ar.requested_by,
+        "SELECT ar.id, ar.item_id, i.part_number, u.id,
                 COALESCE(NULLIF(u.display_name, ''), u.email),
-                ar.assignees::text, ar.status, ar.created_at
+                {OWN_ASSIGNEES}, ar.status, ar.created_at
              FROM approval_requests ar
              LEFT JOIN items i ON i.id = ar.item_id AND i.org_id = ar.org_id
-             LEFT JOIN users u ON u.id = ar.requested_by
+             LEFT JOIN users u ON u.id = ar.requested_by AND u.org_id = ar.org_id
              WHERE {where_sql}
              ORDER BY ar.created_at DESC
              LIMIT ${limit_ph} OFFSET ${offset_ph}"
@@ -3807,15 +3846,18 @@ pub async fn decide_approval_request(
         String,
         DateTime<Utc>,
     );
-    // A request naming another organization's item is treated as missing.
-    let row: Option<LockedRow> = sqlx::query_as(
-        "SELECT ar.id, ar.item_id, ar.requested_by, ar.status, ar.assignees::text, ar.created_at
+    // A request naming another organization's item is treated as missing. The requester and
+    // assignees are answered only when they are users of this organization.
+    let row: Option<LockedRow> = sqlx::query_as(&format!(
+        "SELECT ar.id, ar.item_id,
+                (SELECT ru.id FROM users ru WHERE ru.id = ar.requested_by AND ru.org_id = ar.org_id),
+                ar.status, {OWN_ASSIGNEES}, ar.created_at
              FROM approval_requests ar
             WHERE ar.id = $1 AND ar.org_id = $2
               AND (ar.item_id IS NULL
                    OR EXISTS (SELECT 1 FROM items i WHERE i.id = ar.item_id AND i.org_id = ar.org_id))
-              FOR UPDATE",
-    )
+              FOR UPDATE OF ar"
+    ))
     .bind(request_id)
     .bind(org_id)
     .fetch_optional(&mut *tx)
@@ -6009,6 +6051,90 @@ mod tests {
         )
         .await?;
 
+        sqlx::query("DELETE FROM organizations WHERE id = ANY($1)")
+            .bind(vec![a.id, b.id])
+            .execute(&pool)
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn approval_assignees_are_active_users_of_the_organization()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let a = create_org(&pool, &format!("assignees-a-{stamp}")).await?;
+        let b = create_org(&pool, &format!("assignees-b-{stamp}")).await?;
+        let editor = create_user(&pool, a.id, "e@test.invalid", "E", "editor", None).await?;
+        let viewer = create_user(&pool, a.id, "v@test.invalid", "V", "viewer", None).await?;
+        let gone = create_user(&pool, a.id, "g@test.invalid", "G", "editor", None).await?;
+        update_user(&pool, a.id, gone.id, "G", "editor", false).await?;
+        let user_b = create_user(&pool, b.id, "b@test.invalid", "B", "editor", None).await?;
+        let project = create_project(&pool, a.id, "A", "").await?;
+        let item = create_item(&pool, a.id, project.id, None, "A-1", "", "BE", None).await?;
+
+        // Another org's user, a deactivated user and an unknown id get the same refusal.
+        let mut refusals = Vec::new();
+        for id in [user_b.id, gone.id, Uuid::new_v4()] {
+            match create_approval_request(&pool, a.id, item.id, Some(editor.id), &[editor.id, id])
+                .await
+            {
+                Err(PdmError::BadRequest(m)) => refusals.push(m.replace(&id.to_string(), "<id>")),
+                other => return Err(format!("assignee {id} was not refused: {other:?}").into()),
+            }
+        }
+        assert!(refusals.windows(2).all(|w| w[0] == w[1]), "{refusals:?}");
+        let stored: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM approval_requests WHERE item_id = $1")
+                .bind(item.id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(stored, 0, "a refused request was stored");
+        let ok =
+            create_approval_request(&pool, a.id, item.id, Some(editor.id), &[viewer.id]).await?;
+        assert_eq!(ok.assignees, vec![viewer.id]);
+
+        // A request an older server stored with another org's user as requester and assignee
+        // names only this org's users when listed and when decided.
+        let legacy: Uuid = sqlx::query_scalar(
+            "INSERT INTO approval_requests (org_id, item_id, requested_by, status, assignees)
+             VALUES ($1, $2, $3, 'pending', $4) RETURNING id",
+        )
+        .bind(a.id)
+        .bind(item.id)
+        .bind(user_b.id)
+        .bind(serde_json::json!([user_b.id, editor.id]))
+        .fetch_one(&pool)
+        .await?;
+        let listed = list_approval_requests(&pool, a.id, Some("pending"), None, 1, 50).await?;
+        let row = listed
+            .items
+            .iter()
+            .find(|r| r.id == legacy)
+            .ok_or("legacy request listed")?;
+        assert_eq!(row.assignees, vec![editor.id]);
+        assert_eq!(row.requested_by, None);
+        assert_eq!(row.requested_by_name, None);
+        let mine = list_approval_requests(&pool, a.id, None, Some(editor.id), 1, 50).await?;
+        assert!(
+            mine.items.iter().any(|r| r.id == legacy),
+            "assignee's inbox"
+        );
+        let decided =
+            decide_approval_request(&pool, a.id, legacy, editor.id, false, "reject", "").await?;
+        assert_eq!(decided.assignees, vec![editor.id]);
+        assert_eq!(decided.requested_by, None);
+
+        // Requests first: they point at users, which go with their organization.
+        sqlx::query("DELETE FROM approval_requests WHERE org_id = $1")
+            .bind(a.id)
+            .execute(&pool)
+            .await?;
         sqlx::query("DELETE FROM organizations WHERE id = ANY($1)")
             .bind(vec![a.id, b.id])
             .execute(&pool)

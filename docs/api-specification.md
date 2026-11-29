@@ -97,6 +97,12 @@ Base URL in the dev image: `http://<host>:8080`.
   `PUT /settings/release-approval` `{ require_approval_on_release: bool }` (admin) — when `true`,
   `POST /items/{id}/release` opens an approval request and puts the item in review instead of
   releasing at once; the revision is made when the request is approved.
+- Approvals: `GET /approvals?status=&mine=`, `POST /approvals` `{ item_id, assignee_ids?, note? }`
+  (editor) and `POST /approvals/{id}/decide` `{ decision: "approve" | "reject", note? }`. Every
+  assignee in `assignee_ids` (here and on `POST /items/{id}/release`) must be an active user of
+  the caller's organization. Any other id gets `400`, with the same message for another
+  organization's user, a deactivated user and an unknown id. Lists and decisions name only users
+  of the caller's organization.
 
 ### Branding (`crates/pdm-api/src/branding.rs`)
 An organization's display name, logo and color overrides, which replace the "Foundry PDM" mark
