@@ -63,6 +63,11 @@ RUN apt-get update \
 # Dutchman Convert (native CAD → SolidCraft with feature history): the newest
 # release at build time; the server keeps it current at runtime (best effort:
 # the first conversion pulls the binary itself when GitHub is unreachable).
+# PDM_DUTCHMAN_REPO selects the release repo: upstream by default, or a fork
+# carrying feature-branch releases (the Inventor sheet-metal work ships as
+# v0.4.0 on ocpistol-bec/dutchman, pinned to the matching cadmpeg branch).
+ARG PDM_DUTCHMAN_REPO=ocpistol-bec/dutchman
+ENV PDM_DUTCHMAN_REPO=$PDM_DUTCHMAN_REPO
 COPY solidcraft-pdm/docker/install-dutchman.sh /install-dutchman.sh
 RUN sh /install-dutchman.sh || { echo "WARNING: dutchman not installed at build time; the server pulls it on demand"; rm -f /usr/local/bin/dutchman; }
 COPY --from=builder /dist-pdm-server /usr/local/bin/pdm-server

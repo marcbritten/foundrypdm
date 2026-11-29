@@ -8,6 +8,10 @@
 set -eu
 arch=${1:-$(uname -m)}
 dest=${2:-/usr/local/bin/dutchman}
+# The release repo: upstream by default; a pinned fork (e.g. a feature branch
+# ahead of upstream) via PDM_DUTCHMAN_REPO, the same variable the server's
+# runtime updater reads.
+repo=${PDM_DUTCHMAN_REPO:-dutchman-cad/dutchman}
 case "$arch" in
   x86_64|amd64) target=x86_64-unknown-linux-gnu ;;
   aarch64|arm64) target=aarch64-unknown-linux-gnu ;;
@@ -16,11 +20,11 @@ esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 tag=$(curl --fail --silent --location \
-    "https://api.github.com/repos/dutchman-cad/dutchman/releases/latest" \
+    "https://api.github.com/repos/$repo/releases/latest" \
   | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
 [ -n "$tag" ] || { echo "install-dutchman: no releases published yet" >&2; exit 1; }
 version=${tag#v}
-base="https://github.com/dutchman-cad/dutchman/releases/download/$tag"
+base="https://github.com/$repo/releases/download/$tag"
 # The versioned asset carries its .sha256 sidecar; the unversioned README name
 # is the fallback.
 name="dutchman-$version-$target.tar.gz"
@@ -35,4 +39,7 @@ bin=$(find "$work" -type f -name dutchman | head -n1)
 [ -n "$bin" ] || { echo "install-dutchman: archive holds no dutchman binary" >&2; exit 1; }
 mkdir -p "$(dirname "$dest")"
 install -m 0755 "$bin" "$dest"
-echo "install-dutchman: $tag installed at $dest"
+# Record where the binary came from so the runtime treats it as satisfying the
+# "latest" channel (marker = tag) instead of re-pulling on every boot.
+printf '{"channel":"latest","tag":"%s","marker":"%s"}' "$tag" "$tag" > "$dest.info"
+echo "install-dutchman: $tag installed at $dest (from $repo)"

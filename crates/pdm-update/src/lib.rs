@@ -760,6 +760,18 @@ pub fn cad_cli_interval() -> Duration {
 
 /// GitHub repo that publishes Dutchman Convert releases.
 pub const DUTCHMAN_GITHUB: &str = "dutchman-cad/dutchman";
+/// Overrides the release repo (e.g. a fork carrying a feature branch ahead of
+/// upstream): `PDM_DUTCHMAN_REPO=owner/repo`. The image build (install-dutchman.sh)
+/// and the runtime updater read the same variable.
+pub const DUTCHMAN_REPO_ENV: &str = "PDM_DUTCHMAN_REPO";
+
+/// The release repo in effect: `PDM_DUTCHMAN_REPO` or the upstream default.
+pub fn dutchman_repo() -> String {
+    std::env::var(DUTCHMAN_REPO_ENV)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DUTCHMAN_GITHUB.to_string())
+}
 /// Set to `0` to skip pulling the latest Dutchman release (boot loop, on-demand
 /// installs, and the worker's fallback all opt out).
 pub const DUTCHMAN_UPDATE_ENV: &str = "PDM_DUTCHMAN_UPDATE";
@@ -801,11 +813,12 @@ pub async fn fetch_dutchman_latest() -> Result<Release, Error> {
 /// A Dutchman release by tag: `latest` (newest stable) or an exact tag name
 /// (`nightly`, `v0.2.9`, `onshape-preview-2`, …).
 pub async fn fetch_dutchman_release(tag: &str) -> Result<Release, Error> {
+    let repo = dutchman_repo();
     let url = if tag == "latest" {
-        format!("https://api.github.com/repos/{DUTCHMAN_GITHUB}/releases/latest")
+        format!("https://api.github.com/repos/{repo}/releases/latest")
     } else {
         format!(
-            "https://api.github.com/repos/{DUTCHMAN_GITHUB}/releases/tags/{}",
+            "https://api.github.com/repos/{repo}/releases/tags/{}",
             urlencoding(tag)
         )
     };
@@ -984,7 +997,8 @@ pub async fn apply_dutchman_tag(dest: &Path, tag: &str, channel: &str) -> Result
         .download_url()
         .ok_or_else(|| Error::Parse("release asset has no download URL".into()))?
         .to_string();
-    if !url.starts_with("https://github.com/dutchman-cad/dutchman/releases/download/") {
+    let prefix = format!("https://github.com/{}/releases/download/", dutchman_repo());
+    if !url.starts_with(&prefix) {
         return Err(Error::Parse(
             "refusing download URL outside GitHub Dutchman releases".into(),
         ));
@@ -1080,7 +1094,10 @@ pub async fn boot_dutchman_update(dest: &Path, channel: &str) {
 /// builds, and the recent stable tags.
 pub async fn dutchman_channels() -> Result<Vec<(String, String)>, Error> {
     let client = reqwest::Client::new();
-    let url = format!("https://api.github.com/repos/{DUTCHMAN_GITHUB}/releases?per_page=20");
+    let url = format!(
+        "https://api.github.com/repos/{}/releases?per_page=20",
+        dutchman_repo()
+    );
     let resp = client
         .get(&url)
         .header("User-Agent", "foundry-pdm")
