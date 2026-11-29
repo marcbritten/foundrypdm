@@ -1255,6 +1255,14 @@ function routeFromHash(hash){
   return null;
 }
 function sameRoute(r){ return routeToHash(r) === routeToHash(ROUTE); }
+// The skip link puts focus on the view's heading (or the view), past the sidebar. The address
+// stays as it is: "#view" is not a route, and Back would then land on it.
+function skipToContent(e){
+  e.preventDefault();
+  const v = $("view"), h = v.querySelector("h1, h2, h3") || v;
+  if (!h.hasAttribute("tabindex")) h.tabIndex = -1;
+  h.focus();
+}
 function onHashNav(){
   const r = routeFromHash();
   if (!r || sameRoute(r)) return;
@@ -2672,7 +2680,15 @@ async function doEditProject(id){
       value: p ? p.name : "" },
     { id:"description", label:"Description", placeholder:"optional",
       value: p ? (p.description || "") : "" }
-  ], "Save changes", coverHtml);
+  ], { label:"Save changes", busyLabel:"Saving…", onSubmit: async f => {
+    const body = { name: f.name, description: f.description || null };
+    if (coverDirty) body.image_data = coverData === null ? "" : coverData;
+    // The dialog holds its fields while the request runs. The cover controls are held here.
+    const held = [fileIn, rmBtn].filter(c => c && !c.disabled);
+    for (const c of held) c.disabled = true;
+    try { await api("PATCH", "/projects/" + id, body); }
+    finally { for (const c of held) c.disabled = false; }
+  } }, coverHtml);
   const prev = $("covprev"), fileIn = $("covfile"), rmBtn = $("covrm");
   const show = src => { if (src){ prev.src = src; prev.style.display = ""; } else prev.style.display = "none"; };
   if (prev){
@@ -2690,14 +2706,9 @@ async function doEditProject(id){
   }
   const f = await modal;
   if (!f) return;
-  try {
-    const body = { name: f.name, description: f.description || null };
-    if (coverDirty) body.image_data = coverData === null ? "" : coverData;
-    await api("PATCH", "/projects/" + id, body);
-    toast("Project updated", "ok");
-    await loadCommon();
-    CUR_RELOAD && CUR_RELOAD();
-  } catch(e){ toast("Edit: " + e.message, "err"); }
+  toast("Project updated", "ok");
+  await loadCommon().catch(() => {});
+  CUR_RELOAD && CUR_RELOAD();
 }
 // Deleting a project takes its items with it, so the user types the project's name.
 async function doDeleteProject(id){
@@ -4003,13 +4014,22 @@ async function openWebEditor(itemId, versionId){
         return version;
       } : null,
       onSaved: () => { if (CUR_RELOAD) CUR_RELOAD(); },
+      askNote: o => editorNoteDialog(o),
     });
   } catch(e){ toast("Web editor: " + e.message, "err"); }
+}
+// A web editor's check-in note, asked in this app's dialog inside the editor (`into`). The dialog
+// stays open while run(note) checks the edit in, so a refusal shows there with the note kept.
+function editorNoteDialog({ value, into, run }){
+  return openModal("Check in new version", [
+    { id:"msg", label:"Check-in note", value }
+  ], { label:"Check in", busyLabel:"Checking in…", onSubmit: v => run(v.msg) }, null, into);
 }
 
 // ── bulk / folder / owner / upload ──────────────────────────────────────
 // Bulk actions go on past a failure and then say which items were not changed and why. Each
-// returns the ids that failed (empty when all went through, null when cancelled).
+// returns the ids that failed (empty when all went through, null when cancelled). `out`, when
+// given, gets the report text (out.report) for a list that keeps the failed rows selected.
 async function bulkRun(ids, one){
   const failed = [];
   for (const id of ids){
@@ -4032,7 +4052,7 @@ function itemCountLabel(ids, known){
   const one = ids.length === 1 && bulkItem(ids[0], known);
   return one ? one.part_number : ids.length + (ids.length === 1 ? " item" : " items");
 }
-async function moveItems(pid, ids, known){
+async function moveItems(pid, ids, known, out){
   const folders = ROUTE._folders ||
     await api("GET", "/projects/" + pid + "/folders").then(d => d.folders).catch(() => []);
   let failed = null;
@@ -4046,10 +4066,12 @@ async function moveItems(pid, ids, known){
   ALLITEMS = [];
   CUR_RELOAD && CUR_RELOAD();
   // Moved items can leave the folder on screen, so the result is reported either way.
-  toast(bulkReport(ids, failed, "Moved", "Not moved", known), failed.length ? "err" : "ok");
+  const report = bulkReport(ids, failed, "Moved", "Not moved", known);
+  if (out) out.report = report;
+  toast(report, failed.length ? "err" : "ok");
   return failed.map(x => x.id);
 }
-async function assignOwner(ids, known){
+async function assignOwner(ids, known, out){
   const one = ids.length === 1 ? bulkItem(ids[0], known) : null;
   let failed = null;
   const f = await openModal("Assign an owner to " + itemCountLabel(ids, known), [
@@ -4061,16 +4083,24 @@ async function assignOwner(ids, known){
   if (!f) return null;
   ALLITEMS = [];
   CUR_RELOAD && CUR_RELOAD();
-  if (failed.length) toast(bulkReport(ids, failed, "Assigned", "Not changed", known), "err");
+  if (failed.length){
+    const report = bulkReport(ids, failed, "Assigned", "Not changed", known);
+    if (out) out.report = report;
+    toast(report, "err");
+  }
   return failed.map(x => x.id);
 }
-async function checkoutBulk(ids){
+async function checkoutBulk(ids, out){
   if (checkoutBulk.busy) return null;   // a second click while the first run is going does nothing
   checkoutBulk.busy = true;
   try {
     const failed = await bulkRun(ids, id => api("POST", "/items/" + id + "/checkout", { workstation: location.hostname }));
     CUR_RELOAD && CUR_RELOAD();
-    if (failed.length) toast(bulkReport(ids, failed, "Checked out", "Not checked out"), "err");
+    if (failed.length){
+      const report = bulkReport(ids, failed, "Checked out", "Not checked out");
+      if (out) out.report = report;
+      toast(report, "err");
+    }
     return failed.map(x => x.id);
   } finally { checkoutBulk.busy = false; }
 }
@@ -4114,7 +4144,20 @@ async function uploadModal(pid, files){
     { id:"cls", label:"Category", type:"select", options: clsOpts, value: clsOpts[0].value },
     { id:"folder", label:"Folder", type:"select", options: folderPathOptions(folders), value: here },
     { id:"msg", label:"Check-in note", placeholder:"e.g. initial upload" },
-  ], "Upload", extra);
+  ], { label:"Upload", busyLabel:"Checking the part number…", onSubmit: f => uploadPartNumbersFree(f.pn, files) }, extra);
+}
+// A typed part number that is in use is refused here, beside its field, with everything typed
+// kept. After the dialog closes the item is made only once the bytes are up, and a refused part
+// number there could only be retried as it was. A failed lookup skips the check.
+async function uploadPartNumbersFree(pn, files){
+  if (!pn) return;
+  const n = files ? files.length : 1;
+  const want = n > 1 ? Array.from({ length: n }, (x, i) => pn + "-" + (i + 1)) : [pn];
+  const d = await api("GET", "/items?include_archived=true&limit=200&q=" + encodeURIComponent(pn)).catch(() => null);
+  const used = want.filter(p => ((d && d.items) || []).some(it => it.part_number === p));
+  if (!used.length) return;
+  throw Object.assign(new Error((used.length === 1 ? used[0] + " is" : used.join(", ") + " are") +
+    " already in use. Type another part number, or leave it blank to get the next number."), { field: "pn" });
 }
 // Each file: upload the bytes first (with progress), then create the item and check the
 // file in as v1. A file that fails before the item exists leaves nothing behind; a check-in
@@ -4338,17 +4381,16 @@ async function viewProjects(v){
   wireKebabs(v);
   attachThumbs(v);
   const startNew = async () => {
-    const f = await openModal("New project", [
+    // A refused name (one that exists) shows in the dialog, and what was typed stays.
+    const d = await openModal("New project", [
       { id:"name", label:"Name", required:true, placeholder:"e.g. Structural Frames" },
       { id:"description", label:"Description", placeholder:"optional" }
-    ], "Create project");
-    if (!f) return;
-    try {
-      const d = await api("POST", "/projects", { name: f.name, description: f.description || null });
-      toast("Project “" + d.project.name + "” created", "ok");
-      await loadCommon();
-      go("explorer", { pid: d.project.id });
-    } catch(e){ toast("Create failed: " + e.message, "err"); }
+    ], { label:"Create project", busyLabel:"Creating…", onSubmit: f =>
+      api("POST", "/projects", { name: f.name, description: f.description || null }) });
+    if (!d) return;
+    toast("Project “" + d.project.name + "” created", "ok");
+    await loadCommon().catch(() => {});
+    go("explorer", { pid: d.project.id });
   };
   $("newproj").onclick = startNew;
   const n2 = $("newproj2");
@@ -4661,7 +4703,7 @@ async function viewTools(v){
   v.querySelectorAll(".toolrow").forEach(r =>
     r.addEventListener("click", () => go("tool", { toolid: r.dataset.id, _tab:"general" })));
   $("newtool").onclick = async () => {
-    const f = await openModal("New tool", [
+    const r = await openModal("New tool", [
       { id:"name", label:"Name", required:true,
         placeholder:"e.g. 10 - Ø0.38645\" R0.03543\" (3/8 High Feed O2R 2FL)" },
       { id:"kind", label:"Type of tool", type:"select", options:TOOL_KINDS },
@@ -4670,15 +4712,12 @@ async function viewTools(v){
       { id:"vendor", label:"Vendor", placeholder:"optional" },
       { id:"part_number", label:"Part number", placeholder:"optional" },
       { id:"description", label:"Description", type:"textarea", placeholder:"optional" },
-    ], "Create tool");
-    if (!f) return;
-    try {
-      const r = await api("POST", "/tools", {
-        name: f.name, kind: f.kind, units: f.units || "mm",
-        vendor: f.vendor || null, part_number: f.part_number || null,
-        description: f.description || null });
-      go("tool", { toolid: r.tool.id, _tab:"general" });
-    } catch(e){ toast("Create tool: " + e.message, "err"); }
+    ], { label:"Create tool", busyLabel:"Creating…", onSubmit: f => api("POST", "/tools", {
+      name: f.name, kind: f.kind, units: f.units || "mm",
+      vendor: f.vendor || null, part_number: f.part_number || null,
+      description: f.description || null }) });
+    if (!r) return;
+    go("tool", { toolid: r.tool.id, _tab:"general" });
   };
 }
 
@@ -4917,33 +4956,32 @@ function numOrNull(s){ s = String(s ?? "").trim(); if (s === "") return null;
 async function addOrEditCutting(existing){
   const u = TOOL.data.units || "mm";
   const f = await openModal(existing ? "Edit cutting data" : "Add cutting data",
-    cuttingDataFields(existing, u), existing ? "Save" : "Add");
+    cuttingDataFields(existing, u), { label: existing ? "Save" : "Add", busyLabel: existing ? "Saving…" : "Adding…",
+    onSubmit: async f => {
+      const body = {
+        label: f.label || null, material: f.material || null, finish: f.finish,
+        spindle_speed: numOrNull(f.spindle_speed), surface_speed: numOrNull(f.surface_speed),
+        ramp_spindle_speed: numOrNull(f.ramp_spindle_speed),
+        cutting_feedrate: numOrNull(f.cutting_feedrate), feed_per_tooth: numOrNull(f.feed_per_tooth),
+        lead_in_feedrate: numOrNull(f.lead_in_feedrate),
+        lead_out_feedrate: numOrNull(f.lead_out_feedrate),
+        transition_feedrate: numOrNull(f.transition_feedrate),
+        ramp_feedrate: numOrNull(f.ramp_feedrate), ramp_angle: numOrNull(f.ramp_angle),
+        plunge_feedrate: numOrNull(f.plunge_feedrate),
+        plunge_feed_per_rev: numOrNull(f.plunge_feed_per_rev),
+      };
+      if (existing){
+        const r = await api("PUT", "/tools/" + TOOL.id + "/cutting-data/" + existing.id, body);
+        const i = TOOL.cutting.findIndex(x => x.id === existing.id);
+        if (i >= 0) TOOL.cutting[i] = r.cutting_data;
+      } else {
+        const r = await api("POST", "/tools/" + TOOL.id + "/cutting-data", body);
+        TOOL.cutting.push(r.cutting_data);
+      }
+    } });
   if (!f) return;
-  const body = {
-    label: f.label || null, material: f.material || null, finish: f.finish,
-    spindle_speed: numOrNull(f.spindle_speed), surface_speed: numOrNull(f.surface_speed),
-    ramp_spindle_speed: numOrNull(f.ramp_spindle_speed),
-    cutting_feedrate: numOrNull(f.cutting_feedrate), feed_per_tooth: numOrNull(f.feed_per_tooth),
-    lead_in_feedrate: numOrNull(f.lead_in_feedrate),
-    lead_out_feedrate: numOrNull(f.lead_out_feedrate),
-    transition_feedrate: numOrNull(f.transition_feedrate),
-    ramp_feedrate: numOrNull(f.ramp_feedrate), ramp_angle: numOrNull(f.ramp_angle),
-    plunge_feedrate: numOrNull(f.plunge_feedrate),
-    plunge_feed_per_rev: numOrNull(f.plunge_feed_per_rev),
-  };
-  try {
-    if (existing){
-      const r = await api("PUT", "/tools/" + TOOL.id + "/cutting-data/" + existing.id, body);
-      const i = TOOL.cutting.findIndex(x => x.id === existing.id);
-      if (i >= 0) TOOL.cutting[i] = r.cutting_data;
-      toast("Cutting data saved", "ok");
-    } else {
-      const r = await api("POST", "/tools/" + TOOL.id + "/cutting-data", body);
-      TOOL.cutting.push(r.cutting_data);
-      toast("Cutting data added", "ok");
-    }
-    renderToolTab();
-  } catch(e){ toast("Cutting data: " + e.message, "err"); }
+  toast(existing ? "Cutting data saved" : "Cutting data added", "ok");
+  renderToolTab();
 }
 function renderToolPost(v){
   const t = toolDraft().t;
@@ -5317,27 +5355,33 @@ async function viewSheetMetal(v){
       { id:"bend_deduction_mm", label:"Bend deduction 90° mm (optional)", placeholder:"e.g. 2.1" },
       { id:"bend_allowance_mm", label:"Bend allowance 90° mm (optional)", placeholder:"e.g. 3.1" },
       { id:"notes", label:"Notes (optional)", type:"textarea", placeholder:"e.g. typical 90° air bend, V-die opening ~8t" }
-    ], "Add standard");
-    if (!f) return;
-    const num = x => x.trim() === "" ? null : Number(x);
-    const body = {
-      material_group: f.material_group.trim(),
-      material: f.material.trim(),
-      thickness_mm: num(f.thickness_mm),
-      thickness_gauge: f.thickness_gauge.trim() || null,
-      density_g_cm3: num(f.density_g_cm3),
-      min_bend_radius_mm: num(f.min_bend_radius_mm),
-      k_factor: num(f.k_factor),
-      bend_deduction_mm: num(f.bend_deduction_mm),
-      bend_allowance_mm: num(f.bend_allowance_mm),
-      notes: f.notes.trim() || null
-    };
-    if (body.thickness_mm === null || isNaN(body.thickness_mm)) return toast("Thickness (mm) must be a number", "err");
-    try {
+    ], { label:"Add standard", busyLabel:"Adding…", onSubmit: async f => {
+      const num = x => x.trim() === "" ? null : Number(x);
+      const body = {
+        material_group: f.material_group.trim(),
+        material: f.material.trim(),
+        thickness_mm: num(f.thickness_mm),
+        thickness_gauge: f.thickness_gauge.trim() || null,
+        density_g_cm3: num(f.density_g_cm3),
+        min_bend_radius_mm: num(f.min_bend_radius_mm),
+        k_factor: num(f.k_factor),
+        bend_deduction_mm: num(f.bend_deduction_mm),
+        bend_allowance_mm: num(f.bend_allowance_mm),
+        notes: f.notes.trim() || null
+      };
+      // A value that is not a number is marked on its field, never sent as empty.
+      const bad = (id, msg) => { throw Object.assign(new Error(msg), { field: id }); };
+      if (body.thickness_mm === null || !Number.isFinite(body.thickness_mm)) bad("thickness_mm", "Thickness (mm) must be a number, for example 1.5.");
+      const names = { density_g_cm3:"Density", min_bend_radius_mm:"Min bend radius", k_factor:"K-factor",
+        bend_deduction_mm:"Bend deduction", bend_allowance_mm:"Bend allowance" };
+      for (const id in names)
+        if (body[id] !== null && !Number.isFinite(body[id])) bad(id, names[id] + " must be a number, or leave it blank.");
       await api("POST", "/sheet-materials", body);
-      toast("Standard added: " + body.material + " " + body.thickness_mm + " mm", "ok");
-      render(false);
-    } catch(e){ toast("Add failed: " + e.message, "err"); }
+      return body;
+    } });
+    if (!f) return;
+    toast("Standard added: " + f.material + " " + f.thickness_mm + " mm", "ok");
+    render(false);
   };
 }
 // ── approval center (P0-2): inbox, decisions, routing ───────────────────
@@ -5818,15 +5862,14 @@ async function addUser(){
     { id:"role", label:"Role", type:"select",
       options:roleOptions(), value:"editor" },
     { id:"password", label:"Password (min 4 characters)", required:true, type:"password" }
-  ], "Add user");
-  if (!f) return;
-  try {
+  ], { label:"Add user", busyLabel:"Adding…", onSubmit: async f => {
     await api("POST", "/users", {
       email: f.email, display_name: f.display_name || null, role: f.role, password: f.password
     });
-    toast("User “" + f.email + "” added", "ok");
-    render(false);
-  } catch(e){ toast("Add user: " + e.message, "err"); }
+  } });
+  if (!f) return;
+  toast("User “" + f.email + "” added", "ok");
+  render(false);
 }
 async function inviteUser(){
   const known = new Set(USERS.map(u => String(u.email).toLowerCase()));
@@ -5867,25 +5910,22 @@ async function inviteMailFailed(email, err, user){
 }
 
 async function editUser(u){
-  const f = await openModal("Edit user: " + u.email, [
+  const d = await openModal("Edit user: " + u.email, [
     { id:"display_name", label:"Display name", value:u.display_name || "" },
     { id:"role", label:"Role", type:"select",
       options:roleOptions(), value:u.role },
     { id:"active", label:"Account status", type:"select",
       options:[{value:"true",label:"Active"},{value:"false",label:"Disabled"}], value:String(u.active) }
-  ], "Save");
-  if (!f) return;
-  try {
-    const d = await api("PUT", "/users/" + u.id, {
-      display_name: f.display_name, role: f.role, active: f.active === "true"
-    });
-    if (u.id === myId()){
-      ME.user = d.user;
-      if (!d.user.active){ await signout(); return; }
-    }
-    toast("User “" + u.email + "” updated", "ok");
-    render(false);
-  } catch(e){ toast("Edit user: " + e.message, "err"); }
+  ], { label:"Save", busyLabel:"Saving…", onSubmit: f => api("PUT", "/users/" + u.id, {
+    display_name: f.display_name, role: f.role, active: f.active === "true"
+  }) });
+  if (!d) return;
+  if (u.id === myId()){
+    ME.user = d.user;
+    if (!d.user.active){ await signout(); return; }
+  }
+  toast("User “" + u.email + "” updated", "ok");
+  render(false);
 }
 // Grant or revoke host admin (shown to host admins only; the server refuses the last one).
 // The row's new label is the confirmation; errors stay in the dialog.
@@ -5913,16 +5953,14 @@ async function toggleUserActive(u){
   } catch(e){ toast("Could not change the account status: " + e.message, "err"); }
 }
 async function giveToken(u){
-  const f = await openModal("Create API token: " + u.email, [
+  const d = await openModal("Create API token: " + u.email, [
     { id:"name", label:"Token name", value:"web" }
-  ], "Create");
-  if (!f) return;
-  try {
-    const d = await api("POST", "/users/" + u.id + "/tokens", { name: f.name || "web" });
-    openModal("API token for " + u.email, [
-      { id:"tok", label:"Share this token now. The portal shows it only once.", type:"textarea", value: d.token }
-    ], "Done");
-  } catch(e){ toast("Could not create the API token: " + e.message, "err"); }
+  ], { label:"Create", busyLabel:"Creating…", onSubmit: f =>
+    api("POST", "/users/" + u.id + "/tokens", { name: f.name || "web" }) });
+  if (!d) return;
+  openModal("API token for " + u.email, [
+    { id:"tok", label:"Share this token now. The portal shows it only once.", type:"textarea", value: d.token }
+  ], "Done");
 }
 
 // ── account: user menu + password change / reset ────────────────────────
@@ -5969,26 +6007,28 @@ async function changePassword(){
     { id:"current", label:"Current password", required:true, type:"password" },
     { id:"new", label:"New password (min 4 characters)", required:true, type:"password" },
     { id:"confirm", label:"Confirm new password", required:true, type:"password" }
-  ], "Change password");
-  if (!f) return;
-  if (f.new !== f.confirm){ toast("New passwords do not match", "err"); return; }
-  // Raw fetch: api() treats *any* 401 as "session expired" and reloads the page,
-  // which would discard this form when only the current password is wrong.
-  try {
-    const r = await fetch("/me/password", {
-      method: "POST",
-      headers: { "Authorization": "Bearer " + TOKEN, "Content-Type": "application/json" },
-      body: JSON.stringify({ current: f.current, new: f.new })
-    });
+  ], { label:"Change password", busyLabel:"Changing…", onSubmit: async f => {
+    if (f.new !== f.confirm)
+      throw Object.assign(new Error("The new passwords do not match. Type the same password in both fields."), { field:"confirm" });
+    // Raw fetch: api() treats a 401 as an ended session and asks to sign in again,
+    // which is wrong when only the current password is wrong.
+    let r;
+    try {
+      r = await fetch("/me/password", {
+        method: "POST",
+        headers: { "Authorization": "Bearer " + TOKEN, "Content-Type": "application/json" },
+        body: JSON.stringify({ current: f.current, new: f.new })
+      });
+    } catch(e){ throw new Error("Could not reach the server, so check that it is running."); }
     if (!r.ok){
       let msg = "HTTP " + r.status;
       const d = await r.json().catch(() => null);
       if (d && d.error) msg = typeof d.error === "string" ? d.error : (d.error.message || msg);
-      toast("Change password: " + msg, "err");
-      return;
+      throw new Error("Could not change the password: " + msg);
     }
-    toast("Password changed", "ok");
-  } catch(e){ toast("Change password: " + e.message, "err"); }
+  } });
+  if (!f) return;
+  toast("Password changed", "ok");
 }
 
 // Copy text to the clipboard; falls back to selecting the field where the Clipboard API
@@ -6798,6 +6838,10 @@ async function viewAdmin(v){
 // ── project explorer ────────────────────────────────────────────────────
 function bulkBarHTML(){
   const n = ROUTE._sel ? ROUTE._sel.size : 0;
+  // The reason for a failed bulk action shows while the selection is still the rows that failed.
+  const note = ROUTE._bulkNote;
+  const why = note && note.ids.length === n && note.ids.every(id => ROUTE._sel.has(id)) ? note.text : "";
+  if (!why) ROUTE._bulkNote = null;
   if (!n) return "";
   return "<div class='bulkbar' id='bulkbar'><b>" + n + " selected</b>" +
     "<button class='small' id='bmove'>Move to folder</button>" +
@@ -6805,14 +6849,28 @@ function bulkBarHTML(){
     "<button class='small' id='bco'>Check out</button>" +
     "<button class='small' id='bflat'>Export flat patterns</button>" +
     "<div class='grow'></div>" +
-    "<button class='small' id='bclear'>Clear</button></div>";
+    "<button class='small' id='bclear'>Clear</button></div>" +
+    (why ? "<div class='row'><span class='errtext' id='bulkwhy'>" + esc(why) + "</span></div>" : "");
+}
+// After a bulk action on `ids` the rows that failed stay selected and the bar says why. The rows
+// that went through are no longer selected, and rows ticked while it ran stay ticked. A cancelled
+// action (null) leaves the selection as it was, and so does leaving the page while it runs. The
+// Set is changed in place, so a reload that is still running draws the new selection.
+async function bulkKeepFailed(ids, run){
+  const route = ROUTE, sel = route._sel, out = {};
+  const failed = await run(out);
+  if (!failed || ROUTE !== route) return;
+  for (const id of ids) if (!failed.includes(id)) sel.delete(id);
+  for (const id of failed) sel.add(id);
+  route._bulkNote = failed.length ? { ids: failed.slice(), text: out.report || "" } : null;
+  refreshExpTable();
 }
 function wireBulk(){
   const ids = [...ROUTE._sel];
   const bm = $("bmove"), bo = $("bowner"), bc = $("bco"), bf = $("bflat"), bl = $("bclear");
-  if (bm) bm.onclick = () => moveItems(ROUTE.pid, ids);
-  if (bo) bo.onclick = () => assignOwner(ids);
-  if (bc) bc.onclick = () => checkoutBulk(ids);
+  if (bm) bm.onclick = () => bulkKeepFailed(ids, out => moveItems(ROUTE.pid, ids, null, out));
+  if (bo) bo.onclick = () => bulkKeepFailed(ids, out => assignOwner(ids, null, out));
+  if (bc) bc.onclick = () => bulkKeepFailed(ids, out => checkoutBulk(ids, out));
   if (bf) bf.onclick = () => exportFlatPatterns(ids);
   if (bl) bl.onclick = () => { ROUTE._sel.clear(); refreshExpTable(); };
 }
@@ -7013,31 +7071,27 @@ async function viewExplorer(v){
       { id:"parent", label:"Parent folder (for nesting)", type:"select",
         options:[{value:"",label:"(project root)"}]
           .concat((ROUTE._folders || []).map(x => ({ value:x.id, label:x.name }))) }
-    ], "Create folder");
+    ], { label:"Create folder", busyLabel:"Creating…", onSubmit: f =>
+      api("POST", "/projects/" + pid + "/folders", { name: f.name, parent_id: f.parent || null }) });
     if (!f) return;
-    try {
-      await api("POST", "/projects/" + pid + "/folders", { name: f.name, parent_id: f.parent || null });
-      toast("Folder created", "ok");
-      render(false);
-    } catch(e){ toast("Folder failed: " + e.message, "err"); }
+    toast("Folder created", "ok");
+    render(false);
   };
   $("newitem").onclick = async () => {
-    const f = await openModal("New item", [
+    const d2 = await openModal("New item", [
       { id:"desc", label:"Description", required:true, placeholder:"e.g. Mounting bracket" },
       { id:"pn", label:"Part number (blank = auto-assign)" },
       { id:"cls", label:"Category", type:"select", options:["BE","ASM","MFG","SC"], value:"BE" },
       { id:"folder", label:"Folder", type:"select",
         options:[{value:"",label:"(project root)"}]
           .concat((ROUTE._folders || []).map(x => ({ value:x.id, label:x.name }))) }
-    ], "Create item");
-    if (!f) return;
-    try {
-      const d2 = await api("POST", "/projects/" + pid + "/items",
+    ], { label:"Create item", busyLabel:"Creating…", onSubmit: f =>
+      api("POST", "/projects/" + pid + "/items",
         { part_number: f.pn || null, description: f.desc,
-          classification: f.cls, folder_id: f.folder || null });
-      toast("Item created: " + d2.item.part_number, "ok");
-      render(false);
-    } catch(e){ toast("Create failed: " + e.message, "err"); }
+          classification: f.cls, folder_id: f.folder || null }) });
+    if (!d2) return;
+    toast("Item created: " + d2.item.part_number, "ok");
+    render(false);
   };
   const nsp = $("newscpart");
   if (nsp) nsp.onclick = () => newPartInSolidcraftWeb(pid);
@@ -7411,6 +7465,7 @@ async function openSolidcraftWeb(itemId, versionId){
       designUrl: await designLink(), designLink,
       checkin: isRole("editor") ? makeScCheckin(itemId, version, designName) : null,
       onSaved: () => { if (CUR_RELOAD) CUR_RELOAD(); },
+      askNote: o => editorNoteDialog(o),
     });
   } catch(e){ toast("SolidCraft web: " + e.message, "err", 8000); }
 }
@@ -7475,6 +7530,7 @@ async function newPartInSolidcraftWeb(pid){
         return { item, version, checkin: makeScCheckin(item.id, version, filename) };
       } : null,
       onSaved: () => { render(false); },
+      askNote: o => editorNoteDialog(o),
     });
   } catch(e){ toast("SolidCraft web: " + e.message, "err", 8000); }
 }
@@ -8244,29 +8300,33 @@ function updateCompare(box, vs){
 }
 async function restoreVersion(vv){
   const id = DETAIL.id;
-  const f = await openModal("Restore v" + vv.seq + " as a new version", [
+  // Other refusals stay in the dialog with the note. A newer version closes it: the item page
+  // banner says why and offers that version.
+  const d2 = await openModal("Restore v" + vv.seq + " as a new version", [
     { id:"msg", label:"Check-in note",
       value: "Restore of v" + vv.seq + (vv.commit_message ? " (" + vv.commit_message + ")" : "") }
-  ], "Restore");
-  if (!f) return;
-  // Restore on top of the head this page shows, never a newer one checked in meanwhile.
-  const shown = DETAIL.data.head_version;
-  try {
-    const d2 = await commitVersion(id, shown ? shown.seq : null, vv, {
-      commit_message: f.msg || "",
-      filename: (DETAIL.data.file && DETAIL.data.file.filename) || null,
-      mime_type: vv.mime_type || null,
-    });
-    toast("Restored v" + vv.seq + " as v" + d2.version.seq, "ok");
-    DETAIL.cmp.clear();
-    CUR_RELOAD && CUR_RELOAD();
-  } catch(e){
-    if (e.conflict){
+  ], { label:"Restore", busyLabel:"Restoring…", onSubmit: async f => {
+    // Restore on top of the head this page shows, never a newer one checked in meanwhile.
+    const shown = DETAIL.data.head_version;
+    try {
+      return await commitVersion(id, shown ? shown.seq : null, vv, {
+        commit_message: f.msg || "",
+        filename: (DETAIL.data.file && DETAIL.data.file.filename) || null,
+        mime_type: vv.mime_type || null,
+      });
+    } catch(e){
+      if (!e.conflict) throw e;
       DETAIL.conflict = { itemId: id, seq: e.conflict.seq, text: "v" + vv.seq + " was not restored: " +
         e.conflict.what + ". Look at v" + e.conflict.seq + " first, then restore again if you still need to." };
-      CUR_RELOAD && CUR_RELOAD();
-    } else toast("Restore: " + e.message, "err");
+      return { conflict: true };
+    }
+  } });
+  if (!d2) return;
+  if (!d2.conflict){
+    toast("Restored v" + vv.seq + " as v" + d2.version.seq, "ok");
+    DETAIL.cmp.clear();
   }
+  CUR_RELOAD && CUR_RELOAD();
 }
 
 // ── revisions tab / release ──
@@ -8291,15 +8351,14 @@ async function releaseItem(){
   const f = await openModal("Release revision", [
     { id:"label", label:"Revision label", value: autoLabel(DETAIL.revs.length) },
     { id:"note", label:"Release note", placeholder:"optional" }
-  ], "Release v" + head.seq, note);
-  if (!f) return;
-  try {
+  ], { label:"Release v" + head.seq, busyLabel:"Releasing…", onSubmit: async f => {
+    // A refusal (a label in use) stays in the dialog with what was typed. A newer version
+    // closes it: the item page banner says why.
     const now = (await api("GET", "/items/" + id)).head_version;
     if (now && now.id !== head.id){
       DETAIL.conflict = { itemId: id, seq: now.seq, text: "Not released: v" + now.seq + " was checked in by " +
         (now.author_name || "someone") + " at " + clockTime(now.committed_at) + " after this page loaded. " +
         "Look at v" + now.seq + ", then release again." };
-      CUR_RELOAD && CUR_RELOAD();
       return;
     }
     const r = await api("POST", "/items/" + id + "/release",
@@ -8312,8 +8371,9 @@ async function releaseItem(){
       DETAIL.tab = "revisions";
     }
     refreshApprovalsBadge();
-    CUR_RELOAD && CUR_RELOAD();
-  } catch(e){ toast("Release: " + e.message, "err"); }
+  } }, note);
+  // Redrawn once the dialog has closed and given focus back, so the redraw keeps that focus.
+  if (f && CUR_RELOAD) CUR_RELOAD();
 }
 function tabRevisions(box){
   const revs = DETAIL.revs, vs = DETAIL.data.versions || [];
@@ -8714,6 +8774,7 @@ function liveBarHide(){
       if ($("sidebar").classList.contains("open")) setNavDrawer(false, document, false);
       go(a.dataset.nav);
     }));
+  $("skiplink").addEventListener("click", skipToContent);
   window.addEventListener("popstate", onHashNav);
   window.addEventListener("hashchange", onHashNav);
   let kbdQueued = false;

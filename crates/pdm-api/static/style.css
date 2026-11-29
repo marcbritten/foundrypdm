@@ -106,6 +106,8 @@ input, select, textarea {
   background:var(--panel); color:var(--fg); border:1px solid var(--field-line);
   border-radius:6px; padding:7px 10px; font:inherit; }
 input:focus, select:focus, textarea:focus { outline:none; border-color:var(--acc); }
+/* Touch screens (BX10): text fields and selects are 16px or more, so the browser does not zoom the page when one takes focus. */
+@media (pointer: coarse) { input, select, textarea, input.mono, textarea.mono { font-size:var(--fs-lg); } }
 .hidden { display:none !important; }
 .muted { color:var(--dim); }
 .mono { font-family:var(--font-mono); font-size:var(--fs-sm); }
@@ -315,6 +317,10 @@ td.mono, td.dim { font-size:var(--fs-base); }
 #view { padding:16px; overflow-x:auto; }
 /* The view region takes focus only as a starting point after a keyboard navigation; the next Tab shows a ring. */
 #view:focus { outline:none; }
+/* Skip link (BX1): the first Tab stop. It shows only while it has focus, in the look of the rail's focus labels. */
+.skip-link { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+.skip-link:focus { position:fixed; left:8px; top:8px; width:auto; height:auto; overflow:visible; clip-path:none; z-index:70;
+  padding:.2em .5em; background:var(--panel2); color:var(--fg); border:1px solid var(--line); border-radius:var(--r-s); }
 
 /* ── Generic blocks ── */
 h2.sec { font-size:var(--fs-sm); color:var(--dim); text-transform:uppercase; letter-spacing:.05em;
@@ -640,6 +646,17 @@ dialog.modal-backdrop::backdrop { background:transparent; }
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible,
 textarea:focus-visible, [tabindex]:focus-visible, .tab:focus-visible {
   outline:2px solid var(--acc); outline-offset:1px; }
+/* Windows forced colors (BX9): system colors replace the tokens, and fills and shadows are dropped.
+   A selection that shows only as a fill, a shadow or an accent border gets the system highlight.
+   forced-color-adjust:none keeps the browser from drawing a text backplate over the highlight. */
+@media (forced-colors: active) {
+  .chip.on, .seg button.on, .tree .tnode.on { forced-color-adjust:none;
+    background:Highlight; color:HighlightText; border-color:Highlight; }
+  .tree .tnode.on > * { color:inherit; }
+  .tab.on { border-bottom-color:Highlight; text-decoration:underline; text-underline-offset:.2em; }
+  .theme-card.on { outline:2px solid Highlight; outline-offset:2px; }
+  :is(.chip.on, .seg button.on, .tree .tnode.on, .theme-card.on):focus-visible { outline-color:CanvasText; }
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation:none !important; transition:none !important; }
 }
