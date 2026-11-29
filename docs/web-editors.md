@@ -29,7 +29,7 @@ served at `/static/editors/solidcraft/`, so it runs on the portal’s own origin
   every link handed out before. Convertible CAD versions are restated to a native
   design first (editor role), reusing the “Convert to SolidCraft” job.
 - **Saving back.** The app keeps its stored designs in the browser’s own storage,
-  which the same-origin portal can read. **Save to PDM** asks the running app to
+  which the same-origin portal can read. **Check in** asks the running app to
   write the open design to a throwaway file, reads the bytes back, and checks them
   in as a new immutable version — same base-version and lock rules as the other web
   editors (editor role; a changed vault head blocks the check-in instead of
@@ -49,12 +49,12 @@ the editor. Files are processed in the browser.
 
 The project explorer's **✎ New part in SolidCraft web** button (editor role)
 opens the same editor **without** a `?open=` design link — a blank session on
-the app's home screen. The user models a part, then **Save to PDM** collects
+the app's home screen. The user models a part, then **Check in** collects
 the design the same way as above and asks for the new item's metadata
 (description, classification, folder, part number — blank means auto-assign
 from the org's part-number prefix, e.g. `BE-000116`). The item is created and
 the design is checked in as its first immutable version; afterwards the same
-**Save to PDM** button checks in new versions of that item (the original
+**Check in** button checks in new versions of that item (the original
 "Download original" button is absent, and "Download edited file" keeps a copy
 of the design while a save is in flight). Cancelling the item form keeps the
 editor open for retry or download.

@@ -59,13 +59,13 @@ async function renderSystem(kind, meHost){
 
 test("an org admin, editor or viewer sees the build and own counts, not the server", async () => {
   const html = await renderSystem("org");
-  for (const kept of ["T-1", "cli 1.2.3", "Projects (this org)", ">7<", "Policy"])
+  for (const kept of ["T-1", "cli 1.2.3", "Projects (this organization)", ">7<", "Policy"])
     assert.ok(html.includes(kept), "keeps " + kept);
   for (const hidden of ["PostgreSQL", "Object storage", "Organizations", "Users<", "Uptime", "Binary path", "Lands on",
                         "Test adapter", "/opt/bin", "GitHub latest", "<a href='https://updates"])
     assert.ok(!html.includes(hidden), "hides " + hidden);
   assert.ok(html.includes("available 9.9.10"), "says an update exists, without the link");
-  assert.ok(html.includes("not installed — pulled on demand"), "Dutchman state without the path");
+  assert.ok(html.includes("Not installed. The server gets it when a job needs it."), "Dutchman state without the path");
   assert.match(html, /Infrastructure<\/h2><p class='dim host-only'>Only a host admin can see this\.<\/p>/);
   assert.match(html, /Only a host admin can see which hardware the renderer uses\./);
   assert.match(html, /Only a host admin can see the server-wide counts\./);

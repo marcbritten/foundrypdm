@@ -51,23 +51,25 @@ test("a design change is checked in as a new version; anything else as a revisio
   assert.equal((await checkinBody(undefined)).new_version, false, "callers that do not ask keep today's behaviour");
 });
 
-test("the question names both outcomes with their numbers and preselects neither", () => {
+test("the question names both outcomes, shows no V - R numbers and preselects neither", () => {
   const ctx = loadFunctions(["changeKindField"], {});
   const field = plain(ctx.changeKindField({ seq: 4, version: 1, revision: 4 }));
   assert.equal(field.required, true);
   assert.equal(field.value, "", "no default: the user answers");
   assert.deepEqual(field.options, [
     { value: "", label: "Choose one" },
-    { value: "design", label: "Design change: V2 - R1" },
-    { value: "minor", label: "Minor update: V1 - R5" },
+    { value: "design", label: "Design change" },
+    { value: "minor", label: "Minor update" },
   ]);
   const unknown = plain(ctx.changeKindField({ seq: 4 }));
   assert.deepEqual(unknown.options.map(o => o.label), ["Choose one", "Design change", "Minor update"]);
 });
 
-test("versions show their major version and revision", () => {
-  const ctx = loadFunctions(["versionRevLabel"], {});
-  assert.equal(ctx.versionRevLabel({ seq: 5, version: 2, revision: 1 }), "V2 - R1");
-  assert.equal(ctx.versionRevLabel({ seq: 5 }), "");
-  assert.equal(ctx.versionRevLabel(null), "");
+test("a version row shows one v number and a design change or minor update tag", () => {
+  const ctx = loadFunctions(["versionChangeTag"], {});
+  assert.equal(ctx.versionChangeTag({ seq: 5, version: 2, revision: 1 }), "Design change");
+  assert.equal(ctx.versionChangeTag({ seq: 6, version: 2, revision: 2 }), "Minor update");
+  assert.equal(ctx.versionChangeTag({ seq: 1, version: 1, revision: 1 }), "", "the first version has no tag");
+  assert.equal(ctx.versionChangeTag({ seq: 5 }), "");
+  assert.equal(ctx.versionChangeTag(null), "");
 });

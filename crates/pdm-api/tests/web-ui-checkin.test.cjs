@@ -122,7 +122,7 @@ test("a lock the user already holds is kept when the check-in fails", async () =
   const ctx = checkinContext(api);
   const err = await ctx.checkinItem("item", file, "", "part.step", 1).then(() => null, e => e);
   assert.ok(!calls.some(c => c[1] === "/items/item/checkout"), "no second checkout, no release");
-  assert.match(err.message, /Your checkout ended before the check-in finished\. Check out again, then retry\./);
+  assert.match(err.message, /Your lock ended before the check-in finished\. Check out again, then try again\./);
 });
 
 test("someone else's lock is named with its end time, with advice the user can follow", async () => {
@@ -132,7 +132,7 @@ test("someone else's lock is named with its end time, with advice the user can f
   const ctx = checkinContext(api);
   const err = await ctx.checkinItem("item", file, "", "part.step", 1).then(() => null, e => e);
   assert.ok(err.lockHeld);
-  assert.match(err.message, /^Bob has this item checked out \(lock ends at 2099-01-0\d \d\d:\d\d\)\. Ask them to check in or undo their checkout, then try again\.$/);
+  assert.match(err.message, /^Bob has this item checked out \(lock ends at 2099-01-0\d \d\d:\d\d\)\. Ask them to check in or to choose Undo checkout, then try again\.$/);
   assert.equal(FakeXHR.sent.length, 0);
 });
 
@@ -302,7 +302,7 @@ test("a long job points at the Dashboard's Active jobs, not a missing Tasks view
     api: async () => ({ job: { status: "running" } }), setTimeout: fn => fn(), Promise, Error,
   });
   const err = await ctx.waitForVersionJob("j", { isConnected: true }).then(() => null, e => e);
-  assert.match(err.message, /Dashboard under Active jobs/);
+  assert.match(err.message, /Dashboard shows the progress under Active jobs/);
   assert.doesNotMatch(err.message, /Tasks/);
 });
 

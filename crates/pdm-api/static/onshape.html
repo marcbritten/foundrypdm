@@ -102,7 +102,7 @@ function showSelected(){
   if (!el) return;
   el.textContent = selectedPart
     ? ("Selected: " + (selectedPart.partName || selectedPart.sourceElementId || selectedPart.partId))
-    : "No part picked yet — Send exports the current tab. Click Choose part to pick one.";
+    : "No part picked yet. Send exports the current tab. Click Choose part or assembly from list to pick one.";
 }
 window.addEventListener("message", function(e){
   if (!originOk(e.origin)) return;
@@ -146,7 +146,7 @@ async function api(method, path, body){
   try { d = t ? JSON.parse(t) : {}; } catch(err){ d = { error:{ message:t } }; }
   if (r.status === 401 && token){
     // The sign-in ended or was revoked: forget it and show the sign-in form.
-    const msg = "Your session expired — sign in again";
+    const msg = "Your session expired. Sign in again.";
     localStorage.removeItem(TOKEN_KEY); loginView(msg);
     throw Object.assign(new Error(msg), { signedOut: true });
   }
@@ -204,7 +204,7 @@ function renderForm(){
     "<button id='pick' style='width:100%;margin-bottom:10px'>Choose part or assembly from list</button>" +
     "<p class='dim' id='pick-status'></p>" +
     (selectedPart ? "<div class='selection-preview' id='preview'><span class='dim'>Loading preview…</span></div>" : "") +
-    "<p class='dim'>First send creates an item; later sends update the matching item.</p>" +
+    "<p class='dim'>The first send makes an item. Later sends update the same item.</p>" +
     "<div class='modal-field'><label>PDM project</label><select id='proj'>" +
       projects.map(p => "<option value='"+p.id+"'"+(String(p.id)===String(pref)?" selected":"")+">"+esc(p.name)+"</option>").join("") +
     "</select></div>" +
@@ -334,7 +334,7 @@ function renderPicker(d){
     "<button id='back' style='width:100%;margin-bottom:6px'>← Back</button>" +
     "<p class='dim'>Picking from this document's tabs:</p>" +
     "<div class='pick-list'>" + rows + "</div>" +
-    "<p class='dim' style='font-size:var(--fs-sm)'>A tab sends the whole element; a body sends just that part; ↳ rows are the assembly's top-level sub-assemblies.</p>";
+    "<p class='dim' style='font-size:var(--fs-sm)'>A tab sends the whole element. A body sends only that part. The ↳ rows are the top-level sub-assemblies of the assembly.</p>";
   $("back").onclick = renderForm;
   document.querySelectorAll(".pick-row[data-sid]").forEach(r => {
     r.onclick = () => {

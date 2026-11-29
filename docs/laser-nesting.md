@@ -23,7 +23,7 @@ the *original nominal curves* (not the solver's collision polygons).
    from a SolidCraft sheet-metal design (`sheet.flat-pattern` job) or uploaded
    directly (`POST /items/{id}/flat-pattern`). DXF items whose head version is
    itself a `.dxf` can nest without an explicit flat pattern.
-2. **Create the nest.** In the portal, open **Laser Nests → New nest** (or select
+2. **Create the nest.** In the portal, open **Laser nests → New nest** (or select
    items under **Items** and choose **Create laser nest**). The create panel has:
    - **Sheet information** — length, width, grain direction (along length /
      along width / any), edge margin, and separate horizontal / vertical part
@@ -40,7 +40,7 @@ the *original nominal curves* (not the solver's collision polygons).
 3. **Run.** A `laser.nest` background job nests the parts across one or more
    identical sheets, validates each sheet, and stores per-sheet DXF + SVG
    preview + a manifest.
-4. **Review & export.** Open **Laser Nests** to see runs, previews, and sheet
+4. **Review & export.** Open **Laser nests** to see runs, previews, and sheet
    counts. Download a single sheet DXF, a sheet preview, or the whole package
    (ZIP of every sheet DXF + preview + a `MANIFEST.txt`, and the run's
    `manifest.json`: settings, parts with their item and version, and every

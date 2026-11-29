@@ -202,9 +202,9 @@ test("api() never shows a proxy's HTML error page; the status is detail, not the
   const { ctx } = apiHarness([response(502, page, "text/html")]);
   const e = await ctx.api("GET", "/items").catch(e => e);
   assert(!/</.test(e.message), "no HTML in the message: " + e.message);
-  assert.match(e.message, /^the server did not answer; try again in a moment.*\(HTTP 502\)$/);
+  assert.match(e.message, /^the server did not answer, so try again in a moment.*\(HTTP 502\)$/);
   const { ctx: c2 } = apiHarness([response(500, "", "text/plain")]);
-  assert.match((await c2.api("GET", "/x").catch(e => e)).message, /^the server ran into a problem.*\(HTTP 500\)$/);
+  assert.match((await c2.api("GET", "/x").catch(e => e)).message, /^the server had a problem.*\(HTTP 500\)$/);
 });
 
 test("api() formats byte counts in the server's size messages", async () => {
@@ -302,7 +302,7 @@ test("viewers get no edit or destructive entries", () => {
 test("editors get one list for both menus, with honest labels and the archived state", () => {
   const ed = menuCtx("editor");
   assert.deepEqual(labels(ed.itemMenuEntries(item())), ["Open details", "Download latest", "Check out",
-    "Open to upload a new version", "Move to folder…", "Assign owner…", "Set as main assembly",
+    "Open to check in a new version", "Move to folder…", "Assign owner…", "Set as main assembly",
     "Open to release", "Mark obsolete…", "Archive", "Delete…"]);
   const archived = labels(ed.itemMenuEntries(item({ archived_at:"2026-01-01" })));
   assert(archived.includes("Unarchive") && !archived.includes("Archive"));
@@ -344,7 +344,7 @@ test("delete names the item, asks for its part number and deletes only on a matc
     esc: String, toast(){}, go(){}, ALLITEMS:[], CUR_RELOAD:null, ROUTE:{ name:"items" }, DETAIL:{}, Number, Object,
   });
   await ctx.doDeleteItem("i1", item({ description:"Bracket", latest_revision:"A" }));
-  assert.equal(seen.title, "Delete BE-1 — Bracket?");
+  assert.equal(seen.title, "Delete BE-1 (Bracket)?");
   assert.equal(seen.label, "Type BE-1 to confirm");
   assert.equal(seen.opt.label, "Delete item");
   assert.equal(seen.opt.danger, true);
@@ -354,6 +354,7 @@ test("delete names the item, asks for its part number and deletes only on a matc
 
 test("marking obsolete asks first and explains a missing lifecycle setup", async () => {
   const ctx = loadFunctions(["doLifecycle"], {
+    lifecycleLabel: s => ({ released:"Released", obsolete:"Obsolete" })[s],
     openModal: async (title, fields, opt, extra) => {
       assert.equal(title, "Mark BE-1 as obsolete?");
       assert.match(extra, /from Released to Obsolete/);
@@ -411,10 +412,10 @@ test("a 404 or a server fault reads as a plain sentence; the server's text is de
   const { ctx } = apiHarness([response(404, { error:{ code:"not_found", message:"not found: item 3fa85f64-5717-4562-b3fc-2c963f66afa6" } }),
     response(500, { error:{ code:"db_error", message:"database error: pool timed out" } })]);
   const nf = await ctx.api("DELETE", "/items/x").catch(e => e);
-  assert.equal(nf.message, "not found; it may have been deleted");
+  assert.equal(nf.message, "not found, maybe because someone deleted it");
   assert.equal(nf.detail, "item 3fa85f64-5717-4562-b3fc-2c963f66afa6");
   const se = await ctx.api("GET", "/items").catch(e => e);
-  assert.match(se.message, /^the server ran into a problem.*\(HTTP 500\)$/);
+  assert.match(se.message, /^the server had a problem.*\(HTTP 500\)$/);
   assert.equal(se.detail, "pool timed out");
   const { ctx: c3 } = apiHarness([response(404, { error:{ code:"not_found", message:"not found: sheet DXF not produced" } })]);
   assert.equal((await c3.api("GET", "/x").catch(e => e)).message, "sheet DXF not produced", "a 404 that says something keeps its words");

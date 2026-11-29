@@ -33,8 +33,8 @@
     const find = s => dialog.querySelector(s);
     const frame = find("iframe"), status = find("[role=status]");
     const edited = find("[data-edited]"), save = find("[data-checkin]");
-    find("strong").textContent = app.label + " — " + name + " · v" + version.seq;
-    frame.title = app.label + " — " + name;
+    find("strong").textContent = app.label + ": " + name + " · v" + version.seq;
+    frame.title = app.label + ": " + name;
     let original = null, pending = null, dirty = false, busy = false, closed = false;
     let ready = false, opening = false, timer;
     const update = () => {
@@ -57,8 +57,8 @@
         original = await load();
         if (closed) return;
         frame.contentWindow.postMessage({ type:app.id + ":open", name, bytes:original }, location.origin);
-        status.textContent = "Use the editor’s Save command, then download the edited file" +
-          (checkin ? " or check it in as a new PDM version." : ". Vault check-in requires an editor role.");
+        status.textContent = "Use the Save command of the editor, then download the edited file" +
+          (checkin ? " or check it in as a new PDM version." : ". Check-in needs the editor role.");
       } catch(e){ status.textContent = "Could not open file: " + e.message; opening = false; }
     };
     const receive = e => {
@@ -91,7 +91,7 @@
     save.hidden = !checkin;
     save.onclick = async () => {
       if (!pending || busy || dirty) return;
-      const message = prompt("Commit message", "Edited in " + app.label);
+      const message = prompt("Check-in note", "Edited in " + app.label);
       if (message === null) return;
       const snapshot = pending;
       busy = true; update();
@@ -183,7 +183,7 @@
         return bytes;
       }
       if (i >= 75)
-        throw new Error("The edited design did not arrive in browser storage. Check SolidCraft's status line, or use File ▸ Download design there and upload it as a new version.");
+        throw new Error("The edited design did not arrive in browser storage. Check the status line of SolidCraft, or use File ▸ Download design there and check it in as a new version.");
       await new Promise(r => setTimeout(r, 400));
     }
   }
@@ -197,11 +197,11 @@
     dialog.innerHTML = "<div class='web-editor-layout'><div class='web-editor-bar'>" +
       "<strong></strong><button data-original>Download original</button>" +
       "<button data-edited disabled>Download edited file</button>" +
-      "<button data-checkin disabled>Save to PDM</button>" +
+      "<button data-checkin disabled>Check in</button>" +
       "<button data-close>Close editor</button></div>" +
       "<div class='banner' data-ask role='alertdialog' aria-label='Close SolidCraft?' style='display:none'>" +
-      "<span style='flex:1 1 16rem'><b>Close SolidCraft?</b> Changes not saved to PDM will be lost.</span>" +
-      "<button data-ask-save>Save to PDM</button><button data-ask-download>Download design</button>" +
+      "<span style='flex:1 1 16rem'><b>Close SolidCraft?</b> Changes that are not checked in will be lost.</span>" +
+      "<button data-ask-save>Check in</button><button data-ask-download>Download design</button>" +
       "<button class='danger' data-ask-discard>Discard changes</button><button data-ask-keep>Keep editing</button></div>" +
       "<div class='web-editor-status' role='status'></div><iframe></iframe></div>";
     const find = s => dialog.querySelector(s);
@@ -210,8 +210,8 @@
     const ask = find("[data-ask]");
     const downloadName = name || "new-part.sc";
     let displayName = name;
-    find("strong").textContent = isNew ? "SolidCraft — new design" : "SolidCraft — " + displayName + " · v" + version.seq;
-    frame.title = isNew ? "SolidCraft — new design" : "SolidCraft — " + displayName;
+    find("strong").textContent = isNew ? "SolidCraft: new design" : "SolidCraft: " + displayName + " · v" + version.seq;
+    frame.title = isNew ? "SolidCraft: new design" : "SolidCraft: " + displayName;
     find("[data-original]").hidden = isNew;
     let original = null, pending = null, busy = false, closed = false;
     // touched: any key or click in SolidCraft since it opened or since the last successful
@@ -287,7 +287,7 @@
       try {
         const snapshot = await scEditedBytes(frame, "pdm-checkin-" + Date.now() + ".sc");
         download(snapshot, downloadName);
-        status.textContent = "Edited file downloaded." + (checkin ? " Use Save to PDM to check in the current design." : "");
+        status.textContent = "Edited file downloaded." + (checkin ? " Use Check in to check in the current design." : "");
         return true;
       } catch(e){
         if (pending){
@@ -321,7 +321,7 @@
           const result = await createNew(snapshot, dialog);
           if (result === null){
             busy = false; update();
-            status.textContent = "Save cancelled. Use Download edited file to keep a copy, or Save to PDM again.";
+            status.textContent = "Check-in cancelled. Use Download edited file to keep a copy, or choose Check in again.";
             return unsaved();
           }
           if (pending === snapshot) pending = null;
@@ -329,9 +329,9 @@
           createNew = null;
           checkin = result.checkin || null;
           displayName = result.item.part_number;
-          status.textContent = "Saved to PDM: " + result.item.part_number + " v" + result.version.seq + "." +
-            (result.checkin ? " Save to PDM again to check in more versions of this item." : "");
-          find("strong").textContent = "SolidCraft — " + result.item.part_number + " · v" + result.version.seq;
+          status.textContent = "Checked in: " + result.item.part_number + " v" + result.version.seq + "." +
+            (result.checkin ? " Choose Check in again to check in more versions of this item." : "");
+          find("strong").textContent = "SolidCraft: " + result.item.part_number + " · v" + result.version.seq;
           if (onSaved) onSaved();
         } catch(e){
           busy = false; update();
@@ -342,7 +342,7 @@
         return true;
       }
       if (!checkin) return false;
-      const message = prompt("Commit message", "Edited in SolidCraft web");
+      const message = prompt("Check-in note", "Edited in SolidCraft web");
       if (message === null) return false;
       busy = true; update();
       touched = false;
@@ -353,8 +353,8 @@
         status.textContent = "Checking in edited version…";
         const result = await checkin(snapshot, message);
         if (pending === snapshot) pending = null;
-        status.textContent = "Saved to PDM as v" + result.seq + ".";
-        find("strong").textContent = "SolidCraft — " + displayName + " · v" + result.seq;
+        status.textContent = "Checked in as v" + result.seq + ".";
+        find("strong").textContent = "SolidCraft: " + displayName + " · v" + result.seq;
         if (onSaved) onSaved();
       } catch(e){
         busy = false; update();
@@ -377,8 +377,8 @@
       if (closed) return;
       if (!response.ok) throw new Error("web build is not installed (HTTP " + response.status + ")");
       frame.src = url;
-      if (isNew) status.textContent = "Create a design in SolidCraft, then use Save to PDM to store it as a new item (auto part number when left blank).";
-    } catch(e){ status.textContent = "Cannot load SolidCraft: " + e.message + (isNew ? "" : " — Download original is still available."); }
+      if (isNew) status.textContent = "Create a design in SolidCraft, then use Check in to store it as a new item. A blank part number gets the next number.";
+    } catch(e){ status.textContent = "Cannot load SolidCraft: " + e.message + (isNew ? "" : ". Download original still works."); }
   }
 
   // Use the same DXF renderer as the editor, inside the Preview tab. The host
@@ -407,7 +407,7 @@
           const bytes = await load(controller.signal);
           if (disposed || !container.isConnected) return;
           frame.contentWindow.postMessage({ type:"cadcraft:open", name, bytes }, location.origin);
-          status("DXF drawing — use CADCraft’s pan, zoom and fit tools. To save edits, use Open in web editor.");
+          status("DXF drawing. Use the pan, zoom and fit tools of CADCraft. To keep edits, use Open in web editor.");
         } catch(e){ if (!disposed) status("DXF preview failed: " + e.message + ". Try Open in web editor or Download file."); }
       } else if (m.type === "cadcraft:failed"){
         clearTimeout(timer);
@@ -415,7 +415,7 @@
       } else if (m.type === "cadcraft:dirty" && m.dirty === true){
         status("Changes in this preview are temporary. Use Open in web editor to edit and check in a new version.");
       } else if (m.type === "cadcraft:save"){
-        status("This preview does not check in changes. Use Open in web editor to edit, download and save a new version.");
+        status("This preview does not check in changes. Use Open in web editor to edit the file and check in a new version.");
       }
     };
     const timer = setTimeout(() => status("DXF preview has not started. Check browser WebGL support, or use Open in web editor or Download file."), 60000);

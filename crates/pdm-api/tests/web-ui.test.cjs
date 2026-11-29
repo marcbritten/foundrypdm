@@ -181,7 +181,7 @@ test("SolidCraft supports successive saves and rejects a changed vault head", as
   await options.checkin(new ArrayBuffer(1), "second");
   assert.deepEqual(bases, [1, 2]);
   head = { id:"external", seq:4 };
-  await assert.rejects(options.checkin(new ArrayBuffer(1), "stale"), /head has changed/);
+  await assert.rejects(options.checkin(new ArrayBuffer(1), "stale"), /current version changed after you opened this design/);
   assert.deepEqual(bases, [1, 2]);
 });
 
@@ -342,7 +342,7 @@ test("SolidCraft new-design mode creates the item once, then checks in to it", a
   };
   const harness = editorHarness({ createNew });
   await harness.open();
-  assert.equal(harness.button("strong").textContent, "SolidCraft — new design");
+  assert.equal(harness.button("strong").textContent, "SolidCraft: new design");
   assert.equal(harness.button("[data-original]").hidden, true);
   assert.equal(harness.button("[data-checkin]").disabled, false);
   assert.match(harness.button("[role=status]").textContent, /new item/);
@@ -351,12 +351,12 @@ test("SolidCraft new-design mode creates the item once, then checks in to it", a
   assert.equal(calls[0][0], "createNew");
   assert.equal(calls[0][1], "first design");
   assert.equal(calls[0][2], harness.dialog, "the item form renders inside the editor dialog");
-  assert.equal(harness.button("strong").textContent, "SolidCraft — BE-000116 · v1");
-  assert.match(harness.button("[role=status]").textContent, /Saved to PDM: BE-000116 v1/);
+  assert.equal(harness.button("strong").textContent, "SolidCraft: BE-000116 · v1");
+  assert.match(harness.button("[role=status]").textContent, /Checked in: BE-000116 v1/);
   harness.design("second design");
   await harness.button("[data-checkin]").onclick();
   assert.deepEqual(calls.slice(1), [["checkin", "Edit"]], "a second save checks in, not another item");
-  assert.equal(harness.button("strong").textContent, "SolidCraft — BE-000116 · v2");
+  assert.equal(harness.button("strong").textContent, "SolidCraft: BE-000116 · v2");
 });
 
 test("SolidCraft new-design save can be cancelled and retried", async () => {
@@ -373,7 +373,7 @@ test("SolidCraft new-design save can be cancelled and retried", async () => {
   assert.equal(harness.button("[data-checkin]").disabled, false);
   await harness.button("[data-checkin]").onclick();
   assert.equal(attempts, 2);
-  assert.equal(harness.button("strong").textContent, "SolidCraft — BE-000200 · v1");
+  assert.equal(harness.button("strong").textContent, "SolidCraft: BE-000200 · v1");
 });
 
 test("new part in SolidCraft web creates the item and checks in its first version", async () => {
@@ -391,7 +391,7 @@ test("new part in SolidCraft web creates the item and checks in its first versio
       assert.fail("unexpected request " + method + " " + url);
     },
     openModal: async (title, fields, submitLabel, extra, into) => {
-      assert.equal(title, "New part");
+      assert.equal(title, "New item");
       return { desc:"Bracket", pn:"", cls:"BE", folder:"f1", msg:"Created in SolidCraft web" };
     },
     PdmEditors:{ openSolidcraft: async config => {
