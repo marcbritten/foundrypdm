@@ -8332,16 +8332,36 @@ async function restoreVersion(vv){
 }
 
 // ── revisions tab / release ──
-function autoLabel(n){
-  if (n < 26) return String.fromCharCode(65 + n);
-  let m = n, s = "";
-  while (m > 0){ m -= 1; s = String.fromCharCode(65 + (m % 26)) + s; m = Math.floor(m / 26); }
-  return s;
-}
+// The server picks the next label (A to Z, then AA, after the latest release) and allows one
+// label per version, so the dialog asks the server and stops early for a released version.
 async function releaseItem(){
+  // A second click while the label loads or the dialog is open does nothing.
+  if (releaseItem.busy) return;
+  releaseItem.busy = true;
+  try { await releaseItemNow(); }
+  finally { releaseItem.busy = false; }
+}
+async function releaseItemNow(){
   const id = DETAIL.id;
   const head = DETAIL.data.head_version;
   if (!head){ toast("Check in a version first", "err"); return; }
+  const done = (DETAIL.revs || []).find(r => r.version_id === head.id);
+  if (done){
+    // The page may be old: a newer version gets the usual "checked in after" banner instead.
+    const now = (await api("GET", "/items/" + id).catch(() => ({}))).head_version;
+    if (now && now.id !== head.id){
+      DETAIL.conflict = { itemId: id, seq: now.seq, text: "Not released: v" + now.seq + " was checked in by " +
+        (now.author_name || "someone") + " at " + clockTime(now.committed_at) + " after this page loaded. " +
+        "Look at v" + now.seq + ", then release again." };
+      CUR_RELOAD && CUR_RELOAD();
+      return;
+    }
+    toast("v" + head.seq + " is already released as revision " + done.label + ". Check in a new version, then release that version.", "err");
+    return;
+  }
+  let next = "";
+  try { next = (await api("GET", "/items/" + id + "/revisions/next")).label || ""; }
+  catch(e){}   // an empty label still gets the next label from the server
   // Say exactly which version is released; the server releases the head at that moment.
   const lock = DETAIL.data.lock;
   const note = "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
@@ -8352,7 +8372,7 @@ async function releaseItem(){
     " with the label and note entered here. An empty label gets the next label, " +
     "and an empty note gets the approver's note.</div>";
   const f = await openModal("Release revision", [
-    { id:"label", label:"Revision label", value: autoLabel(DETAIL.revs.length) },
+    { id:"label", label:"Revision label", value: next },
     { id:"note", label:"Release note", placeholder:"optional" }
   ], { label:"Release v" + head.seq, busyLabel:"Releasing…", onSubmit: async f => {
     // A refusal (a label in use) stays in the dialog with what was typed. A newer version

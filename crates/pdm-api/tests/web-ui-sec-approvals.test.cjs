@@ -22,14 +22,10 @@ function loadFunctions(names, globals){
 function releaseHarness(answers){
   const posts = [], notices = [];
   let note;
-  const ctx = loadFunctions(["releaseItem", "autoLabel", "lockSummary", "clockTime"], {
+  const ctx = loadFunctions(["releaseItem", "releaseItemNow", "lockSummary", "clockTime"], {
     DETAIL: { id: "item", revs: [{ label: "A" }],
       data: { head_version: { id: "v7", seq: 7, author_name: "Ana", committed_at: "2026-11-20T14:05:00Z" }, lock: null } },
-    openModal: async (t, f, submit, extra) => {
-      note = extra;
-      if (submit && submit.onSubmit) return submit.onSubmit(answers);
-      return answers;
-    },
+    openModal: async (t, f, opt, extra) => { note = extra; return opt && opt.onSubmit ? ((await opt.onSubmit(answers)) ?? answers) : answers; },
     api: async (method, url, body) => {
       if (method === "GET") return { head_version: { id: "v7", seq: 7 } };
       posts.push([url, body]);
