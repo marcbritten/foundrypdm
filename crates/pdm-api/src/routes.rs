@@ -1592,6 +1592,23 @@ pub async fn list_projects(
     Ok(serde_json::json!({ "projects": projects }).into())
 }
 
+/// GET /projects/item-counts: the item count of every project of the caller's
+/// organization in one answer, archived items included:
+/// `{"item_counts": {"<project id>": n}}`. A project with no items has 0.
+pub async fn list_project_item_counts(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let counts: serde_json::Map<String, serde_json::Value> =
+        pdm_db::project_item_counts(&state.pool, org)
+            .await?
+            .into_iter()
+            .map(|(id, n)| (id.to_string(), serde_json::json!(n)))
+            .collect();
+    Ok(serde_json::json!({ "item_counts": counts }).into())
+}
+
 /// PATCH /projects/{project_id}/archive — soft-delete (archive) a project.
 pub async fn archive_project(
     State(state): State<AppState>,
@@ -2023,6 +2040,47 @@ pub async fn list_items_org(
         "has_more": p.has_more,
     })
     .into())
+}
+
+#[derive(Deserialize)]
+pub struct ItemLookupQuery {
+    pub ids: String,
+}
+
+/// The most ids one `GET /items/lookup` takes (about 3.7 KB of query string).
+const ITEM_LOOKUP_MAX: usize = 100;
+
+/// GET /items/lookup?ids=id1,id2,…: the summaries of up to 100 items of the
+/// caller's organization by id, archived items included, so a page that shows
+/// items from several lists can name them without paging the item list. Ids that
+/// name no item of this organization are left out of the answer.
+pub async fn lookup_items(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Query(q): Query<ItemLookupQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let mut ids: Vec<Uuid> = q
+        .ids
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .map_err(|_| {
+            AppError(PdmError::BadRequest(
+                "ids must be comma-separated UUIDs".into(),
+            ))
+        })?;
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.len() > ITEM_LOOKUP_MAX {
+        return Err(AppError(PdmError::BadRequest(format!(
+            "ask for at most {ITEM_LOOKUP_MAX} ids at a time"
+        ))));
+    }
+    let items = pdm_db::items_by_ids(&state.pool, org, &ids).await?;
+    Ok(serde_json::json!({ "items": items }).into())
 }
 
 /// PATCH /items/{item_id}/archive — soft-delete (archive) an item.
@@ -6494,6 +6552,7 @@ pub fn api_router() -> Router<AppState> {
             delete(delete_part_number_prefix),
         )
         .route("/projects", get(list_projects).post(create_project))
+        .route("/projects/item-counts", get(list_project_item_counts))
         .route(
             "/projects/{project_id}/onshape-folder",
             get(get_folder_sync).put(put_folder_sync),
@@ -6521,6 +6580,7 @@ pub fn api_router() -> Router<AppState> {
             get(list_folders).post(create_folder),
         )
         .route("/items", get(list_items_org))
+        .route("/items/lookup", get(lookup_items))
         .route(
             "/items/{item_id}",
             get(get_item).put(update_item).delete(delete_item),

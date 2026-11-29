@@ -385,15 +385,14 @@ test("bulk move goes on past a failure and says which items were not moved and w
 });
 
 // ── manufacturing hub names and labels ───────────────────────────────────
-test("the hub pages through the item list until every item it shows has a name", async () => {
-  const pages = [];
-  const page = (n, ids, more) => ({ items: ids.map(id => ({ id, part_number: id })), has_more: more, page: n });
+test("the hub looks up the items it shows by id, not by paging the item list", async () => {
+  const urls = [];
   const ctx = loadFunctions(["itemsById"], {
-    api: async (m, u) => { pages.push(u); return u.endsWith("page=2") ? page(2, ["x201"], true) : page(3, ["x401"], false); },
+    api: async (m, u) => { urls.push(u); return { items: u.split("=")[1].split(",").map(id => ({ id, part_number: id })) }; },
   });
-  const map = await ctx.itemsById(["x1", "x201", null], Promise.resolve(page(1, ["x1"], true)));
-  assert.deepEqual(Object.keys(map), ["x1", "x201"]);
-  assert.deepEqual(pages, ["/items?include_archived=true&limit=200&page=2"], "stops once every id is named");
+  const map = await ctx.itemsById(["x1", "x201", null, "x1"]);
+  assert.deepEqual(Object.keys(map).sort(), ["x1", "x201"]);
+  assert.deepEqual(urls, ["/items/lookup?ids=x1,x201"], "one request, no repeated or blank ids");
 });
 
 test("stored codes show as words", () => {

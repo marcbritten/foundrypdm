@@ -1978,6 +1978,42 @@ pub async fn get_item_summary(
         .map_err(PdmError::Db)
 }
 
+/// The summaries of the given items of an organization, archived items included, in part
+/// number order. Ids that name no item of this organization are left out.
+pub async fn items_by_ids(
+    pool: &PgPool,
+    org_id: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<ItemSummary>, PdmError> {
+    let sql = format!(
+        "{ITEM_SUMMARY_COLUMNS} WHERE i.org_id = $1 AND i.id = ANY($2) ORDER BY i.part_number"
+    );
+    sqlx::query_as::<_, ItemSummary>(&sql)
+        .bind(org_id)
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// The item count of every project of an organization, archived projects and archived
+/// items included. A project with no items has the count 0.
+pub async fn project_item_counts(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<Vec<(Uuid, i64)>, PdmError> {
+    sqlx::query_as::<_, (Uuid, i64)>(
+        "SELECT p.id, count(i.id)::bigint FROM projects p
+         LEFT JOIN items i ON i.project_id = p.id AND i.org_id = p.org_id
+         WHERE p.org_id = $1
+         GROUP BY p.id",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
 pub async fn search_items(
     pool: &PgPool,
     org_id: Uuid,
@@ -2833,6 +2869,73 @@ pub async fn get_lock(pool: &PgPool, item_id: Uuid) -> Result<Option<FileLock>, 
 
 // ── Audit ────────────────────────────────────────────────────────────────
 
+/// The item an audit event is about: its object for an `item` event, else the
+/// detail's `item_id` (approval events name their item there). Background job
+/// rows are left out: the activity feeds do not show them.
+fn audit_item_id(
+    object_type: &str,
+    object_id: Option<Uuid>,
+    detail: Option<&serde_json::Value>,
+) -> Option<Uuid> {
+    match object_type {
+        "item" => object_id,
+        "job" => None,
+        _ => detail
+            .and_then(|d| d.get("item_id"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok()),
+    }
+}
+
+/// Adds the item's part number to an audit detail that names an item but not its part
+/// number, so the activity feed can name the part. A detail that already has one, a
+/// detail that is not an object, and an item that does not exist in `org_id` are left
+/// as they are. A failed lookup leaves the detail as it is too: the event still records.
+async fn with_part_number(
+    pool: &PgPool,
+    org_id: Uuid,
+    object_type: &str,
+    object_id: Option<Uuid>,
+    detail: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let has_part_number = detail
+        .as_ref()
+        .and_then(|d| d.get("part_number"))
+        .is_some_and(|v| !v.is_null());
+    let is_object = detail.as_ref().is_none_or(|d| d.is_object());
+    let Some(item_id) = audit_item_id(object_type, object_id, detail.as_ref()) else {
+        return detail;
+    };
+    if has_part_number || !is_object {
+        return detail;
+    }
+    let part_number: Option<String> = match sqlx::query_scalar(
+        "SELECT part_number FROM items WHERE id = $1 AND org_id = $2",
+    )
+    .bind(item_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(error = %e, %item_id, "audit event recorded without its part number");
+            return detail;
+        }
+    };
+    let Some(part_number) = part_number else {
+        return detail;
+    };
+    let mut map = match detail {
+        Some(serde_json::Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    map.insert("part_number".into(), serde_json::Value::String(part_number));
+    Some(serde_json::Value::Object(map))
+}
+
+/// Records an audit event. An event about an item also gets the item's part number in its
+/// detail (see [`with_part_number`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn record_audit(
     pool: &PgPool,
@@ -2844,6 +2947,7 @@ pub async fn record_audit(
     object_id: Option<Uuid>,
     detail: Option<serde_json::Value>,
 ) -> Result<AuditEvent, PdmError> {
+    let detail = with_part_number(pool, org_id, object_type, object_id, detail).await;
     let event = sqlx::query_as::<_, AuditEvent>(
         "INSERT INTO audit_events (org_id, actor_id, agent_id, action, object_type, object_id, detail)
          VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -6253,6 +6357,142 @@ pub async fn server_secret(pool: &PgPool, name: &str, len: usize) -> Result<Vec<
 mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
+
+    #[test]
+    fn audit_events_find_the_item_they_are_about() {
+        let item = Uuid::new_v4();
+        let other = Some(Uuid::new_v4());
+        let names = serde_json::json!({ "item_id": item.to_string() });
+        assert_eq!(audit_item_id("item", Some(item), None), Some(item));
+        assert_eq!(
+            audit_item_id("approval_request", other, Some(&names)),
+            Some(item)
+        );
+        assert_eq!(audit_item_id("job", other, Some(&names)), None);
+        let not_an_id = serde_json::json!({ "item_id": "nope" });
+        assert_eq!(audit_item_id("project", other, Some(&not_an_id)), None);
+        assert_eq!(audit_item_id("user", other, None), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn audit_events_about_an_item_name_its_part() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let org = create_org(&pool, &format!("audit-pn-{}", Uuid::new_v4())).await?;
+        let other = create_org(&pool, &format!("audit-pn-other-{}", Uuid::new_v4())).await?;
+        let project = create_project(&pool, org.id, "Audit", "").await?;
+        let item = create_item(&pool, org.id, project.id, None, "AU-1", "", "BE", None).await?;
+        let other_project = create_project(&pool, other.id, "Audit", "").await?;
+        let theirs = create_item(
+            &pool,
+            other.id,
+            other_project.id,
+            None,
+            "AU-OTHER",
+            "",
+            "BE",
+            None,
+        )
+        .await?;
+        let part = |ev: &AuditEvent| {
+            ev.detail
+                .as_ref()
+                .and_then(|d| d.get("part_number"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        let (p, o) = (&pool, org.id);
+        let record = move |action: &'static str,
+                           object_type: &'static str,
+                           object_id: Uuid,
+                           detail: Option<serde_json::Value>| {
+            record_audit(p, o, None, "", action, object_type, Some(object_id), detail)
+        };
+
+        let ev = record("item.checkout", "item", item.id, None).await?;
+        assert_eq!(
+            part(&ev).as_deref(),
+            Some("AU-1"),
+            "an item event with no detail"
+        );
+        let ev = record(
+            "item.checkin",
+            "item",
+            item.id,
+            Some(serde_json::json!({ "version_seq": 1 })),
+        )
+        .await?;
+        assert_eq!(part(&ev).as_deref(), Some("AU-1"));
+        assert_eq!(
+            ev.detail.as_ref().and_then(|d| d.get("version_seq")),
+            Some(&serde_json::json!(1)),
+            "the event keeps its own detail"
+        );
+        let ev = record(
+            "item.deleted",
+            "item",
+            item.id,
+            Some(serde_json::json!({ "part_number": "AU-OLD" })),
+        )
+        .await?;
+        assert_eq!(
+            part(&ev).as_deref(),
+            Some("AU-OLD"),
+            "a part number in the detail stays"
+        );
+        let ev = record(
+            "approval.reject",
+            "approval_request",
+            Uuid::new_v4(),
+            Some(serde_json::json!({ "item_id": item.id })),
+        )
+        .await?;
+        assert_eq!(
+            part(&ev).as_deref(),
+            Some("AU-1"),
+            "an approval names its item"
+        );
+        let ev = record(
+            "approval.reject",
+            "approval_request",
+            Uuid::new_v4(),
+            Some(serde_json::json!({ "item_id": theirs.id })),
+        )
+        .await?;
+        assert_eq!(part(&ev), None, "another organization's item is not named");
+        let ev = record("item.checkout", "item", Uuid::new_v4(), None).await?;
+        assert_eq!(ev.detail, None, "no item, no part number");
+        let ev = record(
+            "item.updated",
+            "item",
+            item.id,
+            Some(serde_json::json!(["a"])),
+        )
+        .await?;
+        assert_eq!(
+            ev.detail,
+            Some(serde_json::json!(["a"])),
+            "a detail that is not an object stays"
+        );
+        let ev = record(
+            "job.started",
+            "job",
+            Uuid::new_v4(),
+            Some(serde_json::json!({ "item_id": item.id })),
+        )
+        .await?;
+        assert_eq!(part(&ev), None, "background job rows are not looked up");
+
+        sqlx::query("DELETE FROM organizations WHERE id = ANY($1)")
+            .bind(vec![org.id, other.id])
+            .execute(&pool)
+            .await?;
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]

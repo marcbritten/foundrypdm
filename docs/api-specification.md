@@ -32,10 +32,15 @@ Base URL in the dev image: `http://<host>:8080`.
 
 ### Projects / folders / items
 - `GET /projects` → `{ projects: [ {id, name, description, ...} ] }`.
+- `GET /projects/item-counts` → `{ item_counts: { "<project id>": n } }`: the item count of every project of the
+  caller's organization in one request. Archived items count. A project with no items has 0.
 - `POST /projects` `{ name, description? }` → `{ project }`.
 - `GET /projects/{id}/items` → `{ items: [ItemSummary] }`. **ItemSummary** includes
   `part_number`, `description`, `classification`, `lifecycle_state`, `doc_id`, `head_version_seq`,
   `head_version`, `head_revision`, `latest_revision`, `modified_by`, `locked_by`, and (new) `filename`, `mime_type`.
+- `GET /items/lookup?ids=<id>,<id>,…` → `{ items: [ItemSummary] }`: up to 100 items of the caller's organization
+  by id, archived items included, in part number order. Ids that name no item of the organization are left out.
+  More than 100 ids, or an id that is not a UUID, gives `400`.
 - `POST /projects/{id}/items` `{ part_number?, description?, classification?, folder_id? }` → `{ item }`.
 - `GET /projects/{id}/folders` → `{ folders: [...] }`. `POST /projects/{id}/folders` `{ name, parent_id? }` → `{ folder }`.
 - `PUT /projects/{id}/main-assembly` `{ item_id? }` → `{ project }` — set a project's **main assembly** (the
@@ -89,6 +94,9 @@ Base URL in the dev image: `http://<host>:8080`.
   first, background-job rows (`job.started`, `job.finished`, `job.failed`, object type `job`) included. `limit`
   defaults to 100, at most 200. While `has_more` is true, continue from the last returned row's id; `last_id` is the
   organization's highest audit id.
+- An event about an item (object type `item`, or a `detail.item_id`) has the item's `part_number` in its `detail`.
+  Events from an older server, and events about a deleted item, can have no part number. Background-job rows
+  are not looked up.
 - `GET /events/stream?since?` — live change hints for the caller's organization as Server-Sent Events, with the usual
   `Authorization: Bearer` header (read it with `fetch()`; an `EventSource` cannot send the header). Events:
   `change` (`id:` is the audit id; data `{audit_id, actor_id, action, object_type, object_id, item_id?, nest_id?}`,

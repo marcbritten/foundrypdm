@@ -2292,18 +2292,6 @@ async function doLifecycle(id, state, it){
 }
 
 // ── shared data ─────────────────────────────────────────────────────────
-async function allItems(force){
-  if (!force && ALLITEMS.length && Date.now() - ALLITEMS_AT < 8000) return ALLITEMS;
-  if (!PROJECTS.length) await loadCommon();
-  const out = await Promise.all(PROJECTS.map(async p => {
-    try {
-      const d = await api("GET", "/projects/" + p.id + "/items?include_archived=true");
-      return (d.items || []).map(it => Object.assign({}, it, { _project: p.name, _project_id: p.id }));
-    } catch(e){ return []; }
-  }));
-  ALLITEMS = out.flat(); ALLITEMS_AT = Date.now();
-  return ALLITEMS;
-}
 // Item lists come from the server a page at a time (at most 200 rows). Follow
 // has_more so counts, the folder tree and client-side filters see every item.
 // `isCurrent` stops early when the user has moved on; `maxPages` bounds a huge
@@ -2322,16 +2310,15 @@ async function fetchAllItems(path, isCurrent, maxPages){
   }
   return { items: [...byId.values()], total: Math.max(total, byId.size), complete };
 }
-// Item count per project from the server's total (one small request each), so
-// a count is never capped at the page size.
+// Item count per project, archived items included, from one request for all
+// projects. A failed request shows no counts.
 async function projectItemCounts(projects){
   const out = {};
-  await Promise.all(projects.map(async p => {
-    try {
-      const d = await api("GET", "/projects/" + p.id + "/items?limit=1&include_archived=true");
-      out[p.id] = d.total != null ? d.total : (d.items || []).length;
-    } catch(e){}
-  }));
+  try {
+    const d = await api("GET", "/projects/item-counts");
+    const counts = (d && d.item_counts) || {};
+    for (const p of projects) out[p.id] = counts[p.id] != null ? counts[p.id] : 0;
+  } catch(e){}
   return out;
 }
 function sortItems(list, key, dir){
@@ -5128,9 +5115,6 @@ function mfgStepper(status){
 }
 async function viewMfg(v){
   if (!PROJECTS.length) await loadCommon();
-  // The item list is paged (at most 200 a page): the first page loads alongside the rest, and
-  // further pages only while an item the hub shows is still unnamed.
-  const firstPage = api("GET", "/items?include_archived=true&limit=200&page=1").catch(() => ({ items: [] }));
   const [dash, ncd, jbd, prd, ind, md] = await Promise.all([
     api("GET", "/manufacturing/dashboard").catch(() => ({ items: [], buckets: {} })),
     api("GET", "/nc-programs").catch(() => ({ nc_programs: [] })),
@@ -5141,7 +5125,7 @@ async function viewMfg(v){
   ]);
   const shownIds = [...(dash.items || []), ...(ncd.nc_programs || []), ...(jbd.production_jobs || []),
     ...(prd.print_jobs || []), ...(ind.inspections || [])].map(r => r.item_id);
-  const itemMap = await itemsById(shownIds, firstPage);
+  const itemMap = await itemsById(shownIds);
   const machMap = {};
   for (const m of md.machines || []) machMap[m.id] = m.name;
   const nameOf = id => {
@@ -5256,16 +5240,17 @@ async function viewMfg(v){
   const focusRow = ROUTE.focus && document.getElementById(ROUTE.focus);
   if (focusRow){ focusRow.tabIndex = -1; focusRow.scrollIntoView({ block:"center" }); focusRow.focus({ preventScroll:true }); }
 }
-// Items by id for the ids given: pages through the org's item list (newest first) until each id is
-// found or the list ends. `firstPage` is the already-requested first page.
-async function itemsById(ids, firstPage){
-  const want = new Set(ids.filter(Boolean)), map = {};
-  let d = await firstPage;
-  for (let page = 1; ; page++){
-    for (const it of (d && d.items) || []){ map[it.id] = it; want.delete(it.id); }
-    if (!want.size || !d || !d.has_more || page >= 10) return map;
-    d = await api("GET", "/items?include_archived=true&limit=200&page=" + (page + 1)).catch(() => null);
-  }
+// The items a page names, looked up by id on the server (archived items included,
+// at most 100 ids a request). An item that fails to load stays unnamed.
+async function itemsById(ids){
+  const want = [...new Set(ids.filter(Boolean))], map = {};
+  const chunks = [];
+  for (let i = 0; i < want.length; i += 100) chunks.push(want.slice(i, i + 100));
+  await Promise.all(chunks.map(async chunk => {
+    const d = await api("GET", "/items/lookup?ids=" + chunk.join(",")).catch(() => null);
+    for (const it of (d && d.items) || []) map[it.id] = it;
+  }));
+  return map;
 }
 
 // ── sheet-metal standards library (MFG reference data) ──────────────────
