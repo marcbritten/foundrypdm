@@ -8271,8 +8271,9 @@ async function releaseItem(){
     esc(head.author_name || "someone") + " at " + clockTime(head.committed_at) + "." +
     (lock ? "<br><span style='color:var(--warn)'>This item is " + esc(lockSummary(lock)) +
       ". If a newer version is checked in first, this release stops so you can look at it.</span>" : "") +
-    "<br>Where releases need approval, the version that is current when it is approved is released, " +
-    "with the next revision label; the label and note entered here are not kept.</div>";
+    "<br>Where releases need approval, the approval releases v" + head.seq +
+    " with the label and note entered here. An empty label gets the next label, " +
+    "and an empty note gets the approver's note.</div>";
   const f = await openModal("Release revision", [
     { id:"label", label:"Revision label", value: autoLabel(DETAIL.revs.length) },
     { id:"note", label:"Release note", placeholder:"optional" }
@@ -8288,9 +8289,10 @@ async function releaseItem(){
       return;
     }
     const r = await api("POST", "/items/" + id + "/release",
-      { label: f.label || null, note: f.note || null });
+      { version_id: head.id, label: f.label || null, note: f.note || null });
     if (r.status === "pending_approval"){
-      toast("Sent for approval. When it is approved, the version that is current then is released with the next revision label.", "ok", 8000);
+      toast("Sent for approval. Approval releases v" + head.seq +
+        (f.label ? " as revision " + f.label : " with the next revision label") + ".", "ok", 8000);
       DETAIL.tab = "overview";
     } else {
       toast("Released as revision " + (r.revision ? r.revision.label : ""), "ok");

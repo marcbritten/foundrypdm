@@ -3347,6 +3347,33 @@ pub async fn release_revision(
     scheme: &str,
 ) -> Result<FileRevision, PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let revision = release_revision_in(
+        &mut tx,
+        org_id,
+        item_id,
+        label,
+        version_id,
+        released_by,
+        release_note,
+        scheme,
+    )
+    .await?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(revision)
+}
+
+/// `release_revision` inside the caller's transaction, which commits or rolls back.
+#[allow(clippy::too_many_arguments)]
+async fn release_revision_in(
+    tx: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    item_id: Uuid,
+    label: &str,
+    version_id: Uuid,
+    released_by: Option<Uuid>,
+    release_note: &str,
+    scheme: &str,
+) -> Result<FileRevision, PdmError> {
     let owned: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM items WHERE id = $1 AND org_id = $2 FOR UPDATE")
             .bind(item_id)
@@ -3358,7 +3385,7 @@ pub async fn release_revision(
         return Err(PdmError::NotFound(format!("item {item_id}")));
     }
     require_org_refs(
-        &mut tx,
+        &mut *tx,
         org_id,
         &[OrgRef::ItemVersion {
             item_id,
@@ -3395,7 +3422,6 @@ pub async fn release_revision(
     .execute(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
-    tx.commit().await.map_err(PdmError::Db)?;
     Ok(revision)
 }
 
@@ -3663,21 +3689,78 @@ async fn require_active_assignees(
     }
 }
 
+/// What a release that needs approval asks for. Approving the request releases exactly this.
+pub struct ReleaseAsk<'a> {
+    pub version_id: Uuid,
+    /// `None`: the next revision label at approval.
+    pub label: Option<&'a str>,
+    /// `None`: the approver's note at approval.
+    pub note: Option<&'a str>,
+}
+
 /// Raise an approval request for one of the organization's items; NotFound for any other item.
-/// Assignees must be active users of the organization (BadRequest otherwise).
+/// Assignees must be active users of the organization (BadRequest otherwise). With `release`,
+/// the request keeps what the release asks for and the item goes into review, together or not
+/// at all. The version must be the item's (NotFound) and the label must be new for the item
+/// (Conflict).
 pub async fn create_approval_request(
     pool: &PgPool,
     org_id: Uuid,
     item_id: Uuid,
     requested_by: Option<Uuid>,
     assignees: &[Uuid],
+    release: Option<&ReleaseAsk<'_>>,
 ) -> Result<pdm_core::ApprovalRequest, PdmError> {
     require_active_assignees(pool, org_id, assignees).await?;
     let assignees_json = serde_json::to_string(assignees).unwrap_or_else(|_| "[]".to_string());
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    if let Some(ask) = release {
+        // The item lock keeps two requests from taking the same label at the same moment.
+        sqlx::query("SELECT 1 FROM items WHERE id = $1 AND org_id = $2 FOR UPDATE")
+            .bind(item_id)
+            .bind(org_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+        let version_id = ask.version_id;
+        require_org_refs(
+            &mut tx,
+            org_id,
+            &[OrgRef::ItemVersion {
+                item_id,
+                version_id,
+            }],
+        )
+        .await?;
+        if let Some(label) = ask.label {
+            let (released, asked): (bool, bool) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM file_revisions WHERE item_id = $1 AND label = $2),
+                        EXISTS (SELECT 1 FROM approval_requests
+                                 WHERE item_id = $1 AND status = 'pending' AND release_label = $2)",
+            )
+            .bind(item_id)
+            .bind(label)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+            if released {
+                return Err(PdmError::Conflict(format!(
+                    "revision label '{label}' already exists. Choose another label."
+                )));
+            }
+            if asked {
+                return Err(PdmError::Conflict(format!(
+                    "a pending approval request already asks for revision label '{label}'. \
+                     Choose another label, or decide that request first."
+                )));
+            }
+        }
+    }
     type CreatedRow = (Uuid, Uuid, Uuid, Option<Uuid>, String, DateTime<Utc>);
     let row: Option<CreatedRow> = sqlx::query_as(
-        "INSERT INTO approval_requests (org_id, item_id, requested_by, status, assignees)
-             SELECT $1, $2, $3, 'pending', $4::jsonb
+        "INSERT INTO approval_requests (org_id, item_id, requested_by, status, assignees,
+                                        release_version_id, release_label, release_note)
+             SELECT $1, $2, $3, 'pending', $4::jsonb, $5, $6, $7
               WHERE EXISTS (SELECT 1 FROM items WHERE id = $2 AND org_id = $1)
              RETURNING id, org_id, item_id, requested_by, status, created_at",
     )
@@ -3685,12 +3768,27 @@ pub async fn create_approval_request(
     .bind(item_id)
     .bind(requested_by)
     .bind(assignees_json)
-    .fetch_optional(pool)
+    .bind(release.map(|ask| ask.version_id))
+    .bind(release.and_then(|ask| ask.label))
+    .bind(release.and_then(|ask| ask.note))
+    .fetch_optional(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
     let Some((id, _org, req_item, requested_by, status, created_at)) = row else {
         return Err(PdmError::NotFound(format!("item {item_id}")));
     };
+    if release.is_some() {
+        sqlx::query(
+            "UPDATE items SET lifecycle_state = 'in_review', updated_at = now()
+              WHERE id = $1 AND org_id = $2",
+        )
+        .bind(item_id)
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    }
+    tx.commit().await.map_err(PdmError::Db)?;
     Ok(pdm_core::ApprovalRequest {
         id,
         org_id,
@@ -3824,9 +3922,21 @@ pub async fn list_approval_requests(
     })
 }
 
-/// Record a decision on a pending request and flip its status, atomically.
+/// A decision on an approval request and the revision an approval made.
+#[derive(Debug)]
+pub struct ApprovalOutcome {
+    pub request: pdm_core::ApprovalRequest,
+    /// The revision an approval released, and its version's sequence number.
+    pub released: Option<(FileRevision, i32)>,
+}
+
+/// Record a decision on a pending request and act on its item, in one transaction. Approving
+/// releases the item: the version, label and note the request keeps, or else the newest
+/// version, `next_label(number of revisions)` and `comment`. Rejecting puts the item back to
+/// WIP. If the release fails, nothing is stored: the request stays pending, the item unchanged.
 /// `is_lead` authorizes non-assignees (org admin/editor) when a request has
 /// no assignees.
+#[allow(clippy::too_many_arguments)]
 pub async fn decide_approval_request(
     pool: &PgPool,
     org_id: Uuid,
@@ -3835,8 +3945,22 @@ pub async fn decide_approval_request(
     is_lead: bool,
     decision: &str,
     comment: &str,
-) -> Result<pdm_core::ApprovalRequest, PdmError> {
+    next_label: fn(usize) -> String,
+) -> Result<ApprovalOutcome, PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    // Lock the item before the request, in the order that deleting an item takes, so a decision
+    // and a delete cannot deadlock.
+    sqlx::query(
+        "SELECT 1 FROM items
+          WHERE org_id = $2
+            AND id = (SELECT item_id FROM approval_requests WHERE id = $1 AND org_id = $2)
+            FOR UPDATE",
+    )
+    .bind(request_id)
+    .bind(org_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
 
     type LockedRow = (
         Uuid,
@@ -3901,16 +4025,99 @@ pub async fn decide_approval_request(
         .await
         .map_err(PdmError::Db)?;
 
+    let mut released = None;
+    if let Some(item_id) = item_id {
+        if decision == "approve" {
+            let (asked_version, asked_label, asked_note): (
+                Option<Uuid>,
+                Option<String>,
+                Option<String>,
+            ) = sqlx::query_as(
+                "SELECT release_version_id, release_label, release_note
+                   FROM approval_requests WHERE id = $1",
+            )
+            .bind(request_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+            let version: Option<(Uuid, i32)> = sqlx::query_as(
+                "SELECT v.id, v.seq FROM file_versions v JOIN files f ON f.id = v.file_id
+                  WHERE f.item_id = $1 AND ($2::uuid IS NULL OR v.id = $2)
+                  ORDER BY v.seq DESC LIMIT 1",
+            )
+            .bind(item_id)
+            .bind(asked_version)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+            let Some((version_id, seq)) = version else {
+                return Err(PdmError::NotFound(
+                    "the item has no checked-in version to release. \
+                     Check in a version and approve again, or reject this request."
+                        .into(),
+                ));
+            };
+            let label = match asked_label {
+                Some(label) => label,
+                None => {
+                    let count: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM file_revisions WHERE item_id = $1",
+                    )
+                    .bind(item_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(PdmError::Db)?;
+                    next_label(usize::try_from(count).unwrap_or(0))
+                }
+            };
+            let note = asked_note
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| comment.to_string());
+            let revision = release_revision_in(
+                &mut tx,
+                org_id,
+                item_id,
+                &label,
+                version_id,
+                Some(user_id),
+                &note,
+                "alpha",
+            )
+            .await
+            .map_err(|e| match e {
+                PdmError::Conflict(m) => PdmError::Conflict(format!(
+                    "{m}. Reject this request, then ask for the release again with another label."
+                )),
+                other => other,
+            })?;
+            released = Some((revision, seq));
+        } else {
+            // Rejecting moves the item out of review only. A released item stays released.
+            sqlx::query(
+                "UPDATE items SET lifecycle_state = 'wip', updated_at = now()
+                  WHERE id = $1 AND org_id = $2 AND lifecycle_state = 'in_review'",
+            )
+            .bind(item_id)
+            .bind(org_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+        }
+    }
+
     tx.commit().await.map_err(PdmError::Db)?;
 
-    Ok(pdm_core::ApprovalRequest {
-        id,
-        org_id,
-        item_id,
-        requested_by,
-        status: decision.to_string(),
-        assignees,
-        created_at,
+    Ok(ApprovalOutcome {
+        request: pdm_core::ApprovalRequest {
+            id,
+            org_id,
+            item_id,
+            requested_by,
+            status: decision.to_string(),
+            assignees,
+            created_at,
+        },
+        released,
     })
 }
 
@@ -5949,7 +6156,7 @@ mod tests {
         assert!(not_found(r.map(|_| ())), "property");
         let r = add_comment(&pool, b.id, item_a.id, user_b.id, "x").await;
         assert!(not_found(r.map(|_| ())), "comment");
-        let r = create_approval_request(&pool, b.id, item_a.id, Some(user_b.id), &[]).await;
+        let r = create_approval_request(&pool, b.id, item_a.id, Some(user_b.id), &[], None).await;
         assert!(not_found(r.map(|_| ())), "approval request");
         // A request an older server stored for another org's item is neither listed nor decided.
         let legacy: Uuid = sqlx::query_scalar(
@@ -5963,7 +6170,9 @@ mod tests {
         let listed = list_approval_requests(&pool, b.id, None, None, 1, 50).await?;
         assert!(listed.items.iter().all(|r| r.id != legacy), "legacy listed");
         assert_eq!(listed.total, 0);
-        let r = decide_approval_request(&pool, b.id, legacy, user_b.id, true, "approve", "").await;
+        let next = |n: usize| n.to_string();
+        let r = decide_approval_request(&pool, b.id, legacy, user_b.id, true, "approve", "", next)
+            .await;
         assert!(not_found(r.map(|_| ())), "decide a legacy request");
         let decisions: i64 =
             sqlx::query_scalar("SELECT count(*) FROM approval_decisions WHERE request_id = $1")
@@ -6273,6 +6482,140 @@ mod tests {
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(left, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn approving_releases_what_was_asked_or_nothing() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("decide-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "e@test.invalid", "E", "editor", None).await?;
+        let project = create_project(&pool, org.id, "P", "").await?;
+        let sha = format!("{0}{0}", stamp.simple());
+        let blob = upload_blob(&pool, org.id, &sha, 1, &sha).await?;
+        let next = |n: usize| char::from(b'A' + n as u8).to_string();
+        async fn lifecycle(pool: &PgPool, item: Uuid) -> Result<String, sqlx::Error> {
+            sqlx::query_scalar("SELECT lifecycle_state FROM items WHERE id = $1")
+                .bind(item)
+                .fetch_one(pool)
+                .await
+        }
+        async fn request_status(pool: &PgPool, request: Uuid) -> Result<String, sqlx::Error> {
+            sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1")
+                .bind(request)
+                .fetch_one(pool)
+                .await
+        }
+        let mime = "application/octet-stream";
+
+        // Asked for v1, label R1 and a note; v2 is checked in before the approval.
+        let item = create_item(&pool, org.id, project.id, None, "D-1", "", "BE", None).await?;
+        let file = ensure_file(&pool, item.id, "d.step", mime).await?;
+        let v1 = create_version(&pool, file.id, blob.id, editor.id, "", None, "", false).await?;
+        let ask = ReleaseAsk {
+            version_id: v1.id,
+            label: Some("R1"),
+            note: Some("asked"),
+        };
+        let req = create_approval_request(&pool, org.id, item.id, None, &[], Some(&ask)).await?;
+        assert_eq!(lifecycle(&pool, item.id).await?, "in_review");
+        create_version(
+            &pool,
+            file.id,
+            blob.id,
+            editor.id,
+            "",
+            Some(v1.id),
+            "",
+            false,
+        )
+        .await?;
+        let out = decide_approval_request(
+            &pool, org.id, req.id, editor.id, true, "approve", "approver", next,
+        )
+        .await?;
+        let (rev, seq) = out.released.ok_or("no revision")?;
+        assert_eq!(
+            (
+                rev.label.as_str(),
+                rev.version_id,
+                rev.release_note.as_str(),
+                seq
+            ),
+            ("R1", v1.id, "asked", 1)
+        );
+        assert_eq!(lifecycle(&pool, item.id).await?, "released");
+        // A label the item already has is refused when the release is asked for.
+        let r = create_approval_request(&pool, org.id, item.id, None, &[], Some(&ask)).await;
+        assert!(matches!(r, Err(PdmError::Conflict(_))), "{r:?}");
+        assert_eq!(lifecycle(&pool, item.id).await?, "released");
+        // Two pending requests cannot ask for the same label.
+        let ask2 = ReleaseAsk {
+            version_id: v1.id,
+            label: Some("R2"),
+            note: None,
+        };
+        let first = create_approval_request(&pool, org.id, item.id, None, &[], Some(&ask2)).await?;
+        let r = create_approval_request(&pool, org.id, item.id, None, &[], Some(&ask2)).await;
+        assert!(matches!(r, Err(PdmError::Conflict(_))), "{r:?}");
+        // Rejecting moves the item out of review only: a released item stays released.
+        sqlx::query("UPDATE items SET lifecycle_state = 'released' WHERE id = $1")
+            .bind(item.id)
+            .execute(&pool)
+            .await?;
+        decide_approval_request(&pool, org.id, first.id, editor.id, true, "reject", "", next)
+            .await?;
+        assert_eq!(lifecycle(&pool, item.id).await?, "released");
+
+        // A failed release stores no decision: the request stays pending.
+        let empty = create_item(&pool, org.id, project.id, None, "D-2", "", "BE", None).await?;
+        let req = create_approval_request(&pool, org.id, empty.id, None, &[], None).await?;
+        let r =
+            decide_approval_request(&pool, org.id, req.id, editor.id, true, "approve", "", next)
+                .await;
+        assert!(matches!(r, Err(PdmError::NotFound(_))), "{r:?}");
+        assert_eq!(request_status(&pool, req.id).await?, "pending");
+
+        // The next label is taken at approval: nothing changes, and the request can be rejected.
+        let item = create_item(&pool, org.id, project.id, None, "D-3", "", "BE", None).await?;
+        let file = ensure_file(&pool, item.id, "d.step", mime).await?;
+        let v = create_version(&pool, file.id, blob.id, editor.id, "", None, "", false).await?;
+        release_revision(&pool, org.id, item.id, "B", v.id, None, "", "alpha").await?;
+        let ask = ReleaseAsk {
+            version_id: v.id,
+            label: None,
+            note: None,
+        };
+        let req = create_approval_request(&pool, org.id, item.id, None, &[], Some(&ask)).await?;
+        let r =
+            decide_approval_request(&pool, org.id, req.id, editor.id, true, "approve", "", next)
+                .await;
+        assert!(matches!(r, Err(PdmError::Conflict(_))), "{r:?}");
+        assert_eq!(request_status(&pool, req.id).await?, "pending");
+        assert_eq!(lifecycle(&pool, item.id).await?, "in_review");
+        assert_eq!(list_revisions(&pool, item.id).await?.len(), 1);
+        let out =
+            decide_approval_request(&pool, org.id, req.id, editor.id, true, "reject", "", next)
+                .await?;
+        assert!(out.released.is_none());
+        assert_eq!(request_status(&pool, req.id).await?, "reject");
+        assert_eq!(lifecycle(&pool, item.id).await?, "wip");
+
+        // Items first: their versions, revisions and decisions point at the org's user.
+        for sql in [
+            "DELETE FROM items WHERE org_id = $1",
+            "DELETE FROM file_blobs WHERE org_id = $1",
+            "DELETE FROM organizations WHERE id = $1",
+        ] {
+            sqlx::query(sql).bind(org.id).execute(&pool).await?;
+        }
         Ok(())
     }
 
