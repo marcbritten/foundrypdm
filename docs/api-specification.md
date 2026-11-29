@@ -41,7 +41,11 @@ Base URL in the dev image: `http://<host>:8080`.
 - `PUT /projects/{id}/main-assembly` `{ item_id? }` → `{ project }` — set a project's **main assembly** (the
   item the BOM is built off); `item_id: null` clears it. The item must belong to the project. The
   project's cover image is this item's thumbnail; `Project` responses now include `main_assembly_id`.
-- `GET /items/{id}` — item detail (incl. head version + where-used).
+- `GET /items/{id}` — item detail (incl. head version).
+- `GET /items/{id}/where-used` → `{ where_used: { nc_programs, nests, production_jobs }, limit }`: the
+  manufacturing records that pin a version of the item, newest first, at most `limit` rows in each list.
+  Each row carries the pinned version (`version_seq`, `version`, `revision`). Nests come one row per nest
+  and version, with the summed `quantity`. A production job uses the version of its NC program.
 - `GET /items/{id}/properties`, `PUT /items/{id}/properties/{key}`.
 - `POST /items/{id}/release`.
 

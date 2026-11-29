@@ -335,6 +335,12 @@ Work that the server's worker does after a request, such as a file conversion, a
 
 Not: task, job (alone).
 
+### Where used
+
+The NC programs, nests and production jobs that use a version of an item. Each one names the version it uses, so a user sees which records a change to the item can affect. The Where used tab of the item page lists them.
+
+Not: usage, references, used in.
+
 ## People and access
 
 ### User

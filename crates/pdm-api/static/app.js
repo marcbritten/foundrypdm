@@ -1207,6 +1207,7 @@ function routeToHash(r){
       ["sort", nd(r._sort, "modified_at")], ["dir", nd(r._dir, "desc")], ["page", r._page > 1 ? String(r._page) : null]];
   if (n === "search") q = [["q", r.q]];
   if (n === "approvals") q = [["tab", nd(r._atab, "mine")]];
+  if (n === "mfg") q = [["focus", r.focus || null]];
   return "#/" + n + hashQuery(q);
 }
 function routeFromHash(hash){
@@ -1235,6 +1236,7 @@ function routeFromHash(hash){
       r._page = Math.max(1, parseInt(q.page, 10) || 1);
     }
     if (n === "approvals") r._atab = q.tab || "mine";
+    if (n === "mfg" && /^(nc|pj)-[0-9a-f-]+$/.test(q.focus || "")) r.focus = q.focus;
     return r;
   }
   if (seg[0] === "projects" && seg.length === 2){
@@ -1928,7 +1930,7 @@ async function renderView(v, skeleton){
 function openNestFromRoute(v){
   if (!ROUTE.nest || NC.active) return;
   const row = [...v.querySelectorAll(".ln-row")].find(r => r.dataset.id === ROUTE.nest);
-  if (!row){ toast("That nest is not among the latest 50 shown here."); return; }
+  if (!row){ toast("That nest was not found. It may have been deleted."); return; }
   const box = document.getElementById("ln-" + ROUTE.nest);
   if (!box || box.dataset.loaded !== "1") toggleNestDetail(row);
   row.scrollIntoView({ block:"nearest" });
@@ -3590,6 +3592,10 @@ async function viewLaserNests(v){
   try { d = await api("GET", "/laser-nests?limit=50"); }
   catch(e){ v.innerHTML = "<div class='head'><h2>Laser nests</h2></div>" + emptyState("ic-warning", "Could not load the nests", e.message); return; }
   const nests = d.nests || [];
+  if (ROUTE.nest && !nests.some(n => n.id === ROUTE.nest)){
+    const one = await api("GET", "/laser-nests/" + encodeURIComponent(ROUTE.nest)).catch(() => null);
+    if (one && one.detail && one.detail.nest) nests.unshift(one.detail.nest);
+  }
   const disp = smDisp();
   v.innerHTML =
     "<div class='head'><h2>Laser nests</h2>" +
@@ -5130,7 +5136,7 @@ async function viewMfg(v){
     "<div class='card' style='margin-top:12px'><h2 class='sec'>NC programs</h2>" +
     (ncs.length ?
       "<table><thead><tr><th>Item</th><th>Machine</th><th>Released</th><th>Source</th><th>Created</th><th></th></tr></thead><tbody>" +
-      ncs.map(p => "<tr>" +
+      ncs.map(p => "<tr id='nc-" + esc(p.id) + "'>" +
         "<td>" + nameOf(p.item_id) + "</td>" +
         "<td class='muted'>" + esc(machMap[p.machine_id] || "—") + "</td>" +
         "<td>" + (p.released ? "<span class='state released'>Released</span>" :
@@ -5146,7 +5152,7 @@ async function viewMfg(v){
     "<div class='card' style='margin-top:12px'><h2 class='sec'>Production jobs</h2>" +
     (jobs.length ?
       "<table><thead><tr><th>Item</th><th>Machine</th><th>Operator</th><th>Status</th><th>Finished</th><th></th></tr></thead><tbody>" +
-      jobs.map(j => "<tr>" +
+      jobs.map(j => "<tr id='pj-" + esc(j.id) + "'>" +
         "<td>" + (jobItem[j.id] ? nameOf(jobItem[j.id]) : "—") + "</td>" +
         "<td class='muted'>" + esc(machMap[j.machine_id] || "—") + "</td>" +
         "<td class='muted'>" + esc(j.operator || "—") + "</td>" +
@@ -5208,6 +5214,9 @@ async function viewMfg(v){
     () => api("POST", "/production-jobs/" + b.dataset.ps + "/status", { status: b.dataset.to }), step(b.dataset.to)[1]));
   v.querySelectorAll("[data-pjs]").forEach(b => act(b, step(b.dataset.to)[0],
     () => api("POST", "/print-jobs/" + b.dataset.pjs + "/status", { status: b.dataset.to }), step(b.dataset.to)[1]));
+  // Opened from an item's Where used tab: that NC program's or production job's row takes focus.
+  const focusRow = ROUTE.focus && document.getElementById(ROUTE.focus);
+  if (focusRow){ focusRow.tabIndex = -1; focusRow.scrollIntoView({ block:"center" }); focusRow.focus({ preventScroll:true }); }
 }
 // Items by id for the ids given: pages through the org's item list (newest first) until each id is
 // found or the list ends. `firstPage` is the already-requested first page.
@@ -7334,6 +7343,7 @@ function detailTabs(){
     ["versions", "Versions", vs || null],
     ["revisions", "Revisions", (DETAIL.revs || []).length || null],
     ["mfg", "Sheet metal"],
+    ["whereused", "Where used", DETAIL.whereUsedCount || null],
     ["comments", "Comments", (DETAIL.comments || []).length || null],
     ["activity", "Activity"],
     ["perm", "Access"],
@@ -7585,15 +7595,18 @@ async function regenerateVersionPreview(vid,button){
 async function viewDetail(v){
   const id = ROUTE.id;
   if (!PROJECTS.length || !USERS.length) await loadCommon();
-  const [d, revs, coms] = await Promise.all([
+  const [d, revs, coms, used] = await Promise.all([
     api("GET", "/items/" + id),
     api("GET", "/items/" + id + "/revisions").catch(() => ({ revisions: [] })),
-    api("GET", "/items/" + id + "/comments").catch(() => ({ comments: [] }))
+    api("GET", "/items/" + id + "/comments").catch(() => ({ comments: [] })),
+    api("GET", "/items/" + id + "/where-used").catch(e => ({ error: e.message }))
   ]);
   DETAIL.id = id;
   DETAIL.data = d;
   DETAIL.revs = revs.revisions || [];
   DETAIL.comments = coms.comments || [];
+  DETAIL.whereUsed = used;
+  DETAIL.whereUsedCount = whereUsedCount(used);
   DETAIL.folderCache = null;
   if (ROUTE._tab){ DETAIL.tab = ROUTE._tab; delete ROUTE._tab; }
   const it = d.item, head = d.head_version, lock = d.lock;
@@ -7716,6 +7729,62 @@ async function renderDetailTab(){
   else if (t === "activity") await tabActivity(box);
   else if (t === "perm") tabPermissions(box);
   else if (t === "mfg") await tabSheetMetal(box);
+  else if (t === "whereused") tabWhereUsed(box);
+}
+
+// ── where used tab: the NC programs, nests and production jobs that use a version of this item ──
+function whereUsedCount(used){
+  const w = used && used.where_used;
+  if (!w) return null;
+  const lists = [w.nc_programs || [], w.nests || [], w.production_jobs || []];
+  const n = lists.reduce((sum, l) => sum + l.length, 0);
+  if (!n) return null;
+  return lists.some(l => l.length >= used.limit) ? n + "+" : n;
+}
+// One row for each record, by kind (NC programs, nests, production jobs), each kind newest first.
+// A row older than the newest version says so in words.
+function whereUsedRows(w, headSeq){
+  const cap = s => s ? String(s).charAt(0).toUpperCase() + String(s).slice(1).replace(/_/g, " ") : "—";
+  const ver = r => ({ seq: r.version_seq == null ? null : r.version_seq,
+    tag: r.version_seq == null ? "" : versionChangeTag({ version: r.version, revision: r.revision }),
+    older: r.version_seq != null && headSeq != null && r.version_seq < headSeq });
+  const rows = [];
+  for (const r of w.nc_programs || []) rows.push(Object.assign({ kind: "NC program", href: "#/mfg?focus=nc-" + r.id, name: r.machine || "",
+    state: (r.released ? "Released" : "Not released") + (r.outdated ? " · Outdated" : ""), created: r.created_at }, ver(r)));
+  for (const r of w.nests || []) rows.push(Object.assign({ kind: "Nest", href: "#/laser-nests/" + r.id,
+    name: r.name + (r.quantity > 1 ? " (" + r.quantity + " pieces)" : ""),
+    state: cap(r.status) + (r.stale ? " · Stale" : ""), created: r.created_at }, ver(r)));
+  for (const r of w.production_jobs || []) rows.push(Object.assign({ kind: "Production job", href: "#/mfg?focus=pj-" + r.id,
+    name: [r.machine, r.operator].filter(Boolean).join(" · "),
+    state: cap(enumLabel("job_status", r.status)), created: r.created_at }, ver(r)));
+  return rows;
+}
+function tabWhereUsed(box){
+  const used = DETAIL.whereUsed;
+  if (!used || used.error || !used.where_used){
+    box.innerHTML = "<div class='card' role='alert'><p>The Where used list did not load" + (used && used.error ? ": " + esc(used.error) : "") +
+      ". Try again.</p><button type='button' id='wu-retry'>Retry</button></div>";
+    // Retry loads the item page again, so the list and the count on the tab both come back.
+    $("wu-retry").onclick = e => { e.target.disabled = true; e.target.textContent = "Loading…"; if (CUR_RELOAD) CUR_RELOAD(); };
+    return;
+  }
+  const head = DETAIL.data.head_version, w = used.where_used;
+  const rows = whereUsedRows(w, head ? head.seq : null);
+  if (!rows.length){
+    box.innerHTML = "<div class='empty'>No NC program, nest or production job uses this item yet. " +
+      "Make NC programs and production jobs on the Manufacturing page, and nests on the Laser nests page.</div>";
+    return;
+  }
+  const full = ["nc_programs", "nests", "production_jobs"].some(k => (w[k] || []).length >= used.limit);
+  box.innerHTML = "<table><thead><tr><th>Kind</th><th>Name</th><th>Version</th><th>State</th><th>Created</th></tr></thead><tbody>" +
+    rows.map(r => "<tr><td>" + esc(r.kind) + "</td>" +
+      "<td><a href='" + esc(r.href) + "'>" + esc(r.name || "Open the " + (r.kind === "NC program" ? r.kind : r.kind.toLowerCase())) + "</a></td>" +
+      "<td>" + (r.seq == null ? "<span class='dim'>No version recorded</span>"
+        : "v" + r.seq + (r.tag ? " · " + esc(r.tag) : "") + (r.older ? " <span class='dim'>older version</span>" : "")) + "</td>" +
+      "<td>" + esc(r.state) + "</td>" +
+      "<td class='muted' title='" + fmtDate(r.created) + "'>" + fmtTime(r.created) + "</td></tr>").join("") +
+    "</tbody></table>" +
+    (full ? "<div class='dim' style='margin-top:8px'>Each kind shows its newest " + used.limit + " records.</div>" : "");
 }
 
 // ── sheet metal tab (MFG): spec + flat-pattern DXF attach/download ─────

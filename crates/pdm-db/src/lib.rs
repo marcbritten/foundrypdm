@@ -4480,6 +4480,125 @@ pub async fn list_nc_programs(pool: &PgPool, org_id: Uuid) -> Result<Vec<NcProgr
     .map_err(PdmError::Db)
 }
 
+// ── Where used in manufacturing ─────────────────────────────────────────
+
+/// The records that pin a version of one item: its NC programs, the nests that hold it and the
+/// production jobs that run its NC programs. Each row names the version it uses. `version_seq`
+/// is v5, and `version` and `revision` give the design change or minor update tag. An NC
+/// program or a job without a recorded version has none. Each list holds the newest
+/// `WHERE_USED_LIMIT` rows. Every join keeps to the organization and to the item's own versions.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct WhereUsed {
+    pub nc_programs: Vec<WhereUsedNcProgram>,
+    pub nests: Vec<WhereUsedNest>,
+    pub production_jobs: Vec<WhereUsedJob>,
+}
+
+/// The most rows each where-used list returns.
+pub const WHERE_USED_LIMIT: i64 = 200;
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct WhereUsedNcProgram {
+    pub id: Uuid,
+    pub machine: Option<String>,
+    pub released: bool,
+    pub outdated: bool,
+    pub created_at: DateTime<Utc>,
+    pub version_seq: Option<i32>,
+    pub version: Option<i32>,
+    pub revision: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct WhereUsedNest {
+    pub id: Uuid,
+    pub name: String,
+    pub status: String,
+    pub stale: bool,
+    pub quantity: i64,
+    pub created_at: DateTime<Utc>,
+    pub version_seq: Option<i32>,
+    pub version: Option<i32>,
+    pub revision: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct WhereUsedJob {
+    pub id: Uuid,
+    pub nc_program_id: Uuid,
+    pub machine: Option<String>,
+    pub status: String,
+    pub operator: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub version_seq: Option<i32>,
+    pub version: Option<i32>,
+    pub revision: Option<i32>,
+}
+
+/// Where an item of the organization is used in manufacturing, newest first.
+pub async fn where_used(pool: &PgPool, org_id: Uuid, item_id: Uuid) -> Result<WhereUsed, PdmError> {
+    let nc_programs = sqlx::query_as::<_, WhereUsedNcProgram>(
+        "SELECT p.id, m.name AS machine, p.released, p.outdated, p.created_at,
+                fv.seq AS version_seq, fv.version, fv.revision
+           FROM nc_programs p
+           LEFT JOIN machines m ON m.id = p.machine_id AND m.org_id = p.org_id
+           LEFT JOIN files f ON f.item_id = p.item_id
+           LEFT JOIN file_versions fv ON fv.id = p.file_version_id AND fv.file_id = f.id
+          WHERE p.org_id = $1 AND p.item_id = $2
+          ORDER BY p.created_at DESC
+          LIMIT $3",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .bind(WHERE_USED_LIMIT)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    // One row for each nest and version: a nest can hold two versions of the same item.
+    let nests = sqlx::query_as::<_, WhereUsedNest>(
+        "SELECT n.id, n.name, n.status, n.stale, SUM(np.quantity)::BIGINT AS quantity, n.created_at,
+                fv.seq AS version_seq, fv.version, fv.revision
+           FROM laser_nest_parts np
+           JOIN laser_nests n ON n.id = np.nest_id AND n.org_id = np.org_id
+           LEFT JOIN files f ON f.item_id = np.item_id
+           LEFT JOIN file_versions fv ON fv.id = np.file_version_id AND fv.file_id = f.id
+          WHERE np.org_id = $1 AND np.item_id = $2
+          GROUP BY n.id, n.name, n.status, n.stale, n.created_at, fv.seq, fv.version, fv.revision
+          ORDER BY n.created_at DESC, fv.seq DESC
+          LIMIT $3",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .bind(WHERE_USED_LIMIT)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    // A job runs one NC program, so it uses the version that program pins.
+    let production_jobs = sqlx::query_as::<_, WhereUsedJob>(
+        "SELECT j.id, j.nc_program_id, m.name AS machine, j.status, j.operator, j.created_at,
+                fv.seq AS version_seq, fv.version, fv.revision
+           FROM production_jobs j
+           JOIN nc_programs p ON p.id = j.nc_program_id AND p.org_id = j.org_id
+           LEFT JOIN machines m ON m.id = j.machine_id AND m.org_id = j.org_id
+           LEFT JOIN files f ON f.item_id = p.item_id
+           LEFT JOIN file_versions fv ON fv.id = p.file_version_id AND fv.file_id = f.id
+          WHERE j.org_id = $1 AND p.item_id = $2
+          ORDER BY j.created_at DESC
+          LIMIT $3",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .bind(WHERE_USED_LIMIT)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(WhereUsed {
+        nc_programs,
+        nests,
+        production_jobs,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn create_nc_program(
     pool: &PgPool,
