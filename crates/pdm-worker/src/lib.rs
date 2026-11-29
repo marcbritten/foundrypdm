@@ -547,27 +547,29 @@ async fn generate_flat_pattern(
         .await?
         .ok_or_else(|| PdmError::NotFound("source blob".into()))?;
 
-    // Design source: a native SolidCraft design checked in directly, otherwise
-    // this version's converted `.sc` artifact (imported CAD and the like).
-    let design_data: Vec<u8> = if matches!(file.ext.as_str(), "sc" | "solidcraft" | "solvecraft") {
-        store
-            .get_by_sha(&blob.sha256)
-            .await
-            .map_err(|e| PdmError::Storage(e.to_string()))?
-    } else {
-        let artifact = pdm_db::get_solidcraft_artifact(pool, version_id).await?;
-        let sha = artifact.sha256.ok_or_else(|| {
-            PdmError::Validation(format!(
-                "flat-pattern generation needs a SolidCraft design: .{} has no converted .sc \
-                 artifact — run Convert to SolidCraft first, or attach the DXF manually",
-                file.ext
-            ))
-        })?;
-        store
-            .get_by_sha(&sha)
-            .await
-            .map_err(|e| PdmError::Storage(e.to_string()))?
-    };
+    // Design source: a native SolidCraft design checked in directly (the version's own
+    // format, not the item file's — a `.sc` may live on a `.ipt` item), otherwise this
+    // version's converted `.sc` artifact (imported CAD and the like).
+    let design_data: Vec<u8> =
+        if matches!(version.native_format.as_str(), "sc" | "solidcraft" | "solvecraft") {
+            store
+                .get_by_sha(&blob.sha256)
+                .await
+                .map_err(|e| PdmError::Storage(e.to_string()))?
+        } else {
+            let artifact = pdm_db::get_solidcraft_artifact(pool, version_id).await?;
+            let sha = artifact.sha256.ok_or_else(|| {
+                PdmError::Validation(format!(
+                    "flat-pattern generation needs a SolidCraft design: .{} has no converted \
+                     .sc artifact — run Convert to SolidCraft first, or attach the DXF manually",
+                    file.ext
+                ))
+            })?;
+            store
+                .get_by_sha(&sha)
+                .await
+                .map_err(|e| PdmError::Storage(e.to_string()))?
+        };
 
     let work = tempfile::Builder::new()
         .prefix("pdm-flat-")
