@@ -17,6 +17,7 @@ use uuid::Uuid;
 pub mod branding;
 pub mod gcode;
 pub mod reading_font;
+pub mod revision;
 
 // ── Error ────────────────────────────────────────────────────────────────
 
@@ -194,7 +195,7 @@ pub struct ItemSummary {
     pub modified_at: Option<DateTime<Utc>>,
     /// Display name (falling back to email) of the head version's author.
     pub modified_by: Option<String>,
-    /// Highest revision label for the item from `file_revisions`, if any.
+    /// Label of the revision released last for the item from `file_revisions`, if any.
     pub latest_revision: Option<String>,
     /// Display name (falling back to email) of the user holding a live lock.
     pub locked_by: Option<String>,

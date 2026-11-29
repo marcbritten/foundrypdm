@@ -43,7 +43,12 @@ Base URL in the dev image: `http://<host>:8080`.
   project's cover image is this item's thumbnail; `Project` responses now include `main_assembly_id`.
 - `GET /items/{id}` — item detail (incl. head version + where-used).
 - `GET /items/{id}/properties`, `PUT /items/{id}/properties/{key}`.
-- `POST /items/{id}/release` `{ version_id?, label?, note?, assignee_ids? }` → `{ revision }`.
+- `POST /items/{id}/release` `{ version_id?, label?, note?, assignee_ids? }` → `{ revision }`. No label (or a blank one)
+  takes the next label. A version gets one revision label: releasing or asking to release a version that has one
+  is 409, and so is a second pending approval request for the same version.
+- `GET /items/{id}/revisions` → `{ revisions }` in release order. `GET /items/{id}/revisions/next` → `{ label }`: the
+  label a release with no label gets now (after the latest release, A to Z then AA, skipping labels in use and
+  labels that pending approval requests ask for).
   `version_id` is the version the caller means to release. If it is no longer the newest version,
   the answer is `409` and nothing is released. A `version_id` that is not one of the item's versions
   gets `404`. When releases need approval, the answer is

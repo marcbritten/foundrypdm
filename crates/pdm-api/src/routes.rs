@@ -261,21 +261,6 @@ async fn require_item_in_org(state: &AppState, org: Uuid, item_id: Uuid) -> Resu
     Ok(())
 }
 
-/// Auto-generate the next alpha revision label: A, B, … Z, AA, AB, …
-fn auto_revision_label(existing: usize) -> String {
-    if existing < 26 {
-        return char::from(b'A' + existing as u8).to_string();
-    }
-    let mut n = existing + 1;
-    let mut s = String::new();
-    while n > 0 {
-        n -= 1;
-        s.insert(0, char::from(b'A' + (n % 26) as u8));
-        n /= 26;
-    }
-    s
-}
-
 // ── Handlers ────────────────────────────────────────────────────────────
 
 /// GET /healthz
@@ -2890,6 +2875,20 @@ pub async fn list_revisions(
     Ok(serde_json::json!({ "revisions": revisions }).into())
 }
 
+/// GET /items/{item_id}/revisions/next: the label the next release gets when it names none.
+/// That is the one after the latest release (A to Z, then AA), skipping labels in use and labels
+/// that pending approval requests ask for. The portal shows it in the release dialog, so the
+/// portal and the server never pick different labels.
+pub async fn next_revision(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    owned_item(&state, require_org(&authed), item_id).await?;
+    let label = pdm_db::next_revision_label(&state.pool, item_id).await?;
+    Ok(serde_json::json!({ "label": label }).into())
+}
+
 // ── Versions ────────────────────────────────────────────────────────────
 
 /// GET /items/{item_id}/versions
@@ -3053,17 +3052,6 @@ pub async fn release(
     let asked_label = body.label.clone().filter(|l| !l.trim().is_empty());
     let asked_note = body.note.clone();
 
-    let label = if let Some(l) = body.label {
-        l
-    } else {
-        // Auto-generate: A, B, C…
-        let existing = pdm_db::list_revisions(&state.pool, item_id)
-            .await
-            .map(|r| r.len())
-            .unwrap_or(0);
-        auto_revision_label(existing)
-    };
-
     let note = body.note.unwrap_or_default();
 
     // Optional per-release approval gate (org setting "require_approval_on_release").
@@ -3128,11 +3116,12 @@ pub async fn release(
         .into());
     }
 
+    // No label (or a blank one): the release takes the next label, picked under the item lock.
     let revision = pdm_db::release_revision(
         &state.pool,
         org,
         item_id,
-        &label,
+        asked_label.as_deref(),
         head.id,
         Some(user.id),
         &note,
@@ -3677,7 +3666,6 @@ pub async fn decide_approval_handler(
         is_lead,
         decision,
         note.as_deref().unwrap_or(""),
-        auto_revision_label,
     )
     .await?;
     let request = outcome.request;
@@ -6534,6 +6522,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/items/{item_id}/properties/{key}", put(set_property))
         .route("/items/{item_id}/release", post(release))
         .route("/items/{item_id}/revisions", get(list_revisions))
+        .route("/items/{item_id}/revisions/next", get(next_revision))
         .route(
             "/items/{item_id}/comments",
             get(list_comments).post(add_comment),
@@ -6691,7 +6680,7 @@ pub fn api_router() -> Router<AppState> {
 
 #[cfg(test)]
 mod tests {
-    use super::{auto_revision_label, parse_onshape_part_studio_url, version_info};
+    use super::{parse_onshape_part_studio_url, version_info};
     use serde::Deserialize;
 
     #[test]
@@ -6765,15 +6754,5 @@ mod tests {
         assert_eq!(legacy.latest, None);
         assert!(!legacy.update_available);
         Ok(())
-    }
-
-    #[test]
-    fn auto_labels_alpha_scheme() {
-        assert_eq!(auto_revision_label(0), "A");
-        assert_eq!(auto_revision_label(1), "B");
-        assert_eq!(auto_revision_label(25), "Z");
-        assert_eq!(auto_revision_label(26), "AA");
-        assert_eq!(auto_revision_label(51), "AZ");
-        assert_eq!(auto_revision_label(52), "BA");
     }
 }
