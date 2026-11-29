@@ -43,7 +43,17 @@ Base URL in the dev image: `http://<host>:8080`.
   project's cover image is this item's thumbnail; `Project` responses now include `main_assembly_id`.
 - `GET /items/{id}` — item detail (incl. head version + where-used).
 - `GET /items/{id}/properties`, `PUT /items/{id}/properties/{key}`.
-- `POST /items/{id}/release`.
+- `POST /items/{id}/release` `{ version_id?, label?, note?, assignee_ids? }` → `{ revision }`.
+  `version_id` is the version the caller means to release. If it is no longer the newest version,
+  the answer is `409` and nothing is released. A `version_id` that is not one of the item's versions
+  gets `404`. When releases need approval, the answer is
+  `{ status: "pending_approval", approval_request }` and the request keeps the version, label and
+  note. A label that the item already has, or that a pending request already asks for, gets `409`.
+  Approving the request (`POST /approvals/{id}/decide`) releases that version with that label and
+  note. Rejecting it moves the item from review back to WIP. A request without them (made by an
+  older server or by `POST /approvals`) releases the newest version with the next label and the
+  approver's note. The decision and the release are one step: if the release fails, the
+  request stays pending and the item does not change.
 
 ### Files / versions
 - `PUT /blobs` — raw body → `{ blob: { sha256, size_bytes, ... } }` (content-addressed, org-scoped).

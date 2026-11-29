@@ -185,7 +185,7 @@ Not: rev, tag, release (for the label).
 
 ### Release
 
-To mark the current version of an item as ready for use. A release puts a revision label on the version and sets the lifecycle state to Released. If the organization requires approval for releases, the release first makes an approval request and sets the state to In review. When an approver approves the request, the server uses the next label and the approver's note. It does not keep the label and the note that the user typed at release.
+To mark the current version of an item as ready for use. A release puts a revision label on the version and sets the lifecycle state to Released. If the organization requires approval for releases, the release first makes an approval request and sets the state to In review. The request keeps the version, the label and the note of the release. When an approver approves the request, the server releases that version with that label and note. If the release had no label, the server uses the next label. If it had no note, the server uses the approver's note.
 
 Not: publish, approve (for a release), sign off.
 

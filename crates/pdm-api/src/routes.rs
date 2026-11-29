@@ -124,6 +124,9 @@ pub struct SetPropertyReq {
 
 #[derive(Deserialize)]
 pub struct ReleaseReq {
+    /// The version the caller means to release. It must still be the newest
+    /// (409 otherwise). Default: the newest version.
+    pub version_id: Option<Uuid>,
     pub label: Option<String>,
     pub note: Option<String>,
     /// Explicit assignees for the approval request when release is gated on
@@ -3033,6 +3036,22 @@ pub async fn release(
     let head = pdm_db::get_head_version(&state.pool, file.id)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound("no versions".into())))?;
+    if let Some(asked) = body.version_id.filter(|v| *v != head.id) {
+        // Release only the version the caller looked at.
+        let versions = pdm_db::list_versions(&state.pool, file.id).await?;
+        let Some(seen) = versions.iter().find(|v| v.id == asked) else {
+            return Err(AppError(PdmError::NotFound(format!("version {asked}"))));
+        };
+        return Err(AppError(PdmError::Conflict(format!(
+            "v{} is not the newest version: v{} was checked in after it. \
+             Look at v{}, then release again.",
+            seen.seq, head.seq, head.seq
+        ))));
+    }
+    // A release that needs approval keeps the label and note as asked. No label (or an empty
+    // one) means the next label at approval.
+    let asked_label = body.label.clone().filter(|l| !l.trim().is_empty());
+    let asked_note = body.note.clone();
 
     let label = if let Some(l) = body.label {
         l
@@ -3063,10 +3082,22 @@ pub async fn release(
         } else {
             assignees
         };
-        let request =
-            pdm_db::create_approval_request(&state.pool, org, item_id, Some(user.id), &assignees)
-                .await?;
-        let _ = pdm_db::set_item_lifecycle_state(&state.pool, org, item_id, "in_review").await?;
+        // Approving the request releases this version with this label and note. The request
+        // and the item's move into review are stored together or not at all.
+        let ask = pdm_db::ReleaseAsk {
+            version_id: head.id,
+            label: asked_label.as_deref(),
+            note: asked_note.as_deref(),
+        };
+        let request = pdm_db::create_approval_request(
+            &state.pool,
+            org,
+            item_id,
+            Some(user.id),
+            &assignees,
+            Some(&ask),
+        )
+        .await?;
         pdm_db::record_audit(
             &state.pool,
             org,
@@ -3574,9 +3605,15 @@ pub async fn create_approval_request_handler(
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound(format!("item {}", body.item_id))))?;
     let assignees = body.assignee_ids.unwrap_or_default();
-    let request =
-        pdm_db::create_approval_request(&state.pool, org, body.item_id, Some(user.id), &assignees)
-            .await?;
+    let request = pdm_db::create_approval_request(
+        &state.pool,
+        org,
+        body.item_id,
+        Some(user.id),
+        &assignees,
+        None,
+    )
+    .await?;
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -3610,7 +3647,9 @@ pub async fn create_approval_request_handler(
 
 /// POST /approvals/{id}/decide — approve or reject a pending request (with
 /// optional note). On approve: release the item (WIP -> Released) as a new
-/// revision. Emits audit + outbox events.
+/// revision, with the version, label and note the release asked for. The
+/// decision and the release are one step: if the release fails, the request
+/// stays pending. Emits audit + outbox events.
 pub async fn decide_approval_handler(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -3629,7 +3668,8 @@ pub async fn decide_approval_handler(
         )));
     }
 
-    let request = pdm_db::decide_approval_request(
+    // One transaction: the decision, then the release (approve) or the move back to WIP (reject).
+    let outcome = pdm_db::decide_approval_request(
         &state.pool,
         org,
         request_id,
@@ -3637,35 +3677,17 @@ pub async fn decide_approval_handler(
         is_lead,
         decision,
         note.as_deref().unwrap_or(""),
+        auto_revision_label,
     )
     .await?;
+    let request = outcome.request;
 
     let mut revision: Option<serde_json::Value> = None;
     let mut item: Option<serde_json::Value> = None;
     if let Some(item_id) = request.item_id {
         let owned = owned_item(&state, org, item_id).await?;
         item = Some(serde_json::json!(owned));
-        if decision == "approve" {
-            let file = pdm_db::get_file(&state.pool, item_id)
-                .await?
-                .ok_or_else(|| AppError(PdmError::NotFound("file not found".into())))?;
-            let head = pdm_db::get_head_version(&state.pool, file.id)
-                .await?
-                .ok_or_else(|| AppError(PdmError::NotFound("no versions".into())))?;
-            let existing = pdm_db::list_revisions(&state.pool, item_id).await?.len();
-            let label = auto_revision_label(existing);
-            let note = body.note.unwrap_or_default();
-            let rev = pdm_db::release_revision(
-                &state.pool,
-                org,
-                item_id,
-                &label,
-                head.id,
-                Some(user.id),
-                &note,
-                "alpha",
-            )
-            .await?;
+        if let Some((rev, version_seq)) = outcome.released {
             revision = Some(serde_json::json!(rev));
             pdm_db::record_audit(
                 &state.pool,
@@ -3677,7 +3699,7 @@ pub async fn decide_approval_handler(
                 Some(item_id),
                 Some(serde_json::json!({
                     "revision": rev.label,
-                    "version_seq": head.seq,
+                    "version_seq": version_seq,
                     "approval_request": request_id,
                 })),
             )
@@ -3689,14 +3711,12 @@ pub async fn decide_approval_handler(
                 &serde_json::json!({
                     "item_id": item_id,
                     "revision": rev.label,
-                    "version_seq": head.seq,
+                    "version_seq": version_seq,
                     "user_id": user.id,
                     "approval_request": request_id,
                 }),
             )
             .await?;
-        } else {
-            let _ = pdm_db::set_item_lifecycle_state(&state.pool, org, item_id, "wip").await?;
         }
     }
 

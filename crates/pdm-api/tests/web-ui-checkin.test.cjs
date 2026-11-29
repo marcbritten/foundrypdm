@@ -234,9 +234,9 @@ test("release names the version, and stops if a newer one arrived after the page
   const detail = ctx.DETAIL;
   await ctx.releaseItem();
   assert.match(note, /Releases v3, checked in by Ana at 2026-11-2\d \d\d:\d\d\./);
-  assert.match(note, /the label and note entered here are not kept/);
+  assert.match(note, /the approval releases v3 with the label and note entered here\./);
   assert.match(note, /checked out by Bob on WS-2 2h ago · lock ends at/);
-  assert.match(notices.at(-1)[0], /^Sent for approval\. When it is approved, the version that is current then is released/);
+  assert.match(notices.at(-1)[0], /^Sent for approval\. Approval releases v3 as revision A\.$/);
   current = { id: "v4", seq: 4, author_name: "Bob", committed_at: "2026-11-21T09:00:00Z" };
   calls.length = 0;
   await ctx.releaseItem();
