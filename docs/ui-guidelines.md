@@ -51,7 +51,7 @@ These rules apply when the portal lets an organization brand it.
 - **L2 Table behavior.** Sticky header; one line per row by default, long text truncated with the full value in a tooltip and in the detail view; numbers per Y6; row actions in the last column; the row's main action reachable by keyboard (K1). Check the header really sticks: `overflow` on the table or an ancestor can stop it.
 - **L3 Density changes padding, not legibility.** Comfortable and compact differ in padding (about 36px and 28px rows). Font sizes stay at or above Y4.
 - **L4 One containment layer.** Inside a panel, group with a heading, space or a hairline, not another bordered box.
-- **L5 Spacing from the scale.** Use `--sp-*`; a raw length needs a reason in the PR.
+- **L5 Spacing from the scale.** Use the `--sp-*` steps: 4, 8, 12, 16, 24 and 32px (`--sp-1` to `--sp-6`). Half steps of 2, 6, 10 and 14px sit between them (`--sp-0-5`, `--sp-1-5`, `--sp-2-5` and `--sp-3-5`). The steps are in px, so spacing stays the same when a user picks a larger Text size. A raw length needs a reason in the PR.
 - **L6 Works at 375px.** No page-level horizontal scroll. Wide tables scroll inside their own container and keep the identifying column in view.
 
 ## 6. Buttons and actions

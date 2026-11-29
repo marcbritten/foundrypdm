@@ -87,7 +87,7 @@ body { margin:0; background:var(--bg); color:var(--fg);
   font:var(--fs-base)/1.5 var(--font-ui); }
 a { color:var(--acc); text-decoration:none; }
 button { background:var(--panel2); color:var(--fg); border:1px solid var(--line);
-  border-radius:6px; padding:6px 11px; font:inherit; cursor:pointer; }
+  border-radius:6px; padding:var(--sp-1-5) 11px; font:inherit; cursor:pointer; }
 button:hover { background:var(--hover); }
 button:disabled { opacity:.45; cursor:default; }
 button.primary { background:var(--primary-bg); border-color:var(--primary-border);
@@ -97,14 +97,14 @@ button.danger { color:var(--err); border-color:var(--err); }
 button.small { padding:3px 9px; font-size:var(--fs-sm); }
 /* Segmented toggle (e.g. metric / SAE unit switch) */
 .seg { display:inline-flex; border:1px solid var(--field-line); border-radius:6px; overflow:hidden; }
-.seg button { background:var(--panel); border:none; border-radius:0; padding:5px 12px;
+.seg button { background:var(--panel); border:none; border-radius:0; padding:5px var(--sp-3);
   font-size:var(--fs-sm); color:var(--dim); }
 .seg button + button { border-left:1px solid var(--line); }
 .seg button:hover { background:var(--hover); }
 .seg button.on { color:var(--acc); background:var(--seg-on-bg); font-weight:600; }
 input, select, textarea {
   background:var(--panel); color:var(--fg); border:1px solid var(--field-line);
-  border-radius:6px; padding:7px 10px; font:inherit; }
+  border-radius:6px; padding:7px var(--sp-2-5); font:inherit; }
 input:focus, select:focus, textarea:focus { outline:none; border-color:var(--acc); }
 .hidden { display:none !important; }
 .muted { color:var(--dim); }
@@ -117,7 +117,7 @@ input:focus, select:focus, textarea:focus { outline:none; border-color:var(--acc
 td.mono, td.dim { font-size:var(--fs-base); }
 .dim { color:var(--dim); font-size:var(--fs-sm); }
 .grow { flex:1; min-width:0; }
-.row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:6px 0; }
+.row { display:flex; gap:var(--sp-2); align-items:center; flex-wrap:wrap; margin:var(--sp-1-5) 0; }
 .theme-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(160px,1fr)); gap:12px; }
 .theme-card { text-align:left; width:100%; padding:12px; background:var(--bg); }
 .theme-card.on { border-color:var(--acc); box-shadow:0 0 0 2px var(--acc); }
@@ -135,15 +135,15 @@ td.mono, td.dim { font-size:var(--fs-base); }
 .auth-logo { font-size:var(--fs-xl); font-weight:700; letter-spacing:.02em; }
 .auth-logo .mark { color:var(--acc); margin-right:8px; }
 .auth-sub { color:var(--dim); font-size:var(--fs-sm); margin:4px 0 18px; }
-.auth-h { font-size:var(--fs-sm); text-transform:uppercase; letter-spacing:.05em; color:var(--dim);
-  margin:0 0 8px; font-weight:600; }
+.auth-h { font-size:var(--fs-sm); color:var(--dim);
+  margin:0 0 var(--sp-2); font-weight:600; }
 .auth-card .f { margin-bottom:10px; }
 .auth-card input, .auth-card button { width:100%; }
 .auth-build { font-size:var(--fs-sm); margin-top:12px; }
 .auth-card label { display:block; margin-bottom:var(--sp-1, 4px); color:var(--dim); }
 .auth-note { margin-top:var(--sp-1, 4px); }
-.divider { display:flex; align-items:center; gap:10px; color:var(--dim); font-size:var(--fs-sm);
-  margin:16px 0; text-transform:uppercase; letter-spacing:.08em; }
+.divider { display:flex; align-items:center; gap:var(--sp-2-5); color:var(--dim); font-size:var(--fs-sm);
+  margin:var(--sp-4) 0; }
 .divider:before, .divider:after { content:""; flex:1; height:1px; background:var(--line); }
 /* Settings: the default under a field, and a section's "Unsaved changes" / "Saved" state */
 .set-hint { margin-top:var(--sp-1, 4px); }
@@ -297,7 +297,7 @@ td.mono, td.dim { font-size:var(--fs-base); }
   .userchip, .userchip-kebab { display:none; }
 }
 #main { flex:1; min-width:0; display:flex; flex-direction:column; }
-#topbar { display:flex; align-items:center; gap:10px; padding:10px 16px;
+#topbar { display:flex; align-items:center; gap:var(--sp-2-5); padding:var(--sp-2-5) var(--sp-4);
   background:var(--panel); border-bottom:1px solid var(--line);
   position:sticky; top:0; z-index:20; flex-wrap:wrap; }
 .crumb { font-size:var(--fs-base); font-weight:600; white-space:nowrap; overflow:hidden;
@@ -312,15 +312,15 @@ td.mono, td.dim { font-size:var(--fs-base); }
   flex:0 0 auto; border:1px solid var(--line); border-radius:999px; background:var(--panel2);
   color:var(--dim); cursor:pointer; }
 .userchip-kebab:hover { background:var(--hover); color:var(--fg); }
-#view { padding:16px; overflow-x:auto; }
+#view { padding:var(--sp-4); overflow-x:auto; }
 /* The view region takes focus only as a starting point after a keyboard navigation; the next Tab shows a ring. */
 #view:focus { outline:none; }
 
 /* ── Generic blocks ── */
-h2.sec { font-size:var(--fs-sm); color:var(--dim); text-transform:uppercase; letter-spacing:.05em;
-  margin:22px 0 8px; font-weight:600; }
+h2.sec { font-size:var(--fs-sm); color:var(--dim);
+  margin:22px 0 var(--sp-2); font-weight:600; }
 h2.sec:first-child { margin-top:0; }
-.head { display:flex; align-items:center; gap:10px; margin-bottom:10px; flex-wrap:wrap; }
+.head { display:flex; align-items:center; gap:var(--sp-2-5); margin-bottom:var(--sp-2-5); flex-wrap:wrap; }
 .head h2 { margin:0; font-size:var(--fs-lg); font-weight:600; }
 .explorer-cover { width:48px; height:48px; object-fit:cover; border-radius:8px;
   border:1px solid var(--line); flex:0 0 auto; background:var(--panel); }
@@ -328,14 +328,14 @@ h2.sec:first-child { margin-top:0; }
    the span carries the size class; the inner img fills it and is clipped. */
 .pcov { overflow:hidden; display:inline-block; }
 .pcov img { width:100%; height:100%; object-fit:cover; display:block; }
-.card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; }
-.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
-.grid3 { display:grid; grid-template-columns:repeat(3,1fr); gap:14px; }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:var(--sp-3-5); }
+.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:var(--sp-3-5); }
+.grid3 { display:grid; grid-template-columns:repeat(3,1fr); gap:var(--sp-3-5); }
 table { width:100%; border-collapse:collapse; background:var(--panel);
   border:1px solid var(--line); border-radius:8px; overflow:hidden; }
-th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); font-size:var(--fs-base); }
+th, td { text-align:left; padding:var(--sp-2) var(--sp-2-5); border-bottom:1px solid var(--line); font-size:var(--fs-base); }
 th { background:var(--head); color:var(--dim); font-weight:600; font-size:var(--fs-sm);
-  text-transform:uppercase; letter-spacing:.03em; white-space:nowrap; }
+  white-space:nowrap; }
 tr:last-child td { border-bottom:none; }
 tbody tr.clickable { cursor:pointer; }
 tbody tr.clickable:hover { background:var(--hover); }
@@ -384,7 +384,7 @@ button.tab:focus-visible { outline-offset:-2px; }
 /* ── Badges ── */
 .badge { display:inline-flex; align-items:center; gap:3px; padding:1px 5px; margin-left:6px;
   border:1px solid var(--line); color:var(--dim); border-radius:4px;
-  font:var(--fs-sm) var(--font-mono); vertical-align:middle; letter-spacing:.03em; }
+  font:var(--fs-sm) var(--font-mono); vertical-align:middle; }
 .badge .icon { width:11px; height:11px; stroke-width:1.6; }
 .badge.cad { color:var(--acc); border-color:var(--acc); }
 .badge.img { color:var(--warn); border-color:var(--warn); }
@@ -457,8 +457,8 @@ td.pn { color:var(--fg); white-space:nowrap; }
 .dcard .thumb-lg:has(> img)::after { content:none; }
 .dcard .nm { font-size:var(--fs-base); font-weight:600; white-space:nowrap; overflow:hidden;
   text-overflow:ellipsis; }
-.dcard .mt { font-size:var(--fs-sm); color:var(--dim); white-space:nowrap; overflow:hidden;
-  text-overflow:ellipsis; }
+/* The meta line has no tooltip, so it wraps instead of clipping the project or the time (WCAG text spacing). */
+.dcard .mt { font-size:var(--fs-sm); color:var(--dim); overflow-wrap:anywhere; }
 .chips { display:flex; gap:6px; flex-wrap:wrap; }
 .chip { background:var(--panel); border:1px solid var(--field-line); color:var(--dim);
   border-radius:999px; padding:3px 12px; font-size:var(--fs-sm); cursor:pointer; user-select:none; }
@@ -503,7 +503,7 @@ td.pn { color:var(--fg); white-space:nowrap; }
 tbody tr.archived td { opacity:.6; }
 .arch { display:inline-block; padding:0 5px; margin-left:6px; border:1px solid var(--warn);
   color:var(--warn); border-radius:4px; font:var(--fs-sm) var(--font-mono);
-  vertical-align:middle; letter-spacing:.03em; }
+  vertical-align:middle; }
 .kebabmenu { position:fixed; z-index:160; background:var(--panel); border:1px solid var(--line);
   border-radius:8px; box-shadow:var(--shadow); min-width:176px; padding:4px; font-size:var(--fs-base); }
 .kebabmenu .ki { display:flex; justify-content:space-between; gap:12px; padding:6px 10px;
@@ -527,13 +527,13 @@ dialog.modal-backdrop { margin:0; border:0; padding:10vh 0 0; width:auto; height
 dialog.modal-backdrop::backdrop { background:transparent; }
 .modal { background:var(--panel); border:1px solid var(--line); border-radius:10px;
   min-width:400px; max-width:560px; width:94vw; box-shadow:var(--shadow); }
-.modal-head { display:flex; align-items:center; padding:12px 16px;
+.modal-head { display:flex; align-items:center; padding:var(--sp-3) var(--sp-4);
   border-bottom:1px solid var(--line); }
 .modal-head h3 { margin:0; font-size:var(--fs-base); font-weight:600; flex:1; }
 .modal-x { background:none; border:none; color:var(--dim); font-size:var(--fs-lg); padding:2px 8px; }
-.modal-body { padding:14px 16px; }
-.modal-field { margin-bottom:12px; }
-.modal-field label { display:block; color:var(--dim); font-size:var(--fs-sm); margin-bottom:4px; }
+.modal-body { padding:var(--sp-3-5) var(--sp-4); }
+.modal-field { margin-bottom:var(--sp-3); }
+.modal-field label { display:block; color:var(--dim); font-size:var(--fs-sm); margin-bottom:var(--sp-1); }
 .modal-field input, .modal-field select, .modal-field textarea { width:100%; }
 .modal-field [aria-invalid="true"] { border-color:var(--err); }
 .modal-err { color:var(--err); white-space:pre-wrap; }
@@ -545,7 +545,7 @@ dialog.modal-backdrop::backdrop { background:transparent; }
 .cover-actions .link { background:none; border:none; color:var(--acc); cursor:pointer;
   font-size:var(--fs-sm); padding:0; text-align:left; }
 .cover-actions .link:hover { text-decoration:underline; }
-.modal-foot { display:flex; justify-content:flex-end; gap:8px; padding:12px 16px;
+.modal-foot { display:flex; justify-content:flex-end; gap:var(--sp-2); padding:var(--sp-3) var(--sp-4);
   border-top:1px solid var(--line); }
 .modal-note { font-size:var(--fs-sm); color:var(--dim); }
 
@@ -555,11 +555,11 @@ dialog.modal-backdrop::backdrop { background:transparent; }
 .dmeta { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:6px 18px;
   font-size:var(--fs-base); margin:8px 0 14px; }
 .dmeta .k { color:var(--dim); display:inline-block; min-width:110px; }
-.tabs { display:flex; gap:2px; border-bottom:2px solid var(--line); margin:10px 0 14px;
+.tabs { display:flex; gap:var(--sp-0-5); border-bottom:2px solid var(--line); margin:var(--sp-2-5) 0 var(--sp-3-5);
   overflow-x:auto; }
-.tab { padding:7px 14px; font-size:var(--fs-base); color:var(--dim); cursor:pointer;
+.tab { padding:7px var(--sp-3-5); font-size:var(--fs-base); color:var(--dim); cursor:pointer;
   border-bottom:2px solid transparent; margin-bottom:-2px; white-space:nowrap;
-  user-select:none; display:flex; gap:6px; align-items:center; }
+  user-select:none; display:flex; gap:var(--sp-1-5); align-items:center; }
 .tab:hover { color:var(--fg); }
 .tab.on { color:var(--fg); border-bottom-color:var(--acc); font-weight:600; }
 .tab .count { background:var(--panel2); border:1px solid var(--line); border-radius:999px;
@@ -646,9 +646,13 @@ textarea:focus-visible, [tabindex]:focus-visible, .tab:focus-visible {
 
 /* ── Scale tokens (§4.3.12): spacing, radius, type, line height ──
    The same in every theme. Color tokens, including --text-*, --surface* and --life-*,
-   live in the four theme blocks at the top of this file. */
+   live in the four theme blocks at the top of this file.
+   Spacing (guideline L5) has six steps of 4, 8, 12, 16, 24 and 32px. Half steps of 2, 6, 10 and 14px
+   sit between them: --sp-0-5 is the half step below --sp-1, and so on. The steps are in px, so spacing
+   stays the same when a user picks a larger Text size. */
 :root {
   --sp-1:4px; --sp-2:8px; --sp-3:12px; --sp-4:16px; --sp-5:24px; --sp-6:32px;
+  --sp-0-5:2px; --sp-1-5:6px; --sp-2-5:10px; --sp-3-5:14px;
   --r-s:6px; --r-m:10px; --r-l:14px;
   --fs-xs:.6875rem; --fs-sm:.75rem; --fs-base:.875rem; --fs-lg:1rem; --fs-xl:1.25rem; --fs-2xl:1.5rem;
   --fs-scale:1; --icon-xl:2rem;
@@ -698,7 +702,7 @@ table { min-width:100%; }
 table thead { position:sticky; top:0; z-index:3; }
 table thead th { position:sticky; top:0; z-index:3;
   background:var(--head); }
-table.dense th, table.dense td, html.dense table th, html.dense table td { padding:4px 8px; }
+table.dense th, table.dense td, html.dense table th, html.dense table td { padding:var(--sp-1) var(--sp-2); }
 .densityBar { display:inline-flex; gap:6px; align-items:center; border:1px solid var(--field-line);
   border-radius:999px; padding:2px; background:var(--panel); }
 .densityBar button { font-size:var(--fs-sm); padding:3px 10px; border-radius:999px;
@@ -744,12 +748,12 @@ table.dense th, table.dense td, html.dense table th, html.dense table td { paddi
   transform:translateX(100%); transition:transform .22s ease; }
 .detailPane.open .panel { transform:none; }
 .detailPane .panel-head { display:flex; align-items:center; justify-content:space-between;
-  padding:12px 14px; border-bottom:1px solid var(--line); flex:0 0 auto; }
+  padding:var(--sp-3) var(--sp-3-5); border-bottom:1px solid var(--line); flex:0 0 auto; }
 .detailPane .panel-head .t { font-weight:700; font-size:var(--fs-lg); color:var(--fg); }
 .detailPane .panel-head .sub { font-size:var(--fs-sm); color:var(--text-3); margin-top:2px; }
-.detailPane .panel-body { flex:1; min-height:0; overflow:auto; padding:14px; }
-.detailPane .panel-foot { border-top:1px solid var(--line); padding:10px 14px;
-  display:flex; gap:8px; flex:0 0 auto; }
+.detailPane .panel-body { flex:1; min-height:0; overflow:auto; padding:var(--sp-3-5); }
+.detailPane .panel-foot { border-top:1px solid var(--line); padding:var(--sp-2-5) var(--sp-3-5);
+  display:flex; gap:var(--sp-2); flex:0 0 auto; }
 .detailPane-close { position:absolute; top:11px; left:11px; z-index:3;
   width:30px; height:30px; border-radius:8px; border:1px solid var(--line);
   background:var(--panel); color:var(--fg); font-size:var(--fs-lg); line-height:1;
@@ -758,9 +762,9 @@ table.dense th, table.dense td, html.dense table th, html.dense table td { paddi
 
 /* ── Feed (§4.4) ── */
 .feed { display:flex; flex-direction:column; gap:0; }
-.feed .day { padding:6px 10px 2px; font-size:var(--fs-sm); font-weight:700;
-  letter-spacing:.08em; text-transform:uppercase; color:var(--text-3);
-  border-bottom:1px solid var(--line); margin-bottom:6px; }
+.feed .day { padding:var(--sp-1-5) var(--sp-2-5) var(--sp-0-5); font-size:var(--fs-sm); font-weight:700;
+  color:var(--text-3);
+  border-bottom:1px solid var(--line); margin-bottom:var(--sp-1-5); }
 .feed .event { display:flex; gap:10px; align-items:flex-start; padding:7px 10px;
   border-bottom:1px solid color-mix(in srgb, var(--line) 55%);
   cursor:pointer; transition:background .1s; }
@@ -789,14 +793,14 @@ table.dense th, table.dense td, html.dense table th, html.dense table td { paddi
 
 /* ── Tool library editor ── */
 .tfield { margin-bottom:12px; }
-.tfield label { display:block; font-size:var(--fs-sm); text-transform:uppercase;
-  letter-spacing:.05em; color:var(--dim); margin-bottom:4px; }
+.tfield label { display:block; font-size:var(--fs-sm);
+  color:var(--dim); margin-bottom:var(--sp-1); }
 .tfield input, .tfield select, .tfield textarea { width:100%; }
 .tgrid { display:grid; grid-template-columns:repeat(auto-fill,minmax(200px,1fr)); gap:0 14px; }
 .tsec { margin-top:14px; padding:14px; border:1px solid var(--line);
   border-radius:8px; background:var(--panel); }
-.tsec h3 { font-size:var(--fs-sm); text-transform:uppercase; letter-spacing:.05em;
-  color:var(--dim); margin-bottom:10px; }
+.tsec h3 { font-size:var(--fs-sm);
+  color:var(--dim); margin-bottom:var(--sp-2-5); }
 
 /* ── Laser nests (Sparrow) ── */
 .ln-list { display:flex; flex-direction:column; gap:0; }
