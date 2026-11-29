@@ -6290,7 +6290,7 @@ mod tests {
         // Another org's user, a deactivated user and an unknown id get the same refusal.
         let mut refusals = Vec::new();
         for id in [user_b.id, gone.id, Uuid::new_v4()] {
-            match create_approval_request(&pool, a.id, item.id, Some(editor.id), &[editor.id, id])
+            match create_approval_request(&pool, a.id, item.id, Some(editor.id), &[editor.id, id], None)
                 .await
             {
                 Err(PdmError::BadRequest(m)) => refusals.push(m.replace(&id.to_string(), "<id>")),
@@ -6305,7 +6305,7 @@ mod tests {
                 .await?;
         assert_eq!(stored, 0, "a refused request was stored");
         let ok =
-            create_approval_request(&pool, a.id, item.id, Some(editor.id), &[viewer.id]).await?;
+            create_approval_request(&pool, a.id, item.id, Some(editor.id), &[viewer.id], None).await?;
         assert_eq!(ok.assignees, vec![viewer.id]);
 
         // A request an older server stored with another org's user as requester and assignee
@@ -6334,10 +6334,11 @@ mod tests {
             mine.items.iter().any(|r| r.id == legacy),
             "assignee's inbox"
         );
+        let next = |n: usize| n.to_string();
         let decided =
-            decide_approval_request(&pool, a.id, legacy, editor.id, false, "reject", "").await?;
-        assert_eq!(decided.assignees, vec![editor.id]);
-        assert_eq!(decided.requested_by, None);
+            decide_approval_request(&pool, a.id, legacy, editor.id, false, "reject", "", next).await?;
+        assert_eq!(decided.request.assignees, vec![editor.id]);
+        assert_eq!(decided.request.requested_by, None);
 
         // Requests first: they point at users, which go with their organization.
         sqlx::query("DELETE FROM approval_requests WHERE org_id = $1")
