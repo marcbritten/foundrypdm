@@ -850,20 +850,20 @@ function kindInfo(mime, filename){
   const ext = n.slice(n.lastIndexOf(".") + 1);
   if (n.endsWith(".dxf") || m.includes("dxf")) return { label:"DXF", cls:"dxf", icon: kindSvg("ic-ftype-dxf") };
   if (n.endsWith(".pdf") || m.includes("pdf")) return { label:"PDF", cls:"pdf", icon: kindSvg("ic-ftype-pdf") };
-  if (m.startsWith("image/")) return { label:"IMG", cls:"img", icon: kindSvg("ic-image") };
+  if (m.startsWith("image/")) return { label:"Image", cls:"img", icon: kindSvg("ic-image") };
   if (ext === "sc" || ext === "solidcraft" || ext === "solvecraft")
     return { label:"SC", cls:"cad", icon: kindSvg("ic-ftype-cad") };
   if (ext === "onshape-bundle")
-    return { label:"ONSHAPE", cls:"cad", icon: kindSvg("ic-ftype-cad") };
-  if (GCODE_EXTS.includes(ext)) return { label:"GCODE", cls:"cad", icon: kindSvg("ic-gcode") };
+    return { label:"Onshape", cls:"cad", icon: kindSvg("ic-ftype-cad") };
+  if (GCODE_EXTS.includes(ext)) return { label:"G-code", cls:"cad", icon: kindSvg("ic-gcode") };
   // CAD files badge with their real format (F3D, STEP, STL, FCSTD, …) so the
   // list shows what each file actually is.
   if (CAD_EXTS.includes(ext)) return { label: ext.toUpperCase().slice(0, 8), cls:"cad", icon: kindSvg("ic-ftype-cad") };
   if (m.startsWith("text/") || ["txt","csv","md"].includes(ext))
-    return { label:"TXT", cls:"", icon: kindSvg("ic-ftype-txt") };
+    return { label:"Text", cls:"", icon: kindSvg("ic-ftype-txt") };
   if (m === "" || m === "application/octet-stream" || m.includes("solidcraft"))
     return { label:"CAD", cls:"cad", icon: kindSvg("ic-ftype-cad") };
-  return { label: ext ? ext.toUpperCase().slice(0,6) : "FILE", cls:"", icon: kindSvg("ic-file") };
+  return { label: ext ? ext.toUpperCase().slice(0,6) : "File", cls:"", icon: kindSvg("ic-file") };
 }
 function kindBadge(mime, filename){ const k = kindInfo(mime, filename);
   return "<span class='badge " + k.cls + "' title='" + esc((mime || "") + (filename ? " · " + filename : "")) + "'>" +
@@ -2360,7 +2360,7 @@ function smBadge(it){
 function itemType(it){
   if (it.sheet_metal) return "<span class='smtype'>Sheet metal</span>";
   const k = kindInfo(it.mime_type, it.filename);
-  if (k.cls === "cad" && k.label !== "GCODE") return "Solid";
+  if (k.cls === "cad" && k.label !== "G-code") return "Solid";
   return "—";
 }
 
@@ -4433,7 +4433,7 @@ async function viewItems(v){
     "<span class='dim muted'>" + total + " item(s) across all projects · filters run on the server</span></div>" +
     "<div class='chips' style='margin-bottom:6px'>" +
       chip("_kind","k","all","All kinds") +
-      ["cad","img","pdf","dxf","txt"].map(k => chip("_kind","k",k,k.toUpperCase())).join("") + "</div>" +
+      [["cad","CAD"],["img","Image"],["pdf","PDF"],["dxf","DXF"],["txt","Text"]].map(([k, l]) => chip("_kind","k",k,l)).join("") + "</div>" +
     "<div class='chips' style='margin-bottom:10px'>" +
       chip("_cls","c","all","All categories") +
       ["BE","ASM","MFG","SC"].map(c => chip("_cls","c",c,c)).join("") + "</div>" +
@@ -4902,15 +4902,15 @@ function renderToolCutting(v){
     "<div class='dim muted' style='margin-bottom:10px'>One row per material / finish required. Feed values are in " +
     esc(u) + "/min, feed-per-tooth in " + esc(u) + ", spindle in rpm.</div>" +
     (TOOL.cutting.length ?
-      "<table><thead><tr><th>Label</th><th>Material</th><th>Finish</th><th>Spindle (rpm)</th>" +
-      "<th>Cutting feed</th><th>Feed/tooth</th><th></th></tr></thead><tbody>" +
+      "<table><thead><tr><th>Label</th><th>Material</th><th>Finish</th><th class='num'>Spindle (rpm)</th>" +
+      "<th class='num'>Cutting feed (" + esc(u) + "/min)</th><th class='num'>Feed/tooth (" + esc(u) + ")</th><th></th></tr></thead><tbody>" +
       TOOL.cutting.map(c => "<tr>" +
         "<td><b>" + esc(c.label || "—") + "</b></td>" +
         "<td class='muted'>" + esc(c.material || "—") + "</td>" +
         "<td class='muted'>" + esc(c.finish || "—") + "</td>" +
-        "<td class='mono muted'>" + (c.spindle_speed != null ? c.spindle_speed : "—") + "</td>" +
-        "<td class='mono muted'>" + (c.cutting_feedrate != null ? c.cutting_feedrate + " " + u + "/min" : "—") + "</td>" +
-        "<td class='mono muted'>" + (c.feed_per_tooth != null ? c.feed_per_tooth + " " + u : "—") + "</td>" +
+        "<td class='mono muted num'>" + (c.spindle_speed != null ? c.spindle_speed : "—") + "</td>" +
+        "<td class='mono muted num'>" + (c.cutting_feedrate != null ? c.cutting_feedrate : "—") + "</td>" +
+        "<td class='mono muted num'>" + (c.feed_per_tooth != null ? c.feed_per_tooth : "—") + "</td>" +
         "<td style='text-align:right;white-space:nowrap'>" +
         "<button class='small' data-ce='" + c.id + "'>Edit</button> " +
         "<button class='small' data-cd='" + c.id + "'>Delete</button></td></tr>").join("") +
@@ -5273,25 +5273,25 @@ function smLen(x, disp){
 function smThickLabel(t, disp){
   if (disp === "in"){
     const inch = t.thickness_in !== undefined ? Number(t.thickness_in) : Number(t.thickness_mm) / 25.4;
-    return inch.toFixed(3) + "&Prime;" +
+    return inch.toFixed(3) +
       (t.thickness_gauge ? " <b>" + esc(t.thickness_gauge) + "</b>" : "") +
       " <span class='muted dim'>· " + smNum(t.thickness_mm) + " mm</span>";
   }
-  return smNum(t.thickness_mm) + " mm" +
+  return smNum(t.thickness_mm) +
     (t.thickness_gauge ? " <span class='muted dim'>· " + esc(t.thickness_gauge) + "</span>" : "");
 }
 function smRow(t, disp){
   return "<tr><td>" + smThickLabel(t, disp) + "</td>" +
-    "<td>" + smLen(t.min_bend_radius_mm, disp) + "</td>" +
-    "<td>" + smNum(t.k_factor) + "</td>" +
-    "<td>" + smLen(t.bend_deduction_mm, disp) + "</td>" +
-    "<td>" + smLen(t.bend_allowance_mm, disp) + "</td>" +
+    "<td class='num'>" + smLen(t.min_bend_radius_mm, disp) + "</td>" +
+    "<td class='num'>" + smNum(t.k_factor) + "</td>" +
+    "<td class='num'>" + smLen(t.bend_deduction_mm, disp) + "</td>" +
+    "<td class='num'>" + smLen(t.bend_allowance_mm, disp) + "</td>" +
     "<td class='muted dim'>" + esc(t.notes || "") + "</td></tr>";
 }
 function smTable(m, disp){
   const u = disp === "in" ? "in" : "mm";
-  const head = "<thead><tr><th>" + (disp === "in" ? "Thickness (in · US gauge)" : "Thickness") + "</th><th>Min bend radius (" + u + ")</th>" +
-    "<th>K-factor</th><th>Bend deduction 90° (" + u + ")</th><th>Bend allowance 90° (" + u + ")</th><th>Notes</th></tr></thead>";
+  const head = "<thead><tr><th>" + (disp === "in" ? "Thickness (in · US gauge)" : "Thickness (mm)") + "</th><th class='num'>Min bend radius (" + u + ")</th>" +
+    "<th class='num'>K-factor</th><th class='num'>Bend deduction 90° (" + u + ")</th><th class='num'>Bend allowance 90° (" + u + ")</th><th>Notes</th></tr></thead>";
   const rows = (m.thicknesses || []).map(t => smRow(t, disp)).join("");
   return "<table>" + head + "<tbody>" + rows + "</tbody></table>";
 }
@@ -6145,6 +6145,9 @@ function viewSystem(v){
         "<div class='grow'></div><button id='sys-refresh' class='primary'>⟳ Refresh</button></div>" +
         "<div class='grid2'>" +
         "<div class='card'><h2 class='sec'>PDM server</h2><table>" +
+          // The product name stays here when an organization brands the portal, so support can see what runs (guideline B5).
+          "<tr><td class='dim'>Product</td><td>Foundry PDM</td></tr>" +
+          row("Package version", pdm.version) +
           row("Build", pdm.build) +
           "<tr><td class='dim'>Update</td><td class='mono'>" +
             (pdm.update_available
@@ -6154,7 +6157,6 @@ function viewSystem(v){
                 : "available " + esc(String(pdm.latest != null ? pdm.latest : "?")))
               : (pdm.latest != null ? "up to date" : "—")) +
           "</td></tr>" +
-          row("Package version", pdm.version) +
           row("Git commit", pdm.commit) + row("Built at", pdm.built_at) +
           (host ? row("Uptime", fmtUptime(d.uptime_seconds)) : "") + "</table></div>" +
         "<div class='card'><h2 class='sec'>SolidCraft CAD CLI</h2><table>" +
@@ -7921,7 +7923,7 @@ async function tabOverview(box){
   box.innerHTML =
     "<div class='grid2'>" +
       "<div class='card'>" +
-        "<h3 class='dim' style='margin:0 0 10px;font-size:var(--fs-sm);text-transform:uppercase;letter-spacing:.05em'>Details</h3>" +
+        "<h3 class='dim' style='margin:0 0 10px;font-size:var(--fs-sm)'>Details</h3>" +
         "<div class='dmeta' style='margin:0'>" +
           "<div><span class='k'>Part number</span> <span class='mono'>" + esc(it.part_number) + "</span></div>" +
           "<div><span class='k'>Project</span> " + esc(proj.name || "—") + "</div>" +
@@ -7954,7 +7956,7 @@ async function tabOverview(box){
         "</div>" +
       "</div>" +
       "<div class='card'>" +
-        "<h3 class='dim' style='margin:0 0 10px;font-size:var(--fs-sm);text-transform:uppercase;letter-spacing:.05em'>Properties</h3>" +
+        "<h3 class='dim' style='margin:0 0 10px;font-size:var(--fs-sm)'>Properties</h3>" +
         "<table style='margin:0 0 8px'><tbody>" +
           (list.length ? list.map(p =>
             "<tr><td class='mono muted'>" + esc(p.prop_key || "") + "</td>" +
