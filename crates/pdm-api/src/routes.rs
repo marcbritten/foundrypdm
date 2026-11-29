@@ -2890,6 +2890,22 @@ pub async fn next_revision(
     Ok(serde_json::json!({ "label": label }).into())
 }
 
+// ── Where used ──────────────────────────────────────────────────────────
+
+/// GET /items/{item_id}/where-used: the NC programs, nests and production jobs that pin a
+/// version of this item, each with the version it uses. Any member who can open the item can
+/// read it.
+pub async fn item_where_used(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    owned_item(&state, org, item_id).await?;
+    let used = pdm_db::where_used(&state.pool, org, item_id).await?;
+    Ok(serde_json::json!({ "where_used": used, "limit": pdm_db::WHERE_USED_LIMIT }).into())
+}
+
 // ── Versions ────────────────────────────────────────────────────────────
 
 /// GET /items/{item_id}/versions
@@ -6525,6 +6541,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/items/{item_id}/release", post(release))
         .route("/items/{item_id}/revisions", get(list_revisions))
         .route("/items/{item_id}/revisions/next", get(next_revision))
+        .route("/items/{item_id}/where-used", get(item_where_used))
         .route(
             "/items/{item_id}/comments",
             get(list_comments).post(add_comment),
