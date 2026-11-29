@@ -223,7 +223,8 @@ test("release names the version, and stops if a newer one arrived after the page
   const ctx = loadFunctions(["releaseItem", "autoLabel", "lockSummary", "clockTime"], {
     DETAIL: { id: "item", revs: [], data: { head_version: { id: "v3", seq: 3, author_name: "Ana", committed_at: "2026-11-20T14:05:00Z" },
       lock: { user_id: "bob", workstation: "WS-2", acquired_at: "y", lease_expires_at: "2099-01-01T10:00:00Z" } } },
-    openModal: async (t, f, label, extra) => { note = extra; return { label: "A", note: "" }; },
+    openModal: async (t, f, opt, extra) => { note = extra; const v = { label: "A", note: "" };
+      return opt && opt.onSubmit ? ((await opt.onSubmit(v)) ?? v) : v; },
     api: async (method, url, body) => { calls.push([method, url]);
       if (method === "GET") return { head_version: current };
       return { status: "pending_approval" }; },
@@ -286,7 +287,8 @@ test("restore goes on top of the shown head and reports a newer one in the banne
   const { api, calls } = server(state);
   const detail = { id: "item", cmp: new Set(), data: { head_version: { id: "v4", seq: 4 }, file: { filename: "part.step" } } };
   const ctx = loadFunctions(["restoreVersion", ...CHECKIN], {
-    api, DETAIL: detail, openModal: async () => ({ msg: "Restore of v2" }), myId: () => "me",
+    api, DETAIL: detail, myId: () => "me",
+    openModal: async (t, f, opt) => { const v = { msg: "Restore of v2" }; return opt && opt.onSubmit ? ((await opt.onSubmit(v)) ?? v) : v; },
     lockName: () => "x", fmtTime: () => "1m ago", location: { hostname: "t" }, CUR_RELOAD: null,
     toast: m => assert.fail(m), ALLITEMS: [], ALLITEMS_AT: 0, Date, String, Object, Error,
   });

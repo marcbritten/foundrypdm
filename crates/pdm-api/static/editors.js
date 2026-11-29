@@ -18,7 +18,11 @@
     setTimeout(() => URL.revokeObjectURL(url), 4000);
   }
   let active = false;
-  async function open({ app, name, version, load, checkin, onSaved }){
+  // askNote({ value, into, run }): the host's own dialog for the check-in note, opened inside the
+  // editor (`into`). It calls run(note) and stays open while the check-in runs, so a refusal shows
+  // there with the note kept. It resolves the result of run, or null when cancelled. Without it,
+  // the editor falls back to the browser's prompt.
+  async function open({ app, name, version, load, checkin, onSaved, askNote }){
     if (active) return;
     active = true;
     const dialog = document.createElement("dialog");
@@ -91,19 +95,25 @@
     save.hidden = !checkin;
     save.onclick = async () => {
       if (!pending || busy || dirty) return;
+      const run = async message => {
+        const snapshot = pending;
+        busy = true; update();
+        status.textContent = "Checking in edited version…";
+        try {
+          const result = await checkin(snapshot, message);
+          if (pending === snapshot) pending = null;
+          status.textContent = "Checked in v" + result.seq + ".";
+          if (onSaved) onSaved();
+          return result;
+        } catch(e){
+          status.textContent = "Check-in failed: " + e.message + "\nYour edited file is still available to download or retry.";
+          throw e;
+        } finally { busy = false; update(); }
+      };
+      if (askNote){ await askNote({ value: "Edited in " + app.label, into: dialog, run }); return; }
       const message = prompt("Check-in note", "Edited in " + app.label);
       if (message === null) return;
-      const snapshot = pending;
-      busy = true; update();
-      status.textContent = "Checking in edited version…";
-      try {
-        const result = await checkin(snapshot, message);
-        if (pending === snapshot) pending = null;
-        status.textContent = "Checked in v" + result.seq + ".";
-        if (onSaved) onSaved();
-      } catch(e){
-        status.textContent = "Check-in failed: " + e.message + "\nYour edited file is still available to download or retry.";
-      } finally { busy = false; update(); }
+      await run(message).catch(() => {});
     };
     document.body.appendChild(dialog); dialog.showModal();
     window.addEventListener("message", receive);
@@ -187,7 +197,8 @@
       await new Promise(r => setTimeout(r, 400));
     }
   }
-  async function openSolidcraft({ version, name, designUrl, designLink, checkin, createNew, onSaved }){
+  // askNote: as for open() above.
+  async function openSolidcraft({ version, name, designUrl, designLink, checkin, createNew, onSaved, askNote }){
     if (active) return;
     active = true;
     const isNew = !version; // blank session: Save to PDM creates the item (createNew)
@@ -342,27 +353,32 @@
         return true;
       }
       if (!checkin) return false;
+      // Collects the design and checks it in: resolves the new version, or throws after the
+      // status line says what failed.
+      const run = async message => {
+        busy = true; update();
+        touched = false;
+        status.textContent = "Collecting the edited design…";
+        try {
+          const snapshot = await scEditedBytes(frame, "pdm-checkin-" + Date.now() + ".sc");
+          pending = snapshot;
+          status.textContent = "Checking in edited version…";
+          const result = await checkin(snapshot, message);
+          if (pending === snapshot) pending = null;
+          status.textContent = "Checked in as v" + result.seq + ".";
+          find("strong").textContent = "SolidCraft: " + displayName + " · v" + result.seq;
+          if (onSaved) onSaved();
+          return result;
+        } catch(e){
+          status.textContent = "Check-in failed: " + e.message + "\nYour edited file is still available to download or retry.";
+          unsaved();
+          throw e;
+        } finally { busy = false; update(); }
+      };
+      if (askNote) return !!(await askNote({ value: "Edited in SolidCraft web", into: dialog, run }));
       const message = prompt("Check-in note", "Edited in SolidCraft web");
       if (message === null) return false;
-      busy = true; update();
-      touched = false;
-      status.textContent = "Collecting the edited design…";
-      try {
-        const snapshot = await scEditedBytes(frame, "pdm-checkin-" + Date.now() + ".sc");
-        pending = snapshot;
-        status.textContent = "Checking in edited version…";
-        const result = await checkin(snapshot, message);
-        if (pending === snapshot) pending = null;
-        status.textContent = "Checked in as v" + result.seq + ".";
-        find("strong").textContent = "SolidCraft: " + displayName + " · v" + result.seq;
-        if (onSaved) onSaved();
-      } catch(e){
-        busy = false; update();
-        status.textContent = "Check-in failed: " + e.message + "\nYour edited file is still available to download or retry.";
-        return unsaved();
-      }
-      busy = false; update();
-      return true;
+      return !!(await run(message).catch(() => null));
     };
     document.body.appendChild(dialog); dialog.showModal(); update();
     window.addEventListener("beforeunload", guard);
