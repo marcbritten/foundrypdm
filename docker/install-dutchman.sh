@@ -10,7 +10,7 @@ arch=${1:-$(uname -m)}
 dest=${2:-/usr/local/bin/dutchman}
 # The release repo: upstream by default; a pinned fork (e.g. a feature branch
 # ahead of upstream) via PDM_DUTCHMAN_REPO, the same variable the server's
-# runtime updater reads.
+# runtime updater reads. (rev 2: honor the repo override + write the marker)
 repo=${PDM_DUTCHMAN_REPO:-dutchman-cad/dutchman}
 case "$arch" in
   x86_64|amd64) target=x86_64-unknown-linux-gnu ;;
@@ -41,5 +41,5 @@ mkdir -p "$(dirname "$dest")"
 install -m 0755 "$bin" "$dest"
 # Record where the binary came from so the runtime treats it as satisfying the
 # "latest" channel (marker = tag) instead of re-pulling on every boot.
-printf '{"channel":"latest","tag":"%s","marker":"%s"}' "$tag" "$tag" > "$dest.info"
+printf '{"channel":"latest","tag":"%s","marker":"%s","repo":"%s"}' "$tag" "$tag" "$repo" > "$dest.info"
 echo "install-dutchman: $tag installed at $dest (from $repo)"

@@ -1191,7 +1191,8 @@ pub async fn get_dutchman(
         "auto_update": !env_off && setting,
         "auto_update_env_off": env_off,
         "auto_update_setting": setting,
-        "source": "https://github.com/dutchman-cad/dutchman/releases/latest",
+        "repo": pdm_update::dutchman_repo(),
+        "source": format!("https://github.com/{}/releases/latest", pdm_update::dutchman_repo()),
     })
     .into())
 }

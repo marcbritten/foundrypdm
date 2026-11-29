@@ -953,6 +953,9 @@ pub struct DutchmanInfo {
     pub channel: String,
     pub tag: String,
     pub marker: String,
+    /// The release repo the binary came from (upstream or a pinned fork).
+    #[serde(default)]
+    pub repo: String,
 }
 
 /// The info file recording which release the binary at `dest` came from.
@@ -1021,6 +1024,7 @@ pub async fn apply_dutchman_tag(dest: &Path, tag: &str, channel: &str) -> Result
         channel: channel.to_string(),
         tag: rel.tag_name.clone(),
         marker: dutchman_marker(channel, &rel),
+        repo: dutchman_repo(),
     };
     if let Err(e) = std::fs::write(
         dutchman_info_path(dest),

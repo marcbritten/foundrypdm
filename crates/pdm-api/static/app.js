@@ -6371,10 +6371,11 @@ function viewSystem(v){
         "<div class='card'><h2 class='sec'>Dutchman (feature-tree converter)</h2><table>" +
           "<tr><td class='dim'>Installed</td><td class='mono'>" +
             (dm.installed
-              ? esc(String(dm.installed)) + (dm.info && dm.info.tag ? " · " + esc(String(dm.info.channel)) : "")
+              ? esc(String(dm.installed)) + (dm.info && dm.info.tag ? " · " + esc(String(dm.info.channel)) : "") + (dm.repo ? " · " + esc(String(dm.repo)) : "")
               : "<span class='dim'>" + (dm.settings ? "Not installed. The server gets it when a job needs it." : "—") + "</span>") +
           "</td></tr>" +
           (host ? row("Binary path", dm.path) : "") +
+          (host && dm.repo ? row("Release repo", "<a href='https://github.com/" + esc(String(dm.repo)) + "/releases' target='_blank' rel='noreferrer'>" + esc(String(dm.repo)) + "</a>") : "") +
           "</table>" +
           (dm.error ? "<p class='dim errtext'>" + esc(dm.error) + "</p>" : "") +
           "<p class='dim'>Decodes native CAD (Fusion, Inventor, SolidWorks, FreeCAD, CATIA, Rhino, " +
@@ -6382,7 +6383,7 @@ function viewSystem(v){
             (dm.auto_update
               ? "Follows the selected release channel automatically, at start and every hour. Set PDM_DUTCHMAN_UPDATE=0 to turn this off."
               : "Auto-update is off (PDM_DUTCHMAN_UPDATE=0).") +
-           " <a href='https://github.com/dutchman-cad/dutchman/releases' target='_blank' rel='noreferrer'>dutchman-cad/dutchman releases</a></p>" +
+           " <a href='https://github.com/" + esc(String(dm.repo || "dutchman-cad/dutchman")) + "/releases' target='_blank' rel='noreferrer'>" + esc(String(dm.repo || "dutchman-cad/dutchman")) + " releases</a></p>" +
            autoRow("dm-auto", dm) +
            "<div class='row'><label for='dm-channel'>Release channel</label>" +
           "<select id='dm-channel'" + hostDis + ">" +
