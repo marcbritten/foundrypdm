@@ -360,5 +360,5 @@ test("downloads are named after the nest", async () => {
   await ctx.downloadNestSheet("n", 2, "Brackets 3/4\" run");
   await ctx.downloadNestPackage("n", "Brackets 3/4\" run");
   await ctx.downloadNestPackage("n", "  ");
-  assert.deepEqual(saved, ["Brackets 3-4- run - sheet 2.dxf", "Brackets 3-4- run.zip", "laser nest.zip"]);
+  assert.deepEqual(saved, ["Brackets 3-4- run - sheet 2.dxf", "Brackets 3-4- run.zip", "nest.zip"]);
 });

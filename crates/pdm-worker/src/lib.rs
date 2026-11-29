@@ -43,7 +43,6 @@ use std::time::Duration;
 
 use pdm_core::{Job, PdmError};
 use sqlx::PgPool;
-use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -56,8 +55,14 @@ pub struct WorkerConfig {
     pub poll_interval: Duration,
     /// Maximum number of jobs claimed per poll.
     pub batch_size: i64,
-    /// Maximum number of concurrently running jobs.
+    /// Maximum number of concurrently running jobs when the host has not saved
+    /// a limit (`PDM_WORKER_CONCURRENCY`, default 2). A saved host setting
+    /// replaces this on each poll.
     pub concurrency: usize,
+    /// CPU cores one task may use. `0` means no limit. A saved host setting
+    /// replaces this on each poll (`WorkerConfig::cpu_cores` on the clone
+    /// handed to a job).
+    pub cpu_cores: u32,
     /// Path to the `solvecraft-cli` binary; if `None`, `design.analyze` and
     /// `preview.render` jobs are marked done with a `skipped` note instead of
     /// failing.
@@ -91,6 +96,7 @@ impl WorkerConfig {
             poll_interval: Duration::from_millis(parse("PDM_WORKER_POLL_MS", 1000)),
             batch_size: parse("PDM_WORKER_BATCH", 5) as i64,
             concurrency: parse("PDM_WORKER_CONCURRENCY", 2) as usize,
+            cpu_cores: 0,
             solve_cli: std::env::var("PDM_SOLVECRAFT_CLI")
                 .ok()
                 .filter(|s| !s.is_empty()),
@@ -119,8 +125,11 @@ impl Worker {
     }
 
     /// Run the worker loop until the task is cancelled (process shutdown).
+    ///
+    /// Each poll reads the host's task limit. Jobs stay `queued` until a slot
+    /// under that limit is free, then run immediately — a claimed job is not
+    /// left sitting in `running` while it waits for a permit.
     pub async fn run_forever(&self) {
-        let sem = Arc::new(Semaphore::new(self.cfg.concurrency.max(1)));
         info!(
             poll_ms = self.cfg.poll_interval.as_millis() as u64,
             batch = self.cfg.batch_size,
@@ -129,11 +138,28 @@ impl Worker {
             "worker started"
         );
         loop {
-            let pool = self.pool.clone();
-            let store = self.store.clone();
-            let cfg = self.cfg.clone();
-            let sem = sem.clone();
-            let claimed = match pdm_db::claim_jobs(&pool, "inline", cfg.batch_size).await {
+            let limits = match pdm_db::get_worker_limits(&self.pool).await {
+                Ok(l) => l,
+                Err(e) => {
+                    warn!(error = %e, "worker limits not read; using the env default");
+                    pdm_db::WorkerLimits {
+                        max_tasks: None,
+                        cpu_cores: None,
+                    }
+                }
+            };
+            let max_tasks = i64::from(
+                limits
+                    .max_tasks
+                    .unwrap_or(self.cfg.concurrency.max(1) as i32)
+                    .clamp(1, 64),
+            );
+            let cpu_cores = u32::try_from(limits.cpu_cores.unwrap_or(0).clamp(0, 256)).unwrap_or(0);
+            let mut cfg = self.cfg.clone();
+            cfg.concurrency = usize::try_from(max_tasks).unwrap_or(1);
+            cfg.cpu_cores = cpu_cores;
+            let claimed = match pdm_db::claim_jobs(&self.pool, "inline", cfg.batch_size, max_tasks).await
+            {
                 Ok(j) => j,
                 Err(e) => {
                     warn!(error = %e, "claim_jobs failed; retrying next tick");
@@ -141,22 +167,53 @@ impl Worker {
                 }
             };
             for job in claimed {
-                let pool = pool.clone();
-                let store = store.clone();
+                let pool = self.pool.clone();
+                let store = self.store.clone();
                 let cfg = cfg.clone();
-                let sem = sem.clone();
                 tokio::spawn(async move {
-                    let _permit = match sem.acquire_owned().await {
-                        Ok(p) => p,
-                        Err(_) => return, // semaphore closed
-                    };
                     run_job(&pool, &store, &cfg, &job).await;
-                    drop(_permit);
                 });
             }
-            tokio::time::sleep(cfg.poll_interval).await;
+            tokio::time::sleep(self.cfg.poll_interval).await;
         }
     }
+}
+
+/// Environment variables that tell a child process how many cores it may use.
+const CPU_LIMIT_VARS: &[&str] = &[
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "RAYON_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "GOMAXPROCS",
+    "PDM_TASK_CPU_CORES",
+];
+
+fn apply_cpu_limit(cmd: &mut tokio::process::Command, cores: u32) {
+    if cores == 0 {
+        return;
+    }
+    let n = cores.to_string();
+    for key in CPU_LIMIT_VARS {
+        cmd.env(*key, &n);
+    }
+}
+
+fn apply_cpu_limit_std(cmd: &mut std::process::Command, cores: u32) {
+    if cores == 0 {
+        return;
+    }
+    let n = cores.to_string();
+    for key in CPU_LIMIT_VARS {
+        cmd.env(*key, &n);
+    }
+}
+
+fn limited_command(program: &str, cores: u32) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    apply_cpu_limit(&mut cmd, cores);
+    cmd
 }
 
 /// What a successfully executed job wants persisted on the version.
@@ -241,8 +298,23 @@ async fn record_job_event(pool: &PgPool, job: &Job, action: &str, extra: serde_j
     }
 }
 
+fn job_stage(kind: &str) -> (&'static str, i16) {
+    match kind {
+        "laser.nest" => ("Preparing nest", 10),
+        "design.analyze" => ("Measuring", 10),
+        "preview.render" => ("Rendering", 10),
+        "cad.convert" => ("Converting", 10),
+        "cad.solidcraft" => ("Converting to SolidCraft", 10),
+        "sheet.flat-pattern" => ("Flattening", 10),
+        "onshape.import" => ("Importing from Onshape", 10),
+        _ => ("Running", 10),
+    }
+}
+
 async fn run_job(pool: &PgPool, store: &Arc<BlobStore>, cfg: &WorkerConfig, job: &Job) {
     record_job_event(pool, job, "job.started", serde_json::json!({})).await;
+    let (note, pct) = job_stage(&job.kind);
+    let _ = pdm_db::set_job_progress(pool, job.id, pct, note).await;
     let result = match run_job_kind(pool, store, cfg, job).await {
         Ok(Outcome::Measurements(m)) => persist_measurements(pool, job, m).await,
         Ok(Outcome::Thumbnail { sha256, size_bytes }) => {
@@ -271,7 +343,8 @@ async fn run_job(pool: &PgPool, store: &Arc<BlobStore>, cfg: &WorkerConfig, job:
         let _ = pdm_db::complete_job(pool, job.id, true, "").await;
     } else if job.attempts + 1 < job.max_attempts {
         let _ = sqlx::query(
-            "UPDATE jobs SET status = 'queued', last_error = $2, run_after = now() + interval '30 seconds', updated_at = now() WHERE id = $1",
+            "UPDATE jobs SET status = 'queued', last_error = $2, run_after = now() + interval '30 seconds',
+                    progress = NULL, progress_note = '', updated_at = now() WHERE id = $1",
         )
         .bind(job.id)
         .bind(&err)
@@ -500,7 +573,7 @@ async fn analyze_design(
     let tmp = std::env::temp_dir().join(format!("pdm-job-{}.{ext}", job.id));
     std::fs::write(&tmp, &data).map_err(|e| PdmError::Storage(e.to_string()))?;
 
-    let out = tokio::process::Command::new(cli)
+    let out = limited_command(cli, cfg.cpu_cores)
         .arg("eval")
         .arg(&tmp)
         .output()
@@ -592,7 +665,7 @@ async fn generate_flat_pattern(
         .await
         .map_err(|e| PdmError::Storage(e.to_string()))?;
 
-    let cmd = tokio::process::Command::new(cli)
+    let cmd = limited_command(cli, cfg.cpu_cores)
         .arg("run")
         .arg(&script)
         .arg("--in")
@@ -678,6 +751,7 @@ async fn run_laser_nest(
         return Ok(());
     }
     let _ = pdm_db::set_laser_nest_status(pool, org, nest_id, "running", None).await;
+    let _ = pdm_db::set_job_progress(pool, job.id, 20, "Reading parts").await;
     let sparrow_bin = cfg
         .sparrow_cli
         .clone()
@@ -822,10 +896,19 @@ async fn run_laser_nest(
     let seed = nest.seed;
     let parts = std::mem::take(&mut geom_parts);
     let lines = std::mem::take(&mut lines);
-    let workers = std::thread::available_parallelism()
+    let detected = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(4)
         .min(8);
+    // A saved core limit caps the solver. Unset keeps the previous ceiling of
+    // eight workers so a large machine does not start more than it used to.
+    let workers = if cfg.cpu_cores == 0 {
+        detected
+    } else {
+        cfg.cpu_cores.min(detected).max(1)
+    };
+    let cpu_cores = cfg.cpu_cores;
+    let _ = pdm_db::set_job_progress(pool, job.id, 40, "Solving layout").await;
     // Sheet-size definitions to work through in order. Legacy nests (no defs)
     // use the single stock size.
     let sheet_defs: Vec<pdm_core::SheetDef> = if nest.sheet_defs.0.is_empty() {
@@ -875,7 +958,14 @@ async fn run_laser_nest(
                 continue;
             }
             let oracle = |inst: &pdm_nesting::solver::SolverInstance| {
-                run_sparrow_blocking(&solve_bin, inst, seed, base_cfg.attempt_limit_sec, workers)
+                run_sparrow_blocking(
+                    &solve_bin,
+                    inst,
+                    seed,
+                    base_cfg.attempt_limit_sec,
+                    workers,
+                    cpu_cores,
+                )
             };
             let dims = (def.width_mm, def.length_mm);
             let mut take = |sheets: Vec<pdm_nesting::batch::BatchSheet>| {
@@ -909,6 +999,7 @@ async fn run_laser_nest(
     .await
     .map_err(|e| PdmError::Internal(format!("nest spawn_blocking: {e}")))?
     .map_err(|e| PdmError::Internal(e.to_string()))?;
+    let _ = pdm_db::set_job_progress(pool, job.id, 75, "Writing sheets").await;
 
     // Per-line labels (part_index = line order = part_rows order).
     let labels: Vec<String> = part_rows.iter().map(|r| r.label.clone()).collect();
@@ -1017,6 +1108,7 @@ fn run_sparrow_blocking(
     seed: Option<i64>,
     attempt_limit: u32,
     workers: u32,
+    cpu_cores: u32,
 ) -> Result<pdm_nesting::solver::SolverSolution, pdm_nesting::solver::SolverError> {
     use pdm_nesting::solver::SolverError;
     let work = tempfile::TempDir::new().map_err(|e| SolverError::Malformed(e.to_string()))?;
@@ -1025,6 +1117,7 @@ fn run_sparrow_blocking(
     let input = work.path().join("inst.json");
     std::fs::write(&input, inst.to_json()).map_err(|e| SolverError::Malformed(e.to_string()))?;
     let mut cmd = std::process::Command::new(bin);
+    apply_cpu_limit_std(&mut cmd, cpu_cores);
     cmd.arg("-i")
         .arg(&input)
         .arg("-t")
@@ -1226,15 +1319,18 @@ async fn cli_snapshot(
     out_png: &std::path::Path,
     gpu_policy: &str,
     style: &str,
+    cpu_cores: u32,
 ) -> Result<Vec<u8>, CliFailure> {
-    match cli_snapshot_attempt(cli, in_path, out_png, gpu_policy, style, false).await {
+    match cli_snapshot_attempt(cli, in_path, out_png, gpu_policy, style, false, cpu_cores).await {
         Err(CliFailure::Fatal(message))
             if style != "viewport"
                 && message.contains(
                     "product image exceeds its triangle/appearance/polyline admission cap",
                 ) =>
         {
-            match cli_snapshot_attempt(cli, in_path, out_png, gpu_policy, "viewport", true).await {
+            match cli_snapshot_attempt(cli, in_path, out_png, gpu_policy, "viewport", true, cpu_cores)
+                .await
+            {
                 Ok(png) => Ok(png),
                 Err(CliFailure::Fatal(fallback)) => Err(CliFailure::Fatal(format!(
                     "{message}; coarse viewport fallback failed: {fallback}"
@@ -1253,8 +1349,10 @@ async fn cli_snapshot_attempt(
     gpu_policy: &str,
     style: &str,
     coarse: bool,
+    cpu_cores: u32,
 ) -> Result<Vec<u8>, CliFailure> {
     let mut command = tokio::process::Command::new(cli);
+    apply_cpu_limit(&mut command, cpu_cores);
     command.kill_on_drop(true).env("SOLIDCRAFT_GPU", gpu_policy);
     if style == "viewport" {
         command.arg("snapshot").arg(in_path).args(["--view", "iso"]);
@@ -1312,10 +1410,11 @@ async fn cli_convert(
     cli: &str,
     in_path: &std::path::Path,
     out_step: &std::path::Path,
+    cpu_cores: u32,
 ) -> Result<(), CliFailure> {
     let res = tokio::time::timeout(
         Duration::from_secs(120),
-        tokio::process::Command::new(cli)
+        limited_command(cli, cpu_cores)
             .kill_on_drop(true)
             .arg("run")
             .arg(in_path)
@@ -1417,7 +1516,7 @@ async fn render_preview(
 
     let gpu_policy = gpu_policy_for(pool, job.org_id).await;
     let style = pdm_db::get_preview_style(pool, job.org_id).await?;
-    let png = match cli_snapshot(cli, &tmp_in, &out_png, &gpu_policy, &style).await {
+    let png = match cli_snapshot(cli, &tmp_in, &out_png, &gpu_policy, &style, cfg.cpu_cores).await {
         Ok(png) => png,
         Err(CliFailure::Fatal(direct_err)) => {
             // The CLI could not open the file as-is: for the B-rep CAD formats
@@ -1431,8 +1530,10 @@ async fn render_preview(
                 let _ = std::fs::remove_file(&out_png);
                 return fatal_preview(pool, version_id, CliFailure::Fatal(direct_err)).await;
             }
-            let via_step = match cli_convert(cli, &tmp_in, &tmp_step).await {
-                Ok(()) => cli_snapshot(cli, &tmp_step, &out_png, &gpu_policy, &style).await,
+            let via_step = match cli_convert(cli, &tmp_in, &tmp_step, cfg.cpu_cores).await {
+                Ok(()) => {
+                    cli_snapshot(cli, &tmp_step, &out_png, &gpu_policy, &style, cfg.cpu_cores).await
+                }
                 Err(CliFailure::Fatal(convert_err)) => Err(CliFailure::Fatal(format!(
                     "the CLI could not open or convert this .{ext} file — {convert_err} (opening it directly: {direct_err})"
                 ))),
@@ -1532,7 +1633,7 @@ async fn convert_cad(
     std::fs::write(&tmp_in, &data).map_err(|e| PdmError::Storage(e.to_string()))?;
     let _ = std::fs::remove_file(&tmp_out);
 
-    let res = cli_convert(cli, &tmp_in, &tmp_out).await;
+    let res = cli_convert(cli, &tmp_in, &tmp_out, cfg.cpu_cores).await;
     let _ = std::fs::remove_file(&tmp_in);
 
     if let Err(failure) = res {
@@ -1650,7 +1751,7 @@ async fn convert_to_solidcraft(
                     "Dutchman is not installed; restating this .{} through the SolidCraft CLI instead (no feature history)",
                     file.ext
                 );
-                run_solidcraft_cli(cli, &input, &output).await?;
+                run_solidcraft_cli(cli, &input, &output, cfg.cpu_cores).await?;
             } else {
                 return Err(PdmError::BadRequest(format!(
                     "Dutchman is not installed ({dutchman} is missing); set PDM_DUTCHMAN_CLI or keep PDM_DUTCHMAN_UPDATE enabled so the PDM pulls the latest release"
@@ -1662,7 +1763,7 @@ async fn convert_to_solidcraft(
                 .solve_cli
                 .as_deref()
                 .ok_or_else(|| PdmError::BadRequest("SolidCraft CLI is not configured".into()))?;
-            run_solidcraft_cli(cli, &input, &output).await?;
+            run_solidcraft_cli(cli, &input, &output, cfg.cpu_cores).await?;
         }
     }
 
@@ -1700,6 +1801,7 @@ async fn run_dutchman(
     settings: &pdm_core::DutchmanSettings,
 ) -> Result<(), PdmError> {
     let mut command = tokio::process::Command::new(dutchman);
+    apply_cpu_limit(&mut command, cfg.cpu_cores);
     command
         .kill_on_drop(true)
         .arg("convert")
@@ -1846,9 +1948,10 @@ async fn onshape_import(
         .map_err(|e| PdmError::Storage(e.to_string()))?;
     let bundle = work.path().join("import.onshape-bundle");
     let max_calls = settings.onshape_call_budget().to_string();
+    let mut fetch = limited_command(&dutchman, cfg.cpu_cores);
     let result = tokio::time::timeout(
         dutchman_budget(cfg, &settings),
-        tokio::process::Command::new(&dutchman)
+        fetch
             .kill_on_drop(true)
             .env("ONSHAPE_ACCESS_KEY", access_key)
             .env("ONSHAPE_SECRET_KEY", secret_key)
@@ -1964,10 +2067,11 @@ async fn run_solidcraft_cli(
     cli: &str,
     input: &std::path::Path,
     output: &std::path::Path,
+    cpu_cores: u32,
 ) -> Result<(), PdmError> {
     let result = tokio::time::timeout(
         Duration::from_secs(120),
-        tokio::process::Command::new(cli)
+        limited_command(cli, cpu_cores)
             .kill_on_drop(true)
             .arg("run")
             .arg(input)
@@ -2028,6 +2132,7 @@ exit 4
             &dir.path().join("preview.png"),
             "auto",
             "product",
+            0,
         )
         .await
         else {
@@ -2047,6 +2152,8 @@ exit 4
             max_attempts: 3,
             last_error: String::new(),
             created_at: chrono::Utc::now(),
+            progress: None,
+            progress_note: String::new(),
         }
     }
 
@@ -2055,6 +2162,7 @@ exit 4
             poll_interval: Duration::from_millis(1),
             batch_size: 1,
             concurrency: 1,
+            cpu_cores: 0,
             solve_cli: cli.map(str::to_string),
             dutchman_cli: None,
             dutchman_timeout: Duration::from_secs(120),

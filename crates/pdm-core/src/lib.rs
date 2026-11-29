@@ -1099,6 +1099,11 @@ pub struct Job {
     pub max_attempts: i32,
     pub last_error: String,
     pub created_at: DateTime<Utc>,
+    /// 0–100 while the worker knows how far the task is. Null when it does not
+    /// (a queued task, or a running task with no stage yet).
+    pub progress: Option<i16>,
+    /// Short stage shown beside the progress bar ("Solving layout").
+    pub progress_note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

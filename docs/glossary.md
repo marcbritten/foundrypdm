@@ -319,7 +319,7 @@ Not: unfold, blank, DXF (alone).
 
 ### Nest
 
-A layout of flat patterns on one or more sheets. The nesting engine makes it in a background job. A nest keeps the exact versions and flat patterns that it used. Re-run makes a new nest from the same parts. When a user checks in a design change to a source item, the server marks the nest as stale and does not change it. The Laser nests page lists the nests.
+A layout of flat patterns on one or more sheets, for a laser or a router. The nesting engine makes it in a background job. A nest keeps the exact versions and flat patterns that it used. Re-run makes a new nest from the same parts. When a user checks in a design change to a source item, the server marks the nest as stale and does not change it. The Nesting page lists the nests.
 
 Not: nest run, nesting run, layout (alone).
 
