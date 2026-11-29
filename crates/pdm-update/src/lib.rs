@@ -701,7 +701,7 @@ pub async fn apply_cad_cli(dest: &Path) -> Result<String, Error> {
             "refusing download URL outside GitHub SolidCraft releases".into(),
         ));
     }
-    let bytes = download(url, MAX_DOWNLOAD_BYTES).await?;
+    let bytes = download(url, CAD_CLI_MAX_DOWNLOAD_BYTES).await?;
     let dir = std::env::temp_dir().join(format!("pdm-cad-cli-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let extracted = extract_cad_cli(&bytes, &dir)?;
