@@ -127,7 +127,8 @@ pub struct ReleaseReq {
     pub label: Option<String>,
     pub note: Option<String>,
     /// Explicit assignees for the approval request when release is gated on
-    /// approval. Empty/default routes to the org's editors/admins.
+    /// approval: active users of the org only. Empty/default routes to the
+    /// org's active editors/admins.
     pub assignee_ids: Option<Vec<Uuid>>,
 }
 
@@ -3057,7 +3058,7 @@ pub async fn release(
             pdm_db::list_users(&state.pool, org)
                 .await?
                 .into_iter()
-                .filter(|u| matches!(u.role.as_str(), "admin" | "editor"))
+                .filter(|u| u.active && matches!(u.role.as_str(), "admin" | "editor"))
                 .map(|u| u.id)
                 .collect()
         } else {
@@ -3562,7 +3563,8 @@ pub async fn list_approvals_handler(
 }
 
 /// POST /approvals — create an approval request for an item, routed to
-/// assignees (default: the org's editors/admins when none are named).
+/// assignees (default: the org's editors/admins when none are named). Every
+/// named assignee must be an active user of the org (400 otherwise).
 pub async fn create_approval_request_handler(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,

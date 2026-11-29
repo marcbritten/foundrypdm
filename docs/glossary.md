@@ -233,7 +233,7 @@ Not: none found.
 
 ### Approval request
 
-A request to approve the release of an item. A release makes one when the organization requires approval for releases. An admin turns this on in Settings, Release approval. The request goes to the approvers that the release names, or else to every editor and admin. An approver approves or rejects the request on the Approvals page.
+A request to approve the release of an item. A release makes one when the organization requires approval for releases. An admin turns this on in Settings, Release approval. The request goes to the approvers that the release names, or else to every active editor and admin. An approver must be an active user of the organization. An approver approves or rejects the request on the Approvals page.
 
 Not: approval (for the request), task.
 

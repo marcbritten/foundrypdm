@@ -5761,7 +5761,7 @@ async function releaseApprovalCard(box, canEdit){
     "<label><input id='ra-on' type='checkbox'" + (on ? " checked" : "") + (canEdit ? "" : " disabled") +
     " aria-describedby='ra-hint'> Releases need an approval first</label>" +
     "<p class='dim' id='ra-hint'>When on, Release opens an approval request and puts the item in review. " +
-    "The request goes to every editor and admin unless the release names its approvers; the revision is made when it is approved. " +
+    "The request goes to every active editor and admin unless the release names its approvers; the revision is made when it is approved. " +
     "When off, Release makes the revision at once. Default: off.</p>" +
     (canEdit ? "<div class='row'><button id='ra-save'>Save release approval</button>" +
       "<span class='dim' id='ra-state' role='status'></span></div>" : "") + "</div>";
