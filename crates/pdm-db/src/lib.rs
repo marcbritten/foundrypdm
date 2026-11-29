@@ -6544,9 +6544,8 @@ mod tests {
             mine.items.iter().any(|r| r.id == legacy),
             "assignee's inbox"
         );
-        let next = |n: usize| n.to_string();
         let decided =
-            decide_approval_request(&pool, a.id, legacy, editor.id, false, "reject", "", next).await?;
+            decide_approval_request(&pool, a.id, legacy, editor.id, false, "reject", "").await?;
         assert_eq!(decided.request.assignees, vec![editor.id]);
         assert_eq!(decided.request.requested_by, None);
 
