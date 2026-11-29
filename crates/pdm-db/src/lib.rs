@@ -583,10 +583,75 @@ pub async fn set_gpu_policy(pool: &PgPool, policy: &str) -> Result<String, PdmEr
     Ok(policy.to_string())
 }
 
+/// How many background tasks may run at once (1–64). `None` means the worker's
+/// `PDM_WORKER_CONCURRENCY` env value is still in charge.
+pub fn parse_worker_max_tasks(n: i32) -> Result<i32, PdmError> {
+    if (1..=64).contains(&n) {
+        Ok(n)
+    } else {
+        Err(PdmError::BadRequest(
+            "max_tasks must be a whole number from 1 to 64".into(),
+        ))
+    }
+}
+
+/// CPU cores one task may use. `0` means no limit (every core).
+pub fn parse_worker_cpu_cores(n: i32) -> Result<i32, PdmError> {
+    if (0..=256).contains(&n) {
+        Ok(n)
+    } else {
+        Err(PdmError::BadRequest(
+            "cpu_cores must be a whole number from 0 to 256 (0 uses every core)".into(),
+        ))
+    }
+}
+
+/// Server-wide cap on background work. Unset fields stay `None` so the worker
+/// keeps its env default until a host admin saves the setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerLimits {
+    pub max_tasks: Option<i32>,
+    pub cpu_cores: Option<i32>,
+}
+
+pub async fn get_worker_limits(pool: &PgPool) -> Result<WorkerLimits, PdmError> {
+    let max_tasks = get_host_setting_str(pool, HOST_WORKER_MAX_TASKS)
+        .await?
+        .and_then(|s| s.parse().ok())
+        .and_then(|n| parse_worker_max_tasks(n).ok());
+    let cpu_cores = get_host_setting_str(pool, HOST_WORKER_CPU_CORES)
+        .await?
+        .and_then(|s| s.parse().ok())
+        .and_then(|n| parse_worker_cpu_cores(n).ok());
+    Ok(WorkerLimits {
+        max_tasks,
+        cpu_cores,
+    })
+}
+
+/// Store both limits (callers check for a host admin). The worker reads them
+/// on its next poll, so a save applies without a restart.
+pub async fn set_worker_limits(
+    pool: &PgPool,
+    max_tasks: i32,
+    cpu_cores: i32,
+) -> Result<WorkerLimits, PdmError> {
+    let max_tasks = parse_worker_max_tasks(max_tasks)?;
+    let cpu_cores = parse_worker_cpu_cores(cpu_cores)?;
+    set_host_setting_str(pool, HOST_WORKER_MAX_TASKS, &max_tasks.to_string()).await?;
+    set_host_setting_str(pool, HOST_WORKER_CPU_CORES, &cpu_cores.to_string()).await?;
+    Ok(WorkerLimits {
+        max_tasks: Some(max_tasks),
+        cpu_cores: Some(cpu_cores),
+    })
+}
+
 // ── Server-wide settings (host_settings) ────────────────────────────────
 
 const HOST_GPU_POLICY: &str = "gpu_policy";
 const HOST_DUTCHMAN_CHANNEL: &str = "dutchman_channel";
+const HOST_WORKER_MAX_TASKS: &str = "worker_max_tasks";
+const HOST_WORKER_CPU_CORES: &str = "worker_cpu_cores";
 
 async fn get_host_setting_str(pool: &PgPool, key: &str) -> Result<Option<String>, PdmError> {
     let v: Option<Option<String>> =
@@ -3146,16 +3211,18 @@ pub async fn home_dashboard(
 
 // ── Jobs ─────────────────────────────────────────────────────────────────
 
+const JOB_COLS: &str = "id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at, progress, progress_note";
+
 pub async fn enqueue_job(
     pool: &PgPool,
     org_id: Uuid,
     kind: &str,
     payload: &serde_json::Value,
 ) -> Result<Job, PdmError> {
-    sqlx::query_as::<_, Job>(
+    sqlx::query_as::<_, Job>(&format!(
         "INSERT INTO jobs (org_id, kind, payload) VALUES ($1, $2, $3)
-         RETURNING id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at",
-    )
+         RETURNING {JOB_COLS}"
+    ))
     .bind(org_id)
     .bind(kind)
     .bind(payload)
@@ -3164,23 +3231,73 @@ pub async fn enqueue_job(
     .map_err(PdmError::Db)
 }
 
-pub async fn claim_jobs(pool: &PgPool, worker_id: &str, limit: i64) -> Result<Vec<Job>, PdmError> {
-    sqlx::query_as::<_, Job>(
-        "UPDATE jobs SET status = 'running', locked_by = $1, updated_at = now()
+/// Claim up to `limit` queued jobs, but never more than `max_running` jobs in
+/// `running` across every worker. Anything past that stays `queued`. An
+/// advisory lock keeps two workers from both reading the same running count
+/// and starting too much work.
+pub async fn claim_jobs(
+    pool: &PgPool,
+    worker_id: &str,
+    limit: i64,
+    max_running: i64,
+) -> Result<Vec<Job>, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(0x5044_4d4a_4f42_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let running: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE status = 'running'")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let room = (max_running - running).max(0).min(limit.max(0));
+    if room == 0 {
+        tx.commit().await.map_err(PdmError::Db)?;
+        return Ok(Vec::new());
+    }
+    let jobs = sqlx::query_as::<_, Job>(&format!(
+        "UPDATE jobs SET status = 'running', locked_by = $1, updated_at = now(),
+                progress = 0, progress_note = 'Starting'
              WHERE id IN (
                  SELECT id FROM jobs
                  WHERE status = 'queued' AND run_after <= now()
-                 ORDER BY run_after
+                 ORDER BY run_after, created_at
                  LIMIT $2
                  FOR UPDATE SKIP LOCKED
              )
-             RETURNING id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at",
-    )
+             RETURNING {JOB_COLS}"
+    ))
     .bind(worker_id)
-    .bind(limit)
-    .fetch_all(pool)
+    .bind(room)
+    .fetch_all(&mut *tx)
     .await
-    .map_err(PdmError::Db)
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(jobs)
+}
+
+/// Record how far a running task is. Ignored once the job has left `running`,
+/// so a late update cannot paint over a finished task.
+pub async fn set_job_progress(
+    pool: &PgPool,
+    job_id: Uuid,
+    progress: i16,
+    note: &str,
+) -> Result<(), PdmError> {
+    let progress = progress.clamp(0, 100);
+    let note: String = note.chars().take(200).collect();
+    sqlx::query(
+        "UPDATE jobs SET progress = $2, progress_note = $3, updated_at = now()
+         WHERE id = $1 AND status = 'running'",
+    )
+    .bind(job_id)
+    .bind(progress)
+    .bind(note)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
 }
 
 pub async fn complete_job(
@@ -3191,12 +3308,15 @@ pub async fn complete_job(
 ) -> Result<(), PdmError> {
     let new_status = if ok { "done" } else { "failed" };
     sqlx::query(
-        "UPDATE jobs SET status = $2, last_error = $3, updated_at = now()
+        "UPDATE jobs SET status = $2, last_error = $3, updated_at = now(),
+                progress = CASE WHEN $4 THEN 100 ELSE progress END,
+                progress_note = CASE WHEN $4 THEN 'Done' ELSE progress_note END
          WHERE id = $1",
     )
     .bind(job_id)
     .bind(new_status)
     .bind(error)
+    .bind(ok)
     .execute(pool)
     .await
     .map_err(PdmError::Db)?;
@@ -3204,10 +3324,9 @@ pub async fn complete_job(
 }
 
 pub async fn get_job(pool: &PgPool, id: Uuid, org_id: Uuid) -> Result<Option<Job>, PdmError> {
-    sqlx::query_as::<_, Job>(
-        "SELECT id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at
-             FROM jobs WHERE id = $1 AND org_id = $2",
-    )
+    sqlx::query_as::<_, Job>(&format!(
+        "SELECT {JOB_COLS} FROM jobs WHERE id = $1 AND org_id = $2"
+    ))
     .bind(id)
     .bind(org_id)
     .fetch_optional(pool)
@@ -3217,10 +3336,9 @@ pub async fn get_job(pool: &PgPool, id: Uuid, org_id: Uuid) -> Result<Option<Job
 
 /// Recent jobs for an organization (dashboard "processing jobs" widget).
 pub async fn list_jobs(pool: &PgPool, org_id: Uuid, limit: i32) -> Result<Vec<Job>, PdmError> {
-    sqlx::query_as::<_, Job>(
-        "SELECT id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at
-             FROM jobs WHERE org_id = $1 ORDER BY created_at DESC LIMIT $2",
-    )
+    sqlx::query_as::<_, Job>(&format!(
+        "SELECT {JOB_COLS} FROM jobs WHERE org_id = $1 ORDER BY created_at DESC LIMIT $2"
+    ))
     .bind(org_id)
     .bind(limit)
     .fetch_all(pool)
@@ -3228,17 +3346,17 @@ pub async fn list_jobs(pool: &PgPool, org_id: Uuid, limit: i32) -> Result<Vec<Jo
     .map_err(PdmError::Db)
 }
 
-/// Non-terminal jobs (queued/running), newest first — dashboard "active jobs".
+/// Non-terminal jobs: running first, then the queue in the order they will run.
 pub async fn list_active_jobs(
     pool: &PgPool,
     org_id: Uuid,
     limit: i32,
 ) -> Result<Vec<Job>, PdmError> {
-    sqlx::query_as::<_, Job>(
-        "SELECT id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at
-             FROM jobs WHERE org_id = $1 AND status IN ('queued', 'running')
-             ORDER BY created_at DESC LIMIT $2",
-    )
+    sqlx::query_as::<_, Job>(&format!(
+        "SELECT {JOB_COLS} FROM jobs WHERE org_id = $1 AND status IN ('queued', 'running')
+             ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, created_at ASC
+             LIMIT $2"
+    ))
     .bind(org_id)
     .bind(limit)
     .fetch_all(pool)
@@ -7125,5 +7243,22 @@ mod tests {
         let head = details.first();
         assert!(head.is_some_and(|d| d.thumbnail_sha256.as_deref()
             == Some("2222222222222222222222222222222222222222222222222222222222222222")));
+    }
+}
+
+#[cfg(test)]
+mod worker_limit_parse {
+    use super::{parse_worker_cpu_cores, parse_worker_max_tasks};
+
+    #[test]
+    fn accepts_the_range_a_host_admin_can_save() {
+        assert!(matches!(parse_worker_max_tasks(1), Ok(1)));
+        assert!(matches!(parse_worker_max_tasks(64), Ok(64)));
+        assert!(matches!(parse_worker_cpu_cores(0), Ok(0)));
+        assert!(matches!(parse_worker_cpu_cores(256), Ok(256)));
+        assert!(parse_worker_max_tasks(0).is_err());
+        assert!(parse_worker_max_tasks(65).is_err());
+        assert!(parse_worker_cpu_cores(-1).is_err());
+        assert!(parse_worker_cpu_cores(257).is_err());
     }
 }

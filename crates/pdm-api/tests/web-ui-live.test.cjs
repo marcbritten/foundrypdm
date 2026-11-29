@@ -82,6 +82,7 @@ function liveContext(opts = {}){
     CUR_RELOAD:() => { reloads.push(1); return Promise.resolve(); },
     refreshApprovalsBadge:() => badges.push(1),
     render:() => reloads.push("render"),
+    refreshTasks:() => {},
     document:p.document, $:p.$,
     setTimeout:(fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout(){},
     setInterval:() => 0, clearInterval(){},

@@ -118,7 +118,7 @@ test("events read as sentences with their object; unknown codes are humanised, n
   assert.equal(text(c.eventSentence({ action: "project.updated", object_type: "project", object_id: "p1" })),
     "updated project Rig");
   assert.equal(text(c.eventSentence({ action: "laser_nest.cancel", object_type: "laser_nest", detail: "n1" })),
-    "cancelled a laser nest");
+    "cancelled a nest");
   assert.equal(text(c.eventSentence({ action: "widget.part_moved", object_type: "approval" })),
     "Widget part moved · an approval");
   for (const a of ["", null, undefined, "toString", "__proto__", "constructor"]){

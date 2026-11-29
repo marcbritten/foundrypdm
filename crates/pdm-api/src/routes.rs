@@ -1565,6 +1565,48 @@ pub async fn put_gpu_policy(
     Ok(serde_json::json!({ "gpu_policy": gpu_policy }).into())
 }
 
+#[derive(Deserialize)]
+pub struct WorkerLimitsReq {
+    pub max_tasks: i32,
+    pub cpu_cores: i32,
+}
+
+fn worker_limits_json(limits: pdm_db::WorkerLimits) -> serde_json::Value {
+    let cpu_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    serde_json::json!({
+        "max_tasks": limits.max_tasks,
+        "cpu_cores": limits.cpu_cores,
+        "cpu_count": cpu_count,
+        "saved": limits.max_tasks.is_some(),
+    })
+}
+
+/// GET /settings/worker-limits — how many background tasks may run at once, and
+/// how many CPU cores each one may use. Unset fields are null until a host
+/// admin saves them (the worker then keeps `PDM_WORKER_CONCURRENCY`).
+pub async fn get_worker_limits(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_org(&authed);
+    let limits = pdm_db::get_worker_limits(&state.pool).await?;
+    Ok(worker_limits_json(limits).into())
+}
+
+/// PUT /settings/worker-limits — host admin. The worker reads this on its next
+/// poll. `cpu_cores` of 0 means every core. Tasks past `max_tasks` stay queued.
+pub async fn put_worker_limits(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Json(body): Json<WorkerLimitsReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_host_admin(&authed)?;
+    let limits = pdm_db::set_worker_limits(&state.pool, body.max_tasks, body.cpu_cores).await?;
+    Ok(worker_limits_json(limits).into())
+}
+
 /// DELETE /settings/part-number-prefixes/{category} — remove a prefix (admin).
 pub async fn delete_part_number_prefix(
     State(state): State<AppState>,
@@ -3555,7 +3597,8 @@ pub async fn list_host_admins_handler(
     Ok(serde_json::json!({ "host_admins": host_admins }).into())
 }
 
-/// GET /jobs?limit=... — recent background jobs (dashboard processing widget).
+/// GET /jobs?limit=... — recent background jobs. `active=1` is the running work
+/// plus the queue, for the task menu.
 pub async fn list_jobs_handler(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -3563,13 +3606,22 @@ pub async fn list_jobs_handler(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     let limit = q.limit.unwrap_or(20).min(100) as i32;
-    let jobs = pdm_db::list_jobs(&state.pool, org, limit).await?;
+    let jobs = if matches!(
+        q.active.as_deref().map(str::trim),
+        Some("1" | "true" | "yes" | "on")
+    ) {
+        pdm_db::list_active_jobs(&state.pool, org, limit).await?
+    } else {
+        pdm_db::list_jobs(&state.pool, org, limit).await?
+    };
     Ok(serde_json::json!({ "jobs": jobs }).into())
 }
 
 #[derive(Deserialize)]
 pub struct JobsQuery {
     pub limit: Option<u32>,
+    /// `1` or `true`: only queued and running jobs, queue order.
+    pub active: Option<String>,
 }
 
 /// GET /approvals?status=pending&mine=true — the approval inbox, paginated.
@@ -6436,6 +6488,10 @@ pub fn api_router() -> Router<AppState> {
         .route(
             "/settings/gpu-policy",
             get(get_gpu_policy).put(put_gpu_policy),
+        )
+        .route(
+            "/settings/worker-limits",
+            get(get_worker_limits).put(put_worker_limits),
         )
         .route(
             "/settings/reading-font",

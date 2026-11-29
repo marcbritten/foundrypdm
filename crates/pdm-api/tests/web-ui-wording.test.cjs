@@ -25,7 +25,7 @@ function load(names, globals){
   }
   return context;
 }
-const JOBS = ["esc", "ownEntry", "humanize", "JOB_KINDS", "jobKindLabel", "JOB_STATES", "jobStateLabel", "jobsTable"];
+const JOBS = ["esc", "ownEntry", "humanize", "JOB_KINDS", "jobKindLabel", "JOB_STATES", "jobStateLabel", "progressBarHtml", "jobProgressHtml", "jobsTable"];
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
 
 test("the Jobs page names each job kind in words and keeps the code in the tooltip", () => {

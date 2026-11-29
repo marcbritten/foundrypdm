@@ -140,7 +140,7 @@ try { if (/[?&]nobrand(?:[=&]|$)/.test(location.search)) document.getElementById
       <a class="sb-link" href="#/tools" data-nav="tools"><span class="sb-ic"><svg class="icon"><use href="#ic-tool"/></svg></span><span class="sb-tx">Tool library</span></a>
       <a class="sb-link" href="#/post-processors" data-nav="post-processors"><span class="sb-ic"><svg class="icon"><use href="#ic-post"/></svg></span><span class="sb-tx">Post-processors</span></a>
       <a class="sb-link" href="#/sheet-metal" data-nav="sheet-metal"><span class="sb-ic"><svg class="icon"><use href="#ic-sheet-metal"/></svg></span><span class="sb-tx">Sheet metal standards</span></a>
-      <a class="sb-link" href="#/laser-nests" data-nav="laser-nests"><span class="sb-ic"><svg class="icon"><use href="#ic-nest"/></svg></span><span class="sb-tx">Laser nests</span></a>
+      <a class="sb-link" href="#/laser-nests" data-nav="laser-nests"><span class="sb-ic"><svg class="icon"><use href="#ic-nest"/></svg></span><span class="sb-tx">Nesting</span></a>
       </div>
     </div>
     <div class="sb-section" data-group="actions">
@@ -172,6 +172,13 @@ try { if (/[?&]nobrand(?:[=&]|$)/.test(location.search)) document.getElementById
       <span id="crumb" class="crumb"></span>
       <div class="top-search">
         <input id="globsearch" placeholder="Search part number, description…  ( / )" spellcheck="false">
+      </div>
+      <div class="taskmenu" id="taskmenu">
+        <button type="button" id="taskbtn" aria-haspopup="true" aria-expanded="false" aria-controls="taskdrop" title="Background tasks">
+          <span class="taskbar" id="taskbar" hidden><span id="taskbar-fill"></span></span>
+          <span id="tasklabel">Tasks</span>
+        </button>
+        <div id="taskdrop" class="taskdrop" hidden></div>
       </div>
       <button id="refreshbtn" title="Refresh now">⟳</button>
       <button id="themebtn" title="Toggle theme">◑</button>

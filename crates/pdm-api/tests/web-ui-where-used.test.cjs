@@ -75,7 +75,7 @@ test("the tab renders a plain table, escapes names, says older version in words,
   assert.match(box.innerHTML, /<a href='#\/mfg\?focus=nc-nc2'>Open the NC program<\/a>/, "a row with no name still has a link");
   ctx.DETAIL.whereUsed = { where_used: { nc_programs: [], nests: [], production_jobs: [] }, limit: 200 };
   ctx.tabWhereUsed(box);
-  assert.match(box.innerHTML, /No NC program, nest or production job uses this item yet\. Make NC programs and production jobs on the Manufacturing page, and nests on the Laser nests page\./);
+  assert.match(box.innerHTML, /No NC program, nest or production job uses this item yet\. Make NC programs and production jobs on the Manufacturing page, and nests on the Nesting page\./);
   ctx.DETAIL.whereUsed = { error: "the server answered 500" };
   ctx.tabWhereUsed(box);
   assert.match(box.innerHTML, /role='alert'><p>The Where used list did not load: the server answered 500\. Try again\.<\/p><button type='button' id='wu-retry'>Retry<\/button>/);

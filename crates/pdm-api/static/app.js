@@ -1292,7 +1292,7 @@ function syncNav(){
   const names = { dashboard:"Dashboard", projects:"Projects", explorer:"Project",
     items:"Items", search:"Search", mfg:"Manufacturing", machines:"Machines & tools",
     tools:"Tool library", "post-processors":"Post-processors", "sheet-metal":"Sheet metal standards",
-    "laser-nests":"Laser nests", jobs:"Jobs",
+    "laser-nests":"Nesting", jobs:"Jobs",
     approvals:"Approvals", activity:"Activity", bom:"Bill of materials",
     system:"System", settings:"Settings", admin:"Administration", menu:"Arrange my menu", detail:"Item" };
   let c = names[ROUTE.name] || "";
@@ -1950,7 +1950,7 @@ async function viewJobs(v){
   v.innerHTML = "<div class='head'><h2>Jobs</h2><span class='dim'>" +
     (jobs.length >= 100 ? "The latest 100 background jobs" :
       jobs.length + " recent background job" + (jobs.length === 1 ? "" : "s")) +
-    ": file conversions, previews, imports and nests.</span></div>" + jobsTable(jobs);
+    ": conversions, previews, imports and nests. Work past the task limit waits in the queue.</span></div>" + jobsTable(jobs);
 }
 
 // ── keyboard and focus ──────────────────────────────────────────────────
@@ -2126,8 +2126,8 @@ const EVENT_LABELS = {
   "user.token_created":"created an access token for {t}",
   "version.convert_solidcraft":"queued a design conversion of {t}",
   "version.regenerate_preview":"queued a new preview of {t}",
-  "laser_nest.create":"queued a laser nest", "laser_nest.rerun":"re-ran a laser nest",
-  "laser_nest.cancel":"cancelled a laser nest",
+  "laser_nest.create":"queued a nest", "laser_nest.rerun":"re-ran a nest",
+  "laser_nest.cancel":"cancelled a nest",
   "org.branding_updated":"changed the branding colors", "org.branding_reset":"reset the branding",
   "org.branding_logo_set":"uploaded a new logo", "org.branding_logo_cleared":"removed the logo",
   "org.reading_font_updated":"changed the organization's default font",
@@ -3415,9 +3415,9 @@ async function renderNestCreate(v){
   // entry points). A new nest starts with no parts: nothing is added unpicked.
   delete ROUTE._parts;
   NC.selPart = Math.max(0, Math.min(NC.selPart, NC.lines.length - 1));
-  if (!NC.name) NC.name = "Laser nest " + new Date().toISOString().slice(0,10);
+  if (!NC.name) NC.name = "Nest " + new Date().toISOString().slice(0,10);
   v.innerHTML =
-    "<div class='head'><h2>New laser nest</h2>" +
+    "<div class='head'><h2>New nest</h2>" +
     "<div class='nc-tabs'>" +
     "<button class='nc-tab" + (NC.tab==="sheets"?" on":"") + "' id='ncTabSheetsBtn'>Sheets</button>" +
     "<button class='nc-tab" + (NC.tab==="parts"?" on":"") + "' id='ncTabPartsBtn'>Parts</button>" +
@@ -3429,7 +3429,7 @@ async function renderNestCreate(v){
     "<div id='ncSheetTab' style='" + (NC.tab==="sheets"?"":"display:none") + "'>" + ncSheetsHtml() + "</div>" +
     "<div id='ncPartsTab' style='" + (NC.tab==="parts"?"":"display:none") + "'>" + ncPartsHtml() + "</div>" +
     "<div class='nc-foot'>" +
-      "<span class='dim'>Parts nest on the selected sheets. The laser gets the sizes in millimetres.</span>" +
+      "<span class='dim'>Parts nest on the selected sheets. The sheet DXF is in millimetres, for a laser or a router.</span>" +
       "<div class='grow'></div>" +
       "<span class='dim' id='ncQueueWhy' role='status'></span>" +
       "<button class='primary' id='ncQueue' aria-describedby='ncQueueWhy'>Queue nest</button>" +
@@ -3479,7 +3479,7 @@ async function queueLaserNest(){
   // Lengths go in the panel's unit (`units`); a blank field goes as null and
   // the server uses its default (the field's placeholder).
   const body = {
-    name: $("nc_name").value.trim() || "Laser nest",
+    name: $("nc_name").value.trim() || "Nest",
     units: NC.units,
     stock_width_mm: num(NC.sheets[0].width),
     stock_height_mm: num(NC.sheets[0].length),
@@ -3528,7 +3528,7 @@ async function queueLaserNest(){
     }
     const r = await api("POST", "/laser-nests", body);
     NC = ncDefaultState();
-    toast("Laser nest queued (" + r.nest.status + ")", "ok");
+    toast("Nest queued (" + r.nest.status + ")", "ok");
     go("laser-nests");
   } catch(e){ toast("Create failed: " + e.message, "err");
     NC.busy = false;
@@ -3587,10 +3587,10 @@ async function viewLaserNests(v){
     // Already rendered this panel (e.g. a timer re-render) → keep it as-is so
     // the user's in-progress form is not wiped.
     if (v.querySelector(".nc")) return;
-    v.innerHTML = "<div class='head'><h2>Laser nests</h2><span class='spinner'></span> Loading parts…</div>";
+    v.innerHTML = "<div class='head'><h2>Nesting</h2><span class='spinner'></span> Loading parts…</div>";
     try { await renderNestCreate(v); }
     catch(e){
-      v.innerHTML = "<div class='head'><h2>Laser nests</h2><div class='grow'></div>" +
+      v.innerHTML = "<div class='head'><h2>Nesting</h2><div class='grow'></div>" +
         "<button class='small' id='ncBack'>← Back</button></div>" +
         emptyState("ic-warning", "The sheet-metal parts did not load", e.message,
           "<button class='small' id='ncRetry'>Retry</button>");
@@ -3601,7 +3601,7 @@ async function viewLaserNests(v){
   }
   let d;
   try { d = await api("GET", "/laser-nests?limit=50"); }
-  catch(e){ v.innerHTML = "<div class='head'><h2>Laser nests</h2></div>" + emptyState("ic-warning", "Could not load the nests", e.message); return; }
+  catch(e){ v.innerHTML = "<div class='head'><h2>Nesting</h2></div>" + emptyState("ic-warning", "Could not load the nests", e.message); return; }
   const nests = d.nests || [];
   if (ROUTE.nest && !nests.some(n => n.id === ROUTE.nest)){
     const one = await api("GET", "/laser-nests/" + encodeURIComponent(ROUTE.nest)).catch(() => null);
@@ -3609,8 +3609,8 @@ async function viewLaserNests(v){
   }
   const disp = smDisp();
   v.innerHTML =
-    "<div class='head'><h2>Laser nests</h2>" +
-    "<span class='dim'>Nests that the Sparrow engine made from flat patterns.</span>" +
+    "<div class='head'><h2>Nesting</h2>" +
+    "<span class='dim'>Flat patterns laid out on sheets for a laser or a router.</span>" +
     "<div class='grow'></div>" +
     "<span class='dim'>Sizes in:</span> " +
     "<div class='seg' id='ln-disp'>" +
@@ -3620,7 +3620,7 @@ async function viewLaserNests(v){
     "<button class='primary' id='lnNew'>+ New nest</button></div>" +
     (nests.length
       ? "<div class='card ln-list'>" + nests.map(n => nestRow(n)).join("") + "</div>"
-      : emptyState("ic-sheet-metal", "No laser nests yet",
+      : emptyState("ic-sheet-metal", "No nests yet",
           "Create one from sheet-metal parts, or from the Items view."));
   $("ln-disp").onclick = e => {
     const b = e.target.closest("[data-disp]"); if (!b) return;
@@ -3743,7 +3743,7 @@ function sheetCard(nestId, s){
 // as "nest-package (1).zip"; characters a file system refuses become "-".
 function nestFileName(name, suffix){
   const base = String(name || "").replace(/[\\/:*?"<>|\x00-\x1f]+/g, "-").replace(/\s+/g, " ").trim();
-  return (base || "laser nest") + suffix;
+  return (base || "nest") + suffix;
 }
 async function downloadNestSheet(nestId, idx, name){
   try {
@@ -4285,18 +4285,146 @@ const JOB_KINDS = { "preview.render":"Preview", "cad.convert":"CAD conversion", 
 const JOB_STATES = { dead:"Failed, no retries left" };
 function jobStateLabel(s){ return ownEntry(JOB_STATES, String(s || "")) || humanize(s); }
 function jobKindLabel(kind){ const k = ownEntry(JOB_KINDS, String(kind || "")); return k || humanize(kind); }
+const JOB_NAMES = {
+  "laser.nest":"Nest", "design.analyze":"Measure design", "preview.render":"Preview",
+  "cad.convert":"Convert CAD", "cad.solidcraft":"SolidCraft conversion",
+  "sheet.flat-pattern":"Flat pattern", "onshape.import":"Onshape import"
+};
+function jobName(j){
+  const kind = j && j.kind;
+  return ownEntry(JOB_NAMES, kind) || kind || "Task";
+}
+function jobDetail(j){
+  const p = (j && j.payload) || {};
+  const bits = [];
+  if (p.filename) bits.push(String(p.filename));
+  if (p.name) bits.push(String(p.name));
+  if (j && j.progress_note && j.progress_note !== "Done" && j.progress_note !== "Starting")
+    bits.push(String(j.progress_note));
+  return bits.filter(Boolean).join(" · ");
+}
+function taskGroups(jobs){
+  const list = jobs || [];
+  return {
+    running: list.filter(j => j.status === "running"),
+    queued: list.filter(j => j.status === "queued")
+  };
+}
+// One line for the header button: how much is running, how much is still waiting.
+function taskSummary(jobs){
+  const g = taskGroups(jobs);
+  const n = g.running.length, q = g.queued.length;
+  if (!n && !q) return { label:"Tasks", pct:0, indeterminate:false, idle:true };
+  const known = g.running.map(j => j.progress).filter(p => typeof p === "number");
+  const pct = known.length ? Math.round(known.reduce((a, b) => a + b, 0) / known.length) : 0;
+  return {
+    label: (n ? n + " running" : "Idle") + (q ? " · " + q + " queued" : ""),
+    pct, indeterminate: n > 0 && !known.length, idle: false
+  };
+}
+function progressBarHtml(pct, indeterminate, wide){
+  const w = Math.max(0, Math.min(100, Number(pct) || 0));
+  return "<span class='pbar" + (indeterminate ? " indeterminate" : "") + (wide ? " wide" : "") + "'>" +
+    "<span style='width:" + (indeterminate ? "40%" : w + "%") + "'></span></span>";
+}
+function taskDropHtml(jobs){
+  const g = taskGroups(jobs);
+  const foot = "<div class='row' style='margin-top:8px'><button type='button' class='small' id='taskall'>All jobs</button></div>";
+  if (!g.running.length && !g.queued.length)
+    return "<p class='dim taskempty'>Nothing is running or waiting.</p>" + foot;
+  const row = j => {
+    const known = typeof j.progress === "number";
+    return "<div class='taskrow'><div class='taskhd'><span>" + esc(jobName(j)) + "</span>" +
+      "<span class='dim'>" + (j.status === "queued" ? "Queued" : (known ? j.progress + "%" : "Running")) + "</span></div>" +
+      (jobDetail(j) ? "<div class='dim tasksub'>" + esc(jobDetail(j)) + "</div>" : "") +
+      (j.status === "running" ? progressBarHtml(known ? j.progress : 0, !known, true) : "") +
+      "</div>";
+  };
+  let html = "";
+  if (g.running.length) html += "<div class='tasksec'>Running</div>" + g.running.map(row).join("");
+  if (g.queued.length) html += "<div class='tasksec'>Queue</div>" + g.queued.map(row).join("");
+  return html + foot;
+}
+function jobProgressHtml(j){
+  if (!j) return "";
+  if (j.status === "queued") return "<span class='dim'>Queued</span>";
+  if (j.status === "failed" || j.status === "dead") return "<span class='dim'>Stopped</span>";
+  if (j.status === "done") return progressBarHtml(100, false, false);
+  const known = typeof j.progress === "number";
+  return progressBarHtml(known ? j.progress : 0, !known, false) +
+    (j.progress_note ? " <span class='dim'>" + esc(j.progress_note) + "</span>" : "");
+}
 function jobsTable(list){
   if (!list.length) return "<div class='empty'>No background jobs.</div>";
-  const stat = s => s === "done" ? "done" : (s === "failed" ? "failed" :
-    (s === "pending" ? "pending" : "active"));
-  return "<table><thead><tr><th>Job</th><th>Status</th><th>Attempts</th><th>Since</th><th>Error</th></tr></thead><tbody>" +
-    list.map(j => "<tr><td title='" + esc(j.kind) + "'>" + esc(jobKindLabel(j.kind)) + "</td>" +
+  const stat = s => s === "done" ? "done" : (s === "failed" || s === "dead" ? "failed" :
+    (s === "queued" || s === "pending" ? "pending" : "active"));
+  return "<table><thead><tr><th>Job</th><th>Status</th><th>Progress</th><th>Attempts</th><th>Since</th><th>Error</th></tr></thead><tbody>" +
+    list.map(j => "<tr data-jid='" + esc(j.id) + "'><td title='" + esc(j.kind) + "'>" + esc(jobKindLabel(j.kind)) + "</td>" +
       "<td><span class='jobstat " + stat(j.status) + "'>" + esc(jobStateLabel(j.status)) + "</span></td>" +
+      "<td>" + jobProgressHtml(j) + "</td>" +
       "<td class='muted'>" + j.attempts + "/" + j.max_attempts + "</td>" +
       "<td class='muted'>" + fmtTime(j.created_at) + "</td>" +
       "<td class='dim mono' style='max-width:170px;overflow:hidden;text-overflow:ellipsis' title='" + esc(j.last_error || "") + "'>" +
       esc(j.last_error || "") + "</td></tr>").join("") +
     "</tbody></table>";
+}
+// Header task menu. Polled with fetch so a stale sign-in does not open the
+// sign-in dialog on its own; live job events refresh it as well.
+const TASKS = { jobs: [], open: false, busy: false };
+function paintTasks(jobs){
+  TASKS.jobs = jobs || [];
+  const s = taskSummary(TASKS.jobs);
+  const label = $("tasklabel");
+  if (label) label.textContent = s.label;
+  const bar = $("taskbar"), fill = $("taskbar-fill");
+  if (bar){
+    bar.hidden = s.idle;
+    bar.classList.toggle("indeterminate", s.indeterminate);
+  }
+  if (fill) fill.style.width = s.indeterminate ? "" : s.pct + "%";
+  const btn = $("taskbtn");
+  if (btn){
+    btn.setAttribute("aria-expanded", TASKS.open ? "true" : "false");
+    btn.title = s.idle ? "Background tasks" : s.label;
+  }
+  const drop = $("taskdrop");
+  if (drop){
+    drop.hidden = !TASKS.open;
+    if (TASKS.open){
+      const html = taskDropHtml(TASKS.jobs);
+      if (drop.dataset.html !== html){
+        drop.dataset.html = html;
+        drop.innerHTML = html;
+        const all = $("taskall");
+        if (all) all.onclick = () => { TASKS.open = false; paintTasks(TASKS.jobs); go("jobs"); };
+      }
+    }
+  }
+  if (ROUTE.name === "jobs" || ROUTE.name === "dashboard"){
+    for (const j of TASKS.jobs){
+      const row = document.querySelector("tr[data-jid='" + String(j.id).replace(/"/g, "") + "']");
+      if (!row || row.children.length < 3) continue;
+      const pill = row.children[1].querySelector(".jobstat");
+      if (pill){
+        pill.textContent = jobStateLabel(j.status);
+        pill.className = "jobstat " + (j.status === "done" ? "done" : (j.status === "failed" || j.status === "dead" ? "failed" : (j.status === "queued" ? "pending" : "active")));
+      }
+      row.children[2].innerHTML = jobProgressHtml(j);
+    }
+  }
+}
+async function refreshTasks(){
+  if (!ME || !TOKEN || TASKS.busy || document.hidden) return;
+  TASKS.busy = true;
+  try {
+    const r = await fetch("/jobs?active=1&limit=40", {
+      headers: { "Authorization": "Bearer " + TOKEN }, cache: "no-store"
+    });
+    if (!r.ok) return;
+    const d = await r.json();
+    paintTasks(d.jobs || []);
+  } catch(e) { /* the next poll tries again */ }
+  finally { TASKS.busy = false; }
 }
 async function viewDashboard(v){
   if (!PROJECTS.length || !USERS.length) await loadCommon();
@@ -4470,7 +4598,7 @@ async function viewItems(v){
     if (!n) return "";
     return "<div class='bulkbar'><b>" + n + " selected</b>" +
       "<button class='small' id='bsmflat'>Export flat patterns</button>" +
-      "<button class='small primary' id='blast'>Create laser nest</button>" +
+      "<button class='small primary' id='blast'>Create nest</button>" +
       "<div class='grow'></div>" +
       "<button class='small' id='bsmclear'>Clear</button></div>";
   };
@@ -6486,14 +6614,15 @@ function nestBlankHint(key, unit){
 
 async function viewSettings(v){
   const canEdit = isRole("admin");
-  const [d, gp, mail, osh, proj, preview, nestDef] = await Promise.all([
+  const [d, gp, mail, osh, proj, preview, nestDef, taskLim] = await Promise.all([
     api("GET", "/settings/part-number-prefixes").catch(() => ({ prefixes: [] })),
     api("GET", "/settings/gpu-policy").catch(() => ({ gpu_policy: "auto" })),
     api("GET", "/settings/mail").catch(() => ({})),
     api("GET", "/settings/onshape").catch(() => ({})),
     api("GET", "/projects").catch(() => ({ projects: [] })),
     api("GET", "/settings/preview-style").catch(() => ({preview_style:"transparent"})),
-    api("GET", "/settings/nest-defaults").catch(() => ({ defaults: null }))
+    api("GET", "/settings/nest-defaults").catch(() => ({ defaults: null })),
+    api("GET", "/settings/worker-limits").catch(() => ({ max_tasks: null, cpu_cores: null, cpu_count: null }))
   ]);
   const nd = nestDef.defaults || {};
   const prefixes = d.prefixes || [];
@@ -6516,6 +6645,23 @@ async function viewSettings(v){
     (canEdit ? "<button id='preview-style-save'>Save preview style</button>" + unsavedHTML() : "") + "</div>" +
     "<p class='dim' id='preview-style-hint'>Default: Transparent product render.</p>" +
     gpuPickerHTML(gpuPolicy, isHostAdmin()) + hostOnlyNote() + "</div>" +
+    "<h2 class='sec'>Background tasks</h2>" +
+    "<div class='card' data-section='tasks'><p class='dim'>Nests, previews, conversions and imports run in the background. " +
+    "Only this many run at once; the rest wait in the queue, in the order they were added. " +
+    "Each running task is asked to use at most this many CPU cores.</p>" +
+    "<div class='grid2'>" +
+      setInput("task-max", "Tasks at once", taskLim.max_tasks == null ? "" : taskLim.max_tasks,
+        Object.assign({ inputmode:"numeric", placeholder:"2",
+          hint:"From 1 to 64. Blank saves 2. Until you save, the worker uses PDM_WORKER_CONCURRENCY (built-in 2)." },
+          { canEdit: isHostAdmin() })) +
+      setInput("task-cores", "CPU cores per task", taskLim.cpu_cores == null ? "" : taskLim.cpu_cores,
+        Object.assign({ inputmode:"numeric", placeholder:"0",
+          hint:"0 uses every core" + (taskLim.cpu_count ? " (" + taskLim.cpu_count + " on this machine)" : "") +
+            ". The nesting solver, OpenMP and BLAS are told this limit. Blank saves 0." },
+          { canEdit: isHostAdmin() })) +
+    "</div>" +
+    (isHostAdmin() ? "<div class='row' style='margin-top:10px'><button id='task-lim-save'>Save task limits</button>" + unsavedHTML() + "</div>" : "") +
+    hostOnlyNote() + "</div>" +
     "<h2 class='sec'>Mail server</h2>" +
     "<div class='card' data-section='mail'><p class='dim'>SMTP used when you invite a user.</p>" +
     "<div class='grid2'>" +
@@ -6549,8 +6695,8 @@ async function viewSettings(v){
     (canEdit ? "<div class='row' style='margin-top:10px'><button id='os-save'>Save Onshape</button>" +
       "<span class='dim' id='os-stat'>" + (osh.configured ? "Status: configured" : "Status: not configured") + "</span>" + unsavedHTML() + "</div>" : "") +
     "</div>" +
-    "<h2 class='sec'>Laser nesting defaults</h2>" +
-    "<div class='card' data-section='nd'><p class='dim'>Pre-fills the New laser nest panel. A blank field keeps the panel's built-in value, shown under it. " +
+    "<h2 class='sec'>Nesting defaults</h2>" +
+    "<div class='card' data-section='nd'><p class='dim'>Pre-fills the New nest panel. A blank field keeps the panel's built-in value, shown under it. " +
     "Units of measure applies to the sheet and spacing fields. A change converts the values on screen.</p>" +
     "<div class='grid2'>" +
       setSelect("nd-units", "Units of measure", [["in","Inches"],["mm","Millimetres"]], ndUnits, Object.assign({ hint:"Default: Inches." }, ro)) +
@@ -6596,6 +6742,28 @@ async function viewSettings(v){
   if ($("preview-style-save")) $("preview-style-save").onclick = () =>
     saveSection($("preview-style-save"), "Saving…", "Preview style",
       () => api("PUT", "/settings/preview-style", { preview_style: $("preview-style").value }));
+  if ($("task-lim-save")) $("task-lim-save").onclick = () => {
+    const maxRaw = $("task-max").value.trim();
+    const coresRaw = $("task-cores").value.trim();
+    const maxN = Number(maxRaw === "" ? "2" : maxRaw);
+    const coresN = Number(coresRaw === "" ? "0" : coresRaw);
+    if (!Number.isInteger(maxN) || maxN < 1 || maxN > 64){
+      fieldProblem("task-max", "Enter a whole number from 1 to 64, or leave it blank for 2.");
+      $("task-max").focus();
+      return;
+    }
+    if (!Number.isInteger(coresN) || coresN < 0 || coresN > 256){
+      fieldProblem("task-cores", "Enter a whole number from 0 to 256, or leave it blank to use every core.");
+      $("task-cores").focus();
+      return;
+    }
+    return saveSection($("task-lim-save"), "Saving…", "Task limits",
+      () => api("PUT", "/settings/worker-limits", { max_tasks: maxN, cpu_cores: coresN })).then(saved => {
+        if (!saved) return;
+        if ($("task-max").value.trim() === maxRaw) $("task-max").value = String(saved.max_tasks);
+        if ($("task-cores").value.trim() === coresRaw) $("task-cores").value = String(saved.cpu_cores);
+      });
+  };
   const mailSave = $("mail-save");
   if (mailSave) mailSave.onclick = async () => {
     const ps = $("mail-port").value.trim();
@@ -7735,7 +7903,7 @@ async function viewDetail(v){
     ].concat(head ? [changeKindField(head)] : []), "Check in v" + ((base || 0) + 1),
       "<div class='modal-note' style='margin-bottom:10px'>" + esc(file.name) + " (" + bytes(file.size) + ")" +
       (head ? " · goes on top of v" + base + ", the version shown on this page.<br>A design change flags the NC programs " +
-        "and laser nests made from this item for review. A minor update (a drawing or property change, with no change to the geometry) does not." : "") +
+        "and nests made from this item for review. A minor update (a drawing or property change, with no change to the geometry) does not." : "") +
       "</div>");
     if (!f) return;
     const row = uploadPanel().add(it.part_number + ": " + file.name);
@@ -7830,7 +7998,7 @@ function tabWhereUsed(box){
   const rows = whereUsedRows(w, head ? head.seq : null);
   if (!rows.length){
     box.innerHTML = "<div class='empty'>No NC program, nest or production job uses this item yet. " +
-      "Make NC programs and production jobs on the Manufacturing page, and nests on the Laser nests page.</div>";
+      "Make NC programs and production jobs on the Manufacturing page, and nests on the Nesting page.</div>";
     return;
   }
   const full = ["nc_programs", "nests", "production_jobs"].some(k => (w[k] || []).length >= used.limit);
@@ -8761,6 +8929,7 @@ function liveFlush(){
   if (!ME) return;
   if (AUTO_REFRESH && hints.some(h => h.object_type === "*" || h.object_type === "approval_request" ||
     /^item\.(release|lifecycle)/.test(h.action || ""))) refreshApprovalsBadge();
+  if (hints.some(h => h.object_type === "job" || h.object_type === "*")) refreshTasks();
   const mine = hints.filter(liveConcerns);
   if (!mine.length) return;
   // Any change refreshes an opted-in list, the user's own too: a desktop client or agent acting as
@@ -8890,6 +9059,25 @@ function liveBarHide(){
     };
   }
   wireSidebar(document, localStorage);
+  const taskBtn = $("taskbtn");
+  if (taskBtn) taskBtn.onclick = e => {
+    e.stopPropagation();
+    TASKS.open = !TASKS.open;
+    paintTasks(TASKS.jobs);
+    if (TASKS.open) refreshTasks();
+  };
+  document.addEventListener("click", e => {
+    const menu = $("taskmenu");
+    if (!TASKS.open || (menu && menu.contains(e.target))) return;
+    TASKS.open = false;
+    paintTasks(TASKS.jobs);
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key !== "Escape" || !TASKS.open) return;
+    TASKS.open = false;
+    paintTasks(TASKS.jobs);
+  });
+  setInterval(refreshTasks, 3000);
   $("refreshbtn").onclick = () => (CUR_RELOAD ? CUR_RELOAD() : render(true));
   $("refreshbtn").addEventListener("click", () => liveBarHide());
   const autoRefresh = document.createElement("button");
