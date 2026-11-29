@@ -160,10 +160,10 @@ Beyond stock, spacing, grain, and mirrors:
 
 Grain, spacing, mirrors, step angle, priority, bounding-box, origin, and
 nesting corner are enforced by the engine. Guillotine, common edge, fill
-direction, fill-all-sheets, optimized pairs, minimum/filler qty, and
-sheet-sheet distance are stored on the run and surfaced in the manifest and
-preview (the layout preferences are recorded even where the engine treats them
-as advisory).
+direction, fill-all-sheets, optimized pairs, minimum/filler qty,
+sheet-sheet distance, and automatic sheet origins are stored on the run and
+surfaced in the manifest and preview (the layout preferences are recorded even
+where the engine treats them as advisory).
 
 **Nesting corner and mirroring.** The solver always fills from the lower-left.
 Upper-right is reached by turning the whole layout 180°. Lower-right and
