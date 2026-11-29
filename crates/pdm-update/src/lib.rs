@@ -38,6 +38,9 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 const MAX_RELEASE_BYTES: u64 = 4 * 1024 * 1024;
 /// A release asset (the new pdm-cli binary in a tarball) may be this big.
 pub const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
+/// A release asset (the new solidcraft-cli binary in a tarball) may be this big:
+/// the kernel-embedded CLI ships far past the pdm-cli cap.
+const CAD_CLI_MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 /// The request the update check makes never waits longer than this.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// More assets than this are ignored (the release JSON is hostile input).
