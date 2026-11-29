@@ -132,18 +132,16 @@ test("fetchAllItems follows has_more, dedupes and reports the total", async () =
   assert.equal(capped.complete, false);
 });
 
-test("Project item counts come from the server total, not a capped list", async () => {
+test("Project item counts come from one request for every project, not a capped list", async () => {
+  const urls = [];
   const ctx = loadFunctions(["projectItemCounts"], {
-    api: async (m, url) => {
-      if (url.startsWith("/projects/bad/")) throw new Error("boom");
-      assert.match(url, /limit=1&include_archived=true$/);
-      return { items:[{ id:"x" }], total: url.includes("/big/") ? 312 : 2 };
-    },
+    api: async (m, url) => { urls.push(url); return { item_counts: { big: 312, small: 2 } }; },
   });
-  const c = await ctx.projectItemCounts([{ id:"big" }, { id:"small" }, { id:"bad" }]);
+  const c = await ctx.projectItemCounts([{ id:"big" }, { id:"small" }, { id:"empty" }]);
+  assert.deepEqual(urls, ["/projects/item-counts"]);
   assert.equal(c.big, 312);
   assert.equal(c.small, 2);
-  assert.equal(c.bad, undefined);
+  assert.equal(c.empty, 0, "a project the answer leaves out has no items");
 });
 
 test("Item rows: the name is a link with its full text; sort state is announced", () => {
