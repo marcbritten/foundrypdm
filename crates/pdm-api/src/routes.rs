@@ -1180,7 +1180,8 @@ pub async fn get_dutchman(
     let env_off = pdm_update::dutchman_update_disabled();
     let setting = auto_update_setting(&state, pdm_db::AutoUpdateTarget::Dutchman).await;
     Ok(serde_json::json!({
-        "path": path,
+        // Where Dutchman lives on the host: host admins only, as for the CAD CLI.
+        "path": host_path(&authed, path),
         "installed": installed,
         "info": info,
         "settings": settings,
