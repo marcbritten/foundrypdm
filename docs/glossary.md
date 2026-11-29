@@ -149,31 +149,31 @@ Not: commit message, message (for the note).
 
 ### Version
 
-One saved state of an item's file. Each check-in adds a version and never changes an earlier one. The portal numbers the versions of an item in check-in order as v1, v2 and v3. This number is the `seq` field. It is not the "V" number of a major version.
+One saved state of an item's file. Each check-in adds a version and never changes an earlier one. The portal numbers the versions of an item in check-in order as v1, v2 and v3. This number is the `seq` field. Each version after v1 is a design change or a minor update, and the Versions tab shows which.
 
-Not: none found.
+Not: iteration, V2 - R3.
 
 ### Major version
 
-A group of versions that starts with a design change. The portal writes it with a capital V, such as V2. The code calls it `file_versions.version`.
+A group of versions that starts with a design change. The API and the database keep this number as `file_versions.version`. The portal does not show it.
 
 Not: none found.
 
 ### V2 - R3
 
-The label that the check-in dialog and the item header show for a version. "V2" is the major version. "R3" is the third check-in in that major version. The code calls the R number `file_versions.revision`. The R number is not a revision label (see [Revision](#revision)).
+An older label for a version: "V2" is the major version and "R3" is the third check-in in it. The portal does not show this label. The API keeps the two numbers as `file_versions.version` and `file_versions.revision`. The server still writes the label as the `revision_label` of a nest part.
 
 Not: none found.
 
 ### Design change
 
-A check-in that starts a new major version, for example from V2 - R3 to V3 - R1. The server marks the NC programs of the item as outdated and the nests that use it as stale.
+A check-in that starts a new major version. The server marks the NC programs of the item as outdated and the nests that use it as stale. The Versions tab names the version a design change.
 
 Not: major revision, new version (for this choice).
 
 ### Minor update
 
-A check-in that stays in the current major version, for example from V2 - R3 to V2 - R4. This check-in does not mark NC programs as outdated or nests as stale.
+A check-in that stays in the current major version. This check-in does not mark NC programs as outdated or nests as stale. The Versions tab names the version a minor update.
 
 Not: revision (for this choice), minor revision.
 
@@ -181,7 +181,7 @@ Not: revision (for this choice), minor revision.
 
 A label, such as A or B, that a release puts on one version. A revision never changes and never moves to another version. The labels go A, B, C unless the user who releases types another label. The Revisions tab lists them.
 
-Not: rev, tag, release (for the label).
+Not: rev, tag, release (for the label), R number.
 
 ### Release
 
@@ -241,7 +241,7 @@ Not: approval (for the request), task.
 
 ### Machine
 
-A record for one machine in the shop, such as a CNC router, a laser cutter or a 3D printer. The Machines & Tools page lists the machines.
+A record for one machine in the shop, such as a CNC router, a laser cutter or a 3D printer. The Machines & tools page lists the machines.
 
 Not: device, station.
 
@@ -307,7 +307,7 @@ Not: sheet metal settings.
 
 ### Sheet metal standard
 
-A shared record of bend data for one material at one thickness. The Sheet Metal Standards page lists them. The Sheet metal tab of an item offers their material names.
+A shared record of bend data for one material at one thickness. The Sheet metal standards page lists them. The Sheet metal tab of an item offers their material names.
 
 Not: sheet metal spec (for the shared record).
 
@@ -319,7 +319,7 @@ Not: unfold, blank, DXF (alone).
 
 ### Nest
 
-A layout of flat patterns on one or more sheets. The nesting engine makes it in a background job. A nest keeps the exact versions and flat patterns that it used. Re-run makes a new nest from the same parts. When a user checks in a design change to a source item, the server marks the nest as stale and does not change it. The Laser Nests page lists the nests.
+A layout of flat patterns on one or more sheets. The nesting engine makes it in a background job. A nest keeps the exact versions and flat patterns that it used. Re-run makes a new nest from the same parts. When a user checks in a design change to a source item, the server marks the nest as stale and does not change it. The Laser nests page lists the nests.
 
 Not: nest run, nesting run, layout (alone).
 

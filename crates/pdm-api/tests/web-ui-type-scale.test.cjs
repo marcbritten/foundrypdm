@@ -67,7 +67,7 @@ test("numbers compared down a column use tabular, right-aligned digits (Y6)", ()
   assert.equal(num.get("text-align"), "right");
   assert.match(app, /<th class='num'>Size<\/th><th>Added<\/th>/);
   assert.match(app, /"<td class='muted num'>" \+ bytes\(doc\.size_bytes\)/);
-  assert.match(app, /<th class='num'>Size<\/th><th>SHA-256<\/th>/);
+  assert.match(app, /<th class='num'>Size<\/th><th>File hash<\/th>/);
   assert.match(app, /"<td class='muted num'>" \+ bytes\(vv\.size_bytes\)/);
 });
 

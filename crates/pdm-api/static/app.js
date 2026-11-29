@@ -52,7 +52,7 @@ const BLOB_MAP = new Map();
 let PZ = null;
 
 // ── API ──────────────────────────────────────────────────────────────────
-// A failed request throws an Error whose message reads on its own or after a "Couldn't …: " prefix:
+// A failed request throws an Error whose message reads on its own or after a "Could not …: " prefix:
 // the server's message without its category prefix, or a plain sentence for the status when the
 // body is empty, an HTML error page (a proxy's 502) or too long to be a message. The error also
 // carries status, code (the server's error code) and detail (the cleaned server text, may be "").
@@ -64,7 +64,7 @@ async function api(method, path, body, rawBody, retried){
   else if (body !== undefined){ headers["Content-Type"] = "application/json"; payload = JSON.stringify(body); }
   let r;
   try { r = await fetch(path, { method, headers, body: payload }); }
-  catch(e){ const ne = new Error("network error — is the server reachable?"); ne.status = 0; ne.code = "network"; throw ne; }
+  catch(e){ const ne = new Error("cannot reach the server, so check that it is running"); ne.status = 0; ne.code = "network"; throw ne; }
   const ctype = r.headers.get("content-type") || "";
   let data;
   if (ctype.includes("application/json")) data = await r.json().catch(()=>null);
@@ -109,15 +109,15 @@ function apiErrorText(status, data){
   const own = (status === 404 && !says) || status >= 500;
   let plain;
   if (status === 401) plain = code === "session_expired"
-    ? "your session expired — sign in again to continue"
-    : "your session ended — sign in again to continue";
-  else if (status === 403) plain = "you don't have permission to do this";
-  else if (status === 404) plain = "not found; it may have been deleted";
-  else if (status === 409) plain = "someone else changed it first; reload and try again";
+    ? "your session expired, so sign in again to continue"
+    : "your session ended, so sign in again to continue";
+  else if (status === 403) plain = "the server refused access to this";
+  else if (status === 404) plain = "not found, maybe because someone deleted it";
+  else if (status === 409) plain = "someone else changed it first, so reload and try again";
   else if (status === 413) plain = "the file is larger than the server accepts";
   else if (status === 502 || status === 503 || status === 504)
-    plain = "the server did not answer; try again in a moment, and check the server log if it keeps happening";
-  else if (status >= 500) plain = "the server ran into a problem; check the server log if it keeps happening";
+    plain = "the server did not answer, so try again in a moment or check the server log";
+  else if (status >= 500) plain = "the server had a problem, so check the server log if it keeps happening";
   else plain = "the server refused the request";
   const message = status === 401 || (status === 404 && !says) ? plain
     : (!own && detail) || plain + " (HTTP " + status + ")";
@@ -149,7 +149,7 @@ function reauth(again, expired){
     try {
       r = await fetch("/auth/login", { method:"POST", headers:{ "Content-Type":"application/json" },
         body: JSON.stringify({ username: v.email.trim(), password: v.password, ...(v.org.trim() ? { org: v.org.trim() } : {}) }) });
-    } catch(e){ throw new Error("network error — is the server reachable?"); }
+    } catch(e){ throw new Error("cannot reach the server, so check that it is running"); }
     const d = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(r.status === 401 ? "The email or password is not right." : apiErrorText(r.status, d).message);
     return d;
@@ -487,7 +487,7 @@ async function prepareLogo(file){
       i.src = url;
     });
     const w = img.naturalWidth, h = img.naturalHeight;
-    if (!svg && (w < 16 || h < 16)) throw new Error("the image is " + w + " × " + h + " px; it needs at least 16 px each way.");
+    if (!svg && (w < 16 || h < 16)) throw new Error("the image is " + w + " × " + h + " px. It must be at least 16 px wide and 16 px tall.");
     if (!svg && file.size <= 256 * 1024 && w <= 2048 && h <= 2048) return file;
     const size = logoCanvasSize(w, h);
     const canvas = document.createElement("canvas");
@@ -495,7 +495,7 @@ async function prepareLogo(file){
     canvas.getContext("2d").drawImage(img, 0, 0, size.w, size.h);
     const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
     if (!blob) throw new Error("that image could not be converted to PNG.");
-    if (blob.size > 256 * 1024) throw new Error("the converted logo is larger than 256 KB; try a simpler image.");
+    if (blob.size > 256 * 1024) throw new Error("the converted logo is larger than 256 KB. Try a simpler image.");
     return blob;
   } finally { URL.revokeObjectURL(url); }
 }
@@ -521,7 +521,7 @@ async function mountBrandingCard(v, focusHead){
       card.innerHTML = "<p class='dim'>This server does not support branding yet. Update the server to set a name, logo and colors here.</p>";
       return;
     }
-    card.innerHTML = "<p class='errtext' role='alert'>Couldn't load the branding settings: " + esc(e.message) + "</p>" +
+    card.innerHTML = "<p class='errtext' role='alert'>Could not load the branding settings: " + esc(e.message) + "</p>" +
       "<button type='button' id='brand-retry'>Retry</button>";
     card.querySelector("#brand-retry").onclick = () => { sec.remove(); mountBrandingCard(v, true); };
     return;
@@ -562,7 +562,7 @@ function renderBrandEditor(card, st){
     "<h3 class='brand-h'>Name</h3>" +
     "<div class='modal-field'><label for='brand-name'>Display name</label>" +
     "<input id='brand-name' maxlength='60' placeholder='Foundry PDM' value='" + esc("name" in d ? d.name : (b.display_name || "")) + "' aria-describedby='brand-name-hint brand-name-err'>" +
-    "<p class='dim' id='brand-name-hint'>Replaces the product name in the sidebar, on the sign-in page and in the browser tab. Up to 60 characters; empty shows Foundry PDM.</p>" +
+    "<p class='dim' id='brand-name-hint'>Replaces the product name in the sidebar, on the sign-in page and in the browser tab. Up to 60 characters. When it is empty, the portal shows Foundry PDM.</p>" +
     "<p class='errtext' id='brand-name-err' role='alert'></p></div>" +
     "<div class='row'><button type='button' id='brand-name-save'>Save name</button><span class='dim' id='brand-name-status' role='status'></span></div>" +
     "<h3 class='brand-h'>Logo</h3>" +
@@ -571,7 +571,7 @@ function renderBrandEditor(card, st){
         ? "<img class='brand-logo' data-brand-tile alt='Logo on the " + esc(label) + " theme'>"
         : "<span class='muted'>" + esc(label) + ": no logo, the mark and name are shown</span>") + "</div>").join("") + "</div>" +
     "<p class='dim'>" + (logo ? esc(logo.width + " × " + logo.height + " px, " + (logo.mime === "image/webp" ? "WebP" : "PNG") + ", " + bytes(logo.bytes)) + ". " : "") +
-    "PNG or WebP up to 256 KB; an SVG is converted to PNG in your browser. The logo is shown up to 28 px tall in the sidebar and 40 px on the sign-in page, so upload at least twice that. " +
+    "PNG or WebP up to 256 KB. Your browser converts an SVG to PNG. The logo is shown up to 28 px tall in the sidebar and 40 px on the sign-in page, so upload at least twice that. " +
     "The tiles show it on each theme's panels, with this organization's colors.</p>" +
     "<div class='row'><input type='file' id='brand-file' accept='.png,.webp,.svg,image/png,image/webp,image/svg+xml' hidden>" +
     "<button type='button' id='brand-upload'>" + (logo ? "Replace logo…" : "Upload logo…") + "</button>" +
@@ -606,7 +606,7 @@ function renderBrandEditor(card, st){
         done();
         await loadOrgBranding(st.view);
         status.textContent = "Saved.";
-      } catch(e){ err.textContent = "Couldn't save: " + e.message; }
+      } catch(e){ err.textContent = "Could not save: " + e.message; }
       finally { btn.disabled = false; btn.textContent = label; }
     };
   };
@@ -635,7 +635,7 @@ function renderBrandEditor(card, st){
       card.querySelector("#brand-logo-status").textContent = "Logo saved.";
       card.querySelector("#brand-upload").focus();
     } catch(e){
-      err.textContent = "Couldn't upload the logo: " + e.message;
+      err.textContent = "Could not upload the logo: " + e.message;
       up.disabled = false; up.textContent = label; up.focus();
     }
   };
@@ -706,7 +706,7 @@ function renderBrandColors(card, st){
   const label = (BRAND_THEMES.find(([id]) => id === t) || [t, t])[1];
   const eff = brandEffective(st, t), defs = st.defaults[t] || {};
   box.innerHTML =
-    "<p class='dim'>Each theme keeps its own colors, high contrast included. Text that falls below WCAG AA is listed as you choose; saving still works.</p>" +
+    "<p class='dim'>Each theme keeps its own colors, high contrast included. As you choose, the portal lists text that falls below WCAG AA. You can still save.</p>" +
     "<div class='row'><span class='dim' id='brand-theme-l'>Theme</span><div class='seg' role='group' aria-labelledby='brand-theme-l'>" +
     BRAND_THEMES.map(([id, name]) => "<button type='button' data-brand-theme='" + id + "' aria-pressed='" + (id === t) + "'" +
       (id === t ? " class='on'" : "") + ">" + esc(name) + "</button>").join("") + "</div></div>" +
@@ -826,7 +826,7 @@ async function saveBrandColors(card, st){
     catch(e){
       box.inert = false; btn.textContent = "Save colors";
       const err = card.querySelector("#brand-colors-err");
-      if (err) err.textContent = "Couldn't save the colors: " + e.message;
+      if (err) err.textContent = "Could not save the colors: " + e.message;
       return;
     } finally { st.saving = false; }
   }
@@ -1002,7 +1002,7 @@ function openModal(title, fields, submit, extraHtml, into){
       wrap.setAttribute("aria-busy", on ? "true" : "false");
     };
     const showErr = (msg, field) => {
-      msg = String(msg || "This did not finish; try again.");
+      msg = String(msg || "This did not finish. Try again.");
       err.textContent = msg.charAt(0).toUpperCase() + msg.slice(1); err.hidden = false;
       for (const k in inputs){ inputs[k].removeAttribute("aria-invalid"); inputs[k].removeAttribute("aria-describedby"); }
       const el = field && inputs[field];
@@ -1023,7 +1023,7 @@ function openModal(title, fields, submit, extraHtml, into){
         finish(r === undefined || r === null ? v : r);   // null is not a cancel
       } catch(e){
         busy = false;
-        if (gone){ settle(null); toast("Couldn't finish “" + title.replace(/\?$/, "") + "”: " + e.message, "err"); return; }
+        if (gone){ settle(null); toast("Could not finish “" + title.replace(/\?$/, "") + "”: " + e.message, "err"); return; }
         setBusy(false);
         showErr(e.message, e.field);
       }
@@ -1061,9 +1061,9 @@ async function connectFromToken(){
     authBusy(false);
     if (silent){ TOKEN = ""; localStorage.removeItem("pdm_token");
       $("login-view").classList.remove("hidden");
-      toast(e.status === 401 ? "Your session expired — sign in again"
-        : "Saved session ended (" + e.message + ") — sign in again", "err", 6000); }
-    else toast("Connect failed: " + e.message, "err");
+      toast(e.status === 401 ? "Your session expired. Sign in again."
+        : "Your saved session did not work: " + e.message + ". Sign in again.", "err", 6000); }
+    else toast("Could not connect: " + e.message, "err");
   }
 }
 
@@ -1280,10 +1280,10 @@ function syncNav(){
     if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   });
   const names = { dashboard:"Dashboard", projects:"Projects", explorer:"Project",
-    items:"Items", search:"Search", mfg:"Manufacturing", machines:"Machines & Tools",
-    tools:"Tool library", "post-processors":"Post-processors", "sheet-metal":"Sheet Metal Standards",
-    "laser-nests":"Laser Nests", jobs:"Jobs",
-    approvals:"Approvals", activity:"Activity", bom:"Bills of Material",
+    items:"Items", search:"Search", mfg:"Manufacturing", machines:"Machines & tools",
+    tools:"Tool library", "post-processors":"Post-processors", "sheet-metal":"Sheet metal standards",
+    "laser-nests":"Laser nests", jobs:"Jobs",
+    approvals:"Approvals", activity:"Activity", bom:"Bill of materials",
     system:"System", settings:"Settings", admin:"Administration", menu:"Arrange my menu", detail:"Item" };
   let c = names[ROUTE.name] || "";
   if (ROUTE.name === "explorer" && PMAP[ROUTE.pid]) c = PMAP[ROUTE.pid].name;
@@ -1906,8 +1906,8 @@ async function renderView(v, skeleton){
       case "jobs": await viewJobs(v); break;
       case "approvals": await viewApprovals(v); break;
       case "activity": await viewActivity(v); break;
-      case "bom": viewSoon(v, bigIcon("ic-bom"), "Bills of Material",
-        "BOM structure (parent / child relationships with quantities) is pending on the PDM backend. The project page already exposes this tab, and items group by folder and classification in the meantime."); break;
+      case "bom": viewSoon(v, bigIcon("ic-bom"), "Bill of materials",
+        "The server does not store parent and child links with quantities yet. Until it does, the portal groups items by folder and category."); break;
       case "search": await viewSearch(v); break;
       case "system": viewSystem(v); break;
       case "settings": await viewSettings(v); break;
@@ -2058,9 +2058,9 @@ function kpiStrip(k){
   if (!k) return "";
   const tiles = [
     kpiTile("ic-items", "Items", k.items ?? 0, null, "items"),
-    kpiTile("ic-lock", "Open checkouts", (k.open_checkouts_mine ?? 0) + " of " + (k.open_checkouts ?? 0), "mine / org", "items"),
+    kpiTile("ic-lock", "Locked items", (k.open_checkouts_mine ?? 0) + " of " + (k.open_checkouts ?? 0), "mine / all", "items"),
     kpiTile("ic-approval", "Pending approvals", k.pending_approvals_mine ?? 0,
-      (k.pending_approvals_mine ?? 0) === (k.pending_approvals ?? 0) ? "pending, yours" : "org has " + (k.pending_approvals ?? 0), "approvals"),
+      (k.pending_approvals_mine ?? 0) === (k.pending_approvals ?? 0) ? "pending, yours" : (k.pending_approvals ?? 0) + " in the organization", "approvals"),
     kpiTile("ic-revision", "Released", k.released_items ?? 0, null, "items"),
     kpiTile("ic-activity", "Jobs", (k.running_jobs ?? 0) + " running · " + (k.queued_jobs ?? 0) + " queued",
       (k.failed_jobs ? k.failed_jobs + " failed" : "no failures"), "jobs"),
@@ -2089,7 +2089,7 @@ function feedIcon(action){
 const EVENT_LABELS = {
   "item.created":"created {t}", "item.updated":"updated {t}",
   "item.checkin":"checked in {t}", "item.checkout":"checked out {t}",
-  "item.undo_checkout":"undid the checkout of {t}",
+  "item.undo_checkout":"ended the lock on {t}",
   "item.release":"released {t}", "item.released":"released {t}",
   "item.release_requested":"requested release of {t}",
   "item.lifecycle_transitioned":"changed the state of {t}",
@@ -2135,10 +2135,10 @@ function capFirst(s){ return s ? s[0].toUpperCase() + s.slice(1) : s; }
 // Event detail as readable "Key: value" pairs. Ids and hashes are left out (the
 // admin audit log keeps the raw event); user ids become names.
 const DETAIL_LABELS = {
-  revision:"Revision", version_seq:"Version", commit_message:"Note", note:"Note", body:"Comment",
+  revision:"Revision", version_seq:"Version", commit_message:"Check-in note", note:"Note", body:"Comment",
   filename:"File", part_number:"Part number", name:"Name", project:"Project",
   description:"Description", display_name:"Name", email:"Email", role:"Role", active:"Active",
-  token_name:"Token", workstation:"Workstation", assignees:"Assignees", owner_id:"Owner", url:"Link",
+  token_name:"API token", workstation:"Workstation", assignees:"Assignees", owner_id:"Owner", url:"Link",
   size_bytes:"Size",
 };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -2147,7 +2147,7 @@ function formatDetail(ev){
   const d = ev && ev.detail;
   if (!d || typeof d !== "object" || Array.isArray(d)) return [];
   const out = [];
-  if (d.from != null && d.to != null) out.push(["State", lifecycleLabel(d.from) + " to " + lifecycleLabel(d.to)]);
+  if (d.from != null && d.to != null) out.push(["Lifecycle state", lifecycleLabel(d.from) + " to " + lifecycleLabel(d.to)]);
   // The key feedTarget names the object by, and a project's own name, are already in the sentence.
   const named = d.part_number ? "part_number" : d.name ? "name" : d.filename ? "filename" : "";
   const userName = id => { const u = UMAP[id]; return u ? (u.display_name || u.email) : ""; };
@@ -2234,14 +2234,14 @@ function feed(events, max){
 // ── approvals (shared by dashboard widget, approval center, detail) ─────
 async function decideApproval(id, decision){
   const approve = decision === "approve";
-  const f = await openModal(approve ? "Approve release" : "Reject approval",
+  const f = await openModal(approve ? "Approve release" : "Reject release",
     [{ id:"note", label:"Note (optional)", type:"textarea",
-       placeholder: approve ? "e.g. meets the release criteria" : "why is this being rejected?" }],
+       placeholder: approve ? "e.g. meets the release criteria" : "e.g. the hole positions are wrong" }],
     { label: approve ? "Approve" : "Reject", busyLabel: approve ? "Approving…" : "Rejecting…",
       onSubmit: v => api("POST", "/approvals/" + id + "/decide", { decision, note: v.note || null }) });
   if (!f) return;
   // The approval leaves the list in place; the release itself happens on the item's page.
-  if (approve) toast("Approved — item released", "ok");
+  if (approve) toast("Approved. The item is released.", "ok");
   ALLITEMS = [];
   CUR_RELOAD && CUR_RELOAD();
   refreshApprovalsBadge();
@@ -2264,8 +2264,8 @@ async function refreshApprovalsBadge(kpis){
 // server's refusal when the organization has no lifecycle rules. The new state shows on the item.
 async function doLifecycle(id, state, it){
   const pn = (it && it.part_number) || "this item";
-  const to = String(state).charAt(0).toUpperCase() + String(state).slice(1);
-  const from = it && it.lifecycle_state ? String(it.lifecycle_state).charAt(0).toUpperCase() + String(it.lifecycle_state).slice(1) : "";
+  const to = lifecycleLabel(state);
+  const from = it && it.lifecycle_state ? lifecycleLabel(it.lifecycle_state) : "";
   const f = await openModal("Mark " + pn + " as " + state + "?", [],
     { label: "Mark " + state, busyLabel: "Saving…", onSubmit: async () => {
       try { await api("PATCH", "/items/" + id + "/lifecycle", { state }); }
@@ -2361,7 +2361,7 @@ function itemType(it){
 const ITEM_ROWS = new Map();
 // sort = { key, dir } marks the sorted column (aria-sort) when given.
 function itemsTable(list, showProject, selSet, sort){
-  if (!list.length) return "<div class='empty'>No items match — upload a file or create an item.</div>";
+  if (!list.length) return "<div class='empty'>No items match. Upload a file or create an item.</div>";
   for (const it of list) ITEM_ROWS.set(it.id, it);
   // Sort buttons only where the caller sorts (sort given); elsewhere plain headings.
   const sortTh = (key, label) => !sort ? "<th>" + label + "</th>" : "<th class='sortable' data-s='" + key + "'" +
@@ -2369,10 +2369,10 @@ function itemsTable(list, showProject, selSet, sort){
     "><button type='button' class='thsort' data-fk='sort:" + key + "'>" + label + "</button></th>";
   const head = "<thead><tr>" +
     (selSet ? "<th style='width:28px'></th>" : "") +
-    sortTh("_name", "Name") + sortTh("part_number", "Part no") +
+    sortTh("_name", "Name") + sortTh("part_number", "Part number") +
     "<th>Type</th>" +
     (showProject ? "<th>Project</th>" : "") +
-    "<th>State</th><th>Ver</th>" +
+    "<th>State</th><th>Version</th>" +
     sortTh("modified_at", "Modified") + sortTh("owner_name", "Owner") + "<th>Lock</th>" +
     "<th style='width:32px'></th></tr></thead>";
   const rows = list.map(it => {
@@ -2454,7 +2454,7 @@ function itemMenuEntries(it){
     entries.push({ label:"Import to SolidCraft (Dutchman)", act: () => importItemHead(it) });
   if (it.locked_by && it.locked_by === myName()) entries.push({ label:"Undo checkout", act: () => doUndo(it.id, it) });
   else if (ed && !it.locked_by && !it.archived_at) entries.push({ label:"Check out", act: () => doCheckout(it.id, it) });
-  if (ed && !onPage && !it.archived_at) entries.push({ label:"Open to upload a new version", act: () => openDetail(it.id) });
+  if (ed && !onPage && !it.archived_at) entries.push({ label:"Open to check in a new version", act: () => openDetail(it.id) });
   if (!ed) return entries;
   entries.push("sep");
   entries.push({ label:"Move to folder…", act: () => moveItems(pid, [it.id], [it]) });
@@ -2525,7 +2525,7 @@ document.addEventListener("contextmenu", async e => {
   const x = e.clientX, y = e.clientY, kb = tr.querySelector("button.kebab-btn"), seq = MENU_SEQ.n;
   let it;
   try { it = await menuItem(tr.dataset.id); }
-  catch(err){ toast("Couldn't load the item's actions: " + err.message, "err"); return; }
+  catch(err){ toast("Could not load the item's actions: " + err.message, "err"); return; }
   if (seq === MENU_SEQ.n && tr.isConnected) showCtxMenu(x, y, it, kb);
 });
 
@@ -2549,7 +2549,7 @@ async function openKebabMenu(ev, id, kind){
     const seq = MENU_SEQ.n;
     let it;
     try { it = await menuItem(id); }
-    catch(e){ toast("Couldn't load the item's actions: " + e.message, "err"); return; }
+    catch(e){ toast("Could not load the item's actions: " + e.message, "err"); return; }
     if (seq !== MENU_SEQ.n || !trigger.isConnected) return;   // closed or left meanwhile
     entries = itemMenuEntries(it);
   }
@@ -2582,7 +2582,7 @@ async function doArchiveItem(id, item){
   let it = item;
   if (!it){
     try { it = await menuItem(id); }
-    catch(e){ toast("Couldn't archive the item: " + e.message, "err"); return; }
+    catch(e){ toast("Could not archive the item: " + e.message, "err"); return; }
   }
   const was = !!it.archived_at, pn = it.part_number || "the item";
   try {
@@ -2592,7 +2592,7 @@ async function doArchiveItem(id, item){
     const now = Object.assign({}, it, { archived_at: was ? null : new Date().toISOString() });
     toast((was ? "Unarchived " : "Archived ") + pn, "ok",
       { action: { label:"Undo", run: () => doArchiveItem(id, now) } });
-  } catch(e){ toast("Couldn't " + (was ? "unarchive " : "archive ") + pn + ": " + e.message, "err"); }
+  } catch(e){ toast("Could not " + (was ? "unarchive " : "archive ") + pn + ": " + e.message, "err"); }
 }
 // Deleting cannot be undone: the dialog names the item and what goes with it, asks for its part
 // number, and keeps a wrong entry or a server error in the dialog.
@@ -2600,11 +2600,11 @@ async function doDeleteItem(id, item){
   let it = item;
   if (!it){
     try { it = await menuItem(id); }
-    catch(e){ toast("Couldn't delete the item: " + e.message, "err"); return; }
+    catch(e){ toast("Could not delete the item: " + e.message, "err"); return; }
   }
   const pn = it.part_number || "", n = Number(it.head_version_seq) || 0;
   const what = n ? "the item and its " + n + (n === 1 ? " version" : " versions") : "the item";
-  const ok = await openModal("Delete " + pn + (it.description ? " — " + it.description : "") + "?", [
+  const ok = await openModal("Delete " + pn + (it.description ? " (" + it.description + ")" : "") + "?", [
     { id:"confirm", label:"Type " + pn + " to confirm", required:true, autocomplete:"off" }
   ], { label:"Delete item", busyLabel:"Deleting…", danger:true, onSubmit: async v => {
     if (v.confirm.trim().toUpperCase() !== pn.toUpperCase())
@@ -2629,7 +2629,7 @@ async function doArchiveProject(id, project){
     const now = Object.assign({}, p, { archived_at: was ? null : new Date().toISOString() });
     toast((was ? "Unarchived project " : "Archived project ") + p.name, "ok",
       { action: { label:"Undo", run: () => doArchiveProject(id, now) } });
-  } catch(e){ toast("Couldn't " + (was ? "unarchive " : "archive ") + "project " + p.name + ": " + e.message, "err"); }
+  } catch(e){ toast("Could not " + (was ? "unarchive " : "archive ") + "project " + p.name + ": " + e.message, "err"); }
 }
 function loadImg(src){ return new Promise((res, rej) => { const im = new Image();
   im.onload = () => res(im); im.onerror = () => rej(new Error("could not load image")); im.src = src; }); }
@@ -2705,7 +2705,7 @@ async function doDeleteProject(id){
   const p = PMAP[id];
   // Never ask for a name the dialog cannot show.
   if (!p || !String(p.name || "").trim()){
-    toast("Couldn't delete the project: it is no longer in the list; reload and try again", "err"); return;
+    toast("Could not delete the project: it is no longer in the list. Reload, then try again.", "err"); return;
   }
   const n = await api("GET", "/projects/" + id + "/items?limit=1&include_archived=true")
     .then(d => d.total).catch(() => null);
@@ -2784,7 +2784,7 @@ async function doCheckout(id, item){
     await api("POST", "/items/" + id + "/checkout", { workstation: location.hostname });
     if (ROUTE.name === "detail" && DETAIL.id === id) render(false);
     else CUR_RELOAD && CUR_RELOAD();
-  } catch(e){ toast("Couldn't check out " + pn + ": " + e.message, "err"); }
+  } catch(e){ toast("Could not check out " + pn + ": " + e.message, "err"); }
   finally { doCheckout.busy.delete(id); }
 }
 doCheckout.busy = new Set();
@@ -2796,8 +2796,8 @@ async function doUndo(id, item){
     await api("DELETE", "/items/" + id + "/checkout");
     if (ROUTE.name === "detail" && DETAIL.id === id) render(false);
     else CUR_RELOAD && CUR_RELOAD();
-    toast("Checkout undone for " + pn, "ok", { action: { label:"Undo", run: () => doCheckout(id, it) } });
-  } catch(e){ toast("Couldn't undo the checkout of " + pn + ": " + e.message, "err"); }
+    toast("Lock ended for " + pn, "ok", { action: { label:"Undo", run: () => doCheckout(id, it) } });
+  } catch(e){ toast("Could not end the lock on " + pn + ": " + e.message, "err"); }
   finally { doUndo.busy.delete(id); }
 }
 doUndo.busy = new Set();
@@ -2820,8 +2820,8 @@ async function exportFlatPatterns(ids){
     a.download = "flat-patterns.zip";
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    toast("Flat patterns exported (" + ids.length + " item(s)) — see manifest.json for missing parts", "ok");
-  } catch(e){ toast("Export failed: " + e.message, "err"); }
+    toast("Flat patterns exported (" + ids.length + " item(s)). The manifest.json file lists any parts without a flat pattern.", "ok");
+  } catch(e){ toast("Could not export the flat patterns: " + e.message, "err"); }
 }
 
 // ── Laser nesting (Sparrow) ─────────────────────────────────────────────
@@ -2970,7 +2970,7 @@ function ncProblems(){
     ["nc_margin", "margin", "Sheet margin", true, "sheets"],
     ["nc_ox", "originX", "Origin X", false, "sheets"],
     ["nc_oy", "originY", "Origin Y", false, "sheets"],
-    ["nc_ssd", "ssd", "Sheet–sheet distance", true, "sheets"],
+    ["nc_ssd", "ssd", "Distance between sheets", true, "sheets"],
     ["nc_spx", "spacingX", "Horizontal part spacing", true, "parts"],
     ["nc_spy", "spacingY", "Vertical part spacing", true, "parts"],
   ];
@@ -3004,7 +3004,7 @@ function ncUpdateQueue(probs){
   const p = probs[0];
   why.textContent = !p ? "" : p.msg +
     (probs.length > 1 ? " (and " + (probs.length - 1) + " more)" : "") +
-    (p.tab !== NC.tab ? " — on the " + (p.tab === "sheets" ? "Sheets" : "Parts") + " tab" : "");
+    (p.tab !== NC.tab ? ". See the " + (p.tab === "sheets" ? "Sheets" : "Parts") + " tab." : "");
 }
 // A length input in the panel's unit, with its message line. A blank field
 // shows, as its placeholder, the default the server will use.
@@ -3037,7 +3037,7 @@ function ncBindLen(id, apply){
 function ncAdvisory(id, body){
   return "<div class='nc-advisory'>" +
     "<div class='nc-advhead' id='" + id + "'>Saved with the run, not applied yet</div>" +
-    "<div class='dim nc-advnote'>Recorded for later steps; the nesting engine does not use these to place parts.</div>" +
+    "<div class='dim nc-advnote'>The nest records these for later steps. The nesting engine does not use them to place parts.</div>" +
     body + "</div>";
 }
 
@@ -3047,14 +3047,14 @@ function ncOpt(pairs, sel){
     "<option value='" + v + "'" + (v===sel?" selected":"") + ">" + l + "</option>").join("");
 }
 const NC_SHEET_GRAIN = [["along_length","Vertical"],["along_width","Horizontal"],["any","Ignore"]];
-const NC_CORNER = [["lower_left","Lower Left"],["lower_right","Lower Right"],
-  ["upper_left","Upper Left"],["upper_right","Upper Right"]];
+const NC_CORNER = [["lower_left","Lower left"],["lower_right","Lower right"],
+  ["upper_left","Upper left"],["upper_right","Upper right"]];
 const NC_FILL = [["auto","Calculate"],["lr","Left → Right"],["rl","Right → Left"],
   ["tb","Top → Bottom"],["bt","Bottom → Top"]];
 const NC_PART_GRAIN = [["any","Ignore"],["along_length","Along length"],["along_width","Across"]];
 // "Original Only" is the default: a flipped copy is cut with the sheet's bottom face up, which
 // is wrong for sheet with one good face (brushed, coated, film-protected, laminated, veneered).
-const NC_MIRROR = [["original","Original Only (do not mirror)"],["both","Both"],["mirror","Mirror Only"]];
+const NC_MIRROR = [["original","Original only (do not mirror)"],["both","Both"],["mirror","Mirror only"]];
 const NC_STEP = [[90,"90°"],[45,"45°"],[30,"30°"],[180,"180°"]];
 
 // ── previews ─────────────────────────────────────────────────────────────
@@ -3108,7 +3108,7 @@ function ncPartPreview(){
 // ── Sheets tab ───────────────────────────────────────────────────────────
 function ncSheetRow(sh, i){
   return "<div class='nc-sheetrow" + (i===NC.selSheet?" sel":"") + "' data-i='"+i+"'>" +
-    "Sheet #"+(i+1)+" — " + lenText(sh.width, NC.units) + " × " + lenText(sh.length, NC.units) + " " + NC.units +
+    "Sheet #"+(i+1)+": " + lenText(sh.width, NC.units) + " × " + lenText(sh.length, NC.units) + " " + NC.units +
     (sh.asNeeded ? " · as needed" : " · ×" + sh.quantity) + "</div>";
 }
 function ncSheetsHtml(){
@@ -3122,7 +3122,7 @@ function ncSheetsHtml(){
       "<button class='small' id='ncRmSheet'>Remove</button></div>" +
       ncSheetPreview(NC.selSheet) +
       "<div class='nc-group'>" +
-        "<div class='nc-grouptitle' id='ncSheetTitle'>Sheet #" + (NC.selSheet+1) + " — " + u + "</div>" +
+        "<div class='nc-grouptitle' id='ncSheetTitle'>Sheet #" + (NC.selSheet+1) + " (" + u + ")</div>" +
         "<div class='nc-row2'>" + ncLenInput("nc_wid", "Width", sh.width) + ncLenInput("nc_len", "Length", sh.length) + "</div>" +
         "<div class='nc-row2'>" +
           "<label class='nc-check'><input id='nc_asneeded' type='checkbox'" + (sh.asNeeded?" checked":"") + "> As many as needed</label>" +
@@ -3146,7 +3146,7 @@ function ncSheetsHtml(){
           "<div class='nc-row'><label>Fill direction<select id='nc_fill' aria-describedby='ncAdvSheets'>" + ncOpt(NC_FILL, NC.fill) + "</select></label></div>" +
           "<div class='nc-row'><label class='nc-check'><input id='nc_gull' type='checkbox' aria-describedby='ncAdvSheets'" + (NC.guillotine?" checked":"") + "> Guillotine cut</label></div>" +
           "<div class='nc-row'><label class='nc-check'><input id='nc_autoorig' type='checkbox' aria-describedby='ncAdvSheets'" + (NC.autoOrigins?" checked":"") + "> Automatic sheet origins</label></div>" +
-          "<div class='nc-row2'>" + ncLenInput("nc_ssd", "Sheet–sheet distance", NC.ssd, "ssd", "ncAdvSheets") + "</div>") +
+          "<div class='nc-row2'>" + ncLenInput("nc_ssd", "Distance between sheets", NC.ssd, "ssd", "ncAdvSheets") + "</div>") +
       "</div>" +
     "</div>" +
   "</div>";
@@ -3168,7 +3168,7 @@ function ncSheetChrome(){
   const pv = document.querySelector(".nc-sheetpreview");
   if (pv) pv.outerHTML = ncSheetPreview(NC.selSheet);
   const g = $("ncSheetTitle");
-  if (g) g.textContent = "Sheet #" + (NC.selSheet+1) + " — " + NC.units;
+  if (g) g.textContent = "Sheet #" + (NC.selSheet+1) + " (" + NC.units + ")";
 }
 function ncBindSheets(){
   const sheet = NC.sheets[NC.selSheet];
@@ -3247,17 +3247,17 @@ function ncPartListHtml(){
       (l.mirror_mode && l.mirror_mode!=="original" ? " · " + ({both:"flips allowed",mirror:"mirror-only"}[l.mirror_mode]) : "") +
       " <button type='button' class='nc-rmline' data-i='"+i+"' title='Remove this line' aria-label='Remove " + esc(name) + "'>×</button>" +
       (pf ? "<span class='nc-err nc-lineerr'>" + esc(pf) +
-        (/flat.?pattern/i.test(pf) ? " — open the part's Sheet metal tab." : "") + "</span>" : "") +
+        (/flat.?pattern/i.test(pf) ? ". Open the item's Sheet metal tab." : "") + "</span>" : "") +
       "</div>";
   }).join("");
 }
 function ncPartParamsHtml(){
   const i = NC.selPart; const l = NC.lines[i];
   const line = !l
-    ? "<div class='nc-group'><div class='dim'>" + (NC.lines.length ? "Select a line in the Part List to set its quantity and options."
+    ? "<div class='nc-group'><div class='dim'>" + (NC.lines.length ? "Select a line in the part list to set its quantity and options."
         : "Add parts to set their quantity and options.") + "</div></div>"
     : "<div class='nc-group'>" +
-      "<div class='nc-grouptitle'>Parameters — " + esc(ncPartName(l.item_id)) + "</div>" +
+      "<div class='nc-grouptitle'>Parameters: " + esc(ncPartName(l.item_id)) + "</div>" +
       "<div class='nc-row2'>" +
         "<label>Quantity<input id='nc_qty' type='number' min='1' value='"+l.quantity+"'></label>" +
         "<label>Priority<input id='nc_prio' type='number' min='1' value='"+l.priority+"'><span class='dim'>Lower numbers are placed first</span></label>" +
@@ -3280,8 +3280,8 @@ function ncPartParamsHtml(){
     "<div class='nc-group'>" +
       "<div class='nc-grouptitle'>Common parameters (all parts)</div>" +
       "<div class='nc-row2'>" +
-        ncLenInput("nc_spx", "Part–part · horizontal", NC.spacingX, "spacingX") +
-        ncLenInput("nc_spy", "Part–part · vertical", NC.spacingY, "spacingY") +
+        ncLenInput("nc_spx", "Part spacing, horizontal", NC.spacingX, "spacingX") +
+        ncLenInput("nc_spy", "Part spacing, vertical", NC.spacingY, "spacingY") +
       "</div>" +
       "<div class='nc-row'><label class='nc-check'><input id='nc_addlabels' type='checkbox'" + (NC.addLabels?" checked":"") + "> Add part labels</label></div>" +
       "<div class='nc-row'><label>Part source unit<select id='nc_punit'>" + ncOpt([["auto","Auto (file units)"],["in","Inches"],["mm","Millimetres"]], NC.partUnit) + "</select></label></div>" +
@@ -3296,7 +3296,7 @@ function ncPartsHtml(){
   return "<div class='nc-cols'>" +
     "<div class='nc-col'>" +
       ncPickerHtml() +
-      "<div class='nc-boxhead'>Part List <span class='dim'>" + NC.lines.length + " line(s)</span></div>" +
+      "<div class='nc-boxhead'>Part list <span class='dim'>" + NC.lines.length + " line(s)</span></div>" +
       (NC.preflightMsg ? "<div class='nc-err' role='alert'>" + esc(NC.preflightMsg) + "</div>" : "") +
       "<div class='nc-partlist' id='ncPartList'>" + (NC.lines.length ? ncPartListHtml()
         : "<div class='dim'>No parts yet. Tick parts above and choose Add selected.</div>") + "</div>" +
@@ -3395,8 +3395,8 @@ async function renderNestCreate(v){
   if (!NC.defaultsApplied){
     NC.defaultsApplied = true;
     try { const d = await api("GET", "/settings/nest-defaults"); ncApplyDefaults(d.defaults); }
-    catch(e){ NC.defaultsNote = "The organisation's nesting defaults did not load (" + e.message +
-      "), so the panel shows its built-in values."; }
+    catch(e){ NC.defaultsNote = "The nesting defaults of the organization did not load: " + e.message +
+      ". The panel shows its built-in values."; }
   }
   // Drop any preselection carried on the route (consumed into NC.lines by the
   // entry points). A new nest starts with no parts: nothing is added unpicked.
@@ -3416,7 +3416,7 @@ async function renderNestCreate(v){
     "<div id='ncSheetTab' style='" + (NC.tab==="sheets"?"":"display:none") + "'>" + ncSheetsHtml() + "</div>" +
     "<div id='ncPartsTab' style='" + (NC.tab==="parts"?"":"display:none") + "'>" + ncPartsHtml() + "</div>" +
     "<div class='nc-foot'>" +
-      "<span class='dim'>Parts nest on the selected sheets; the laser receives millimetres.</span>" +
+      "<span class='dim'>Parts nest on the selected sheets. The laser gets the sizes in millimetres.</span>" +
       "<div class='grow'></div>" +
       "<span class='dim' id='ncQueueWhy' role='status'></span>" +
       "<button class='primary' id='ncQueue' aria-describedby='ncQueueWhy'>Queue nest</button>" +
@@ -3574,10 +3574,10 @@ async function viewLaserNests(v){
     // Already rendered this panel (e.g. a timer re-render) → keep it as-is so
     // the user's in-progress form is not wiped.
     if (v.querySelector(".nc")) return;
-    v.innerHTML = "<div class='head'><h2>Laser Nests</h2><span class='spinner'></span> Loading parts…</div>";
+    v.innerHTML = "<div class='head'><h2>Laser nests</h2><span class='spinner'></span> Loading parts…</div>";
     try { await renderNestCreate(v); }
     catch(e){
-      v.innerHTML = "<div class='head'><h2>Laser Nests</h2><div class='grow'></div>" +
+      v.innerHTML = "<div class='head'><h2>Laser nests</h2><div class='grow'></div>" +
         "<button class='small' id='ncBack'>← Back</button></div>" +
         emptyState("ic-warning", "The sheet-metal parts did not load", e.message,
           "<button class='small' id='ncRetry'>Retry</button>");
@@ -3588,12 +3588,12 @@ async function viewLaserNests(v){
   }
   let d;
   try { d = await api("GET", "/laser-nests?limit=50"); }
-  catch(e){ v.innerHTML = "<div class='head'><h2>Laser Nests</h2></div>" + emptyState("ic-warning", "Load failed", e.message); return; }
+  catch(e){ v.innerHTML = "<div class='head'><h2>Laser nests</h2></div>" + emptyState("ic-warning", "Could not load the nests", e.message); return; }
   const nests = d.nests || [];
   const disp = smDisp();
   v.innerHTML =
-    "<div class='head'><h2>Laser Nests</h2>" +
-    "<span class='dim'>Nesting runs built from flat-pattern DXFs via the Sparrow engine.</span>" +
+    "<div class='head'><h2>Laser nests</h2>" +
+    "<span class='dim'>Nests that the Sparrow engine made from flat patterns.</span>" +
     "<div class='grow'></div>" +
     "<span class='dim'>Sizes in:</span> " +
     "<div class='seg' id='ln-disp'>" +
@@ -3670,7 +3670,7 @@ async function toggleNestDetail(row){
       if (p.allow_mirror) tags.push("flips allowed");
       if (p.part_grain && p.part_grain !== "any") tags.push(p.part_grain.replace("along_","") + " grain");
       if (p.step_angle && p.step_angle !== 90) tags.push(p.step_angle + "° steps");
-      if (p.use_bounding_box) tags.push("bbox");
+      if (p.use_bounding_box) tags.push("bounding box");
       if (p.label) tags.push("“" + p.label + "”");
       return "<div class='ln-partline'><b>" + esc(p.part_number) + "</b> ×" + p.quantity +
         (tags.length ? " <span class='dim'>(" + esc(tags.join(", ")) + ")</span>" : "") + "</div>";
@@ -3748,11 +3748,11 @@ function saveBuffer(buf, name, type){
 }
 async function cancelNest(nestId){
   try { await api("POST", "/laser-nests/" + nestId + "/cancel"); toast("Nest cancelled", "ok"); go("laser-nests"); }
-  catch(e){ toast("Cancel failed: " + e.message, "err"); }
+  catch(e){ toast("Could not cancel the nest: " + e.message, "err"); }
 }
 async function rerunNest(nestId){
-  try { const r = await api("POST", "/laser-nests/" + nestId + "/rerun"); toast("Re-run queued: " + r.nest.status, "ok"); go("laser-nests"); }
-  catch(e){ toast("Re-run failed: " + e.message, "err"); }
+  try { const r = await api("POST", "/laser-nests/" + nestId + "/rerun"); toast("Re-run queued. Status: " + humanize(r.nest.status), "ok"); go("laser-nests"); }
+  catch(e){ toast("Could not re-run the nest: " + e.message, "err"); }
 }
 async function downloadLatest(it){
   try {
@@ -3760,21 +3760,24 @@ async function downloadLatest(it){
     const head = d.head_version;
     if (!head){ toast(it.part_number + " has no versions to download yet", "err"); return; }
     await saveVersionBlob(head, head.filename || it.filename || it.part_number);
-  } catch(e){ toast("Couldn't download " + it.part_number + ": " + e.message, "err"); }
+  } catch(e){ toast("Could not download " + it.part_number + ": " + e.message, "err"); }
 }
-// "V2 - R3": a version's major version and revision (the label the server's agent portal uses).
-function versionRevLabel(v){
-  return v && v.version != null && v.revision != null ? "V" + v.version + " - R" + v.revision : "";
+// The tag a version row shows: "Design change" for the first check-in of a major version after
+// V1, "Minor update" for a later check-in in the same major version, nothing for the first
+// version. The portal shows one number (v5); the API keeps version and revision.
+function versionChangeTag(v){
+  if (!v || v.version == null || v.revision == null) return "";
+  if (v.revision > 1) return "Minor update";
+  return v.version > 1 ? "Design change" : "";
 }
 // The check-in question "What changed?". A design change starts a new major version and flags
-// NC programs and laser nests made from this part for review; a minor update is the next
-// revision of the current version. Nothing is preselected: the user answers each time.
+// NC programs and laser nests made from this item for review. A minor update stays in the
+// current major version. Both give the next v number. Nothing is preselected: the user answers.
 function changeKindField(head){
-  const known = head.version != null && head.revision != null;
   return { id:"change", label:"What changed? (required)", type:"select", required:true, value:"",
     options:[{ value:"", label:"Choose one" },
-      { value:"design", label:"Design change" + (known ? ": V" + (head.version + 1) + " - R1" : "") },
-      { value:"minor", label:"Minor update" + (known ? ": V" + head.version + " - R" + (head.revision + 1) : "") }] };
+      { value:"design", label:"Design change" },
+      { value:"minor", label:"Minor update" }] };
 }
 // A local clock time ("17:05"), with the date when it is not today. For a lock's end (fmtTime
 // only knows the past) and for messages that stay on screen (a relative time goes stale).
@@ -3795,7 +3798,7 @@ function lockSummary(lock){
 }
 function lockHeldError(lock){
   const e = new Error(lockName(lock) + " has this item checked out (lock ends at " + clockTime(lock.lease_expires_at) +
-    "). Ask them to check in or undo their checkout, then try again.");
+    "). Ask them to check in or to choose Undo checkout, then try again.");
   e.lockHeld = true;
   return e;
 }
@@ -3833,7 +3836,7 @@ async function checkinRefusal(itemId, e, base){
       const l = (await api("GET", "/items/" + itemId)).lock;
       if (l) return lockHeldError(l);
     } else if (/no active checkout/.test(msg)){
-      return new Error("Your checkout ended before the check-in finished. Check out again, then retry.");
+      return new Error("Your lock ended before the check-in finished. Check out again, then try again.");
     }
   } catch(_){ /* keep the server's own words below */ }
   return e;
@@ -3869,12 +3872,12 @@ function uploadBlob(data, onProgress){
       if (x.status >= 200 && x.status < 300 && d && d.blob) return resolve(d);
       let msg = d && d.error ? (typeof d.error === "string" ? d.error : d.error.message) : "";
       if (x.status === 413) msg = "The file is larger than this server accepts.";
-      else if (x.status === 401) msg = "Your session has ended. Sign in again, then retry.";
+      else if (x.status === 401) msg = "Your session has ended. Sign in again, then try again.";
       const e = new Error(msg || "The server did not accept the file.");
       e.status = x.status;
       reject(e);
     };
-    x.onerror = () => reject(new Error("The connection dropped during the upload. Check the network, then retry."));
+    x.onerror = () => reject(new Error("The connection dropped during the upload. Check the network, then try again."));
     x.send(data);
   });
 }
@@ -4021,9 +4024,9 @@ function bulkReport(ids, failed, done, notDone, known){
   const n = ids.length, ok = n - failed.length;
   const count = k => k + (k === 1 ? " item" : " items");
   if (!failed.length) return done + " " + count(n) + ".";
-  const shown = failed.slice(0, 5).map(f => name(f.id) + " (" + f.why + ")").join("; ");
+  const shown = failed.slice(0, 5).map(f => name(f.id) + " (" + f.why + ")").join(", ");
   return done + " " + ok + " of " + count(n) + ". " + notDone + ": " + shown +
-    (failed.length > 5 ? "; and " + (failed.length - 5) + " more" : "") + ".";
+    (failed.length > 5 ? ", and " + (failed.length - 5) + " more" : "") + ".";
 }
 function itemCountLabel(ids, known){
   const one = ids.length === 1 && bulkItem(ids[0], known);
@@ -4106,11 +4109,11 @@ async function uploadModal(pid, files){
   // Upload into the folder the explorer is showing, so the new items stay in view.
   const here = ROUTE.pid === pid && folders.some(x => x.id === ROUTE._folder) ? ROUTE._folder : "";
   return openModal("Upload " + (files ? files.length + " file(s)" : "file(s)"), [
-    { id:"desc", label:"Item description (one item per file; blank = filename)", placeholder:"e.g. Drain tray" },
+    { id:"desc", label:"Item description (one item for each file, blank uses the file name)", placeholder:"e.g. Drain tray" },
     { id:"pn", label:"Part number (blank = auto-assign from the category prefix)" },
     { id:"cls", label:"Category", type:"select", options: clsOpts, value: clsOpts[0].value },
     { id:"folder", label:"Folder", type:"select", options: folderPathOptions(folders), value: here },
-    { id:"msg", label:"Commit message", placeholder:"e.g. initial upload" },
+    { id:"msg", label:"Check-in note", placeholder:"e.g. initial upload" },
   ], "Upload", extra);
 }
 // Each file: upload the bytes first (with progress), then create the item and check the
@@ -4212,7 +4215,7 @@ function collabChips(){
     "<span class='dim'>" + esc(u.role) + "</span></span>").join("");
 }
 function apprMiniTable(list){
-  if (!list.length) return "<div class='empty'>Nothing pending — items that route to you appear here.</div>";
+  if (!list.length) return "<div class='empty'>Nothing waits for you. Approval requests that you made or that name you appear here.</div>";
   return "<table><thead><tr><th>Item</th><th>Requested by</th><th>Since</th><th></th></tr></thead><tbody>" +
     list.map(a => "<tr class='clickable' data-aid='" + a.id + "'>" +
       "<td class='mono'>" + esc(a.item_part_number || "no item") + "</td>" +
@@ -4225,13 +4228,21 @@ function apprMiniTable(list){
       "</td></tr>").join("") +
     "</tbody></table>";
 }
+// The words people see for the worker's job kinds. An unknown kind shows in plain words (humanize).
+const JOB_KINDS = { "preview.render":"Preview", "cad.convert":"CAD conversion", "cad.solidcraft":"SolidCraft import",
+  "design.analyze":"Design analysis", "sheet.flat-pattern":"Flat pattern", "laser.nest":"Nest",
+  "onshape.import":"Onshape import" };
+// Job states in words. "dead" is a job that failed on its last attempt.
+const JOB_STATES = { dead:"Failed, no retries left" };
+function jobStateLabel(s){ return ownEntry(JOB_STATES, String(s || "")) || humanize(s); }
+function jobKindLabel(kind){ const k = ownEntry(JOB_KINDS, String(kind || "")); return k || humanize(kind); }
 function jobsTable(list){
   if (!list.length) return "<div class='empty'>No background jobs.</div>";
   const stat = s => s === "done" ? "done" : (s === "failed" ? "failed" :
     (s === "pending" ? "pending" : "active"));
   return "<table><thead><tr><th>Job</th><th>Status</th><th>Attempts</th><th>Since</th><th>Error</th></tr></thead><tbody>" +
-    list.map(j => "<tr><td>" + esc(j.kind) + "</td>" +
-      "<td><span class='jobstat " + stat(j.status) + "'>" + esc(j.status) + "</span></td>" +
+    list.map(j => "<tr><td title='" + esc(j.kind) + "'>" + esc(jobKindLabel(j.kind)) + "</td>" +
+      "<td><span class='jobstat " + stat(j.status) + "'>" + esc(jobStateLabel(j.status)) + "</span></td>" +
       "<td class='muted'>" + j.attempts + "/" + j.max_attempts + "</td>" +
       "<td class='muted'>" + fmtTime(j.created_at) + "</td>" +
       "<td class='dim mono' style='max-width:170px;overflow:hidden;text-overflow:ellipsis' title='" + esc(j.last_error || "") + "'>" +
@@ -4263,7 +4274,7 @@ async function viewDashboard(v){
           "<div class='row' style='margin-top:6px'><button id='dallact' class='small'>All activity →</button></div>" : "") +
       "</div>" +
       "<div>" +
-        "<h2 class='sec'>Recently modified documents</h2>" +
+        "<h2 class='sec'>Recently changed items</h2>" +
         "<div class='cards'>" + docCards(recent) + "</div>" +
         "<h2 class='sec'>Projects</h2>" +
         "<div class='cards'>" +
@@ -4321,7 +4332,7 @@ async function viewProjects(v){
       "</div>").join("") +
     "</div>" :
     emptyState("ic-project", "No projects yet",
-      "A project is the top-level container for folders and items — create one to start uploading.",
+      "A project holds folders and items. Create one to start uploading.",
       "<div><button class='cta' id='newproj2'>＋ New project</button></div>"));
   v.querySelectorAll(".pcard[data-pid]").forEach(c => c.addEventListener("click", () => go("explorer", { pid: c.dataset.pid })));
   wireKebabs(v);
@@ -4382,19 +4393,19 @@ async function viewItems(v){
       chip("_kind","k","all","All kinds") +
       ["cad","img","pdf","dxf","txt"].map(k => chip("_kind","k",k,k.toUpperCase())).join("") + "</div>" +
     "<div class='chips' style='margin-bottom:10px'>" +
-      chip("_cls","c","all","All classes") +
+      chip("_cls","c","all","All categories") +
       ["BE","ASM","MFG","SC"].map(c => chip("_cls","c",c,c)).join("") + "</div>" +
     "<div class='chips' style='margin-bottom:6px'>" +
-      chip("_sm","sm","all","All parts") +
-      chip("_sm","sm","on","SHEET METAL") +
+      chip("_sm","sm","all","All items") +
+      chip("_sm","sm","on","Sheet metal") +
       chip("_sm","sm","off","Not sheet metal") + "</div>" +
     "<div class='row' style='margin-bottom:8px'>" +
-      "<input id='iq' aria-label='Filter items' placeholder='filter: name, part no, description…' value='" + esc(ROUTE._q) + "' style='width:280px'>" +
+      "<input id='iq' aria-label='Filter items' placeholder='Filter: name, part number, description…' value='" + esc(ROUTE._q) + "' style='width:280px'>" +
       "<select id='isort' aria-label='Sort by'>" +
         "<option value='modified_at'>Last modified</option>" +
         "<option value='part_number'>Part number</option>" +
         "<option value='created_at'>Created</option>" +
-        "<option value='classification'>Classification</option>" +
+        "<option value='classification'>Category</option>" +
       "</select>" +
       "<select id='idir' aria-label='Sort direction'>" + dirOptions(ROUTE._sort) + "</select>" +
       "<div class='grow'></div>" +
@@ -4423,7 +4434,7 @@ async function viewItems(v){
     const sort = ROUTE._lsort ? { key:ROUTE._lsort, dir:ROUTE._ldir } : { key:ROUTE._sort, dir:ROUTE._dir };
     wrap.innerHTML = bulkBar() + note + (list.length ? itemsTable(list, true, ROUTE._sel, sort) :
       emptyState("ic-items", "No items match",
-        "Upload a file into a project, or widen the kind / class / text filters.",
+        "Upload a file into a project, or widen the kind, category or text filters.",
         "<div><button class='cta' id='iproj'>Open projects</button></div>"));
     const ip = $("iproj"); if (ip) ip.onclick = () => go("projects");
     const bf = $("bsmflat"); if (bf) bf.onclick = () => exportFlatPatterns([...ROUTE._sel]);
@@ -4523,7 +4534,7 @@ async function viewMachines(v){
   const machines = md.machines || [], tools = td.tools || [];
   const inUse = id => (ncd.nc_programs || []).filter(p => p.machine_id === id).length;
   v.innerHTML =
-    "<div class='head'><h2>Machines &amp; Tools</h2>" +
+    "<div class='head'><h2>Machines &amp; tools</h2>" +
     "<span class='dim muted'>shop-floor master data referenced by NC programs and production jobs</span>" +
     "<div class='grow'></div>" +
     "<button id='newmachine' class='small'>＋ Machine</button>" +
@@ -4690,7 +4701,7 @@ async function viewToolDetail(v){
     "<button id='tsave' class='primary small'>Save tool</button>" +
     "<button id='tdel' class='small'>Delete</button></div>" +
     "<div class='tabs'>" +
-    [["general","General"],["cutter","Cutter"],["cutting","Cutting data"],["post","Post processor"]]
+    [["general","General"],["cutter","Cutter"],["cutting","Cutting data"],["post","Post-processor"]]
       .map(x => "<div class='tab" + (TOOL.tab === x[0] ? " on" : "") + "' data-t='" + x[0] + "'>" +
         x[1] + (tabCount(x[0]) ? " <span class='count'>" + tabCount(x[0]) + "</span>" : "") +
         "</div>").join("") +
@@ -4883,7 +4894,7 @@ function renderToolCutting(v){
 function cuttingDataFields(existing, u){
   const g = k => existing && existing[k] != null ? String(existing[k]) : "";
   return [
-    { id:"label", label:"Label", placeholder:"e.g. Steel — roughing" },
+    { id:"label", label:"Label", placeholder:"e.g. Steel roughing" },
     { id:"material", label:"Material", placeholder:"e.g. Aluminum 6061" },
     { id:"finish", label:"Finish required", type:"select",
       options:FINISHES, value:existing ? (existing.finish || "roughing") : "roughing" },
@@ -4937,9 +4948,9 @@ async function addOrEditCutting(existing){
 function renderToolPost(v){
   const t = toolDraft().t;
   v.innerHTML =
-    "<div class='card'><h2 class='sec'>Post processor</h2>" +
+    "<div class='card'><h2 class='sec'>Post-processor</h2>" +
     "<div class='dim muted' style='margin-bottom:10px'>The tool number this cutter is loaded at on the machine, " +
-    "as written in the tool table by the post processor.</div>" +
+    "as the post-processor writes it in the tool table.</div>" +
     "<div class='tgrid'>" +
     tf("Tool number in machine", "<input id='p-tnum' type='number' min='0' step='1' value='" +
       (t.tool_number != null ? t.tool_number : "") + "' placeholder='e.g. 10'>") +
@@ -5085,7 +5096,7 @@ async function viewMfg(v){
     api("GET", "/machines").catch(() => ({ machines: [] }))
   ]);
   const shownIds = [...(dash.items || []), ...(ncd.nc_programs || []), ...(jbd.production_jobs || []),
-    ...(prd.print_jobs || [])].map(r => r.item_id);
+    ...(prd.print_jobs || []), ...(ind.inspections || [])].map(r => r.item_id);
   const itemMap = await itemsById(shownIds, firstPage);
   const machMap = {};
   for (const m of md.machines || []) machMap[m.id] = m.name;
@@ -5096,9 +5107,13 @@ async function viewMfg(v){
   };
   const ncs = ncd.nc_programs || [], jobs = jbd.production_jobs || [],
         prints = prd.print_jobs || [], inSp = ind.inspections || [];
+  // A production job names its item through its NC program (the server does not fill item_id).
+  const ncItem = {}, jobItem = {};
+  for (const p of ncs) ncItem[p.id] = p.item_id;
+  for (const j of jobs) jobItem[j.id] = j.item_id || ncItem[j.nc_program_id];
   v.innerHTML =
     "<div class='head'><h2>Manufacturing</h2>" +
-    "<span class='dim muted'>" + (dash.items || []).length + " item(s) in the mfg pipeline · " +
+    "<span class='dim muted'>" + (dash.items || []).length + " item(s) in the manufacturing pipeline · " +
     ncs.length + " NC program(s) · " + jobs.length + " production job(s)</span></div>" +
     "<div class='card'><h2 class='sec'>Item pipeline</h2>" +
     ((dash.items || []).length ?
@@ -5109,8 +5124,8 @@ async function viewMfg(v){
         "<td class='muted'>" + r.nc_programs + "</td>" +
         "<td class='muted'>" + r.production_jobs + "</td>" +
         "</tr>").join("") + "</tbody></table>" :
-      emptyState("ic-manufacturing", "No items in the mfg pipeline",
-        "Give items the MFG classification and build their setups, CAM projects and NC programs.")) +
+      emptyState("ic-manufacturing", "No items in the manufacturing pipeline",
+        "An item shows here when it has a setup, a CAM project or an NC program.")) +
     "</div>" +
     "<div class='card' style='margin-top:12px'><h2 class='sec'>NC programs</h2>" +
     (ncs.length ?
@@ -5118,9 +5133,9 @@ async function viewMfg(v){
       ncs.map(p => "<tr>" +
         "<td>" + nameOf(p.item_id) + "</td>" +
         "<td class='muted'>" + esc(machMap[p.machine_id] || "—") + "</td>" +
-        "<td>" + (p.released ? "<span class='state released'>released</span>" :
-          "<span class='dim'>draft</span>") +
-          (p.outdated ? " <span class='state outdated' title='the source design changed after this program was created'>outdated</span>" : "") +
+        "<td>" + (p.released ? "<span class='state released'>Released</span>" :
+          "<span class='dim'>Not released</span>") +
+          (p.outdated ? " <span class='state outdated' title='Someone checked in a design change after this NC program'>Outdated</span>" : "") +
         "</td>" +
         "<td class='mono muted'>" + (p.gcode_sha256 ? shaShort(p.gcode_sha256) : "—") + "</td>" +
         "<td class='muted'>" + fmtTime(p.created_at) + "</td>" +
@@ -5132,7 +5147,7 @@ async function viewMfg(v){
     (jobs.length ?
       "<table><thead><tr><th>Item</th><th>Machine</th><th>Operator</th><th>Status</th><th>Finished</th><th></th></tr></thead><tbody>" +
       jobs.map(j => "<tr>" +
-        "<td>" + (j.item_id ? nameOf(j.item_id) : "—") + "</td>" +
+        "<td>" + (jobItem[j.id] ? nameOf(jobItem[j.id]) : "—") + "</td>" +
         "<td class='muted'>" + esc(machMap[j.machine_id] || "—") + "</td>" +
         "<td class='muted'>" + esc(j.operator || "—") + "</td>" +
         "<td><span class='jobstat " + j.status + "'>" + esc(enumLabel("job_status", j.status)) + "</span></td>" +
@@ -5164,12 +5179,12 @@ async function viewMfg(v){
       "</div>" +
       "<div class='card'><h2 class='sec'>Inspections</h2>" +
       (inSp.length ?
-        "<table><thead><tr><th>Result</th><th>Job</th><th>Notes</th><th>When</th></tr></thead><tbody>" +
+        "<table><thead><tr><th>Result</th><th>Item</th><th>Notes</th><th>When</th></tr></thead><tbody>" +
         inSp.map(i => "<tr>" +
-          "<td>" + (i.passed == null ? "<span class='dim'>pending</span>" :
-            i.passed ? "<span class='state released'>passed</span>" :
-            "<span class='state failed'>failed</span>") + "</td>" +
-          "<td class='mono muted'>" + String(i.production_job_id || "").slice(0, 8) + "</td>" +
+          "<td>" + (i.passed == null ? "<span class='dim'>Pending</span>" :
+            i.passed ? "<span class='state released'>Passed</span>" :
+            "<span class='state failed'>Failed</span>") + "</td>" +
+          "<td>" + (i.item_id || jobItem[i.production_job_id] ? nameOf(i.item_id || jobItem[i.production_job_id]) : "—") + "</td>" +
           "<td class='dim muted'>" + esc(i.notes || "") + "</td>" +
           "<td class='muted'>" + fmtTime(i.created_at) + "</td>" +
           "</tr>").join("") + "</tbody></table>" :
@@ -5184,11 +5199,11 @@ async function viewMfg(v){
     try { await run(); render(false); }
     catch(e){ b.disabled = false; b.textContent = was; toast(failed + ": " + e.message, "err"); }
   });
-  const STEP = { in_progress:["Starting…", "Couldn't start the job"], printing:["Starting…", "Couldn't start the print"],
-    done:["Saving…", "Couldn't mark it done"], rework:["Saving…", "Couldn't send it for rework"] };
-  const step = to => STEP[to] || ["Saving…", "Couldn't change the status"];
+  const STEP = { in_progress:["Starting…", "Could not start the job"], printing:["Starting…", "Could not start the print"],
+    done:["Saving…", "Could not mark it done"], rework:["Saving…", "Could not send it for rework"] };
+  const step = to => STEP[to] || ["Saving…", "Could not change the status"];
   v.querySelectorAll("[data-ncr]").forEach(b => act(b, "Releasing…",
-    () => api("POST", "/nc-programs/" + b.dataset.ncr + "/release"), "Couldn't release the NC program"));
+    () => api("POST", "/nc-programs/" + b.dataset.ncr + "/release"), "Could not release the NC program"));
   v.querySelectorAll("[data-ps]").forEach(b => act(b, step(b.dataset.to)[0],
     () => api("POST", "/production-jobs/" + b.dataset.ps + "/status", { status: b.dataset.to }), step(b.dataset.to)[1]));
   v.querySelectorAll("[data-pjs]").forEach(b => act(b, step(b.dataset.to)[0],
@@ -5255,9 +5270,9 @@ async function viewSheetMetal(v){
   const groups = [];
   for (const m of mats) if (!groups.includes(m.group)) groups.push(m.group);
   v.innerHTML =
-    "<div class='head'><h2>Sheet Metal Standards</h2>" +
+    "<div class='head'><h2>Sheet metal standards</h2>" +
     "<span class='dim muted'>" + mats.length + " material(s) · reusable bend-property reference, " +
-    "seeded from the common-material catalog — per-item sheet-metal specs reference these</span>" +
+    "seeded from the common-material catalog. The Sheet metal tab of an item offers their material names.</span>" +
     "<div class='grow'></div>" +
     "<span class='dim'>Filter:</span> " +
     "<div class='seg' id='sm-unit'>" +
@@ -5399,9 +5414,9 @@ async function viewApprovals(v){
     box.innerHTML = list.length ? apprFullTable(list) :
       emptyState("ic-approval",
         ROUTE._atab === "mine" ? "Nothing needs your approval" :
-        ROUTE._atab === "requested" ? "You haven't requested any approvals" :
+        ROUTE._atab === "requested" ? "You have not requested any approvals" :
         "No approvals yet",
-        "Releasing an item with the approval gate on routes it here for sign-off.",
+        "When Release approval is on, each release makes an approval request, and the request shows here.",
         "<div><button class='cta' data-go='items'>Browse items</button></div>");
     const g = box.querySelector("[data-go]");
     if (g) g.onclick = () => go("items");
@@ -5425,7 +5440,7 @@ async function viewActivity(v){
   const evs = d.events || [];
   v.innerHTML =
     "<div class='head'><h2>Activity</h2>" +
-    "<span class='dim muted'>org-wide audit trail — newest first</span></div>" +
+    "<span class='dim muted'>Audit trail for the whole organization, newest first</span></div>" +
     feed(evs) +
     (evs.length && limit < 200 ?
       "<div class='row' style='justify-content:center;margin-top:8px'>" +
@@ -5442,7 +5457,7 @@ async function viewSearch(v){
     "placeholder='part number, description or filename…' value='" + esc(q) + "'>" +
     "<button id='sbtn' class='primary'>Search</button></div>" +
     "<div id='sres'>" + (q ? "<div class='skel'><span class='spinner'></span> searching…</div>" :
-      "<div class='empty'>Type a query — searches across all projects.</div>") + "</div>";
+      "<div class='empty'>Type a query to search all projects.</div>") + "</div>";
   const run = async () => {
     const t = $("sq").value.trim();
     if (!t) return;
@@ -5790,10 +5805,10 @@ function genPassword(){
 // Role picker options, lowest rank first; each role can also do everything the ones before it can.
 function roleOptions(){
   return [
-    { value:"viewer", label:"Viewer — reads and comments" },
-    { value:"operator", label:"Operator — also records shop-floor job status and inspections" },
-    { value:"editor", label:"Editor — also changes items, files, tools and manufacturing records" },
-    { value:"admin", label:"Admin — also manages users and settings" }
+    { value:"viewer", label:"Viewer: reads and comments" },
+    { value:"operator", label:"Operator: also records shop floor job progress and inspections" },
+    { value:"editor", label:"Editor: also changes items, files, tools and manufacturing records" },
+    { value:"admin", label:"Admin: also manages users and settings" }
   ];
 }
 async function addUser(){
@@ -5852,7 +5867,7 @@ async function inviteMailFailed(email, err, user){
 }
 
 async function editUser(u){
-  const f = await openModal("Edit user — " + u.email, [
+  const f = await openModal("Edit user: " + u.email, [
     { id:"display_name", label:"Display name", value:u.display_name || "" },
     { id:"role", label:"Role", type:"select",
       options:roleOptions(), value:u.role },
@@ -5889,25 +5904,25 @@ async function toggleHostAdmin(u){
 async function toggleUserActive(u){
   const active = !u.active;
   if (!active && !confirm("Disable account for " + u.email + "? Sign-in and existing API tokens will be blocked until the account is enabled again." +
-    (u.id === myId() ? " This is your account; you will be signed out." : ""))) return;
+    (u.id === myId() ? " This is your account. You will be signed out." : ""))) return;
   try {
     await api("PUT", "/users/" + u.id, { active });
     toast("Account “" + u.email + "” " + (active ? "enabled" : "disabled"), "ok");
     if (!active && u.id === myId()) { await signout(); return; }
     render(false);
-  } catch(e){ toast("Account status: " + e.message, "err"); }
+  } catch(e){ toast("Could not change the account status: " + e.message, "err"); }
 }
 async function giveToken(u){
-  const f = await openModal("Create API token — " + u.email, [
+  const f = await openModal("Create API token: " + u.email, [
     { id:"name", label:"Token name", value:"web" }
   ], "Create");
   if (!f) return;
   try {
     const d = await api("POST", "/users/" + u.id + "/tokens", { name: f.name || "web" });
     openModal("API token for " + u.email, [
-      { id:"tok", label:"Share this token — shown only once", type:"textarea", value: d.token }
+      { id:"tok", label:"Share this token now. The portal shows it only once.", type:"textarea", value: d.token }
     ], "Done");
-  } catch(e){ toast("Token failed: " + e.message, "err"); }
+  } catch(e){ toast("Could not create the API token: " + e.message, "err"); }
 }
 
 // ── account: user menu + password change / reset ────────────────────────
@@ -5950,7 +5965,7 @@ function showUserMenu(ev){
 
 async function changePassword(){
   if (!ME.user) return;
-  const f = await openModal("Change password — " + myName(), [
+  const f = await openModal("Change password: " + myName(), [
     { id:"current", label:"Current password", required:true, type:"password" },
     { id:"new", label:"New password (min 4 characters)", required:true, type:"password" },
     { id:"confirm", label:"Confirm new password", required:true, type:"password" }
@@ -6083,7 +6098,7 @@ function viewSystem(v){
       const lands = survey.lands_on || survey.renderer || chosen.name || null;
       const cliLine = cli.present
         ? (cli.version ? esc(String(cli.version)) : "bundled")
-        : "<span class='dim'>not bundled — worker CAD jobs are skipped</span>";
+        : "<span class='dim'>Not bundled, so the worker skips CAD jobs</span>";
       v.innerHTML =
         "<div class='head'><h2>System</h2>" +
         "<span class='dim muted'>PDM server · bundled SolidCraft CLI · infrastructure</span>" +
@@ -6118,7 +6133,7 @@ function viewSystem(v){
           "<tr><td class='dim'>Installed</td><td class='mono'>" +
             (dm.installed
               ? esc(String(dm.installed)) + (dm.info && dm.info.tag ? " · " + esc(String(dm.info.channel)) : "")
-              : "<span class='dim'>" + (dm.settings ? "not installed — pulled on demand" : "—") + "</span>") +
+              : "<span class='dim'>" + (dm.settings ? "Not installed. The server gets it when a job needs it." : "—") + "</span>") +
           "</td></tr>" +
           (host ? row("Binary path", dm.path) : "") +
           "</table>" +
@@ -6126,7 +6141,7 @@ function viewSystem(v){
           "<p class='dim'>Decodes native CAD (Fusion, Inventor, SolidWorks, FreeCAD, CATIA, Rhino, " +
             "ACIS, STEP, Onshape bundles) into SolidCraft designs with editable feature history. " +
             (dm.auto_update
-              ? "Tracks the selected release channel automatically (boot + hourly; PDM_DUTCHMAN_UPDATE=0 opts out)."
+              ? "Follows the selected release channel automatically, at start and every hour. Set PDM_DUTCHMAN_UPDATE=0 to turn this off."
               : "Auto-update is off (PDM_DUTCHMAN_UPDATE=0).") +
            " <a href='https://github.com/dutchman-cad/dutchman/releases' target='_blank' rel='noreferrer'>dutchman-cad/dutchman releases</a></p>" +
            autoRow("dm-auto", dm) +
@@ -6140,7 +6155,7 @@ function viewSystem(v){
           "<div class='row'><button id='dm-upd' class='primary'" + hostDis + ">" +
             (dm.update_available ? "Download the referenced release" : "Check / reinstall Dutchman") +
             "</button></div>" + hostOnlyNote(host) +
-          "<h2 class='sec' style='margin-top:12px'>Conversion settings (this org)</h2>" +
+          "<h2 class='sec' style='margin-top:12px'>Conversion settings (this organization)</h2>" +
           "<div class='row'><label for='dm-preset'>Preset</label>" +
           "<select id='dm-preset'>" + ["fast","standard","full"].map(p =>
             "<option value='" + p + "'" + ((dm.settings||{}).preset === p ? " selected" : "") + ">" + p + "</option>").join("") +
@@ -6168,7 +6183,7 @@ function viewSystem(v){
           (scweb.error ? "<p class='dim errtext'>" + esc(scweb.error) + "</p>" : "") +
           "<p class='dim'>Serves “Edit in SolidCraft web” from the portal origin. " +
             (scweb.auto_update
-              ? "Tracks the newest release automatically (every 6 h; PDM_WEB_UPDATE=0 opts out)."
+              ? "Follows the newest release automatically, every 6 h. Set PDM_WEB_UPDATE=0 to turn this off."
               : "Auto-update is off (PDM_WEB_UPDATE=0).") +
           " Open editors pick up a new build on the next open.</p>" +
            autoRow("scweb-auto", scweb) +
@@ -6186,7 +6201,7 @@ function viewSystem(v){
            (ac.error ? "<p class='dim errtext'>" + esc(ac.error) + "</p>" : "") +
            "<p class='dim'>The CAD- and PDF-based editors served to “Edit in …” windows. " +
              (ac.auto_update
-               ? "Tracks the newest PdfCraft / CadCraft releases automatically (every 6 h; PDM_CRAFT_UPDATE=0 opts out)."
+               ? "Follows the newest PdfCraft and CadCraft releases automatically, every 6 h. Set PDM_CRAFT_UPDATE=0 to turn this off."
                : "Auto-update is off (PDM_CRAFT_UPDATE=0).") +
            " Open editors pick up a new build on the next open.</p>" +
            autoRow("craft-auto", ac) +
@@ -6212,8 +6227,8 @@ function viewSystem(v){
             : hostSeeNote()) + "</div>" +
         "<div class='card'><h2 class='sec'>Counts</h2><table>" +
           (host ? row("Organizations", c.organizations) + row("Users", c.users) : "") +
-          row("Projects (this org)", c.projects) + row("Items (this org)", c.items) +
-          row("Files (this org)", c.files) + row("Revisions (this org)", c.revisions) + "</table>" +
+          row("Projects (this organization)", c.projects) + row("Items (this organization)", c.items) +
+          row("Files (this organization)", c.files) + row("Revisions (this organization)", c.revisions) + "</table>" +
           (host ? "" : hostSeeNote("the server-wide counts")) + "</div>" +
         "</div>";
       $("sys-refresh").onclick = load;
@@ -6468,7 +6483,7 @@ async function viewSettings(v){
     "<h2 class='sec'>Onshape</h2>" +
     "<div class='card' data-section='os'><p class='dim'>Register an Onshape OAuth app, then an <b>Element right panel</b> extension (Part Studio and Assembly) whose Action URL is:</p>" +
     "<p class='mono' style='word-break:break-all'>" + esc(location.origin) + "/static/onshape.html?documentId={$documentId}&amp;workspaceId={$workspaceOrVersionId}&amp;elementId={$elementId}&amp;server=https://cad.onshape.com</p>" +
-    "<p class='dim'>Subscribe the company to the app. CAD users open the panel in Onshape and click Send — PDM exports STEP on the server (Onshape does not allow API calls from the browser).</p>" +
+    "<p class='dim'>Subscribe your Onshape company to the app. CAD users open the panel in Onshape and click Send. The PDM server exports the STEP file, because Onshape does not allow API calls from the browser.</p>" +
     "<div class='grid2'>" +
       setInput("os-base", "Base URL", osh.base_url || "https://cad.onshape.com", Object.assign({ hint:"Default: https://cad.onshape.com" }, ro)) +
       setInput("os-key", "Access key", osh.access_key, ro) +
@@ -6485,7 +6500,7 @@ async function viewSettings(v){
     "</div>" +
     "<h2 class='sec'>Laser nesting defaults</h2>" +
     "<div class='card' data-section='nd'><p class='dim'>Pre-fills the New laser nest panel. A blank field keeps the panel's built-in value, shown under it. " +
-    "Units of measure applies to the sheet and spacing fields; changing it converts the values shown.</p>" +
+    "Units of measure applies to the sheet and spacing fields. A change converts the values on screen.</p>" +
     "<div class='grid2'>" +
       setSelect("nd-units", "Units of measure", [["in","Inches"],["mm","Millimetres"]], ndUnits, Object.assign({ hint:"Default: Inches." }, ro)) +
       setSelect("nd-punit", "Part source unit", [["auto","Auto (file units)"],["in","Inches"],["mm","Millimetres"]],
@@ -6494,8 +6509,8 @@ async function viewSettings(v){
         Object.assign({ inputmode:"decimal", hint: nestBlankHint(key, ndUnits) }, ro))).join("") +
       setSelect("nd-grain", "Grain direction", [["along_length","Vertical"],["along_width","Horizontal"],["any","Ignore"]],
         nd.grainDirection || "along_length", Object.assign({ hint:"Default: Vertical." }, ro)) +
-      setSelect("nd-corner", "Nesting corner", [["lower_left","Lower Left"],["lower_right","Lower Right"],["upper_left","Upper Left"],["upper_right","Upper Right"]],
-        nd.nestingCorner || "lower_left", Object.assign({ hint:"Default: Lower Left." }, ro)) +
+      setSelect("nd-corner", "Nesting corner", [["lower_left","Lower left"],["lower_right","Lower right"],["upper_left","Upper left"],["upper_right","Upper right"]],
+        nd.nestingCorner || "lower_left", Object.assign({ hint:"Default: Lower left." }, ro)) +
       "<div class='modal-field'><label><input id='nd-gull' type='checkbox' style='width:auto'" + (nd.guillotine?" checked":"") + (canEdit?"":" disabled") + "> Guillotine cut</label>" + setHint("nd-gull", "Default: off.") + "</div>" +
       "<div class='modal-field'><label><input id='nd-labels' type='checkbox' style='width:auto'" + (nd.addPartLabels?" checked":"") + (canEdit?"":" disabled") + "> Add part labels</label>" + setHint("nd-labels", "Default: off.") + "</div>" +
     "</div>" +
@@ -6509,11 +6524,11 @@ async function viewSettings(v){
     "<b class='mono'>PREFIX-000001</b>, <b class='mono'>PREFIX-000002</b>, … The prefix is looked up from the item's " +
     "<b>category</b> below. Categories with no configured prefix fall back to the category name itself.</p>" +
     "<div id='pn-table'>" + prefixTable(prefixes, canEdit) + "</div>" +
-    "<p class='dim muted' style='margin-top:10px'>Existing items keep their part numbers; changing a prefix only affects newly auto-assigned ones.</p></div>" +
+    "<p class='dim muted' style='margin-top:10px'>Existing items keep their part numbers. A new prefix applies only to part numbers that the server assigns after the change.</p></div>" +
     "<div id='release-approval'></div>" +
     "<h2 class='sec'>My account</h2>" +
     "<div class='card'><p class='dim'>Password for your account (" + esc(myName()) + "). " +
-    "Org admins can also reset any user's password from Administration.</p>" +
+    "Admins can also reset the password of any user in Administration.</p>" +
     "<div class='row'><button id='changepw'>Change password…</button></div></div>";
   const addBtn = $("pn-add");
   if (addBtn) addBtn.onclick = () => addPrefix();
@@ -6724,7 +6739,7 @@ function wireGettingStarted(v){
 async function viewAdmin(v){
   if (!isRole("admin")){
     v.innerHTML = "<div class='card' style='max-width:560px'><h2>Administration</h2>" +
-      "<p class='dim'>The Administration section is available to org admins. You are signed in as " +
+      "<p class='dim'>The Administration section is for admins. You are signed in as " +
       "<b>" + esc(myName()) + "</b> with role <b>" + esc(ME && ME.user ? ME.user.role : "?") + "</b>.</p></div>";
     return;
   }
@@ -6978,7 +6993,7 @@ async function viewExplorer(v){
     "<div class='grow'></div>" +
      "<button id='newfolder' class='small'>＋ Folder</button>" +
      "<button id='newitem' class='small'>＋ Item</button>" +
-     (isRole("editor") ? "<button id='newscpart' class='small' title='Model a new part in the SolidCraft web CAD app, then Save to PDM stores it as a new item (blank part number = auto-assign)'>✎ New part in SolidCraft web</button>" : "") +
+     (isRole("editor") ? "<button id='newscpart' class='small' title='Model a new design in the SolidCraft web CAD app. Check in then stores it as a new item. A blank part number gets the next number.'>✎ New item in SolidCraft web</button>" : "") +
      "<button id='uploadbtn' class='primary small'>⬆ Upload</button>" +
     "<button id='projkebab' class='kebab-btn vis' title='Project actions'>⋮</button>" +
     "</div>" +
@@ -7008,9 +7023,9 @@ async function viewExplorer(v){
   };
   $("newitem").onclick = async () => {
     const f = await openModal("New item", [
-      { id:"desc", label:"Description", required:true, placeholder:"what is this part?" },
+      { id:"desc", label:"Description", required:true, placeholder:"e.g. Mounting bracket" },
       { id:"pn", label:"Part number (blank = auto-assign)" },
-      { id:"cls", label:"Classification", type:"select", options:["BE","ASM","MFG","SC"], value:"BE" },
+      { id:"cls", label:"Category", type:"select", options:["BE","ASM","MFG","SC"], value:"BE" },
       { id:"folder", label:"Folder", type:"select",
         options:[{value:"",label:"(project root)"}]
           .concat((ROUTE._folders || []).map(x => ({ value:x.id, label:x.name }))) }
@@ -7060,7 +7075,7 @@ async function projectItemsTab(box){
       "<div class='tree' id='exptree' role='tree' aria-label='Folders'>" + treeHTML() + "</div>" +
       "<div>" +
         "<div class='row' style='margin-bottom:8px'>" +
-          "<input id='exq' aria-label='Filter items in this project' placeholder='Filter by part no, description, filename…' value='" + esc(ROUTE._q) + "' style='min-width:200px;flex:1'>" +
+          "<input id='exq' aria-label='Filter items in this project' placeholder='Filter by part number, description, file name…' value='" + esc(ROUTE._q) + "' style='min-width:200px;flex:1'>" +
           "<select id='exsort' aria-label='Sort by'>" +
             "<option value='modified_at'>Last modified</option>" +
             "<option value='_name'>Name</option>" +
@@ -7110,13 +7125,13 @@ async function projectActivityTab(box){
   // older pages, so say what was searched rather than "no activity".
   box.innerHTML = evs.length ? feed(evs) :
     emptyState("ic-activity", "No project activity in the latest 200 events",
-      "Only the organisation's latest 200 events are searched here. Check-ins, releases and folder changes in this project appear once they happen; older events are not listed.");
+      "The portal searches only the latest 200 events of the organization. Check-ins, releases and folder changes in this project appear when they happen. Older events do not show here.");
 }
 async function projectMfgTab(box){
   const mfg = (ROUTE._items || []).filter(it => it.classification === "MFG");
   box.innerHTML = mfg.length ? itemsTable(mfg, false) :
     emptyState("ic-manufacturing", "No manufacturing items in this project",
-      "Create items with the MFG classification, then build NC programs and production jobs in the manufacturing hub.",
+      "Create items in the MFG category. Their NC programs and production jobs show in the manufacturing hub.",
       "<div><button class='cta' data-go='mfg'>Open the manufacturing hub</button></div>");
   const g = box.querySelector("[data-go]");
   if (g) g.onclick = () => go("mfg");
@@ -7131,7 +7146,7 @@ async function projectSettingsTab(box){
   const maSection =
     "<div style='margin-top:14px;border-top:1px solid var(--line);padding-top:14px'>" +
       "<h2 class='sec' style='margin-bottom:6px'>Main assembly</h2>" +
-      "<p class='dim' style='font-size:var(--fs-sm);margin:0 0 10px'>The item the bill of materials is built from. Its rendered thumbnail is also used as this project's image.</p>" +
+      "<p class='dim' style='font-size:var(--fs-sm);margin:0 0 10px'>The item that the bill of materials starts from. Its preview is also the image of this project.</p>" +
       (main
         ? "<div class='row' style='align-items:center'>" +
             "<span class='thumb-sm pcov' data-thumb='/items/" + main.id + "/thumbnail'></span>" +
@@ -7160,7 +7175,7 @@ async function projectSettingsTab(box){
     "<div id='os-import-section' style='margin-top:14px;border-top:1px solid var(--line);padding-top:14px'>" +
     "<h2 class='sec'>Import from Onshape (Dutchman)</h2>" +
     "<p class='dim'>Fetches one Part Studio straight from Onshape with the Dutchman Onshape reader " +
-    "(the org's Onshape API keys), checks the .onshape-bundle in as a new version, and converts it " +
+    "(the Onshape API keys of the organization), checks the .onshape-bundle in as a new version, and converts it " +
     "to a SolidCraft design. The Dutchman channel must reference a build with the Onshape reader " +
     "(System › Dutchman). Re-importing the same Part Studio adds a version to the existing item.</p>" +
     "<div class='modal-field'><label>Part Studio URL</label>" +
@@ -7171,12 +7186,12 @@ async function projectSettingsTab(box){
     "<h3>Manual STEP fallback</h3>" +
     "<p class='dim'>Export STEP from Onshape, then upload it here to convert its geometry to SolidCraft. " +
     "This does not require Onshape API keys or the Dutchman Onshape reader. STEP does not include the original feature history. " +
-    "The Part Studio URL above is optional for this upload; when supplied, it reuses the linked item, including an item left by a failed import.</p>" +
+    "The Part Studio URL above is optional for this upload. When you give it, the upload uses the linked item. This includes an item that a failed import left behind.</p>" +
     "<div class='modal-field'><label for='os-step-file'>Onshape STEP export</label><input id='os-step-file' type='file' accept='.step,.stp'></div>" +
     "<button id='os-step-go'>Upload STEP</button>" +
     "<p id='os-import-status' role='status' aria-live='polite' style='white-space:pre-wrap'></p>" +
     "</div>" +
-    "<p class='dim' style='font-size:var(--fs-sm);margin-top:12px'>Part-number prefixes and the approval gate are org-wide — set them under Settings. Use the project menu (⋮) to archive or delete this project.</p>" +
+    "<p class='dim' style='font-size:var(--fs-sm);margin-top:12px'>Part-number prefixes and release approval apply to the whole organization. Set them in Settings. Use the project menu (⋮) to archive or delete this project.</p>" +
     "</div>";
   const setBtn = $("ma-set"), chg = $("ma-change"), clr = $("ma-clear");
   if (setBtn) setBtn.onclick = () => chooseMainAssembly(pid);
@@ -7227,10 +7242,10 @@ async function projectSettingsTab(box){
     try {
       const result = await importOnshapeStep(pid, file, options);
       status.textContent = "STEP saved to " + result.item.part_number + " as v" + result.version.seq +
-        (options.convert ? "; SolidCraft design checked in. See the item's Versions tab." : ". See the item's Versions tab.");
+        (options.convert ? ". The SolidCraft design is checked in. See the item's Versions tab." : ". See the item's Versions tab.");
       toast("Onshape STEP import complete", "ok");
     } catch(e) {
-      status.textContent = "STEP import: " + e.message;
+      status.textContent = "Could not import the STEP file: " + e.message;
       toast(status.textContent, "err", 10000);
     } finally {
       stepGo.disabled = false; osGo.disabled = false;
@@ -7248,7 +7263,7 @@ async function projectSettingsTab(box){
         url, name
       });
       status.textContent = "Fetching from Onshape. Job: " + r.job.id + " (see Jobs).";
-      toast("Fetching the Part Studio from Onshape — this can take a while…", "ok", 10000);
+      toast("Getting the Part Studio from Onshape. This can take a while…", "ok", 10000);
       if (!await waitForVersionJob(r.job.id, { isConnected: true })) return;
       if (convert) {
         toast("Importing to SolidCraft…", "ok", 10000);
@@ -7303,7 +7318,7 @@ async function importOnshapeStep(pid, file, options){
       await importVersionToSolidcraft(item.id, result.version);
     } catch(e) {
       throw new Error("STEP saved to " + item.part_number + " as v" + result.version.seq +
-        ", but SolidCraft conversion failed: " + e.message + ". Retry Convert to SolidCraft from the item's Versions tab.");
+        ", but the SolidCraft conversion did not finish: " + String(e.message).replace(/\.$/, "") + ". Choose Convert to SolidCraft again on the item's Versions tab.");
     }
   }
   return { item, version:result.version };
@@ -7404,7 +7419,7 @@ async function openSolidcraftWeb(itemId, versionId){
 async function scCheckin(itemId, base, versionId, designName, buffer, message){
   const cur = await api("GET", "/items/" + itemId);
   if (base !== null && (!cur.head_version || cur.head_version.id !== versionId))
-    throw new Error("The vault head has changed since this design was opened. Download your edits and compare with the latest version.");
+    throw new Error("The current version changed after you opened this design. Download your edits and compare them with the latest version.");
   if (cur.lock && cur.lock.user_id !== myId()) throw lockHeldError(cur.lock);
   // A checkout taken here is let go again if the check-in fails, so no lock is left behind.
   const took = !cur.lock;
@@ -7443,8 +7458,8 @@ async function newPartInSolidcraftWeb(pid){
     await PdmEditors.openSolidcraft({
       createNew: isRole("editor") ? async (buffer, into) => {
         const cls = await categoryOptions();
-        const f = await openModal("New part", [
-          { id:"desc", label:"Description", required:true, placeholder:"what is this part?" },
+        const f = await openModal("New item", [
+          { id:"desc", label:"Description", required:true, placeholder:"e.g. Mounting bracket" },
           { id:"pn", label:"Part number (blank = auto-assign from the category prefix)" },
           { id:"cls", label:"Category", type:"select", options:cls, value:cls[0].value },
           { id:"folder", label:"Folder", type:"select", options:folderPathOptions(folders) },
@@ -7476,7 +7491,7 @@ async function waitForVersionJob(id,button){
     if (["dead","failed"].includes(job.status)) throw new Error(job.last_error || "Processing failed");
     await new Promise(resolve=>setTimeout(resolve,1000));
   }
-  throw new Error("Still processing. Progress shows on the Dashboard under Active jobs; click the action again later to pick up the result.");
+  throw new Error("Still processing. The Dashboard shows the progress under Active jobs. Choose the action again later to get the result.");
 }
 async function refreshVersionInfo(itemId,vid){
   const data = await api("GET","/items/"+itemId);
@@ -7504,9 +7519,9 @@ async function importVersionToSolidcraft(itemId, version, button){
   const meta = await api("GET","/versions/"+version.id+"/solidcraft");
   const item = await api("GET","/items/"+itemId);
   const dup = (item.versions||[]).find(v=>v.sha256 === meta.artifact.sha256);
-  if (dup){ toast("Already imported to SolidCraft — see v"+dup.seq,"ok"); return; }
+  if (dup){ toast("Already imported to SolidCraft. See v"+dup.seq+".","ok"); return; }
   if (item.lock && item.lock.user_id !== myId())
-    throw new Error("checked out by " + lockName(item.lock) + " — undo the checkout and retry");
+    throw new Error("checked out by " + lockName(item.lock) + ". Ask them to check in or to choose Undo checkout, then try again");
   if (button) button.textContent = "Checking in…";
   if (!item.lock) await api("POST","/items/"+itemId+"/checkout",{workstation:location.hostname});
   const bytes = await api("GET","/versions/"+version.id+"/solidcraft/blob");
@@ -7517,7 +7532,7 @@ async function importVersionToSolidcraft(itemId, version, button){
     commit_message:"Converted v"+version.seq+" to SolidCraft",
     filename:meta.filename, mime_type:"application/octet-stream",
   });
-  toast("Imported to SolidCraft — new version v"+attempt.version.seq+" (source version preserved).","ok",7000);
+  toast("Imported to SolidCraft as v"+attempt.version.seq+". The source version stays as it was.","ok",7000);
   ALLITEMS = []; ALLITEMS_AT = 0;
   CUR_RELOAD && CUR_RELOAD();
 }
@@ -7529,7 +7544,7 @@ async function nativeVersionAction(vid,button){
   button.disabled = true;
   try {
     await importVersionToSolidcraft(itemId, version, button);
-  } catch(e){ toast("Convert to SolidCraft: "+e.message,"err",8000); }
+  } catch(e){ toast("Could not convert to SolidCraft: "+e.message,"err",8000); }
   finally {
     button.disabled=false;
     button.textContent = "Convert to SolidCraft";
@@ -7543,9 +7558,9 @@ async function importItemHead(it){
     if (!vv) throw new Error("No version to import");
     if (isNativeDesign(vv, d)) { toast("Already a native SolidCraft design","ok"); return; }
     if (!nativeConversionAllowed(vv, d)) throw new Error("This file type does not convert to SolidCraft");
-    toast("Importing to SolidCraft via Dutchman — this can take a few minutes…","ok",10000);
+    toast("Importing to SolidCraft with Dutchman. This can take a few minutes…","ok",10000);
     await importVersionToSolidcraft(it.id, vv);
-  } catch(e){ toast("Import to SolidCraft: "+e.message,"err",8000); }
+  } catch(e){ toast("Could not import to SolidCraft: "+e.message,"err",8000); }
 }
 async function regenerateVersionPreview(vid,button){
   const itemId=DETAIL.id;
@@ -7599,7 +7614,7 @@ async function viewDetail(v){
       "</div>" +
       "<div class='grow'></div>" +
       (head && solidcraftWebOpenable(head,d) ?
-        "<button id='dscweb' class='small' title='Open the head version in the SolidCraft web CAD app'>Edit in SolidCraft</button>" : "") +
+        "<button id='dscweb' class='small' title='Open the current version in the SolidCraft web CAD app'>Edit in SolidCraft</button>" : "") +
       (head ? "<button id='ddownload' class='small'>Download</button>" : "") +
       (head ? nativeAction(head,d) : "") +
       (head && PdmEditors.forFile(head.mime_type || (d.file && d.file.mime_type), d.file && d.file.filename) ?
@@ -7608,8 +7623,8 @@ async function viewDetail(v){
         (lock ? (mine ? "Undo checkout" : "Checked out") : "Check out") + "</button>" +
       "<input type='file' id='dfile' class='hidden'>" +
       "<button id='dnew' class='small primary'" + (lock && !mine ? " disabled title='" +
-        esc(lockName(lock) + " has this item checked out. A new version can be checked in after they check in or undo their checkout.") + "'" : "") +
-        ">⬆ New version</button>" +
+        esc(lockName(lock) + " has this item checked out. You can check in a new version after they check in or choose Undo checkout.") + "'" : "") +
+        ">⬆ Check in</button>" +
       "<button id='drel' class='small'" + (head ? "" : " disabled") + ">Release revision</button>" +
       "<button id='dkebab' class='kebab-btn vis' title='Item actions'>⋮</button>" +
     "</div>" +
@@ -7632,9 +7647,9 @@ async function viewDetail(v){
     try {
       if (lock) await api("DELETE", "/items/" + id + "/checkout");
       else await api("POST", "/items/" + id + "/checkout", { workstation: location.hostname });
-      toast(lock ? "Checkout undone" : "Checked out", "ok");
+      toast(lock ? "Lock ended" : "Checked out", "ok");
       CUR_RELOAD && CUR_RELOAD();
-    } catch(e){ toast("Checkout: " + e.message, "err"); }
+    } catch(e){ toast((lock ? "Could not end the lock: " : "Could not check out: ") + e.message, "err"); }
   };
   $("dnew").onclick = () => { $("dfile").click(); };
   $("dfile").onchange = async e => {
@@ -7645,17 +7660,17 @@ async function viewDetail(v){
     // newer one meanwhile, the check-in is refused instead of silently replacing theirs.
     const base = head ? head.seq : null;
     const f = await openModal("Check in new version", [
-      { id:"msg", label:"Commit message", placeholder:"describe the change" }
+      { id:"msg", label:"Check-in note", placeholder:"e.g. moved the mounting holes" }
     ].concat(head ? [changeKindField(head)] : []), "Check in v" + ((base || 0) + 1),
       "<div class='modal-note' style='margin-bottom:10px'>" + esc(file.name) + " (" + bytes(file.size) + ")" +
       (head ? " · goes on top of v" + base + ", the version shown on this page.<br>A design change flags the NC programs " +
-        "and laser nests made from this part for review. A minor update (drawing, metadata, no change to the geometry) does not." : "") +
+        "and laser nests made from this item for review. A minor update (a drawing or property change, with no change to the geometry) does not." : "") +
       "</div>");
     if (!f) return;
     const row = uploadPanel().add(it.part_number + ": " + file.name);
     try {
       const r = await checkinItem(id, file, f.msg || "", file.name, base, (a, b) => row.progress(a, b), f.change === "design");
-      row.done("Checked in as v" + r.version.seq + (versionRevLabel(r.version) ? " (" + versionRevLabel(r.version) + ")" : ""));
+      row.done("Checked in as v" + r.version.seq + (versionChangeTag(r.version) ? " (" + versionChangeTag(r.version) + ")" : ""));
       DETAIL.conflict = null;
       CUR_RELOAD && CUR_RELOAD();
     } catch(err){
@@ -7722,7 +7737,7 @@ async function tabSheetMetal(box){
     "<div class='head'>" +
       "<h2>Sheet metal</h2>" +
       "<span class='dim muted'>" + (spec
-        ? "Flagged as a sheet-metal part — it shows under the Items › SHEET METAL filter and can be bulk-exported with flat patterns"
+        ? "Marked as a sheet metal part. It shows under the Items › Sheet metal filter, and you can export its flat pattern with others"
         : "Flag this part as sheet metal to separate it from ordinary 3D models") + "</span>" +
     "</div>" +
     "<div class='grid2'>" +
@@ -7761,8 +7776,8 @@ async function tabSheetMetal(box){
               (edit ? "<button class='small' id='sm-replace'>Replace…</button>" +
                 "<button class='small' id='sm-gen'>Regenerate from 3D model</button>" : "") +
             "</div>"
-          : "<p class='dim' style='margin:0 0 8px'>No flat pattern attached yet. For SolidCraft sheet-metal designs the flat pattern is generated from the 3D model; otherwise export it from your CAD system as DXF and attach it." +
-            (spec ? "" : " The spec on the left is optional — you can generate or attach a pattern first.") + "</p>" +
+          : "<p class='dim' style='margin:0 0 8px'>No flat pattern attached yet. For a SolidCraft sheet metal design, the server makes the flat pattern from the 3D model. For other designs, export the flat pattern from your CAD system as DXF and attach it." +
+            (spec ? "" : " The spec on the left is optional. You can generate or attach a flat pattern first.") + "</p>" +
             (edit ? "<div class='row'>" +
               "<button class='primary small' id='sm-gen'>Generate from 3D model</button>" +
               "<button class='small' id='sm-attach'>Attach flat pattern (DXF)…</button>" +
@@ -7811,7 +7826,7 @@ async function tabSheetMetal(box){
         if (job.status === "done" || job.status === "failed" || job.status === "dead") break;
       }
       if (job.status === "done") toast("Flat pattern generated", "ok");
-      else toast("Generation " + job.status + ": " + (job.last_error || "timed out — it may still finish in the background"), "err");
+      else toast("No flat pattern yet. Job status: " + jobStateLabel(job.status) + ". " + (job.last_error || "The job can still finish in the background."), "err");
       DETAIL.data = null;
       await render(false);
       return;
@@ -7850,16 +7865,16 @@ async function tabOverview(box){
   box.innerHTML =
     "<div class='grid2'>" +
       "<div class='card'>" +
-        "<h3 class='dim' style='margin:0 0 10px;font-size:var(--fs-sm);text-transform:uppercase;letter-spacing:.05em'>Metadata</h3>" +
+        "<h3 class='dim' style='margin:0 0 10px;font-size:var(--fs-sm);text-transform:uppercase;letter-spacing:.05em'>Details</h3>" +
         "<div class='dmeta' style='margin:0'>" +
-          "<div><span class='k'>Part no</span> <span class='mono'>" + esc(it.part_number) + "</span></div>" +
+          "<div><span class='k'>Part number</span> <span class='mono'>" + esc(it.part_number) + "</span></div>" +
           "<div><span class='k'>Project</span> " + esc(proj.name || "—") + "</div>" +
-          "<div><span class='k'>Classification</span> " + esc(it.classification || "—") + "</div>" +
-          "<div><span class='k'>Lifecycle</span> " + stateBadge(it.lifecycle_state) + "</div>" +
+          "<div><span class='k'>Category</span> " + esc(it.classification || "—") + "</div>" +
+          "<div><span class='k'>Lifecycle state</span> " + stateBadge(it.lifecycle_state) + "</div>" +
           "<div><span class='k'>Latest revision</span> " +
             (it.latest_revision ? "<span class='rev'>" + esc(it.latest_revision) + "</span>" : "—") + "</div>" +
-          "<div><span class='k'>Head version</span> " +
-            (head ? "v" + head.seq + (versionRevLabel(head) ? " (" + versionRevLabel(head) + ")" : "") +
+          "<div><span class='k'>Current version</span> " +
+            (head ? "v" + head.seq + (versionChangeTag(head) ? " · " + versionChangeTag(head) : "") +
               " · " + bytes(head.size_bytes) : "—") + "</div>" +
           "<div><span class='k'>File</span> " +
             (d.file ? esc(d.file.filename || "—") + " " + kindBadge(d.file.mime_type, d.file.filename) : "no file yet") + "</div>" +
@@ -7989,7 +8004,7 @@ async function tabPreview(box){
   const d = DETAIL.data, head = d.head_version;
   if (!head){
     box.innerHTML = "<div class='pv-empty'><span class='big'>◻</span><div>No versions yet.</div>" +
-      "<div class='pv-hint'>Use “⬆ New version” in the header to check in a file.</div></div>";
+      "<div class='pv-hint'>Use “⬆ Check in” in the header to check in a file.</div></div>";
     return;
   }
   box.innerHTML =
@@ -7998,7 +8013,7 @@ async function tabPreview(box){
       "<select id='pvver' style='max-width:380px'>" +
         (d.versions || []).map(vv =>
           "<option value='" + vv.id + "'" + (vv.id === head.id ? " selected" : "") + ">v" + vv.seq +
-          " — " + esc(vv.author_name || "?") + " · " + fmtTime(vv.committed_at) +
+          " · " + esc(vv.author_name || "?") + " · " + fmtTime(vv.committed_at) +
           (["PDF", "DXF"].includes(kindInfo(vv.mime_type, d.file && d.file.filename).label) ? "" :
             vv.thumbnail_sha256 ? "" : vv.thumbnail_error ? " · no preview" : " · no image yet") + "</option>").join("") +
       "</select>" +
@@ -8058,7 +8073,7 @@ async function loadPreview(vid){
   const scweb = $("pvscweb");
   if (scweb){
     scweb.innerHTML = solidcraftWebOpenable(vv,d)
-      ? "<button id='pvscwebbtn' style='width:100%' title='Open this version in the SolidCraft web CAD app; Save to PDM checks the edited design in as a new version'>✎ Edit in SolidCraft web</button>"
+      ? "<button id='pvscwebbtn' style='width:100%' title='Open this version in the SolidCraft web CAD app. Check in there adds the edited design as a new version.'>✎ Edit in SolidCraft web</button>"
       : "";
     const scb = $("pvscwebbtn");
     if (scb) scb.onclick = () => openSolidcraftWeb(d.item.id, vv.id);
@@ -8077,13 +8092,13 @@ async function loadPreview(vid){
       const buf = await api("GET", "/versions/" + vv.id + "/blob");
       const url = URL.createObjectURL(new Blob([buf], { type: vv.mime_type || "image/png" }));
       canvas.innerHTML = "<img id='pvimg' src='" + url + "' alt='preview'>";
-      if (hint) hint.textContent = "Image artifact — drag to pan, scroll to zoom.";
+      if (hint) hint.textContent = "Image. Drag to pan, scroll to zoom.";
       setupPanzoom(port, $("pvimg"), hint);
     } else if (k.label === "PDF"){
       const buf = await api("GET", "/versions/" + vv.id + "/blob");
       const url = URL.createObjectURL(new Blob([buf], { type: "application/pdf" }));
       canvas.innerHTML = "<iframe src='" + url + "' title='pdf preview'></iframe>";
-      if (hint) hint.textContent = "PDF preview — use the embedded viewer's own pan/zoom.";
+      if (hint) hint.textContent = "PDF preview. Use the pan and zoom controls of the PDF viewer.";
     } else if (k.label === "DXF"){
       DXF_PREVIEW_DISPOSE = PdmEditors.preview({ container:canvas,
         name:fn || d.item.part_number + ".dxf",
@@ -8115,7 +8130,7 @@ async function loadPreview(vid){
         canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big'>⬢</span>" +
           "<div>No rendered preview for v" + vv.seq + " yet.</div>" +
           "<div class='pv-hint'>The server renders previews for CAD files (designs, STEP/IGES, FreeCAD, " +
-          "Rhino, Inventor, meshes; other B-rep CAD via conversion). See Jobs for job status.</div></div>";
+          "Rhino, Inventor and meshes, and other B-rep CAD after conversion). The Jobs page shows the status of background jobs.</div></div>";
       }
     }
   } catch(e){
@@ -8129,19 +8144,19 @@ async function loadPreview(vid){
 async function tabVersions(box){
   const d = DETAIL.data, vs = d.versions || [], head = d.head_version;
   if (!vs.length){
-    box.innerHTML = "<div class='empty'>No versions yet — check in a file to create v1.</div>";
+    box.innerHTML = "<div class='empty'>No versions yet. Check in a file to make v1.</div>";
     return;
   }
   box.innerHTML =
     "<div id='cmpbox'></div>" +
     "<table><thead><tr>" +
-    "<th style='width:30px'></th><th>Ver</th><th>Type</th><th class='num'>Size</th><th>SHA-256</th>" +
-    "<th>Author</th><th>Committed</th><th>Message</th><th></th>" +
+    "<th style='width:30px'></th><th>Version</th><th>Type</th><th class='num'>Size</th><th>File hash</th>" +
+    "<th>Author</th><th>Checked in</th><th>Check-in note</th><th></th>" +
     "</tr></thead><tbody>" +
     vs.map(vv =>
       "<tr>" +
       "<td><input type='checkbox' data-cmp='" + vv.id + "'" +
-        (DETAIL.cmp.has(vv.id) ? " checked" : "") + " title='select two versions to compare'></td>" +
+        (DETAIL.cmp.has(vv.id) ? " checked" : "") + " title='Select two versions to compare'></td>" +
       "<td><span style='display:inline-flex;align-items:center;gap:6px'>" +
         "<span class='thumb-sm" +
         ((!vv.thumbnail_sha256 && vv.thumbnail_error) ? " thumb-err" : "") + "'" +
@@ -8149,8 +8164,8 @@ async function tabVersions(box){
         " data-thumb='" +
         (vv.thumbnail_sha256 ? "/versions/" + vv.id + "/thumbnail" : "") + "'></span>" +
         "<b>v" + vv.seq + "</b>" +
-        (versionRevLabel(vv) ? " <span class='dim' style='white-space:nowrap'>" + versionRevLabel(vv) + "</span>" : "") +
-        (head && head.id === vv.id ? " <span class='badge'>head</span>" : "") + "</span></td>" +
+        (versionChangeTag(vv) ? " <span class='dim' style='white-space:nowrap'>" + versionChangeTag(vv) + "</span>" : "") +
+        (head && head.id === vv.id ? " <span class='badge'>Current</span>" : "") + "</span></td>" +
       "<td>" + kindBadge(vv.mime_type, sourceFilename(vv,d) || vv.native_format) + "</td>" +
       "<td class='muted num'>" + bytes(vv.size_bytes) + "</td>" +
       "<td class='mono muted' title='" + esc(vv.sha256 || "") + "'>" + shaShort(vv.sha256) + "</td>" +
@@ -8164,11 +8179,11 @@ async function tabVersions(box){
         (PdmEditors.forFile(vv.mime_type, d.file && d.file.filename) ?
           "<button class='small' data-web='" + vv.id + "'>Open in web editor</button>" : "") +
         (head && head.id !== vv.id ?
-          "<button class='small' data-rs='" + vv.id + "' title='Restore this version as a new head'>↺ restore</button>" : "") +
+          "<button class='small' data-rs='" + vv.id + "' title='Check in this version again as the new current version'>↺ Restore</button>" : "") +
       "</td></tr>").join("") +
     "</tbody></table>" +
-    "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>Tick two versions to compare metadata. " +
-    "Versions are immutable — restoring never overwrites history.</div>";
+    "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>Tick two versions to compare their details. " +
+    "A version never changes. Restore adds a new version and keeps the history.</div>";
   await attachThumbs(box);
   box.querySelectorAll("[data-cmp]").forEach(cb => cb.addEventListener("change", () => {
     if (cb.checked) DETAIL.cmp.add(cb.dataset.cmp);
@@ -8213,24 +8228,24 @@ function updateCompare(box, vs){
     return cmpRow(name, esc(sa), esc(sb), sa !== sb);
   };
   const ka = kindInfo(a.mime_type, ""), kb = kindInfo(b.mime_type, "");
-  const typeRow = cmpRow("type", ka.icon + " " + esc(ka.label), kb.icon + " " + esc(kb.label), ka.label !== kb.label);
+  const typeRow = cmpRow("Type", ka.icon + " " + esc(ka.label), kb.icon + " " + esc(kb.label), ka.label !== kb.label);
   cbox.innerHTML =
     "<div class='card' style='margin-bottom:10px'>" +
     "<b style='font-size:var(--fs-base)'>Comparing v" + a.seq + " ↔ v" + b.seq + "</b>" +
     "<table style='margin-top:8px'><thead><tr><th></th><th>v" + a.seq + "</th><th>v" + b.seq + "</th>" +
     "<th></th></tr></thead><tbody>" +
     typeRow +
-    row("size", bytes(a.size_bytes), bytes(b.size_bytes)) +
-    row("sha-256", a.sha256 || "", b.sha256 || "") +
-    row("author", a.author_name || "", b.author_name || "") +
-    row("committed", fmtDate(a.committed_at), fmtDate(b.committed_at)) +
-    row("message", a.commit_message || "", b.commit_message || "") +
+    row("Size", bytes(a.size_bytes), bytes(b.size_bytes)) +
+    row("File hash", a.sha256 || "", b.sha256 || "") +
+    row("Author", a.author_name || "", b.author_name || "") +
+    row("Checked in", fmtDate(a.committed_at), fmtDate(b.committed_at)) +
+    row("Check-in note", a.commit_message || "", b.commit_message || "") +
     "</tbody></table></div>";
 }
 async function restoreVersion(vv){
   const id = DETAIL.id;
   const f = await openModal("Restore v" + vv.seq + " as a new version", [
-    { id:"msg", label:"Commit message",
+    { id:"msg", label:"Check-in note",
       value: "Restore of v" + vv.seq + (vv.commit_message ? " (" + vv.commit_message + ")" : "") }
   ], "Restore");
   if (!f) return;
@@ -8304,7 +8319,7 @@ function tabRevisions(box){
   const revs = DETAIL.revs, vs = DETAIL.data.versions || [];
   const byId = {}; vs.forEach(v => byId[v.id] = v);
   box.innerHTML = revs.length ?
-    "<table><thead><tr><th>Rev</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Note</th></tr></thead><tbody>" +
+    "<table><thead><tr><th>Revision</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th></tr></thead><tbody>" +
     revs.map(r => {
       const vv = byId[r.version_id];
       return "<tr>" +
@@ -8317,10 +8332,10 @@ function tabRevisions(box){
       "<td class='muted'>" + esc(r.release_note || "") + "</td></tr>";
     }).join("") +
     "</tbody></table>" +
-    "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>Revisions are named, immutable release pointers — " +
-    "historical versions are never overwritten.</div>" :
-    "<div class='empty'>No named revisions yet — use “Release revision” in the header to tag the current head " +
-    "(labels auto-increment A, B, C…).</div>";
+    "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>A revision is a label that a release puts on one version. " +
+    "It never changes, and a release never overwrites a version.</div>" :
+    "<div class='empty'>No revisions yet. Use “Release revision” in the header to release the current version " +
+    "(the labels go A, B, C…).</div>";
 }
 
 // ── comments / activity / permissions tabs ──
@@ -8331,7 +8346,7 @@ function tabComments(box){
     (cs.length ? cs.map(c => "<div class='comment'>" +
       "<div class='meta'><b>" + esc(c.author_name || "?") + "</b> · " + fmtTime(c.created_at) + "</div>" +
       esc(c.body) + "</div>").join("") :
-      "<div class='empty'>No comments yet — start the discussion.</div>") +
+      "<div class='empty'>No comments yet. Add the first comment.</div>") +
     "</div>" +
     "<div class='comment-input'>" +
       "<textarea id='comtxt' placeholder='Add a comment…'></textarea>" +
@@ -8351,7 +8366,7 @@ function tabComments(box){
       else { ta.value = ""; b.disabled = false; b.textContent = "Post"; }
     } catch(e){
       b.disabled = false; b.textContent = "Post";
-      toast("Couldn't post the comment: " + e.message, "err");
+      toast("Could not post the comment: " + e.message, "err");
     }
   };
   $("comtxt").addEventListener("keydown", e => {
@@ -8389,7 +8404,7 @@ function tabPermissions(box){
         "<div><span class='k'>Your role</span> " + esc(role || "none (API token)") + "</div>" +
       "</div>" +
       (role ? "<p>As " + esc(role) + " you can " + esc(allows[role] || allows.viewer) + ".</p>" : "") +
-      "<p class='dim'>Access to items follows each user's role in the organisation; an item has no separate permissions.</p>" +
+      "<p class='dim'>Access to items follows the role of each user in the organization. An item has no permissions of its own.</p>" +
     "</div>";
 }
 

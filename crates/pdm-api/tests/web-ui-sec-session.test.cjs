@@ -48,7 +48,7 @@ test("an expired saved sign-in says so and asks to sign in again", async () => {
   const e = new Error("session expired — please sign in again"); e.status = 401;
   const r = reconnect(e);
   await r.context.connectFromToken();
-  assert.deepEqual(r.toasts, [{ msg:"Your session expired — sign in again", kind:"err" }]);
+  assert.deepEqual(r.toasts, [{ msg:"Your session expired. Sign in again.", kind:"err" }]);
   assert.equal(r.store.has("pdm_token"), false, "the dead token is forgotten");
   assert.equal(r.context.TOKEN, "");
   assert.equal(r.entered(), false);
@@ -119,10 +119,10 @@ test("an open web editor in a visible tab keeps the sign-in in use", () => {
 });
 
 test("a saved sign-in that fails another way keeps the reason", async () => {
-  const r = reconnect(new Error("network error — is the server reachable?"));
+  const r = reconnect(new Error("cannot reach the server"));
   await r.context.connectFromToken();
   assert.deepEqual(r.toasts, [{
-    msg:"Saved session ended (network error — is the server reachable?) — sign in again", kind:"err",
+    msg:"Your saved session did not work: cannot reach the server. Sign in again.", kind:"err",
   }]);
   assert.equal(r.signInShown(), true);
 });

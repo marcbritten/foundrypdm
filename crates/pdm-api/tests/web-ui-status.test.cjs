@@ -133,9 +133,9 @@ test("events read as sentences with their object; unknown codes are humanised, n
 test("event detail shows readable pairs: no ids, hashes or JSON; user ids become names", () => {
   const c = load(EVENTS, globals());
   const pairs = d => JSON.parse(JSON.stringify(c.formatDetail({ detail: d })));
-  assert.deepEqual(pairs({ from: "in_review", to: "obsolete" }), [["State", "In review to Obsolete"]]);
+  assert.deepEqual(pairs({ from: "in_review", to: "obsolete" }), [["Lifecycle state", "In review to Obsolete"]]);
   assert.deepEqual(pairs({ commit_message: "first cut", revision: 1, sha256: "ab12", version: 3, version_seq: 3 }),
-    [["Note", "first cut"], ["Version", "3"]]);
+    [["Check-in note", "first cut"], ["Version", "3"]]);
   assert.deepEqual(pairs({ revision: "B", version_seq: 4 }), [["Revision", "B"], ["Version", "4"]]);
   assert.deepEqual(pairs({ decision: "reject", item_id: "i1", note: "gap too small" }), [["Note", "gap too small"]]);
   assert.deepEqual(pairs({ workstation: "bench", base_version_id: "v9" }), [["Workstation", "bench"]]);
@@ -181,7 +181,7 @@ test("feed, item Activity tab and audit log show sentences, not codes or JSON", 
   const base = [...EVENTS, "fmtTime", "fmtDate", "actorName", "kindSvg", "feedIcon", "feedDayLabel", "emptyState"];
   const c = load([...base, "feed", "auditTable"], globals());
   const f = c.feed([ev]);
-  assert.match(text(f), /changed the state of PN-2 · State: WIP to In review/);
+  assert.match(text(f), /changed the state of PN-2 · Lifecycle state: WIP to In review/);
   assert.doesNotMatch(f, /lifecycle_transitioned|class='mono'/);
   const a = c.auditTable([ev]);
   assert.match(text(a), /Changed the state of PN-2/);
@@ -193,7 +193,7 @@ test("feed, item Activity tab and audit log show sentences, not codes or JSON", 
       detail: { sha256: "ffff", version_seq: 2, commit_message: "thinner wall" } }] }) }));
   await t.tabActivity(box);
   assert.match(text(box.innerHTML), /Changed the state of this item/);
-  assert.match(text(box.innerHTML), /Checked in this item(Version: 2 · Note: thinner wall|Note: thinner wall · Version: 2)/);
+  assert.match(text(box.innerHTML), /Checked in this item(Version: 2 · Check-in note: thinner wall|Check-in note: thinner wall · Version: 2)/);
   assert.doesNotMatch(box.innerHTML, /\{|item\.checkin|ffff/);
 });
 
@@ -205,7 +205,7 @@ test("version compare marks changed rows with a word and bold values", () => {
     { id: "a", seq: 2, size_bytes: 10, author_name: "Ana", mime_type: "model/stl" },
     { id: "b", seq: 1, size_bytes: 20, author_name: "Ana", mime_type: "model/stl" }]);
   const rows = cbox.innerHTML.split("<tr").slice(2);
-  const size = rows.find(r => r.includes(">size<")), author = rows.find(r => r.includes(">author<"));
+  const size = rows.find(r => r.includes(">Size<")), author = rows.find(r => r.includes(">Author<"));
   assert.match(size, /<b>10 B<\/b>.*<b>20 B<\/b>.*<b>Changed<\/b>/);
   assert.doesNotMatch(author, /Changed|<b>/);
 });
@@ -240,7 +240,7 @@ test("status colors come from tokens; states differ by more than color", () => {
   // The "Raw event" toggle shows the same focus ring as other controls.
   assert.match(css, /\n\.rawev summary:focus-visible \{ outline:2px solid var\(--acc\);/);
   // Failed inspections and outdated programs no longer use the neutral WIP style.
-  assert.match(app, /<span class='state failed'>failed<\/span>/);
+  assert.match(app, /<span class='state failed'>Failed<\/span>/);
   assert.match(app, /<span class='state outdated' title=/);
   assert.doesNotMatch(app, /#d98/);
   assert.match(app, /<p class='dim errtext'>" \+ esc\(cli\.error\)/);

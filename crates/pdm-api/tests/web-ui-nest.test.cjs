@@ -337,7 +337,7 @@ test("preflight problems show on their part line, not in a passing toast", async
   assert.equal(ctx.nc().tab, "parts");
   assert.match(ctx.nc().preflightMsg, /One part line needs attention.*different thicknesses/);
   const list = ctx.ncPartListHtml();
-  assert.match(list, /'>no flat pattern attached — open the part's Sheet metal tab\.</);
+  assert.match(list, /'>no flat pattern attached\. Open the item's Sheet metal tab\.</);
   assert.equal((list.match(/nc-lineerr/g) || []).length, 1, "only the line with the problem is marked");
   assert.equal(ctx.dom.$("ncQueue").textContent, "Queue nest");
 });

@@ -36,11 +36,11 @@ test("the role picker lists every role in rank order, each with a one-line descr
   const opts = roleOptions();
   assert.deepEqual([...opts].map(o => o.value), serverRanks.map(([r]) => r));
   for (const o of opts){
-    const [name, desc] = o.label.split(" — ");
+    const [name, desc] = o.label.split(": ");
     assert.equal(name.toLowerCase(), o.value, o.label);
     assert.ok(desc && desc.length > 10 && !desc.includes("\n"), "description for " + o.value);
   }
-  assert.match(opts.find(o => o.value === "operator").label, /job status and inspections/);
+  assert.match(opts.find(o => o.value === "operator").label, /shop floor job progress and inspections/);
 });
 
 test("Add user, Invite user and Edit user all offer the operator role", async () => {
