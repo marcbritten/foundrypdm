@@ -2877,16 +2877,26 @@ function ncDefaultLine(itemId){
     common_edge:false, min_qty:0, filler_qty:0 };
 }
 
+// True when a checked-in file name ends in ".dxf" (any case), the same test the
+// server uses before it nests a part's own file as its flat pattern.
+function ncIsDxf(filename){
+  return String(filename || "").split(".").pop().toLowerCase() === "dxf";
+}
 // Candidate sheet-metal parts, with flat-pattern availability + material.
 // Pages through every sheet-metal item (the list endpoint returns at most 200
 // a page). A failed load is reported by the caller, never shown as "no parts".
+// A part has a flat pattern when one is attached, or when its checked-in file
+// is itself a DXF (the server nests that file).
 async function loadNestableParts(){
   const d = await api("GET", "/sheet-metal");
   const specs = d.sheet_metal || [];
-  const byName = {};
+  const byName = {}, dxfFile = {};
   for (let page = 1; page <= 100; page++){
     const p = await api("GET", "/items?sheet_metal=true&limit=200&page=" + page);
-    (p.items || []).forEach(it => { byName[it.id] = it.part_number || it.id.slice(0,8); });
+    (p.items || []).forEach(it => {
+      byName[it.id] = it.part_number || it.id.slice(0,8);
+      dxfFile[it.id] = ncIsDxf(it.filename);
+    });
     if (!p.has_more) break;
   }
   const seen = {};
@@ -2894,8 +2904,9 @@ async function loadNestableParts(){
     .filter(s => s.item_id && byName[s.item_id] && !seen[s.item_id])
     .map(s => {
       seen[s.item_id] = 1;
+      const attached = !!s.flat_pattern_sha, dxf = !!dxfFile[s.item_id];
       return { id: s.item_id, name: byName[s.item_id],
-        hasFlat: !!s.flat_pattern_sha, material: s.material || "" };
+        hasFlat: attached || dxf, fromDxfFile: !attached && dxf, material: s.material || "" };
     })
     .sort((a,b) => a.name.localeCompare(b.name));
   return cands;
@@ -3076,33 +3087,78 @@ function ncSheetPreview(i){
     arrow = "<line x1='"+cx+"' y1='"+(cy-a)+"' x2='"+cx+"' y2='"+(cy+a)+"' " + grain + " stroke-width='1.5'/>" +
       "<polygon points='"+cx+","+(cy+a+4)+" "+(cx-3)+","+(cy+a)+" "+(cx+3)+","+(cy+a)+"' " + grainFill + "/>" +
       "<polygon points='"+cx+","+(cy-a-4)+" "+(cx-3)+","+(cy-a)+" "+(cx+3)+","+(cy-a)+"' " + grainFill + "/>" +
-      "<text x='"+(cx+6)+"' y='"+(cy+3)+"' font-size='9' " + grainText + ">GRAIN</text>";
+      "<text x='"+(cx+6)+"' y='"+(cy+3)+"' " + grainText + ">Grain</text>";
   } else if (NC.grain === "along_width"){
     const cy = y + 10, cx = x + w/2, a = 18;
     arrow = "<line x1='"+(cx-a)+"' y1='"+cy+"' x2='"+(cx+a)+"' y2='"+cy+"' " + grain + " stroke-width='1.5'/>" +
       "<polygon points='"+(cx+a+4)+","+cy+" "+(cx+a)+","+(cy-3)+" "+(cx+a)+","+(cy+3)+"' " + grainFill + "/>" +
       "<polygon points='"+(cx-a-4)+","+cy+" "+(cx-a)+","+(cy-3)+" "+(cx-a)+","+(cy+3)+"' " + grainFill + "/>" +
-      "<text x='"+(cx+6)+"' y='"+(cy-6)+"' font-size='9' " + grainText + ">GRAIN</text>";
+      // Under the arrow, inside the sheet. A short sheet has no room above the size label, so the
+      // label goes just above the sheet there (a short sheet leaves space above it in the drawing).
+      (h >= 56
+        ? "<text x='"+cx+"' y='"+(cy+6)+"' text-anchor='middle' dominant-baseline='hanging' " + grainText + ">Grain</text>"
+        : "<text x='"+cx+"' y='"+(y-6)+"' text-anchor='middle' " + grainText + ">Grain</text>");
   }
   const size = lenText(sh.width, NC.units) + " × " + lenText(sh.length, NC.units) + " " + NC.units;
-  return "<svg class='nc-preview nc-sheetpreview' viewBox='0 0 "+boxW+" "+boxH+"' role='img' aria-label='Sheet " + size + "'>" +
+  // The stylesheet sizes the labels (.nc-sheetpreview text) and ncKeepTextSize keeps them at that size.
+  return "<svg class='nc-preview nc-sheetpreview' viewBox='0 0 "+boxW+" "+boxH+"' role='img' aria-label='Sheet " + size + "'" +
+    " aria-describedby='ncSheetSum'>" +
     "<rect x='0' y='0' width='"+boxW+"' height='"+boxH+"' style='fill:var(--canvas, #111)'/>" +
     "<rect x='"+x+"' y='"+y+"' width='"+w+"' height='"+h+"' fill='none' style='stroke:var(--draw-sheet, #3c3)' stroke-width='1.5'/>" +
-    "<text x='"+(x+w/2)+"' y='"+(y+h-6)+"' font-size='10' style='fill:var(--draw-text, #6c6)' text-anchor='middle'>"+
+    "<text x='"+(x+w/2)+"' y='"+(y+h-6)+"' style='fill:var(--draw-text, #6c6)' text-anchor='middle'>"+
     size + "</text>" + arrow + "</svg>";
+}
+// The text line under the sheet drawing (BX3): which sheet size, the size, how many
+// sheets and the grain.
+function ncSheetSummary(i){
+  const sh = NC.sheets[i] || NC.sheets[0];
+  const grain = { along_length: " Grain: vertical.", along_width: " Grain: horizontal." }[NC.grain] || "";
+  return "Sheet size " + (i + 1) + " of " + NC.sheets.length + ": " +
+    lenText(sh.width, NC.units) + " × " + lenText(sh.length, NC.units) + " " + NC.units + ". " +
+    (sh.asNeeded ? "As many sheets as needed." : "Quantity: " + sh.quantity + ".") + grain;
+}
+// Text in a drawing is sized in drawing units, so it shrinks when the drawing does.
+// This sets --nc-text-scale on the drawing so its text stays at the size the
+// stylesheet gives it (the label size). One sheet drawing is on screen at a time,
+// so the observer follows only the newest one.
+const NC_TEXT_RO = typeof ResizeObserver === "undefined" ? null
+  : new ResizeObserver(entries => entries.forEach(e => ncFitText(e.target, e.contentRect)));
+// `box` is the drawing's content box (the observer's contentRect). Without it the
+// client size is used, which some browsers report as 0 for an SVG: then the
+// observer's first report sets the scale.
+function ncFitText(svg, box){
+  const vb = svg && svg.viewBox && svg.viewBox.baseVal;
+  const b = box || (svg ? { width: svg.clientWidth, height: svg.clientHeight } : null);
+  if (!vb || !vb.width || !vb.height || !b || !b.width || !b.height) return;
+  const s = Math.min(b.width / vb.width, b.height / vb.height);
+  svg.style.setProperty("--nc-text-scale", s > 0 && s < 1 ? String(1 / s) : "1");
+}
+function ncKeepTextSize(svg){
+  if (!svg) return;
+  ncFitText(svg);
+  if (NC_TEXT_RO){ NC_TEXT_RO.disconnect(); NC_TEXT_RO.observe(svg); }
 }
 function ncPartPreview(){
   const i = NC.selPart, l = NC.lines[i];
   const cand = l && NC.cands.find(c => c.id === l.item_id);
   const img = (cand && cand.hasFlat)
-    ? "<span data-thumb='/items/" + cand.id + "/flat-pattern/preview' class='nc-partimg'></span>"
+    ? "<span data-thumb='/items/" + cand.id + "/flat-pattern/preview' class='nc-partimg' role='img'" +
+      " aria-label='Flat pattern of " + esc(cand.name) + "' aria-describedby='ncPartSum'></span>"
     : "<div class='nc-preview nc-partimg' style='display:flex;align-items:center;justify-content:center;color:var(--draw-text, #666);font-size:var(--fs-sm)'>" +
       (cand ? "No flat pattern yet" : "Select a part") + "</div>";
   return "<div class='nc-previewwrap'>" + img +
     "<div class='nc-legend'>" +
     "<span><i style='background:var(--draw-profile, #3c3)'></i>Profile</span>" +
     "<span><i style='background:var(--draw-hole, #c33)'></i>Hole</span>" +
-    "<span><i style='background:var(--draw-ignore, #888)'></i>Ignore</span></div></div>";
+    "<span><i style='background:var(--draw-ignore, #888)'></i>Ignore</span></div></div>" +
+    (cand && cand.hasFlat ? "<div class='dim' id='ncPartSum'>" + esc(ncPartSummary(cand)) + "</div>" : "");
+}
+// The text line under the flat-pattern drawing (BX3): the part, where the drawing
+// comes from and the material. The server does not report the flat pattern's size.
+function ncPartSummary(cand){
+  return cand.name + ": drawn from " +
+    (cand.fromDxfFile ? "its checked-in DXF file." : "its attached flat pattern.") +
+    (cand.material ? " Material: " + cand.material + "." : "");
 }
 
 // ── Sheets tab ───────────────────────────────────────────────────────────
@@ -3121,6 +3177,7 @@ function ncSheetsHtml(){
       "<div class='nc-partlistbtns'><button class='small' id='ncAddSheet'>+ Add sheet size</button>" +
       "<button class='small' id='ncRmSheet'>Remove</button></div>" +
       ncSheetPreview(NC.selSheet) +
+      "<div class='dim' id='ncSheetSum'>" + esc(ncSheetSummary(NC.selSheet)) + "</div>" +
       "<div class='nc-group'>" +
         "<div class='nc-grouptitle' id='ncSheetTitle'>Sheet #" + (NC.selSheet+1) + " (" + u + ")</div>" +
         "<div class='nc-row2'>" + ncLenInput("nc_wid", "Width", sh.width) + ncLenInput("nc_len", "Length", sh.length) + "</div>" +
@@ -3166,7 +3223,12 @@ function ncSheetChrome(){
     });
   }
   const pv = document.querySelector(".nc-sheetpreview");
-  if (pv) pv.outerHTML = ncSheetPreview(NC.selSheet);
+  if (pv){
+    pv.outerHTML = ncSheetPreview(NC.selSheet);
+    ncKeepTextSize(document.querySelector(".nc-sheetpreview"));
+  }
+  const sum = $("ncSheetSum");
+  if (sum) sum.textContent = ncSheetSummary(NC.selSheet);
   const g = $("ncSheetTitle");
   if (g) g.textContent = "Sheet #" + (NC.selSheet+1) + " (" + NC.units + ")";
 }
@@ -3687,7 +3749,7 @@ async function toggleNestDetail(row){
       " part(s) across " + det.parts.length + " line item(s) · " + sheets.length + " sheet(s)" +
       spacing + margin + esc(grain) + esc(corner) + defs + "</div>" +
       (partLines ? "<div class='ln-partlines dim'>" + partLines + "</div>" : "") +
-      (sheets.length ? "<div class='ln-sheets'>" + sheets.map(s => sheetCard(n.id, s)).join("") + "</div>" :
+      (sheets.length ? "<div class='ln-sheets'>" + sheets.map(s => sheetCard(n.id, s, nestSheetSize(n, u))).join("") + "</div>" :
         "<div class='dim'>" + noSheets + "</div>") +
       (finished ? "<div class='ln-actions'>" +
         (n.status === "completed" ? "<button class='small' data-act='pkg'>Download package (.zip)</button>" : "") +
@@ -3717,9 +3779,22 @@ async function toggleNestDetail(row){
     box.innerHTML = "<span class='dim'>failed to load: " + esc(e.message) + "</span>";
   }
 }
-function sheetCard(nestId, s){
-  return "<div class='ln-sheet'><img data-sheet='" + s.sheet_index + "' alt='sheet " + s.sheet_index + "' class='ln-preview'>" +
-    "<div class='ln-sheetmeta'>Sheet " + s.sheet_index + " · " + s.placed_count + " part(s)" +
+// The sheet size of every sheet of a nest that uses one size ("" when it uses
+// several: the server does not say which sheet has which size).
+function nestSheetSize(n, unit){
+  const defs = (n.sheet_defs || []).filter(d => d && d.widthMm > 0 && d.lengthMm > 0);
+  const sizes = new Set(defs.map(d => d.widthMm + "x" + d.lengthMm));
+  if (sizes.size > 1) return "";
+  if (defs.length) return fmtSize(defs[0].widthMm, defs[0].lengthMm, unit);
+  return n.stock_width_mm > 0 && n.stock_height_mm > 0 ? fmtSize(n.stock_width_mm, n.stock_height_mm, unit) : "";
+}
+// A finished sheet: its drawing and the text line that describes it (BX3).
+function sheetCard(nestId, s, size){
+  const sum = "lnsum-" + nestId + "-" + s.sheet_index;
+  return "<div class='ln-sheet'><img data-sheet='" + s.sheet_index + "' alt='Layout of sheet " + s.sheet_index + "'" +
+    " aria-describedby='" + sum + "' class='ln-preview'>" +
+    "<div class='ln-sheetmeta' id='" + sum + "'>Sheet " + s.sheet_index + (size ? " · " + esc(size) : "") +
+    " · " + s.placed_count + " part(s)" +
     (s.strip_width_mm ? " · strip " + fmtLen(s.strip_width_mm, smDisp()) : "") +
     (s.utilization ? " · " + Math.round(s.utilization*100) + "% fill" : "") +
     "</div>" +
