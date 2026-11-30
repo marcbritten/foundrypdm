@@ -1947,10 +1947,10 @@ function openNestFromRoute(v){
 async function viewJobs(v){
   const d = await api("GET", "/jobs?limit=100");
   const jobs = d.jobs || [];
-  v.innerHTML = "<div class='head'><h2>Jobs</h2><span class='dim'>" +
-    (jobs.length >= 100 ? "The latest 100 background jobs" :
-      jobs.length + " recent background job" + (jobs.length === 1 ? "" : "s")) +
-    ": conversions, previews, imports and nests. Work past the task limit waits in the queue.</span></div>" + jobsTable(jobs);
+  v.innerHTML = "<div class='head'><h2>Jobs</h2><span class='dim'><span id='jobscount'>" +
+    jobsCountText(jobs.length) + "</span>" +
+    ": conversions, previews, imports and nests. Work past the task limit waits in the queue.</span></div>" +
+    "<div id='jobslist'>" + jobsTable(jobs) + "</div>";
 }
 
 // ── keyboard and focus ──────────────────────────────────────────────────
@@ -3619,7 +3619,7 @@ async function viewLaserNests(v){
     "</div>" +
     "<button class='primary' id='lnNew'>+ New nest</button></div>" +
     (nests.length
-      ? "<div class='card ln-list'>" + nests.map(n => nestRow(n)).join("") + "</div>"
+      ? "<div class='card ln-list'>" + nests.map(n => nestRow(n, typeof TASKS !== "undefined" ? TASKS.jobs : null)).join("") + "</div>"
       : emptyState("ic-sheet-metal", "No nests yet",
           "Create one from sheet-metal parts, or from the Items view."));
   $("ln-disp").onclick = e => {
@@ -3645,12 +3645,14 @@ function nestErrorText(err){
   return (k === 1 ? "1 copy" : k + " copies") + " did not fit. Add a sheet size, allow more sheets or " +
     "reduce quantities, then use Edit and re-run. Details: " + esc(err);
 }
-function nestRow(n){
+function nestRow(n, jobs){
   const u = smDisp();
   const grain = (n.grain_direction && n.grain_direction !== "any")
     ? " · grain " + esc(n.grain_direction.replace("along_","")) : "";
-  return "<div class='ln-row' data-id='" + n.id + "'>" +
+  const prog = (typeof nestProgressInner === "function") ? nestProgressInner(n, jobs) : "";
+  return "<div class='ln-row' data-id='" + n.id + "' data-status='" + esc(n.status) + "'>" +
     "<div class='ln-top'><b>" + esc(n.name) + "</b> " + statusPill(n.status) +
+    " <span class='ln-prog'>" + prog + "</span>" +
     (n.stale ? " <span class='badge'>stale</span>" : "") +
     " <span class='dim'>" + fmtSize(n.stock_width_mm, n.stock_height_mm, u) +
     grain +
@@ -3660,10 +3662,13 @@ function nestRow(n){
     "<div class='ln-detail' id='ln-" + n.id + "'></div>" +
     "</div>";
 }
-async function toggleNestDetail(row){
+async function toggleNestDetail(row, force){
   const id = row.dataset.id;
   const box = document.getElementById("ln-" + id);
-  if (box.dataset.loaded === "1"){ box.style.display = box.style.display === "none" ? "" : "none"; return; }
+  if (!box) return;
+  // A poll that sees a new status passes force so an open nest loads its sheets
+  // instead of only folding shut.
+  if (box.dataset.loaded === "1" && !force){ box.style.display = box.style.display === "none" ? "" : "none"; return; }
   box.style.display = "";
   box.innerHTML = "<span class='dim'>loading…</span>";
   try {
@@ -4317,10 +4322,22 @@ function taskSummary(jobs){
   if (!n && !q) return { label:"Tasks", pct:0, indeterminate:false, idle:true };
   const known = g.running.map(j => j.progress).filter(p => typeof p === "number");
   const pct = known.length ? Math.round(known.reduce((a, b) => a + b, 0) / known.length) : 0;
-  return {
-    label: (n ? n + " running" : "Idle") + (q ? " · " + q + " queued" : ""),
-    pct, indeterminate: n > 0 && !known.length, idle: false
-  };
+  let label = (n ? n + " running" : "Idle") + (q ? " · " + q + " queued" : "");
+  // One running task: the stage is more useful than "1 running" while the bar sits
+  // on a coarse percent (most kinds report a single step until they finish).
+  if (n === 1){
+    const only = g.running[0];
+    const note = only.progress_note && only.progress_note !== "Starting" && only.progress_note !== "Done"
+      ? only.progress_note : "";
+    const pctBit = typeof only.progress === "number" ? only.progress + "%" : "";
+    const stage = [note, pctBit].filter(Boolean).join(" ");
+    if (stage) label = stage + (q ? " · " + q + " queued" : "");
+  }
+  return { label, pct, indeterminate: n > 0 && !known.length, idle: false };
+}
+function jobsCountText(n){
+  return n >= 100 ? "The latest 100 background jobs" :
+    n + " recent background job" + (n === 1 ? "" : "s");
 }
 function progressBarHtml(pct, indeterminate, wide){
   const w = Math.max(0, Math.min(100, Number(pct) || 0));
@@ -4400,29 +4417,121 @@ function paintTasks(jobs){
       }
     }
   }
-  if (ROUTE.name === "jobs" || ROUTE.name === "dashboard"){
-    for (const j of TASKS.jobs){
-      const row = document.querySelector("tr[data-jid='" + String(j.id).replace(/"/g, "") + "']");
-      if (!row || row.children.length < 3) continue;
-      const pill = row.children[1].querySelector(".jobstat");
-      if (pill){
-        pill.textContent = jobStateLabel(j.status);
-        pill.className = "jobstat " + (j.status === "done" ? "done" : (j.status === "failed" || j.status === "dead" ? "failed" : (j.status === "queued" ? "pending" : "active")));
-      }
-      row.children[2].innerHTML = jobProgressHtml(j);
-    }
+}
+// Replace one jobs table. The active list drops a job the moment it finishes,
+// so a cell patched from that list stays on "Running" forever. The Jobs page
+// therefore redraws the latest 100, and the dashboard redraws Active jobs.
+function paintJobList(id, list){
+  const el = document.getElementById(id);
+  if (!el) return;
+  const html = jobsTable(list || []);
+  if (el.dataset.html === html) return;
+  el.dataset.html = html;
+  el.innerHTML = html;
+}
+// Progress for a nest row, from the job that carries that nest id. Empty once
+// the nest has left the queue, so a finished row keeps its status pill only.
+function nestProgressInner(n, jobs){
+  if (!n || !jobs || (n.status !== "running" && n.status !== "queued")) return "";
+  const job = jobs.find(j => j && j.payload && String(j.payload.nest_id) === String(n.id) &&
+    (j.status === "running" || j.status === "queued"));
+  if (!job || job.status !== "running") return "";
+  const known = typeof job.progress === "number";
+  const note = job.progress_note && job.progress_note !== "Starting" && job.progress_note !== "Done"
+    ? " <span class='dim'>" + esc(job.progress_note) + "</span>" : "";
+  return progressBarHtml(known ? job.progress : 0, !known, false) + note;
+}
+function nestListSignature(n, jobs){
+  const job = (jobs || []).find(j => j && j.payload && String(j.payload.nest_id) === String(n.id) &&
+    (j.status === "running" || j.status === "queued"));
+  return [n.status, n.error || "", n.stale ? "1" : "0", n.stale_reason || "",
+    job ? [job.status, typeof job.progress === "number" ? job.progress : "", job.progress_note || ""].join(":") : ""
+  ].join("|");
+}
+// Patch the nest list without rebuilding an open detail. A status change on an
+// open nest reloads that detail in place (sheets appear when the run finishes).
+function paintNestList(nests, jobs){
+  if (typeof NC !== "undefined" && NC.active) return;
+  const view = document.getElementById("view");
+  if (!view) return;
+  let list = view.querySelector(".ln-list");
+  if (!list){
+    if (!nests.length) return;
+    const empty = view.querySelector(".empty");
+    if (!empty || !empty.replaceWith) return;
+    list = document.createElement("div");
+    list.className = "card ln-list";
+    empty.replaceWith(list);
   }
+  const rows = new Map([...list.querySelectorAll(".ln-row")].map(row => [row.dataset.id, row]));
+  const frag = document.createDocumentFragment();
+  const reopen = [];
+  for (const n of nests){
+    const id = String(n.id);
+    const prev = rows.get(id);
+    const sig = nestListSignature(n, jobs);
+    if (prev && prev.dataset.sig === sig){
+      frag.appendChild(prev);
+      rows.delete(id);
+      continue;
+    }
+    const detail = prev && prev.querySelector(".ln-detail");
+    const loaded = !!(detail && detail.dataset.loaded === "1");
+    const open = loaded && detail.style.display !== "none";
+    const prevStatus = prev ? (prev.dataset.status || "") : "";
+    const holder = document.createElement("div");
+    holder.innerHTML = nestRow(n, jobs);
+    const fresh = holder.firstElementChild;
+    if (!fresh) continue;
+    if (loaded){
+      const slot = fresh.querySelector(".ln-detail");
+      if (slot) slot.replaceWith(detail);
+    }
+    fresh.dataset.sig = sig;
+    fresh.dataset.status = String(n.status || "");
+    fresh.onclick = () => toggleNestDetail(fresh);
+    frag.appendChild(fresh);
+    rows.delete(id);
+    if (open && prevStatus !== String(n.status || "")) reopen.push(fresh);
+  }
+  for (const row of rows.values()){
+    const detail = row.querySelector(".ln-detail");
+    if (detail && detail.dataset.loaded === "1" && detail.style.display !== "none")
+      frag.appendChild(row);
+  }
+  list.replaceChildren(frag);
+  for (const row of reopen) toggleNestDetail(row, true);
+}
+async function refreshNestList(jobs){
+  if (typeof NC !== "undefined" && NC.active) return;
+  const r = await fetch("/laser-nests?limit=50", {
+    headers: { "Authorization": "Bearer " + TOKEN }, cache: "no-store"
+  });
+  if (!r.ok) return;
+  const d = await r.json();
+  paintNestList(d.nests || [], jobs || []);
 }
 async function refreshTasks(){
   if (!ME || !TOKEN || TASKS.busy || document.hidden) return;
   TASKS.busy = true;
   try {
-    const r = await fetch("/jobs?active=1&limit=40", {
-      headers: { "Authorization": "Bearer " + TOKEN }, cache: "no-store"
-    });
+    const headers = { "Authorization": "Bearer " + TOKEN };
+    const r = await fetch("/jobs?active=1&limit=40", { headers, cache: "no-store" });
     if (!r.ok) return;
-    const d = await r.json();
-    paintTasks(d.jobs || []);
+    const active = ((await r.json()).jobs) || [];
+    paintTasks(active);
+    if (ROUTE.name === "dashboard") paintJobList("activejobs", active);
+    if (ROUTE.name === "jobs"){
+      const full = await fetch("/jobs?limit=100", { headers, cache: "no-store" });
+      if (full.ok){
+        const body = await full.json();
+        const jobs = body.jobs || [];
+        paintJobList("jobslist", jobs);
+        const count = $("jobscount");
+        if (count) count.textContent = jobsCountText(jobs.length);
+      }
+    }
+    if (ROUTE.name === "laser-nests") await refreshNestList(active);
   } catch(e) { /* the next poll tries again */ }
   finally { TASKS.busy = false; }
 }
@@ -4459,7 +4568,9 @@ async function viewDashboard(v){
         "<h2 class='sec'>My approvals</h2>" +
         apprMiniTable(home && home.my_approvals ? home.my_approvals : []) +
         "<h2 class='sec'>Active jobs</h2>" +
+        "<div id='activejobs'>" +
         jobsTable(home && home.active_jobs ? home.active_jobs : []) +
+        "</div>" +
         "<h2 class='sec'>Active collaborators</h2>" +
         "<div class='chips'>" + collabChips() + "</div>" +
         "<h2 class='sec'>Released manufacturing packages</h2>" +

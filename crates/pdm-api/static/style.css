@@ -418,6 +418,7 @@ button.tab:focus-visible { outline-offset:-2px; }
 .jobstat.active { color:var(--acc); }
 .taskmenu { position:relative; flex:0 0 auto; }
 #taskbtn { display:inline-flex; align-items:center; gap:8px; }
+#tasklabel { max-width:14em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .taskbar, .pbar { display:inline-block; width:4.5em; height:.45em; border-radius:99px;
   background:var(--line); overflow:hidden; vertical-align:middle; flex:0 0 auto; }
 .pbar.wide { display:block; width:100%; margin-top:4px; }
@@ -853,6 +854,8 @@ table.dense th, table.dense td, html.dense table th, html.dense table td { paddi
 .ln-status.run { color:var(--acc); border-color:var(--acc); }
 .ln-status.err { color:var(--err); border-color:var(--err); }
 .ln-status.dim { color:var(--dim); }
+.ln-prog { display:inline-flex; align-items:center; gap:6px; }
+.ln-prog:empty { display:none; }
 .ln-err { margin-top:4px; font-size:var(--fs-sm); }
 .ln-detail { margin-top:8px; }
 .ln-meta { font-size:var(--fs-sm); margin-bottom:8px; }
