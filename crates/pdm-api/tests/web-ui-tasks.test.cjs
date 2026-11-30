@@ -23,14 +23,15 @@ function load(names, extra){
     const end = rest.search(/\n(?:async )?function |\nconst /);
     vm.runInContext(app.slice(asyncStart, end < 0 ? app.length : start + end), ctx);
   }
-  const blockStart = app.indexOf("const JOB_NAMES");
+  // From the job words (JOB_KINDS, jobKindLabel, jobStateLabel) to the dashboard: jobsTable uses them.
+  const blockStart = app.indexOf("const JOB_KINDS");
   const blockEnd = app.indexOf("async function viewDashboard");
   assert(blockStart > 0 && blockEnd > blockStart, "task block");
   vm.runInContext(app.slice(blockStart, blockEnd), ctx);
   return ctx;
 }
 
-const ctx = load(["esc", "ownEntry"]);
+const ctx = load(["esc", "ownEntry", "humanize"]);
 
 test("a nest is a task, not a laser-only job", () => {
   assert.equal(ctx.jobName({ kind: "laser.nest" }), "Nest");
@@ -38,6 +39,20 @@ test("a nest is a task, not a laser-only job", () => {
   assert.equal(ctx.jobName({ kind: "cad.mystery" }), "cad.mystery");
   assert.equal(ctx.jobDetail({ kind: "laser.nest", payload: { name: "Bracket" }, progress_note: "Solving layout" }),
     "Bracket · Solving layout");
+});
+
+test("the Jobs table names each job and its state in words", () => {
+  const jctx = load(["esc", "ownEntry", "humanize"], { fmtTime: () => "just now" });
+  const html = jctx.jobsTable([
+    { id: "d1", status: "dead", kind: "cad.convert", progress: 10, progress_note: "Converting", attempts: 3, max_attempts: 3, created_at: "", last_error: "bad file", payload: {} },
+    { id: "r1", status: "running", kind: "laser.nest", progress: 40, progress_note: "Solving layout", attempts: 1, max_attempts: 3, created_at: "", last_error: "", payload: {} },
+  ]);
+  assert.match(html, /CAD conversion/);
+  assert.match(html, /Failed, no retries left/);
+  assert.match(html, /bad file/);
+  assert.match(html, /3\/3/);
+  assert.match(html, />Nest</);
+  assert.match(html, /Solving layout/);
 });
 
 const plain = v => JSON.parse(JSON.stringify(v));
