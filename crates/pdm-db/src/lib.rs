@@ -2800,13 +2800,13 @@ pub async fn queue_preview_render(
         .fetch_one(&mut *tx)
         .await
         .map_err(PdmError::Db)?;
-    let pending: Option<Job> = sqlx::query_as("SELECT id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at FROM jobs WHERE org_id = $1 AND kind = 'preview.render' AND payload->>'version_id' = $2 AND status IN ('queued', 'running') ORDER BY created_at DESC LIMIT 1")
+    let pending: Option<Job> = sqlx::query_as("SELECT id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at, progress, progress_note FROM jobs WHERE org_id = $1 AND kind = 'preview.render' AND payload->>'version_id' = $2 AND status IN ('queued', 'running') ORDER BY created_at DESC LIMIT 1")
         .bind(org).bind(version_id.to_string()).fetch_optional(&mut *tx).await.map_err(PdmError::Db)?;
     let job = match pending {
         Some(job) => job,
         None => {
             let payload = serde_json::json!({"version_id":version_id,"item_id":source.item_id,"filename":source.filename});
-            sqlx::query_as("INSERT INTO jobs (org_id, kind, payload) VALUES ($1, 'preview.render', $2) RETURNING id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at")
+            sqlx::query_as("INSERT INTO jobs (org_id, kind, payload) VALUES ($1, 'preview.render', $2) RETURNING id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at, progress, progress_note")
                 .bind(org).bind(payload).fetch_one(&mut *tx).await.map_err(PdmError::Db)?
         }
     };
@@ -5842,7 +5842,7 @@ pub async fn create_laser_nest_run(
     let payload = serde_json::json!({ "nest_id": nest.id });
     let job: pdm_core::Job = sqlx::query_as(
         "INSERT INTO jobs (org_id, kind, payload) VALUES ($1, 'laser.nest', $2)
-         RETURNING id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at",
+         RETURNING id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at, progress, progress_note",
     )
     .bind(org_id)
     .bind(&payload)
