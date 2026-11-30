@@ -168,8 +168,10 @@ fn step(received: Result<Message, RecvError>, org_id: Uuid) -> Step {
     }
 }
 
-fn change_event(hint: &AuditHint) -> Event {
-    let data = serde_json::json!({
+/// The data of a `change` event: the hint's fields. `project_id` is null when the change
+/// concerns no project.
+fn change_data(hint: &AuditHint) -> serde_json::Value {
+    serde_json::json!({
         "audit_id": hint.audit_id,
         "actor_id": hint.actor_id,
         "action": hint.action,
@@ -177,11 +179,15 @@ fn change_event(hint: &AuditHint) -> Event {
         "object_id": hint.object_id,
         "item_id": hint.item_id,
         "nest_id": hint.nest_id,
-    });
+        "project_id": hint.project_id,
+    })
+}
+
+fn change_event(hint: &AuditHint) -> Event {
     Event::default()
         .event("change")
         .id(hint.audit_id.to_string())
-        .data(data.to_string())
+        .data(change_data(hint).to_string())
 }
 
 struct Feed {
@@ -260,7 +266,7 @@ pub async fn stream(
     let mut replayed = HashSet::new();
     if let Some(since) = q.since {
         let missed =
-            pdm_db::list_audit_since(&state.pool, authed.org_id, since, REPLAY_MAX).await?;
+            pdm_db::list_audit_since(&state.pool, authed.org_id, since, REPLAY_MAX, None).await?;
         if missed.len() >= REPLAY_MAX as usize {
             // Too much to go through one by one: the page refreshes everything instead.
             queue.push_back(Event::default().event("reset").data("{}"));
@@ -316,7 +322,20 @@ mod tests {
             object_id: Some(Uuid::new_v4()),
             item_id: None,
             nest_id: None,
+            project_id: None,
         }
+    }
+
+    #[test]
+    fn a_change_event_names_the_project_of_the_change() {
+        let project = Uuid::new_v4();
+        let mut h = hint(Uuid::new_v4(), 9);
+        assert!(change_data(&h)["project_id"].is_null());
+        h.project_id = Some(project);
+        assert_eq!(
+            change_data(&h)["project_id"].as_str(),
+            Some(project.to_string().as_str())
+        );
     }
 
     #[test]

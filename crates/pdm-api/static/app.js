@@ -2087,6 +2087,7 @@ function feedIcon(action){
     "approval.approve":"ic-approval", "approval.reject":"ic-approval",
     "item.comment":"ic-comment", "folder.created":"ic-folder", "project.created":"ic-project",
     "project.archived":"ic-project", "project.unarchived":"ic-project", "project.deleted":"ic-project",
+    "project.external_id_set":"ic-project", "project.external_id_removed":"ic-project",
     "user.created":"ic-settings", "user.login":"ic-settings", "user.token_created":"ic-settings",
     "item.created":"ic-plus", "item.updated":"ic-plus", "item.archived":"ic-warning",
     "item.unarchived":"ic-warning", "item.deleted":"ic-warning",
@@ -2131,6 +2132,12 @@ const EVENT_LABELS = {
   "org.branding_updated":"changed the branding colors", "org.branding_reset":"reset the branding",
   "org.branding_logo_set":"uploaded a new logo", "org.branding_logo_cleared":"removed the logo",
   "org.reading_font_updated":"changed the organization's default font",
+  "project.external_id_set":"set an external ID on project {t}",
+  "project.external_id_removed":"removed an external ID from project {t}",
+  "production_job.created":"added a production job for {t}",
+  "production_job.status_changed":"changed the status of a production job for {t}",
+  "print_job.created":"added a print job for {t}",
+  "print_job.status_changed":"changed the status of a print job for {t}",
 };
 // The event as HTML: its phrase with the object linked, or the humanised code.
 function eventSentence(ev, targetHtml){
@@ -2149,7 +2156,7 @@ const DETAIL_LABELS = {
   filename:"File", part_number:"Part number", name:"Name", project:"Project",
   description:"Description", display_name:"Name", email:"Email", role:"Role", active:"Active",
   token_name:"API token", workstation:"Workstation", assignees:"Assignees", owner_id:"Owner", url:"Link",
-  size_bytes:"Size",
+  size_bytes:"Size", system:"System", external_id:"External ID", previous:"Replaced", status:"Status",
 };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function clipText(s, n){ s = String(s); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
@@ -2169,8 +2176,21 @@ function formatDetail(ev){
     // The decision is already in the sentence (approval.approve / approval.reject).
     if (k === "sha256" || k === "version" || k === "decision" || k === "id") continue;
     let val;
-    if (k === "project_id"){ if (!PMAP[v]) continue; out.push(["Project", clipText(PMAP[v].name, 120)]); continue; }
-    if (k === "from" || k === "to") val = lifecycleLabel(v);
+    // Left out when the sentence names the project itself, or names a part (an item or a job's item):
+    // most events carry the project now, and every feed line would repeat it.
+    if (k === "project_id"){
+      if (!PMAP[v] || ev.object_type === "project" || d.part_number) continue;
+      out.push(["Project", clipText(PMAP[v].name, 120)]); continue;
+    }
+    // Checked before the "_id" rule below, which would leave the external ID out. The system goes
+    // first, so the pair reads "System: crm · External ID: 1042" whatever the key order.
+    if (k === "system" && d.external_id != null) continue;
+    if (k === "external_id"){
+      if (d.system != null && d.system !== "") out.push([DETAIL_LABELS.system, clipText(String(d.system), 120)]);
+      out.push([DETAIL_LABELS.external_id, clipText(String(v), 120)]); continue;
+    }
+    if (k === "status") val = humanize(v);
+    else if (k === "from" || k === "to") val = lifecycleLabel(v);
     else if (k === "owner_id"){ val = userName(v); if (!val) continue; }
     else if (k === "assignees"){
       const ids = Array.isArray(v) ? v : [v];
@@ -7455,7 +7475,7 @@ async function renderProjectTab(v){
   if (!box) return;
   if (ROUTE._ptab === "activity") await projectActivityTab(box);
   else if (ROUTE._ptab === "manufacturing") await projectMfgTab(box);
-  else if (ROUTE._ptab === "settings") projectSettingsTab(box);
+  else if (ROUTE._ptab === "settings") { projectSettingsTab(box); renderExternalIds(); }
   else await projectItemsTab(box);
 }
 // A tab strip of real buttons in a tablist; kbdKeys moves along it with the arrow keys.
@@ -7576,6 +7596,7 @@ async function projectSettingsTab(box){
       (p.archived_at ? archBadge(true) : "<span class='dim'>active</span>") + "</div>" +
     "</div>" +
     maSection +
+    "<div id='ext-ids-section' style='margin-top:var(--sp-3-5);border-top:1px solid var(--line);padding-top:var(--sp-3-5)'></div>" +
     "<div id='onshape-folder-section' style='margin-top:14px;border-top:1px solid var(--line);padding-top:14px'><h2 class='sec'>Onshape folder sync</h2><p class='dim'>Loading…</p></div>" +
     "<div id='os-import-section' style='margin-top:14px;border-top:1px solid var(--line);padding-top:14px'>" +
     "<h2 class='sec'>Import from Onshape (Dutchman)</h2>" +
@@ -7622,15 +7643,15 @@ async function projectSettingsTab(box){
       ((result.conflicts || []).length ? "<p>Conflicts:</p><ul>" + result.conflicts.map(x => "<li>" + esc(x) + "</li>").join("") + "</ul>" : "") +
       ((result.errors || []).length ? "<p>Errors:</p><ul>" + result.errors.map(x => "<li>" + esc(x) + "</li>").join("") + "</ul>" : "");
     $("os-folder-save").onclick = async () => {
-      try { await api("PUT", "/projects/" + pid + "/onshape-folder", {folder_id:$("os-folder-id").value.trim()}); await projectSettingsTab(box); }
+      try { await api("PUT", "/projects/" + pid + "/onshape-folder", {folder_id:$("os-folder-id").value.trim()}); await renderProjectTab(); }
       catch(e){ toast("Onshape folder: " + e.message, "err"); }
     };
     const run = $("os-folder-run");
     if (run) run.onclick = async () => {
-      try { await api("POST", "/projects/" + pid + "/onshape-folder/sync", {}); await projectSettingsTab(box); }
+      try { await api("POST", "/projects/" + pid + "/onshape-folder/sync", {}); await renderProjectTab(); }
       catch(e){ toast("Onshape sync: " + e.message, "err"); }
     };
-    if (link && link.status === "running") setTimeout(() => { if (section.isConnected && ROUTE.pid === pid && ROUTE._ptab === "settings") projectSettingsTab(box); }, 5000);
+    if (link && link.status === "running") setTimeout(() => { if (section.isConnected && ROUTE.pid === pid && ROUTE._ptab === "settings") renderProjectTab(); }, 5000);
     }
   } catch(e) { if (section.isConnected) section.textContent = "Onshape folder sync: " + e.message; }
   const osGo = $("os-import-go");
@@ -7678,7 +7699,7 @@ async function projectSettingsTab(box){
       }
       toast("Onshape import complete", "ok");
       ALLITEMS = []; ALLITEMS_AT = 0;
-      if (box.isConnected && ROUTE.pid === pid && ROUTE._ptab === "settings") await projectSettingsTab(box);
+      if (box.isConnected && ROUTE.pid === pid && ROUTE._ptab === "settings") await renderProjectTab();
     } catch(e) {
       status.textContent += "\nOnshape import failed: " + e.message +
         "\nYou can upload an exported STEP below to import the geometry instead.";
@@ -7688,6 +7709,158 @@ async function projectSettingsTab(box){
       if (osGo.isConnected) { osGo.disabled = false; osGo.textContent = "Import"; }
     }
   };
+}
+
+// A project's external IDs (its external_ids object from the API) as [system, id] pairs, by system.
+function externalIdRows(ids){
+  if (!ids || typeof ids !== "object" || Array.isArray(ids)) return [];
+  return Object.keys(ids).sort().map(s => [s, String(ids[s])]);
+}
+// The sorted unique system names that the projects of the array use. The add form offers them.
+function knownExternalSystems(projects){
+  const set = new Set();
+  for (const p of projects || []){
+    if (p && p.external_ids && typeof p.external_ids === "object")
+      for (const s of Object.keys(p.external_ids)) set.add(s);
+  }
+  return [...set].sort();
+}
+// The rule the server applies to a system name. The value is the name as the server stores it.
+function checkExternalSystem(raw){
+  const value = String(raw ?? "").trim().toLowerCase();
+  if (!value) return { value, error: "Enter a system name." };
+  if (value.length > 40) return { value, error: "Use at most 40 characters." };
+  if (!/^[a-z0-9][a-z0-9._-]*$/.test(value))
+    return { value, error: "Use lowercase letters, digits, dots, hyphens or underscores. Start with a letter or a digit." };
+  return { value, error: "" };
+}
+// The rule the server applies to an external ID. Case is kept.
+function checkExternalId(raw){
+  const value = String(raw ?? "").trim();
+  if (!value) return { value, error: "Enter the ID." };
+  if ([...value].length > 200) return { value, error: "Use at most 200 characters." };
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) return { value, error: "Remove the control characters." };
+  return { value, error: "" };
+}
+// The External IDs section of a project's settings: the table of IDs and, for editors, the add form.
+// Every value is escaped. A viewer gets no Remove button and no form.
+function externalIdsHtml(p, canEdit, systems){
+  const rows = externalIdRows(p && p.external_ids);
+  let html =
+    "<h2 class='sec' style='margin-bottom:6px'>External IDs</h2>" +
+    "<p class='dim' style='font-size:var(--fs-sm);margin:0 0 10px'>The IDs that outside systems, such as a CRM or an ERP, use for this project. An outside system can find this project by its ID through the API.</p>";
+  if (rows.length){
+    html += "<table><thead><tr><th>System</th><th>External ID</th>" + (canEdit ? "<th></th>" : "") + "</tr></thead><tbody>" +
+      rows.map(r => "<tr><td class='mono'>" + esc(r[0]) + "</td><td class='mono'>" + esc(r[1]) + "</td>" +
+        (canEdit ? "<td style='white-space:nowrap'><button type='button' class='small' data-ext-rm='" + esc(r[0]) +
+          "' aria-label='Remove the " + esc(r[0]) + " ID'>Remove</button></td>" : "") + "</tr>").join("") +
+      "</tbody></table>";
+  } else {
+    html += "<p class='dim'>" + (canEdit
+      ? "No external IDs yet. Add the ID that an outside system uses for this project."
+      : "No external IDs yet. An editor can add the ID that an outside system uses for this project.") + "</p>";
+  }
+  if (canEdit){
+    html += "<form id='ext-add' novalidate>" +
+      "<div class='modal-field'><label for='ext-system'>System</label>" +
+      "<input id='ext-system' list='ext-systems' autocomplete='off' placeholder='e.g. crm' aria-describedby='ext-system-msg'>" +
+      "<datalist id='ext-systems'>" + (systems || []).map(s => "<option value='" + esc(s) + "'></option>").join("") + "</datalist>" +
+      "<p id='ext-system-msg' class='errtext'></p></div>" +
+      "<div class='modal-field'><label for='ext-value'>External ID</label>" +
+      "<input id='ext-value' autocomplete='off' placeholder='e.g. 1042' aria-describedby='ext-value-msg'>" +
+      "<p id='ext-value-msg' class='errtext'></p></div>" +
+      "<p id='ext-replace-note' role='status' class='dim'></p>" +
+      "<button type='submit' id='ext-add-go'>Add external ID</button>" +
+      "</form>";
+  }
+  return html;
+}
+// Draw the External IDs section in the settings tab and wire it. projectSettingsTab writes the empty
+// section first, so this only fills it. Each change stores the project the server returns and draws again.
+function renderExternalIds(){
+  const box = $("ext-ids-section");
+  if (!box || !box.isConnected || ROUTE._ptab !== "settings") return;
+  const pid = ROUTE.pid;
+  const canEdit = isRole("editor");
+  box.innerHTML = externalIdsHtml(PMAP[pid] || {}, canEdit, knownExternalSystems(PROJECTS));
+  if (!canEdit) return;
+  const storeProject = proj => {
+    PMAP[proj.id] = proj;
+    const i = PROJECTS.findIndex(x => x.id === proj.id);
+    if (i >= 0) PROJECTS[i] = proj;
+  };
+  const idsNow = () => (PMAP[pid] && PMAP[pid].external_ids) || {};
+  const form = $("ext-add"), sys = $("ext-system"), val = $("ext-value");
+  const sysMsg = $("ext-system-msg"), valMsg = $("ext-value-msg");
+  const note = $("ext-replace-note"), go = $("ext-add-go");
+  const showErr = (input, msg, text) => {
+    msg.textContent = text || "";
+    if (text) input.setAttribute("aria-invalid", "true"); else input.removeAttribute("aria-invalid");
+  };
+  const syncNote = () => {
+    const ids = idsNow();
+    const s = checkExternalSystem(sys.value).value;
+    const has = !!s && Object.prototype.hasOwnProperty.call(ids, s);
+    note.textContent = has ? "This project has a " + s + " ID (" + ids[s] + "). Adding replaces it." : "";
+    go.textContent = has ? "Replace external ID" : "Add external ID";
+  };
+  // Check on blur, then keep a shown error up to date while the user types.
+  sys.onblur = () => { if (sys.value.trim()) showErr(sys, sysMsg, checkExternalSystem(sys.value).error); };
+  sys.oninput = () => {
+    syncNote();
+    if (sys.getAttribute("aria-invalid") === "true") showErr(sys, sysMsg, checkExternalSystem(sys.value).error);
+  };
+  val.onblur = () => { if (val.value.trim()) showErr(val, valMsg, checkExternalId(val.value).error); };
+  val.oninput = () => {
+    if (val.getAttribute("aria-invalid") === "true") showErr(val, valMsg, checkExternalId(val.value).error);
+  };
+  form.onsubmit = async ev => {
+    ev.preventDefault();
+    const s = checkExternalSystem(sys.value), v = checkExternalId(val.value);
+    showErr(sys, sysMsg, s.error);
+    showErr(val, valMsg, v.error);
+    if (s.error || v.error){ (s.error ? sys : val).focus(); return; }
+    go.disabled = true; go.textContent = "Adding…";
+    try {
+      const res = await api("PUT", "/projects/" + pid + "/external-ids/" + encodeURIComponent(s.value), { external_id: v.value });
+      storeProject(res.project);
+      renderExternalIds();
+      const again = $("ext-system"); if (again) again.focus();
+    } catch(e){
+      if (!form.isConnected) return;
+      go.disabled = false; syncNote();
+      if (e.status === 409){
+        showErr(val, valMsg, capFirst(e.message).replace(/\.?$/, ".") + " Remove it from that project first, or check the ID.");
+        val.focus();
+      } else if (e.status === 400 || e.status === 422){
+        const onSystem = /system/i.test(e.message);
+        showErr(onSystem ? sys : val, onSystem ? sysMsg : valMsg, capFirst(e.message).replace(/\.?$/, "."));
+        (onSystem ? sys : val).focus();
+      } else toast("External ID not saved: " + e.message, "err");
+    }
+  };
+  box.querySelectorAll("[data-ext-rm]").forEach(b => b.onclick = async () => {
+    const s = b.dataset.extRm;
+    const old = idsNow()[s];
+    b.disabled = true; b.textContent = "Removing…";
+    try {
+      const res = await api("DELETE", "/projects/" + pid + "/external-ids/" + encodeURIComponent(s));
+      storeProject(res.project);
+      renderExternalIds();
+      const f = $("ext-system"); if (f) f.focus();
+      toast("Removed the " + s + " ID " + old, "ok", { action: { label: "Undo", run: async () => {
+        try {
+          const back = await api("PUT", "/projects/" + pid + "/external-ids/" + encodeURIComponent(s), { external_id: old });
+          storeProject(back.project);
+          renderExternalIds();
+          const f2 = $("ext-system"); if (f2) f2.focus();
+        } catch(e){ toast("External ID not restored: " + e.message, "err"); }
+      } } });
+    } catch(e){
+      b.disabled = false; b.textContent = "Remove";
+      toast("External ID not removed: " + e.message, "err");
+    }
+  });
 }
 
 // A manual export stays a STEP source; linking it to Onshape never changes the

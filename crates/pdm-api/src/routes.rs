@@ -21,6 +21,10 @@ use crate::state::AppState;
 pub struct CreateProjectReq {
     pub name: String,
     pub description: Option<String>,
+    /// The project's external IDs, by system name. A retry with an ID that already names a
+    /// project returns that project.
+    #[serde(default)]
+    pub external_ids: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -260,6 +264,57 @@ async fn require_item_in_org(state: &AppState, org: Uuid, item_id: Uuid) -> Resu
         return Err(AppError(PdmError::NotFound(format!("item {item_id}"))));
     }
     Ok(())
+}
+
+/// The external IDs of a request, normalized, in system order. A system named twice (once the
+/// names are lowercased, so "CRM" and "crm" count as one) is refused, and so is a map of more
+/// IDs than a project can hold.
+fn normalize_external_ids(
+    map: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, AppError> {
+    if map.len() > pdm_core::MAX_EXTERNAL_IDS_PER_PROJECT {
+        return Err(AppError(PdmError::Validation(
+            "a project can have at most 20 external IDs".to_string(),
+        )));
+    }
+    let mut ids: Vec<(String, String)> = Vec::with_capacity(map.len());
+    for (system, external_id) in map {
+        let system = pdm_core::normalize_external_system(system)?;
+        let external_id = pdm_core::normalize_external_id(external_id)?;
+        if ids.iter().any(|(s, _)| *s == system) {
+            return Err(AppError(PdmError::Validation(format!(
+                "the system {system} is named twice"
+            ))));
+        }
+        ids.push((system, external_id));
+    }
+    Ok(ids)
+}
+
+/// A project as the API sends it: the stored fields plus `external_ids`, the project's IDs by
+/// system name (an empty object when it has none). `ids` may hold other projects' IDs too.
+fn project_json(
+    project: &pdm_core::Project,
+    ids: &[pdm_core::ProjectExternalId],
+) -> serde_json::Value {
+    let mut value = serde_json::to_value(project).unwrap_or(serde_json::Value::Null);
+    let external_ids: serde_json::Map<String, serde_json::Value> = ids
+        .iter()
+        .filter(|id| id.project_id == project.id)
+        .map(|id| {
+            (
+                id.system.clone(),
+                serde_json::Value::String(id.external_id.clone()),
+            )
+        })
+        .collect();
+    if let serde_json::Value::Object(fields) = &mut value {
+        fields.insert(
+            "external_ids".to_string(),
+            serde_json::Value::Object(external_ids),
+        );
+    }
+    value
 }
 
 // ── Handlers ────────────────────────────────────────────────────────────
@@ -1632,7 +1687,161 @@ pub async fn list_projects(
     let org = require_org(&authed);
     let projects =
         pdm_db::list_projects(&state.pool, org, include_archived_flag(q.include_archived)).await?;
+    let mut by_project: std::collections::HashMap<Uuid, Vec<pdm_core::ProjectExternalId>> =
+        std::collections::HashMap::new();
+    for id in pdm_db::list_org_external_ids(&state.pool, org).await? {
+        by_project.entry(id.project_id).or_default().push(id);
+    }
+    let no_ids: &[pdm_core::ProjectExternalId] = &[];
+    let projects: Vec<serde_json::Value> = projects
+        .iter()
+        .map(|p| project_json(p, by_project.get(&p.id).map_or(no_ids, Vec::as_slice)))
+        .collect();
     Ok(serde_json::json!({ "projects": projects }).into())
+}
+
+/// GET /projects/{project_id}: one project of the caller's organization, with its external IDs.
+/// 404 for an unknown project or another organization's.
+pub async fn get_project_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(project_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let project = pdm_db::get_project(&state.pool, project_id, org)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("project {project_id}"))))?;
+    let ids = pdm_db::list_project_external_ids(&state.pool, org, project_id).await?;
+    Ok(serde_json::json!({ "project": project_json(&project, &ids) }).into())
+}
+
+/// Query for `GET /projects/lookup`: the system and the ID that the system uses for the project.
+#[derive(Deserialize)]
+pub struct LookupProjectQuery {
+    pub system: Option<String>,
+    pub external_id: Option<String>,
+}
+
+/// GET /projects/lookup?system=&external_id= finds the project that an outside system knows by
+/// its ID. 400 when either value is missing or blank, 404 when no project of the organization has
+/// that ID.
+pub async fn lookup_project(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Query(q): Query<LookupProjectQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let (Some(system), Some(external_id)) = (
+        q.system.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        q.external_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) else {
+        return Err(AppError(PdmError::BadRequest(
+            "system and external_id are required".to_string(),
+        )));
+    };
+    let system = pdm_core::normalize_external_system(system)?;
+    let external_id = pdm_core::normalize_external_id(external_id)?;
+    let project = pdm_db::find_project_by_external_id(&state.pool, org, &system, &external_id)
+        .await?
+        .ok_or_else(|| {
+            AppError(PdmError::NotFound(format!(
+                "no project has the {system} ID {external_id}"
+            )))
+        })?;
+    let ids = pdm_db::list_project_external_ids(&state.pool, org, project.id).await?;
+    Ok(serde_json::json!({ "project": project_json(&project, &ids) }).into())
+}
+
+/// Body for `PUT /projects/{project_id}/external-ids/{system}`.
+#[derive(Deserialize)]
+pub struct SetExternalIdReq {
+    pub external_id: String,
+}
+
+/// PUT /projects/{project_id}/external-ids/{system} sets the project's ID for an outside system,
+/// replacing the ID it had for that system. Editor role. 409 when another project of the
+/// organization already has the same system and ID.
+pub async fn set_external_id(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((project_id, system)): Path<(Uuid, String)>,
+    Json(body): Json<SetExternalIdReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_role(&authed, "editor")?.clone();
+    let system = pdm_core::normalize_external_system(&system)?;
+    let external_id = pdm_core::normalize_external_id(&body.external_id)?;
+    let project = pdm_db::get_project(&state.pool, project_id, org)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("project {project_id}"))))?;
+    let previous = pdm_db::set_project_external_id(
+        &state.pool,
+        org,
+        project_id,
+        &system,
+        &external_id,
+        Some(user.id),
+    )
+    .await?;
+    if previous.as_deref() != Some(external_id.as_str()) {
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(user.id),
+            "",
+            "project.external_id_set",
+            "project",
+            Some(project_id),
+            Some(serde_json::json!({
+                "system": system,
+                "external_id": external_id,
+                "previous": previous,
+            })),
+        )
+        .await?;
+    }
+    let ids = pdm_db::list_project_external_ids(&state.pool, org, project_id).await?;
+    Ok(serde_json::json!({ "project": project_json(&project, &ids) }).into())
+}
+
+/// DELETE /projects/{project_id}/external-ids/{system} removes the project's ID for an outside
+/// system. Editor role. 404 when the project has no ID for that system.
+pub async fn remove_external_id(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((project_id, system)): Path<(Uuid, String)>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_role(&authed, "editor")?.clone();
+    let system = pdm_core::normalize_external_system(&system)?;
+    let project = pdm_db::get_project(&state.pool, project_id, org)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("project {project_id}"))))?;
+    let removed = pdm_db::remove_project_external_id(&state.pool, org, project_id, &system).await?;
+    let Some(external_id) = removed else {
+        return Err(AppError(PdmError::NotFound(format!(
+            "this project has no {system} ID"
+        ))));
+    };
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "project.external_id_removed",
+        "project",
+        Some(project_id),
+        Some(serde_json::json!({
+            "system": system,
+            "external_id": external_id,
+        })),
+    )
+    .await?;
+    let ids = pdm_db::list_project_external_ids(&state.pool, org, project_id).await?;
+    Ok(serde_json::json!({ "project": project_json(&project, &ids) }).into())
 }
 
 /// GET /projects/item-counts: the item count of every project of the caller's
@@ -1834,7 +2043,8 @@ pub async fn update_project(
         Some(serde_json::json!({ "name": project.name })),
     )
     .await?;
-    Ok(serde_json::json!({ "project": project }).into())
+    let ids = pdm_db::list_project_external_ids(&state.pool, org, project_id).await?;
+    Ok(serde_json::json!({ "project": project_json(&project, &ids) }).into())
 }
 
 /// PUT /projects/{project_id}/main-assembly — designate (or clear, with a
@@ -1868,20 +2078,170 @@ pub async fn set_main_assembly(
         })),
     )
     .await?;
-    Ok(serde_json::json!({ "project": project }).into())
+    let ids = pdm_db::list_project_external_ids(&state.pool, org, project_id).await?;
+    Ok(serde_json::json!({ "project": project_json(&project, &ids) }).into())
 }
 
-/// POST /projects
+/// POST /projects creates a project. With `external_ids`, a retry with an ID that already names a
+/// project returns that project with `created: false` and changes nothing. Editor role.
 pub async fn create_project(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
     Json(body): Json<CreateProjectReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_role(&authed, "editor")?;
+    let user = require_role(&authed, "editor")?.clone();
     let org = require_org(&authed);
     let desc = body.description.unwrap_or_default();
-    let project = pdm_db::create_project(&state.pool, org, &body.name, &desc).await?;
-    Ok(serde_json::json!({ "project": project }).into())
+    let ids = match &body.external_ids {
+        Some(map) if !map.is_empty() => normalize_external_ids(map)?,
+        _ => Vec::new(),
+    };
+    let (project, created) = if ids.is_empty() {
+        (
+            pdm_db::create_project(&state.pool, org, &body.name, &desc).await?,
+            true,
+        )
+    } else {
+        pdm_db::create_project_with_external_ids(
+            &state.pool,
+            org,
+            &body.name,
+            &desc,
+            &ids,
+            Some(user.id),
+        )
+        .await?
+    };
+    if created {
+        let detail_ids: serde_json::Map<String, serde_json::Value> = ids
+            .iter()
+            .map(|(system, id)| (system.clone(), serde_json::Value::String(id.clone())))
+            .collect();
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(user.id),
+            "",
+            "project.created",
+            "project",
+            Some(project.id),
+            Some(serde_json::json!({
+                "name": project.name,
+                "external_ids": detail_ids,
+            })),
+        )
+        .await?;
+    }
+    let project_ids = pdm_db::list_project_external_ids(&state.pool, org, project.id).await?;
+    Ok(serde_json::json!({
+        "project": project_json(&project, &project_ids),
+        "created": created,
+    })
+    .into())
+}
+
+/// Query for `GET /projects/{project_id}/jobs`.
+#[derive(Deserialize)]
+pub struct ProjectJobsQuery {
+    pub limit: Option<i64>,
+}
+
+/// GET /projects/{project_id}/releases lists the latest released revision of each item of the
+/// project. `?include_archived=true` adds archived items. 404 for another organization's project.
+pub async fn list_project_releases_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(project_id): Path<Uuid>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    if pdm_db::get_project(&state.pool, project_id, org)
+        .await?
+        .is_none()
+    {
+        return Err(AppError(PdmError::NotFound(format!(
+            "project {project_id}"
+        ))));
+    }
+    let rows = pdm_db::list_project_releases(
+        &state.pool,
+        org,
+        project_id,
+        include_archived_flag(q.include_archived),
+    )
+    .await?;
+    let releases: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "item": {
+                    "id": r.item_id,
+                    "part_number": r.part_number,
+                    "description": r.description,
+                    "lifecycle_state": r.lifecycle_state,
+                    "archived_at": r.archived_at,
+                },
+                "revision": {
+                    "id": r.revision_id,
+                    "label": r.label,
+                    "released_at": r.released_at,
+                    "release_note": r.release_note,
+                    "released_by": r.released_by,
+                    "released_by_name": r.released_by_name,
+                },
+                "version": {
+                    "id": r.version_id,
+                    "seq": r.version_seq,
+                    "version": r.version,
+                    "revision": r.revision,
+                },
+                "file": {
+                    "filename": r.filename,
+                    "mime_type": r.mime_type,
+                    "size_bytes": r.size_bytes,
+                    "sha256": r.sha256,
+                },
+                "download_url": format!("/versions/{}/blob", r.version_id),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "releases": releases }).into())
+}
+
+/// GET /projects/{project_id}/jobs lists the production jobs, print jobs and laser nests of the
+/// project, newest first across kinds. `?limit=` caps each kind (default 200, clamped to 1 to
+/// 200). `counts` holds the number of jobs per kind and status. 404 for another organization's
+/// project.
+pub async fn list_project_jobs_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(project_id): Path<Uuid>,
+    Query(q): Query<ProjectJobsQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let limit = q.limit.unwrap_or(200).clamp(1, 200);
+    if pdm_db::get_project(&state.pool, project_id, org)
+        .await?
+        .is_none()
+    {
+        return Err(AppError(PdmError::NotFound(format!(
+            "project {project_id}"
+        ))));
+    }
+    let mut jobs = pdm_db::list_project_jobs(&state.pool, org, project_id, limit).await?;
+    jobs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    let mut counts: serde_json::Map<String, serde_json::Value> =
+        ["production_job", "print_job", "laser_nest"]
+            .iter()
+            .map(|kind| (kind.to_string(), serde_json::json!({})))
+            .collect();
+    for (kind, status, n) in pdm_db::count_project_jobs(&state.pool, org, project_id).await? {
+        let by_kind = counts.entry(kind).or_insert_with(|| serde_json::json!({}));
+        if let serde_json::Value::Object(by_status) = by_kind {
+            by_status.insert(status, serde_json::json!(n));
+        }
+    }
+    Ok(serde_json::json!({ "jobs": jobs, "counts": counts, "limit": limit }).into())
 }
 
 // ── Items ───────────────────────────────────────────────────────────────
@@ -3065,12 +3425,15 @@ pub async fn search(
 
 // ── Audit ───────────────────────────────────────────────────────────────
 
-/// GET /audit?item=...&limit=...  (or ?since=<audit id>: what a live page missed)
+/// GET /audit?item=...&limit=...  (or ?since=<audit id>[&project=<project id>]: what a live page
+/// or an outside system missed)
 #[derive(Deserialize)]
 pub struct AuditQuery {
     pub item: Option<Uuid>,
     pub limit: Option<u32>,
     pub since: Option<i64>,
+    /// With `since` only: the rows of this project (the `project_id` in their detail).
+    pub project: Option<Uuid>,
 }
 
 pub async fn audit(
@@ -3080,15 +3443,27 @@ pub async fn audit(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     if let Some(since) = q.since {
-        // Oldest first, background jobs included; `last_id` is the cursor for the next call.
+        // Oldest first, background jobs included. `last_id` is read before the rows, so `next`
+        // never moves past a row that this query could see. `next` is the cursor for the
+        // next call: the last row when more rows wait, otherwise the newer of `last_id` and the
+        // last row. A filtered poll that finds no rows still moves on.
         let limit = q.limit.unwrap_or(100).clamp(1, 200);
-        let events = pdm_db::list_audit_since(&state.pool, org, since, limit).await?;
         let last_id = pdm_db::last_audit_id(&state.pool, org).await?;
+        let events = pdm_db::list_audit_since(&state.pool, org, since, limit, q.project).await?;
         let has_more = events.len() >= limit as usize;
-        return Ok(
-            serde_json::json!({ "events": events, "last_id": last_id, "has_more": has_more })
-                .into(),
-        );
+        let last_row = events.last().map(|ev| ev.id);
+        let next = if has_more {
+            last_row.unwrap_or(last_id)
+        } else {
+            last_row.map_or(last_id, |row| row.max(last_id))
+        };
+        return Ok(serde_json::json!({
+            "events": events,
+            "last_id": last_id,
+            "has_more": has_more,
+            "next": next,
+        })
+        .into());
     }
     let limit = q.limit.unwrap_or(50).min(200);
     let events = pdm_db::list_audit(&state.pool, org, q.item, limit).await?;
@@ -4662,7 +5037,7 @@ pub async fn create_production_job(
     Extension(authed): Extension<Authed>,
     Json(body): Json<CreateProductionJobReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_role(&authed, "editor")?;
+    let user = require_role(&authed, "editor")?.clone();
     let org = require_org(&authed);
     let j = pdm_db::create_production_job(
         &state.pool,
@@ -4670,6 +5045,17 @@ pub async fn create_production_job(
         body.nc_program_id,
         body.machine_id,
         body.operator.as_deref(),
+    )
+    .await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "production_job.created",
+        "production_job",
+        Some(j.id),
+        Some(serde_json::json!({ "status": j.status })),
     )
     .await?;
     Ok(serde_json::json!({ "production_job": j }).into())
@@ -4682,9 +5068,20 @@ pub async fn set_production_job_status(
     Path(id): Path<Uuid>,
     Json(body): Json<SetJobStatusReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_role(&authed, "operator")?;
+    let user = require_role(&authed, "operator")?.clone();
     let org = require_org(&authed);
     let j = pdm_db::set_production_job_status(&state.pool, org, id, &body.status).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "production_job.status_changed",
+        "production_job",
+        Some(j.id),
+        Some(serde_json::json!({ "status": j.status })),
+    )
+    .await?;
     Ok(serde_json::json!({ "production_job": j }).into())
 }
 
@@ -4928,7 +5325,7 @@ pub async fn create_print_job(
     Extension(authed): Extension<Authed>,
     Json(body): Json<CreatePrintJobReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_role(&authed, "editor")?;
+    let user = require_role(&authed, "editor")?.clone();
     let org = require_org(&authed);
     let p = pdm_db::create_print_job(
         &state.pool,
@@ -4945,6 +5342,17 @@ pub async fn create_print_job(
         body.machine_file_sha.as_deref(),
     )
     .await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "print_job.created",
+        "print_job",
+        Some(p.id),
+        Some(serde_json::json!({ "status": p.status, "item_id": body.item_id })),
+    )
+    .await?;
     Ok(serde_json::json!({ "print_job": p }).into())
 }
 
@@ -4955,9 +5363,20 @@ pub async fn set_print_job_status(
     Path(id): Path<Uuid>,
     Json(body): Json<SetPrintJobStatusReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_role(&authed, "operator")?;
+    let user = require_role(&authed, "operator")?.clone();
     let org = require_org(&authed);
     let p = pdm_db::set_print_job_status(&state.pool, org, id, &body.status).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "print_job.status_changed",
+        "print_job",
+        Some(p.id),
+        Some(serde_json::json!({ "status": p.status })),
+    )
+    .await?;
     Ok(serde_json::json!({ "print_job": p }).into())
 }
 
@@ -6610,6 +7029,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/item-counts", get(list_project_item_counts))
+        .route("/projects/lookup", get(lookup_project))
         .route(
             "/projects/{project_id}/onshape-folder",
             get(get_folder_sync).put(put_folder_sync),
@@ -6620,7 +7040,21 @@ pub fn api_router() -> Router<AppState> {
         )
         .route(
             "/projects/{project_id}",
-            patch(update_project).delete(delete_project),
+            get(get_project_handler)
+                .patch(update_project)
+                .delete(delete_project),
+        )
+        .route(
+            "/projects/{project_id}/external-ids/{system}",
+            put(set_external_id).delete(remove_external_id),
+        )
+        .route(
+            "/projects/{project_id}/releases",
+            get(list_project_releases_handler),
+        )
+        .route(
+            "/projects/{project_id}/jobs",
+            get(list_project_jobs_handler),
         )
         .route("/projects/{project_id}/archive", patch(archive_project))
         .route("/projects/{project_id}/unarchive", patch(unarchive_project))

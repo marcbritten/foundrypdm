@@ -56,6 +56,8 @@
     (which runs the CAD CLI on the host). Everyone else sees the PDM build, the CAD CLI
     version, the GPU policy and their own organization's counts.
 
+Outside systems, such as a CRM or an ERP, authenticate with an API token of a user account made for them. The token takes the place of a password. To create projects and set external IDs, that user needs the editor role. The editor role also allows other edits. A token of a viewer can read data but cannot write. Disabling the user stops its tokens. API tokens do not expire on their own. API tokens store scopes, but the server does not check them yet. A read-only or create-only token needs that check.
+
 ## Data & storage
 - **Content-addressed, immutable blobs** (SHA-256). Integrity is verified on check-in
   (`verify_by_sha`) and exposed on download (`Content-Digest`).

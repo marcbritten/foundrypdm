@@ -1398,6 +1398,473 @@ pub async fn delete_project(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Pro
     Ok(project)
 }
 
+// ── Project external IDs ─────────────────────────────────────────────────
+
+/// The constraint that keeps one external ID on one project of an organization.
+const EXTERNAL_ID_PAIR_KEY: &str = "project_external_ids_org_system_id_key";
+
+/// Whether a database error is a unique violation of the named constraint.
+fn is_unique_violation_of(e: &sqlx::Error, constraint: &str) -> bool {
+    e.as_database_error()
+        .is_some_and(|d| d.is_unique_violation() && d.constraint() == Some(constraint))
+}
+
+/// The project that holds `system` `external_id` in the organization, as (id, name).
+async fn external_id_holder<'e, E>(
+    executor: E,
+    org_id: Uuid,
+    system: &str,
+    external_id: &str,
+) -> Result<Option<(Uuid, String)>, PdmError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT p.id, p.name
+           FROM project_external_ids e
+           JOIN projects p ON p.id = e.project_id
+          WHERE e.org_id = $1 AND e.system = $2 AND e.external_id = $3",
+    )
+    .bind(org_id)
+    .bind(system)
+    .bind(external_id)
+    .fetch_optional(executor)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The conflict for an external ID that another project of the organization already holds.
+fn external_id_taken(system: &str, external_id: &str, project_name: &str) -> PdmError {
+    PdmError::Conflict(format!(
+        "the {system} ID {external_id} is already on the project {project_name}"
+    ))
+}
+
+/// The external IDs of one project, ordered by system.
+pub async fn list_project_external_ids(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+) -> Result<Vec<ProjectExternalId>, PdmError> {
+    sqlx::query_as::<_, ProjectExternalId>(
+        "SELECT project_id, system, external_id
+           FROM project_external_ids
+          WHERE org_id = $1 AND project_id = $2
+          ORDER BY system",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The external IDs of every project of the organization, ordered by project and system.
+pub async fn list_org_external_ids(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<Vec<ProjectExternalId>, PdmError> {
+    sqlx::query_as::<_, ProjectExternalId>(
+        "SELECT project_id, system, external_id
+           FROM project_external_ids
+          WHERE org_id = $1
+          ORDER BY project_id, system",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The project that holds a system and external ID, archived projects included. The caller
+/// passes a system and an ID that are already normalized.
+pub async fn find_project_by_external_id(
+    pool: &PgPool,
+    org_id: Uuid,
+    system: &str,
+    external_id: &str,
+) -> Result<Option<Project>, PdmError> {
+    sqlx::query_as::<_, Project>(
+        "SELECT p.id, p.org_id, p.name, p.description, p.created_at, p.archived_at,
+                p.image_data, p.main_assembly_id
+           FROM project_external_ids e
+           JOIN projects p ON p.id = e.project_id
+          WHERE e.org_id = $1 AND e.system = $2 AND e.external_id = $3",
+    )
+    .bind(org_id)
+    .bind(system)
+    .bind(external_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Add or replace the project's external ID for `system`. Returns the previous value, or `None`
+/// when the project had no ID for that system.
+///
+/// Errors: `NotFound` when the project is not the organization's, `Conflict` when another
+/// project of the organization already holds the same system and ID, and `Validation` when the
+/// system is new and the project already has the most IDs allowed.
+///
+/// It takes the same organization lock as [`create_project_with_external_ids`].
+pub async fn set_project_external_id(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+    system: &str,
+    external_id: &str,
+    user_id: Option<Uuid>,
+) -> Result<Option<String>, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('pdm-external-ids:' || $1::text, 0))",
+    )
+    .bind(org_id.to_string())
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    // The row lock makes two changes to one project run one after the other.
+    let locked = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM projects WHERE id = $1 AND org_id = $2 FOR UPDATE",
+    )
+    .bind(project_id)
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if locked.is_none() {
+        return Err(PdmError::NotFound(format!("project {project_id}")));
+    }
+    let holder = external_id_holder(&mut *tx, org_id, system, external_id).await?;
+    if let Some((holder, name)) = holder {
+        if holder != project_id {
+            return Err(external_id_taken(system, external_id, &name));
+        }
+    }
+    let previous = sqlx::query_scalar::<_, String>(
+        "SELECT external_id FROM project_external_ids WHERE project_id = $1 AND system = $2",
+    )
+    .bind(project_id)
+    .bind(system)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if previous.is_none() {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM project_external_ids WHERE project_id = $1")
+                .bind(project_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(PdmError::Db)?;
+        let limit = i64::try_from(MAX_EXTERNAL_IDS_PER_PROJECT).unwrap_or(i64::MAX);
+        if count >= limit {
+            return Err(PdmError::Validation(
+                "a project can have at most 20 external IDs".into(),
+            ));
+        }
+    }
+    let written = sqlx::query(
+        "INSERT INTO project_external_ids (org_id, project_id, system, external_id, created_by)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (project_id, system) DO UPDATE SET external_id = EXCLUDED.external_id",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .bind(system)
+    .bind(external_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await;
+    if let Err(e) = written {
+        if is_unique_violation_of(&e, EXTERNAL_ID_PAIR_KEY) {
+            // Another request took the pair after the check above. Roll back, then name the
+            // holder the same way the check does.
+            drop(tx);
+            return Err(
+                match external_id_holder(pool, org_id, system, external_id).await? {
+                    Some((_, name)) => external_id_taken(system, external_id, &name),
+                    None => PdmError::Conflict(format!(
+                        "the {system} ID {external_id} is already on another project"
+                    )),
+                },
+            );
+        }
+        return Err(PdmError::Db(e));
+    }
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(previous)
+}
+
+/// Remove the project's external ID for `system`. Returns the removed value, or `None` when the
+/// project had no ID for that system.
+pub async fn remove_project_external_id(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+    system: &str,
+) -> Result<Option<String>, PdmError> {
+    sqlx::query_scalar::<_, String>(
+        "DELETE FROM project_external_ids
+          WHERE org_id = $1 AND project_id = $2 AND system = $3
+         RETURNING external_id",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .bind(system)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Create a project that carries external IDs, in one transaction.
+///
+/// When one or more of the IDs already name one project of the organization, nothing is created
+/// and that project comes back with `false`. When they name two or more projects, the result is
+/// a `Conflict`. Otherwise the project is created and comes back with `true`. Creates and sets of
+/// external IDs for one organization run one after the other.
+pub async fn create_project_with_external_ids(
+    pool: &PgPool,
+    org_id: Uuid,
+    name: &str,
+    description: &str,
+    ids: &[(String, String)],
+    user_id: Option<Uuid>,
+) -> Result<(Project, bool), PdmError> {
+    if ids.len() > MAX_EXTERNAL_IDS_PER_PROJECT {
+        return Err(PdmError::Validation(
+            "a project can have at most 20 external IDs".into(),
+        ));
+    }
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('pdm-external-ids:' || $1::text, 0))",
+    )
+    .bind(org_id.to_string())
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let mut owners: Vec<(Uuid, String)> = Vec::new();
+    for (system, external_id) in ids {
+        if let Some(holder) = external_id_holder(&mut *tx, org_id, system, external_id).await? {
+            if !owners.iter().any(|(id, _)| *id == holder.0) {
+                owners.push(holder);
+            }
+        }
+    }
+    match owners.as_slice() {
+        [] => {}
+        [(existing, _)] => {
+            let project = sqlx::query_as::<_, Project>(
+                "SELECT id, org_id, name, description, created_at, archived_at, image_data,
+                        main_assembly_id
+                   FROM projects WHERE id = $1 AND org_id = $2",
+            )
+            .bind(*existing)
+            .bind(org_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+            tx.commit().await.map_err(PdmError::Db)?;
+            return Ok((project, false));
+        }
+        [(_, first), (_, second), ..] => {
+            return Err(PdmError::Conflict(format!(
+                "the external IDs name two projects: {first} and {second}"
+            )));
+        }
+    }
+    let project = sqlx::query_as::<_, Project>(
+        "INSERT INTO projects (org_id, name, description)
+         VALUES ($1, $2, $3)
+         RETURNING id, org_id, name, description, created_at, archived_at, image_data,
+                   main_assembly_id",
+    )
+    .bind(org_id)
+    .bind(name)
+    .bind(description)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    for (system, external_id) in ids {
+        sqlx::query(
+            "INSERT INTO project_external_ids (org_id, project_id, system, external_id, created_by)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(org_id)
+        .bind(project.id)
+        .bind(system)
+        .bind(external_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    }
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok((project, true))
+}
+
+// ── Project released files ───────────────────────────────────────────────
+
+/// The latest released revision of one item of a project, with the file it points to.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ProjectRelease {
+    pub item_id: Uuid,
+    pub part_number: String,
+    pub description: String,
+    pub lifecycle_state: String,
+    pub archived_at: Option<DateTime<Utc>>,
+    pub revision_id: Uuid,
+    pub label: String,
+    pub released_at: DateTime<Utc>,
+    pub release_note: String,
+    pub released_by: Option<Uuid>,
+    pub released_by_name: Option<String>,
+    pub version_id: Uuid,
+    pub version_seq: i32,
+    pub version: i32,
+    pub revision: i32,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+}
+
+/// The latest released revision of each item of the project. Items without a release are left
+/// out, and so are archived items unless `include_archived` is true.
+pub async fn list_project_releases(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+    include_archived: bool,
+) -> Result<Vec<ProjectRelease>, PdmError> {
+    sqlx::query_as::<_, ProjectRelease>(
+        "SELECT DISTINCT ON (i.part_number, i.id)
+                i.id AS item_id, i.part_number, i.description, i.lifecycle_state, i.archived_at,
+                r.id AS revision_id, r.label, r.released_at, r.release_note, r.released_by,
+                COALESCE(NULLIF(u.display_name, ''), u.email) AS released_by_name,
+                v.id AS version_id, v.seq AS version_seq, v.version, v.revision,
+                f.filename, f.mime_type, b.size_bytes, b.sha256
+           FROM items i
+           JOIN file_revisions r ON r.item_id = i.id
+           JOIN file_versions v ON v.id = r.version_id
+           JOIN files f ON f.id = v.file_id
+           JOIN file_blobs b ON b.id = v.blob_id
+           LEFT JOIN users u ON u.id = r.released_by
+          WHERE i.org_id = $1 AND i.project_id = $2 AND ($3 OR i.archived_at IS NULL)
+          ORDER BY i.part_number, i.id, r.released_at DESC, length(r.label) DESC, r.label DESC",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .bind(include_archived)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+// ── Project jobs ─────────────────────────────────────────────────────────
+
+/// One production job, print job or laser nest of a project.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ProjectJob {
+    /// `production_job`, `print_job` or `laser_nest`.
+    pub kind: String,
+    pub id: Uuid,
+    pub status: String,
+    /// The item the job makes. `None` for a laser nest, which can hold many items.
+    pub item_id: Option<Uuid>,
+    pub part_number: Option<String>,
+    /// The nest name. `None` for the other kinds.
+    pub name: Option<String>,
+    pub machine_id: Option<Uuid>,
+    pub machine_name: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// The jobs of a project: production jobs, print jobs and laser nests. Each kind is limited to
+/// the newest `limit` rows. The result is newest first across the kinds.
+pub async fn list_project_jobs(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+    limit: i64,
+) -> Result<Vec<ProjectJob>, PdmError> {
+    sqlx::query_as::<_, ProjectJob>(
+        "SELECT kind, id, status, item_id, part_number, name, machine_id, machine_name,
+                created_at, completed_at
+           FROM (
+             (SELECT 'production_job' AS kind, pj.id, pj.status, i.id AS item_id,
+                     i.part_number, NULL::text AS name, m.id AS machine_id,
+                     m.name AS machine_name, pj.created_at, pj.completed_at
+                FROM production_jobs pj
+                JOIN nc_programs n ON n.id = pj.nc_program_id AND n.org_id = pj.org_id
+                JOIN items i ON i.id = COALESCE(pj.item_id, n.item_id) AND i.org_id = pj.org_id
+                LEFT JOIN machines m ON m.id = pj.machine_id
+               WHERE pj.org_id = $1 AND i.project_id = $2
+               ORDER BY pj.created_at DESC
+               LIMIT $3)
+             UNION ALL
+             (SELECT 'print_job', pr.id, pr.status, i.id, i.part_number, NULL::text,
+                     m.id, m.name, pr.created_at, NULL::timestamptz
+                FROM print_jobs pr
+                JOIN items i ON i.id = pr.item_id AND i.org_id = pr.org_id
+                LEFT JOIN machines m ON m.id = pr.printer_id
+               WHERE pr.org_id = $1 AND i.project_id = $2
+               ORDER BY pr.created_at DESC
+               LIMIT $3)
+             UNION ALL
+             (SELECT 'laser_nest', ln.id, ln.status, NULL::uuid, NULL::text, ln.name,
+                     m.id, m.name, ln.created_at, ln.completed_at
+                FROM laser_nests ln
+                LEFT JOIN machines m ON m.id = ln.machine_id
+               WHERE ln.org_id = $1 AND ln.project_id = $2
+               ORDER BY ln.created_at DESC
+               LIMIT $3)
+           ) AS jobs
+          ORDER BY created_at DESC",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The number of jobs of a project for each kind and status, as (kind, status, count).
+pub async fn count_project_jobs(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+) -> Result<Vec<(String, String, i64)>, PdmError> {
+    sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT kind, status, COUNT(*)
+           FROM (
+             SELECT 'production_job' AS kind, pj.status
+               FROM production_jobs pj
+               JOIN nc_programs n ON n.id = pj.nc_program_id AND n.org_id = pj.org_id
+               JOIN items i ON i.id = COALESCE(pj.item_id, n.item_id) AND i.org_id = pj.org_id
+              WHERE pj.org_id = $1 AND i.project_id = $2
+             UNION ALL
+             SELECT 'print_job', pr.status
+               FROM print_jobs pr
+               JOIN items i ON i.id = pr.item_id AND i.org_id = pr.org_id
+              WHERE pr.org_id = $1 AND i.project_id = $2
+             UNION ALL
+             SELECT 'laser_nest', ln.status
+               FROM laser_nests ln
+              WHERE ln.org_id = $1 AND ln.project_id = $2
+           ) AS jobs
+          GROUP BY kind, status
+          ORDER BY kind, status",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
 // ── Folders ──────────────────────────────────────────────────────────────
 
 pub async fn create_folder(
@@ -2952,6 +3419,162 @@ fn audit_item_id(
     }
 }
 
+/// The UUID that an audit detail holds under `key`, when it holds a valid one.
+fn audit_detail_uuid(detail: Option<&serde_json::Value>, key: &str) -> Option<Uuid> {
+    detail
+        .and_then(|d| d.get(key))
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+}
+
+/// The item that a production job or a print job makes, read from its row.
+async fn job_item(
+    pool: &PgPool,
+    org_id: Uuid,
+    object_type: &str,
+    object_id: Option<Uuid>,
+) -> Result<Option<Uuid>, PdmError> {
+    let Some(id) = object_id else {
+        return Ok(None);
+    };
+    let sql = match object_type {
+        "production_job" => {
+            "SELECT n.item_id FROM production_jobs pj
+               JOIN nc_programs n ON n.id = pj.nc_program_id
+              WHERE pj.id = $1 AND pj.org_id = $2"
+        }
+        "print_job" => "SELECT item_id FROM print_jobs WHERE id = $1 AND org_id = $2",
+        _ => return Ok(None),
+    };
+    let found = sqlx::query_scalar::<_, Option<Uuid>>(sql)
+        .bind(id)
+        .bind(org_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(found.flatten())
+}
+
+/// The project of one row, found by a query that takes the row id and the organization.
+async fn project_of_row(
+    pool: &PgPool,
+    org_id: Uuid,
+    sql: &str,
+    id: Uuid,
+) -> Result<Option<Uuid>, PdmError> {
+    sqlx::query_scalar::<_, Uuid>(sql)
+        .bind(id)
+        .bind(org_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// The item and project ids that an audit detail lacks, found from the event's object and
+/// detail. Each id is returned under its detail key, and only when it is found.
+async fn audit_item_and_project(
+    pool: &PgPool,
+    org_id: Uuid,
+    object_type: &str,
+    object_id: Option<Uuid>,
+    detail: Option<&serde_json::Value>,
+) -> Result<Vec<(&'static str, Uuid)>, PdmError> {
+    let mut added = Vec::new();
+    let mut item = audit_detail_uuid(detail, "item_id");
+    if item.is_none() {
+        item = job_item(pool, org_id, object_type, object_id).await?;
+        if let Some(id) = item {
+            added.push(("item_id", id));
+        }
+    }
+    if audit_detail_uuid(detail, "project_id").is_none() {
+        let project =
+            if object_type == "project" {
+                object_id
+            } else {
+                let item_candidate = if object_type == "item" {
+                    object_id.or(item)
+                } else {
+                    item
+                };
+                let from_item = match item_candidate {
+                    Some(id) => {
+                        project_of_row(
+                            pool,
+                            org_id,
+                            "SELECT project_id FROM items WHERE id = $1 AND org_id = $2",
+                            id,
+                        )
+                        .await?
+                    }
+                    None => None,
+                };
+                match from_item {
+                    Some(found) => Some(found),
+                    None => {
+                        let nest = if object_type == "laser_nest" {
+                            object_id
+                        } else {
+                            audit_detail_uuid(detail, "nest_id")
+                        };
+                        match nest {
+                            Some(id) => project_of_row(
+                                pool,
+                                org_id,
+                                "SELECT project_id FROM laser_nests WHERE id = $1 AND org_id = $2",
+                                id,
+                            )
+                            .await?,
+                            None => None,
+                        }
+                    }
+                }
+            };
+        if let Some(id) = project {
+            added.push(("project_id", id));
+        }
+    }
+    Ok(added)
+}
+
+/// Adds the item and the project to an audit detail that names neither, so the change feed can
+/// filter by project. Job rows (object type `job`) are left out. A detail that is not a JSON
+/// object is left as it is, and so is a detail whose lookup fails: the event still records.
+async fn with_item_and_project(
+    pool: &PgPool,
+    org_id: Uuid,
+    object_type: &str,
+    object_id: Option<Uuid>,
+    detail: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    if object_type == "job" || !detail.as_ref().is_none_or(|d| d.is_object()) {
+        return detail;
+    }
+    let lookup = audit_item_and_project(pool, org_id, object_type, object_id, detail.as_ref());
+    let added = match lookup.await {
+        Ok(added) => added,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                object_type,
+                "audit event recorded without its item or project"
+            );
+            return detail;
+        }
+    };
+    if added.is_empty() {
+        return detail;
+    }
+    let mut map = match detail {
+        Some(serde_json::Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    for (key, id) in added {
+        map.insert(key.into(), serde_json::Value::String(id.to_string()));
+    }
+    Some(serde_json::Value::Object(map))
+}
+
 /// Adds the item's part number to an audit detail that names an item but not its part
 /// number, so the activity feed can name the part. A detail that already has one, a
 /// detail that is not an object, and an item that does not exist in `org_id` are left
@@ -3012,6 +3635,7 @@ pub async fn record_audit(
     object_id: Option<Uuid>,
     detail: Option<serde_json::Value>,
 ) -> Result<AuditEvent, PdmError> {
+    let detail = with_item_and_project(pool, org_id, object_type, object_id, detail).await;
     let detail = with_part_number(pool, org_id, object_type, object_id, detail).await;
     let event = sqlx::query_as::<_, AuditEvent>(
         "INSERT INTO audit_events (org_id, actor_id, agent_id, action, object_type, object_id, detail)
@@ -3052,6 +3676,9 @@ pub struct AuditHint {
     pub item_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nest_id: Option<Uuid>,
+    /// The project the change concerns, from the detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<Uuid>,
 }
 
 impl AuditHint {
@@ -3072,6 +3699,7 @@ impl AuditHint {
             object_id: ev.object_id,
             item_id: id_in_detail("item_id"),
             nest_id: id_in_detail("nest_id"),
+            project_id: id_in_detail("project_id"),
         }
     }
 }
@@ -3098,23 +3726,27 @@ async fn notify_audit(pool: &PgPool, ev: &AuditEvent) {
 }
 
 /// Audit rows after `since` (oldest first, at most `limit`), including background-job rows: what
-/// a client missed while it was not connected to `GET /events/stream`.
+/// a client missed while it was not connected to `GET /events/stream`. With `project_id`, only
+/// the rows whose detail names that project.
 pub async fn list_audit_since(
     pool: &PgPool,
     org_id: Uuid,
     since: i64,
     limit: u32,
+    project_id: Option<Uuid>,
 ) -> Result<Vec<AuditEvent>, PdmError> {
     sqlx::query_as::<_, AuditEvent>(
         "SELECT id, org_id, actor_id, agent_id, action, object_type, object_id, detail, at
            FROM audit_events
           WHERE org_id = $1 AND id > $2
+            AND ($4::uuid IS NULL OR detail->>'project_id' = $4::text)
           ORDER BY id
           LIMIT $3",
     )
     .bind(org_id)
     .bind(since)
     .bind(i64::from(limit))
+    .bind(project_id)
     .fetch_all(pool)
     .await
     .map_err(PdmError::Db)

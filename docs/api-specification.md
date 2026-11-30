@@ -31,10 +31,11 @@ Base URL in the dev image: `http://<host>:8080`.
   syncs its Prefs here.
 
 ### Projects / folders / items
-- `GET /projects` → `{ projects: [ {id, name, description, ...} ] }`.
+- `GET /projects` → `{ projects: [ {id, name, description, external_ids, ...} ] }`. `external_ids` maps each system name to its ID value (`{}` when there is none).
+- `GET /projects/{id}` → `{ project }`, with the same `external_ids` field. `404` for an unknown project or one of another organization.
 - `GET /projects/item-counts` → `{ item_counts: { "<project id>": n } }`: the item count of every project of the
   caller's organization in one request. Archived items count. A project with no items has 0.
-- `POST /projects` `{ name, description? }` → `{ project }`.
+- `POST /projects` `{ name, description?, external_ids? }` → `{ project, created }`. Needs the editor role. `external_ids` maps system names to ID values. When an ID value already names a project, the reply returns that project with `created: false` and changes nothing. A name already in use gets `409`.
 - `GET /projects/{id}/items` → `{ items: [ItemSummary] }`. **ItemSummary** includes
   `part_number`, `description`, `classification`, `lifecycle_state`, `doc_id`, `head_version_seq`,
   `head_version`, `head_revision`, `latest_revision`, `modified_by`, `locked_by`, and (new) `filename`, `mime_type`.
@@ -69,6 +70,51 @@ Base URL in the dev image: `http://<host>:8080`.
   approver's note. The decision and the release are one step: if the release fails, the
   request stays pending and the item does not change.
 
+### External IDs (outside systems)
+
+An external ID is a pair of a system name and an ID value. An outside system, such as a CRM or an ERP, uses external IDs to find projects, read their released files and job status, and create projects. The system name is the key, such as `crm`. The ID value is the ID that the outside system uses for the project.
+
+These rules apply to every system name and ID value. The server checks them. The portal applies the same checks before it sends a value.
+
+- A system name is trimmed and stored in lowercase. It has 1 to 40 characters. It uses only `a-z`, `0-9`, `.`, `_` and `-`, and its first character is a letter or a digit.
+- An ID value is trimmed and keeps its case. It has 1 to 200 characters and no control characters. Values are compared exactly.
+- A project holds at most one ID value for each system name. A project holds at most 20 external IDs.
+- A request cannot name the same system twice. `CRM` and `crm` count as the same system name.
+- An ID value for one system name names at most one project in the organization. Another project with the same pair gets `409`.
+- A value that breaks a rule gets `422`. The message names the rule.
+
+Every reply that carries a `project` includes its `external_ids`. This covers `POST /projects`, `PATCH /projects/{id}`, `PUT /projects/{id}/main-assembly` and the external ID routes.
+
+A `POST /projects` with `external_ids` is safe to retry. When the IDs already name one project, the reply returns that project with `created: false` and changes nothing. IDs in the request that the project does not hold are not added. When the IDs name two different projects, the request gets `409`, and the server creates no project.
+
+- `GET /projects/lookup?system=<system>&external_id=<id>` → `{ project }`. Any member. Archived projects are found too. `400` when `system` or `external_id` is missing or blank. `404` when no project has that pair.
+- `PUT /projects/{id}/external-ids/{system}` `{ external_id }` → `{ project }`. Needs the editor role. Sets the ID value for a system name, and replaces the value when the project already has one. `404` for an unknown project or one of another organization. `422` when the project already has 20 external IDs and the system name is new. `409` when another project of the organization has the same pair.
+- `DELETE /projects/{id}/external-ids/{system}` → `{ project }`. Needs the editor role. Removes the ID value for the system name. `404` when the project is not in the organization or has no ID value for that system name.
+- `GET /projects/{id}/releases?include_archived=` → `{ releases }`. Any member. The reply has one row for each item that has a release, with the item's latest released revision. Items without a release are left out. Archived items are left out unless `include_archived=true`. `404` for another organization's project. Each row has these objects:
+  - `item`: `id`, `part_number`, `description`, `lifecycle_state`, `archived_at`.
+  - `revision`: `id`, `label`, `released_at`, `release_note`, `released_by`, `released_by_name`.
+  - `version`: `id`, `seq`, `version`, `revision`.
+  - `file`: `filename`, `mime_type`, `size_bytes`, `sha256`.
+  - `download_url`: `/versions/{version_id}/blob`, which returns the bytes of the file.
+- `GET /projects/{id}/jobs?limit=` → `{ jobs, counts, limit }`. Any member. `limit` defaults to 200 and is kept between 1 and 200. It caps the rows of each kind. `404` for another organization's project.
+  - `jobs` lists the production jobs, print jobs and laser nests of the project, newest first across the kinds.
+  - `counts` counts every job of the project by kind and status, not only the rows in `jobs`. It always names all three kinds, and a kind with no jobs has `{}`.
+  - `kind` is `production_job`, `print_job` or `laser_nest`. Each job row has `kind`, `id`, `status`, `item_id`, `part_number`, `name`, `machine_id`, `machine_name`, `created_at` and `completed_at`.
+  - A production job belongs to the project through the item of its NC program. A print job belongs through its item. A laser nest belongs through its own project, and it has no `item_id` or `part_number`.
+  - `name` is the nest name for a laser nest and `null` for the other kinds. `completed_at` is always `null` for a print job.
+
+Changes to projects and jobs are recorded in the audit trail. Production jobs and print jobs write audit rows from this version on. These actions carry the following `detail` fields:
+
+- `project.created`: a project created by `POST /projects`. Detail: `name` and `external_ids`. A retry that returns an existing project records nothing.
+- `project.external_id_set`: an ID value is set or replaced. Detail: `system`, `external_id` and `previous`. `previous` is `null` when the system name was new. Only a changed value is recorded.
+- `project.external_id_removed`: an ID value is removed. Detail: `system` and `external_id`.
+- `production_job.created` and `production_job.status_changed`: detail `status`.
+- `print_job.created` and `print_job.status_changed`: detail `status`. `print_job.created` also has `item_id`.
+
+An audit row about a project, an item, a production job, a print job or a laser nest carries `project_id` in its `detail` when the server finds the project. Production job and print job rows also carry `item_id`. Background-job rows carry neither. Rows recorded before this version have no `project_id`.
+
+To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and continue from `next`. Live hints from `GET /events/stream` carry `project_id`, so a client checks that field to find the project's changes.
+
 ### Files / versions
 - `PUT /blobs` — raw body → `{ blob: { sha256, size_bytes, ... } }` (content-addressed, org-scoped).
 - `POST /items/{id}/checkout` `{ workstation? }` → `{ lock, base_version }` (409 if held by another).
@@ -90,21 +136,23 @@ Base URL in the dev image: `http://<host>:8080`.
 - `GET /search?q=&project?` → `{ results: [ItemSummary] }`.
 - `GET /audit?item?` → `{ events: [ {id, action, object_type, actor_id, at, ...} ] }` (newest first; background-job
   rows are left out).
-- `GET /audit?since=<id>&limit?` → `{ events, last_id, has_more }`: the rows recorded after audit id `since`, oldest
+- `GET /audit?since=<id>&project=<uuid>&limit?` → `{ events, last_id, has_more, next }`: the rows recorded after audit id `since`, oldest
   first, background-job rows (`job.started`, `job.finished`, `job.failed`, object type `job`) included. `limit`
-  defaults to 100, at most 200. While `has_more` is true, continue from the last returned row's id; `last_id` is the
-  organization's highest audit id.
+  defaults to 100, at most 200. `project` keeps only the rows whose `detail.project_id` is that project. Only the `since`
+  form takes `project`. `last_id` is the organization's highest audit id, read before the rows. While `has_more` is true,
+  `last_id` can be ahead of rows that this reply did not return, so continue from `next`. `next` is the last returned
+  row's id while `has_more` is true. Otherwise it is the larger of `last_id` and the last returned row's id.
 - An event about an item (object type `item`, or a `detail.item_id`) has the item's `part_number` in its `detail`.
   Events from an older server, and events about a deleted item, can have no part number. Background-job rows
   are not looked up.
 - `GET /events/stream?since?` — live change hints for the caller's organization as Server-Sent Events, with the usual
   `Authorization: Bearer` header (read it with `fetch()`; an `EventSource` cannot send the header). Events:
-  `change` (`id:` is the audit id; data `{audit_id, actor_id, action, object_type, object_id, item_id?, nest_id?}`,
-  no detail), `ready` (`{last_id}`), `resync` (hints may have been missed: reconnect with `?since=`), `reset` (too
+  `change` (`id:` is the audit id; data `{audit_id, actor_id, action, object_type, object_id, item_id?, nest_id?, project_id}`,
+  no detail, and `project_id` is `null` when the change has none), `ready` (`{last_id}`), `resync` (hints may have been missed: reconnect with `?since=`), `reset` (too
   many missed to replay: refresh everything) and `expired` (the sign-in ended; the stream closes). A comment line
   comes every 25 s. `503` (`live_unavailable`) while the server's database listener is not connected. With `?since=<id>`, the rows recorded after that id come first as `change` events. Opening the
   stream does not count as use of a web sign-in. Behind a proxy, see the Live updates section of
-  `docker-server.md`.
+  `docker-server.md`. The stream has no `project` filter.
 
 ### Admin (Phase-1)
 - `POST /users` — create a user. `POST /users/{id}/tokens` — issue a token.
