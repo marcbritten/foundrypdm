@@ -196,6 +196,31 @@ test("a 0 × 0 part spacing is sent so the server does not fall back to 5 mm", a
   assert.equal(bodies[3].part_gap_mm, undefined, "only when both spacings are 0");
 });
 
+test("nest-in-cut-outs is off by default, sits in the common parameters, and reaches the body", async () => {
+  const bodies = [];
+  const ctx = loadNest({ api: async (m, url, body) => { bodies.push(body);
+    return url === "/laser-nests/validate" ? { ok: true } : { nest: { status: "queued" } }; } });
+  const NC = ctx.nc();
+  NC.cands = cands; NC.lines = [ctx.ncDefaultLine("a")];
+  assert.equal(NC.nestInCutouts, false, "off by default");
+  const common = ctx.ncPartParamsHtml();
+  assert.match(common, /id='nc_nestcutouts'/, "the checkbox is a common parameter, not a recorded-only one");
+  ctx.dom.$("nc_name").value = "N";
+  await ctx.queueLaserNest();
+  assert.equal(bodies[1].nest_in_cutouts, false, "sent off");
+  // A queued nest resets the panel; arm it again, this time with the option on.
+  ctx.nc().cands = cands;
+  ctx.nc().lines = [ctx.ncDefaultLine("a")];
+  ctx.ncBindParams();
+  const cb = ctx.dom.$("nc_nestcutouts");
+  cb.checked = true;
+  cb.onchange({ target: cb });
+  assert.equal(ctx.nc().nestInCutouts, true, "the checkbox drives the state");
+  ctx.dom.$("nc_name").value = "N2";
+  await ctx.queueLaserNest();
+  assert.equal(bodies[3].nest_in_cutouts, true, "sent on");
+});
+
 test("after a failed create, Queue nest is re-checked instead of simply re-enabled", async () => {
   const ctx = loadNest({ api: async (m, url) => {
     if (url === "/laser-nests/validate"){ ctx.nc().margin = "3/8"; return { ok: true }; }   // typed meanwhile
@@ -210,13 +235,14 @@ test("after a failed create, Queue nest is re-checked instead of simply re-enabl
 });
 
 test("org defaults are applied once per new panel, in their own unit", async () => {
-  const ctx = loadNest({ api: panelApi({ units: "mm", margin: 3 }) });
+  const ctx = loadNest({ api: panelApi({ units: "mm", margin: 3, nestInCutouts: true }) });
   ctx.nc().active = true;
   await ctx.renderNestCreate(ctx.dom.$("view"));
   let NC = ctx.nc();
   assert.equal(NC.units, "mm");
   assert.equal(NC.sheets[0].width, 1219.2, "a size the defaults leave out keeps its physical length");
   assert.equal(NC.margin, 3);
+  assert.equal(NC.nestInCutouts, true, "the org default applies to the new option");
   NC.margin = "7";
   await ctx.renderNestCreate(ctx.dom.$("view"));   // back to an open panel
   assert.equal(ctx.nc().margin, "7", "coming back keeps the user's edit");
@@ -289,7 +315,7 @@ test("Edit and re-run fills the panel from the run, in the display unit", () => 
   const nest = { name: "Nest A", stock_width_mm: 1219.2, stock_height_mm: 2438.4, edge_margin_mm: 10,
     spacing_x_mm: 5.08, spacing_y_mm: 5.08, sheet_defs: [{ widthMm: 1219.2, lengthMm: 2438.4, quantity: null },
       { widthMm: 609.6, lengthMm: 1219.2, quantity: 2 }], grain_direction: "any", nesting_corner: "upper_left",
-    guillotine: true, auto_sheet_origins: false, default_part_unit: "mm" };
+    guillotine: true, auto_sheet_origins: false, default_part_unit: "mm", nest_in_cutouts: true };
   const parts = [{ item_id: "b", quantity: 2, ordinal: 1, allow_mirror: true, part_grain: "any", step_angle: 45 },
     { item_id: "a", quantity: 3, ordinal: 0, mirror: true, part_grain: "along_width", common_edge: true }];
   const routes = [];
@@ -307,6 +333,7 @@ test("Edit and re-run fills the panel from the run, in the display unit", () => 
   assert.equal(NC.grain, "any");
   assert.equal(NC.guillotine, true);
   assert.equal(NC.autoOrigins, false);
+  assert.equal(NC.nestInCutouts, true, "the run's cut-out setting comes back on re-edit");
   assert.equal(NC.defaultsApplied, true, "org defaults do not overwrite the run's values");
   assert.equal(NC.partUnit, "auto");
   assert.equal(NC.active, true);

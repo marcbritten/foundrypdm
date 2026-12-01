@@ -113,7 +113,8 @@ them. Omitting `sheets` keeps the legacy single-size run.
 
 **Defaults.** `GET /settings/nest-defaults` returns the org's saved
 create-panel defaults (sheet size, units, margins, spacing, grain, corner,
-guillotine, labels, part source unit) and `PUT` (admin) saves them; a blank
+guillotine, labels, nest-in-cut-outs, part source unit) and `PUT` (admin)
+saves them; a blank
 field keeps the panel's built-in default. `GET
 /items/{id}/flat-pattern/preview` returns an SVG of a part's flat pattern for
 the picker thumbnails.
@@ -208,11 +209,11 @@ Beyond stock, spacing, grain, and mirrors:
   *add part labels* is on), *use bounding box* (nest by the part's bounding box
   instead of its outline), *common edge*, *minimum qty*, and *filler qty*.
 - **All parts**: *add part labels* (draw P# / the part label on the sheet DXF +
-  preview), *optimized pairs*, and *fill all sheets*.
+  preview), *optimized pairs*, *fill all sheets*, and *nest in cut-outs*.
 
-Grain, spacing, mirrors, step angle, priority, bounding-box, origin, and
-nesting corner are enforced by the engine. Guillotine, common edge, fill
-direction, fill-all-sheets, optimized pairs, minimum/filler qty,
+Grain, spacing, mirrors, step angle, priority, bounding-box, origin, nesting
+corner, and nest-in-cut-outs are enforced by the engine. Guillotine, common
+edge, fill direction, fill-all-sheets, optimized pairs, minimum/filler qty,
 sheet-sheet distance, and automatic sheet origins are stored on the run and
 surfaced in the manifest and preview (the layout preferences are recorded even
 where the engine treats them as advisory).
@@ -238,6 +239,25 @@ clearance, the same gap it leaves at the fill side, so the parts sit in the
 chosen corner (`batch::snap_down`). The move is the same for every part, so
 the spacing between them is unchanged. The sheet is validated afterwards; if
 the moved layout failed, the solver's own would be kept.
+
+**Nest in cut-outs (optional, off by default).** When *nest in cut-outs* is
+on, after the solver places each sheet the engine seats remaining demand
+copies inside the open cut-outs of parts already placed on that sheet, so the
+run can finish on fewer sheets. This saves material; it is not a cosmetic
+re-arrangement — a seated copy counts as placed demand and is not placed
+again elsewhere. Only through cut-outs are seats: a blind router pocket
+(`DEPTH_*` layer) leaves material beneath it, so a copy cannot sit in it.
+Seating respects the line's own options: the copy is tried at the line's
+allowed rotations (and mirrored, if the line allows), and a line that nests by
+bounding box is seated by its outer box. A seated copy keeps the full part
+spacing from the cut-out wall and from every other part on the sheet; the
+host's outer outline does not have to keep that spacing, because the host's
+flange can legitimately overhang into its own cut-out. Seats are chosen
+smallest-hole-first (best fit), newest sheet first, and a copy that does not
+fit any hole stays in the queue for the next sheet. Seated placements are
+recorded with their host — the host part, copy, and hole index — in the
+database and in the manifest (`nested_in` on the placement,
+`nest_in_cutouts` on the run).
 
 ### Units (inches → millimetres)
 
