@@ -23,7 +23,7 @@ const LAYOUT_SAFETY: f64 = 1.0;
 
 /// How far (mm) two placed parts may fall short of the requested spacing before a layout is
 /// refused: rounding only (the solver works in f32).
-const SPACING_TOL: f64 = 1e-3;
+pub(crate) const SPACING_TOL: f64 = 1e-3;
 
 /// The stock<->strip mapping derived from the config.
 ///
@@ -80,6 +80,13 @@ impl StockMapping {
             gap_y: cfg.gap_y,
             corner: cfg.nesting_corner,
         })
+    }
+
+    /// The least distance (mm) the layout check enforces between two parts'
+    /// nominal outlines: the larger requested spacing axis, and the solver's
+    /// own `separation` when no spacing is asked for.
+    pub fn spacing(&self) -> f64 {
+        self.gap_x.max(self.gap_y).max(self.separation)
     }
 
     /// The conservative solver outline for a part: its nominal outer
@@ -208,6 +215,19 @@ pub enum SheetError {
     StripTooWide(f64),
 }
 
+/// The cut-out a placement was nested into: which placement hosts it and which
+/// hole of the host part's geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRef {
+    /// The hosting copy's line index (`SheetPlacement::part_index`).
+    pub part_index: usize,
+    /// Copy of the hosting part.
+    pub copy_index: usize,
+    /// Index into the host part's holes.
+    pub hole: usize,
+}
+
 /// One placed copy on a sheet, in stock coordinates.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -220,6 +240,10 @@ pub struct SheetPlacement {
     pub item_id: u64,
     /// Nominal part -> stock transform.
     pub transform: Transform,
+    /// Set when [`crate::cutouts::pull_into_cutouts`] nested this copy into a
+    /// cut-out of another placed copy instead of the sheet's open space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostRef>,
 }
 
 /// A validated nested sheet.
@@ -336,7 +360,7 @@ pub fn build_sheet(
     // one. The Euclidean distance is shape-independent, whereas a
     // bounding-box check is too strict for concave parts that nest into each
     // other's notches (small bbox gap, large real gap).
-    let required = mapping.gap_x.max(mapping.gap_y).max(mapping.separation);
+    let required = mapping.spacing();
     let boxes: Vec<BBox> = outlines
         .iter()
         .map(|o| BBox::from_points(o.iter().copied()).unwrap_or_default())
@@ -394,6 +418,7 @@ pub fn build_sheet(
                 copy_index: *copy,
                 item_id: item_ids[i],
                 transform: *t,
+                host: None,
             })
             .collect(),
         strip_width: solution.strip_width,
@@ -442,7 +467,7 @@ pub fn decode_item_id(id: u64) -> (usize, usize) {
 }
 
 /// Minimum distance between two closed rings (tessellated), in mm.
-fn min_ring_distance(a: &[Point], b: &[Point]) -> f64 {
+pub(crate) fn min_ring_distance(a: &[Point], b: &[Point]) -> f64 {
     let na = a.len();
     let nb = b.len();
     let mut best = f64::INFINITY;

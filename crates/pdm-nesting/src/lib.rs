@@ -12,6 +12,7 @@
 
 pub mod batch;
 pub mod cnc_layers;
+pub mod cutouts;
 pub mod dxf;
 pub mod geom;
 pub mod part;
@@ -93,6 +94,10 @@ pub struct NestConfig {
     /// Draw part labels (P1, P2, …) on the exported DXF + preview.
     #[serde(default)]
     pub add_part_labels: bool,
+    /// Nest smaller copies into the cut-outs (holes) of already placed copies,
+    /// pulling them out of the demand queue so a run can use fewer sheets.
+    #[serde(default)]
+    pub nest_in_cutouts: bool,
     /// Max chord deviation (mm) when tessellating arcs for the solver outline.
     #[serde(default = "default_chord")]
     pub chord_tol: f64,
@@ -156,6 +161,7 @@ impl Default for NestConfig {
             nesting_corner: NestingCorner::LowerLeft,
             origin: crate::geom::Point::new(0.0, 0.0),
             add_part_labels: false,
+            nest_in_cutouts: false,
             chord_tol: part::DEFAULT_CHORD_TOL,
             join_tol: part::DEFAULT_JOIN_TOL,
             time_budget_sec: default_budget(),
