@@ -2,6 +2,17 @@
 
 Foundry PDM server. Dates are UTC.
 
+## Unreleased
+
+### Added
+- **Mail modes** (Settings, Mail server). Invites and password links can go through the Gmail API
+  or a JMAP server, as well as SMTP. The Gmail API mode uses a Google Workspace service account with
+  domain-wide delegation of `gmail.send`. Its key file is named by `PDM_GMAIL_SERVICE_ACCOUNT_FILE`.
+  The JMAP mode uses a session address and an API token. SMTP stays the default.
+- `GET` and `PUT /settings/mail` accept `mode`, `jmap_session_url` and `jmap_token`. The answer reports
+  `jmap_token_set` and, for the Gmail API, the client email and client ID. It never returns a token or
+  the key.
+
 ## V.01-82 — auto-update control and ArtCraft editor tracking
 
 ### Added

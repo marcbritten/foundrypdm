@@ -6894,6 +6894,8 @@ async function viewSettings(v){
   const prefixes = d.prefixes || [];
   const gpuPolicy = gp.gpu_policy || "auto";
   const ro = { canEdit };
+  const mailMode = mail.mode || "smtp";
+  const gm = mail.gmail || {};
   const ndUnits = nd.units === "mm" ? "mm" : "in";
   v.innerHTML =
     "<div class='head'><h2>Settings</h2>" +
@@ -6929,17 +6931,35 @@ async function viewSettings(v){
     (isHostAdmin() ? "<div class='row' style='margin-top:10px'><button id='task-lim-save'>Save task limits</button>" + unsavedHTML() + "</div>" : "") +
     hostOnlyNote() + "</div>" +
     "<h2 class='sec'>Mail server</h2>" +
-    "<div class='card' data-section='mail'><p class='dim'>SMTP used when you invite a user.</p>" +
+    "<div class='card' data-section='mail'><p class='dim'>Mail sent when you invite a user or send a password link.</p>" +
     "<div class='grid2'>" +
+      setSelect("mail-mode", "Mode", [["smtp","SMTP"],["gmail_api","Gmail API (Google Workspace)"],["jmap","JMAP"]],
+        mailMode, Object.assign({ hint:"Default: SMTP." }, ro)) +
+      setInput("mail-from", "From address", mail.from, Object.assign({ placeholder:"Foundry PDM <pdm@example.com>" }, ro)) +
+      setInput("mail-url", "Sign-in URL (optional)", mail.login_url, Object.assign({ wide:true, placeholder:"https://pdm.example.com" }, ro)) +
+    "</div>" +
+    "<div id='mail-part-smtp'" + (mailMode === "smtp" ? "" : " hidden") + "><div class='grid2'>" +
       setInput("mail-host", "Host", mail.host, ro) +
       setInput("mail-port", "Port", mail.port || 587, Object.assign({ inputmode:"numeric", hint:"Default: 587." }, ro)) +
       setInput("mail-user", "Username", mail.username, ro) +
       setInput("mail-pass", "Password", "", Object.assign({ type:"password", hint: secretHint(mail.password_set) }, ro)) +
-      setInput("mail-from", "From address", mail.from, Object.assign({ placeholder:"Foundry PDM <pdm@example.com>" }, ro)) +
       setSelect("mail-tls", "Encryption", [["starttls","STARTTLS (587)"],["tls","TLS (465)"],["none","None"]],
         mail.tls || "starttls", Object.assign({ hint:"Default: STARTTLS." }, ro)) +
-      setInput("mail-url", "Sign-in URL (optional)", mail.login_url, Object.assign({ wide:true, placeholder:"https://pdm.example.com" }, ro)) +
+    "</div></div>" +
+    "<div id='mail-part-gmail'" + (mailMode === "gmail_api" ? "" : " hidden") + ">" +
+      "<p class='dim'>The key comes from the server file named by <span class='mono'>PDM_GMAIL_SERVICE_ACCOUNT_FILE</span>. This page never takes or shows the key. Give the client ID to Google Workspace with the <span class='mono'>gmail.send</span> scope for domain-wide delegation.</p>" +
+      "<div class='grid2'>" +
+        setInput("mail-gmail-email", "Client email", gm.client_email || "",
+          { canEdit:false, hint: gm.key_file_set ? "" : "No key file is set on the server." }) +
+        setInput("mail-gmail-id", "Client ID", gm.client_id || "", { canEdit:false }) +
+      "</div>" +
+      (gm.problem ? "<div class='errbox'>" + esc(gm.problem) + "</div>" : "") +
     "</div>" +
+    "<div id='mail-part-jmap'" + (mailMode === "jmap" ? "" : " hidden") + "><div class='grid2'>" +
+      setInput("mail-jmap-url", "Session address", mail.jmap_session_url,
+        Object.assign({ wide:true, placeholder:"https://jmap.example.com/.well-known/jmap" }, ro)) +
+      setInput("mail-jmap-token", "API token", "", Object.assign({ type:"password", hint: secretHint(mail.jmap_token_set) }, ro)) +
+    "</div></div>" +
     (canEdit ? "<div class='row' style='margin-top:10px'><button id='mail-save'>Save mail</button><button id='mail-test'>Send test</button>" +
       "<span class='dim' id='mail-stat'>" + (mail.configured ? "Status: configured" : "Status: not configured") + "</span>" + unsavedHTML() + "</div>" : "") +
     "</div>" +
@@ -7030,6 +7050,15 @@ async function viewSettings(v){
         if ($("task-cores").value.trim() === coresRaw) $("task-cores").value = String(saved.cpu_cores);
       });
   };
+  // Show the fields of the chosen mode only. The other modes' fields keep their values.
+  const mailModeSel = $("mail-mode");
+  const showMailPart = () => {
+    const m = mailModeSel.value || "smtp";
+    $("mail-part-smtp").hidden = m !== "smtp";
+    $("mail-part-gmail").hidden = m !== "gmail_api";
+    $("mail-part-jmap").hidden = m !== "jmap";
+  };
+  if (mailModeSel) mailModeSel.onchange = showMailPart;
   const mailSave = $("mail-save");
   if (mailSave) mailSave.onclick = async () => {
     const ps = $("mail-port").value.trim();
@@ -7040,18 +7069,24 @@ async function viewSettings(v){
       return;
     }
     const sentPass = $("mail-pass").value;
+    const sentToken = $("mail-jmap-token").value;
     const d = await saveSection(mailSave, "Saving…", "Mail settings", () => api("PUT", "/settings/mail", {
+      mode: $("mail-mode").value || "smtp",
       host: $("mail-host").value.trim(), port,
       username: $("mail-user").value.trim(),
       password: $("mail-pass").value,
       from: $("mail-from").value.trim(),
       tls: $("mail-tls").value,
-      login_url: $("mail-url").value.trim()
+      login_url: $("mail-url").value.trim(),
+      jmap_session_url: $("mail-jmap-url").value.trim(),
+      jmap_token: $("mail-jmap-token").value
     }));
     if (!d) return;
     GS_ADMIN = null; // the dashboard guide reads mail status again
     if ($("mail-pass").value === sentPass) $("mail-pass").value = "";
     if ($("mail-pass-hint")) $("mail-pass-hint").textContent = secretHint(d.password_set);
+    if ($("mail-jmap-token").value === sentToken) $("mail-jmap-token").value = "";
+    if ($("mail-jmap-token-hint")) $("mail-jmap-token-hint").textContent = secretHint(d.jmap_token_set);
     if ($("mail-port").value.trim() === ps) $("mail-port").value = String(d.port || port);
     if ($("mail-stat")) $("mail-stat").textContent = d.configured ? "Status: configured" : "Status: not configured";
   };

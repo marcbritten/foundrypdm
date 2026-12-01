@@ -730,6 +730,7 @@ pub async fn get_gpu_policy(
 
 #[derive(Deserialize)]
 pub struct MailSettingsReq {
+    pub mode: Option<String>,
     pub host: Option<String>,
     pub port: Option<u16>,
     pub username: Option<String>,
@@ -737,6 +738,8 @@ pub struct MailSettingsReq {
     pub from: Option<String>,
     pub tls: Option<String>,
     pub login_url: Option<String>,
+    pub jmap_session_url: Option<String>,
+    pub jmap_token: Option<String>,
 }
 
 /// GET /settings/mail — org SMTP settings (password never returned).
@@ -750,7 +753,8 @@ pub async fn get_mail_settings(
     Ok(crate::mail::MailSettings::from_json(&raw).public().into())
 }
 
-/// PUT /settings/mail — save org SMTP settings (admin). Empty password keeps the current one.
+/// PUT /settings/mail — save org mail settings (admin). An empty password or JMAP token keeps the
+/// current one. The token is write-only: the answer reports only whether it is set.
 pub async fn put_mail_settings(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -760,6 +764,24 @@ pub async fn put_mail_settings(
     let org = require_org(&authed);
     let current =
         crate::mail::MailSettings::from_json(&pdm_db::get_mail_settings(&state.pool, org).await?);
+    let mode = body.mode.map(|m| m.trim().to_string()).unwrap_or(current.mode);
+    if !crate::mail::MODES.contains(&mode.as_str()) {
+        return Err(AppError(PdmError::BadRequest(
+            "mode must be smtp, gmail_api or jmap".into(),
+        )));
+    }
+    let jmap_session_url = body
+        .jmap_session_url
+        .map(|u| u.trim().to_string())
+        .unwrap_or(current.jmap_session_url);
+    if mode == "jmap" || !jmap_session_url.is_empty() {
+        crate::mail::check_https_url(&jmap_session_url, "the JMAP session address", false)
+            .map_err(AppError)?;
+    }
+    let jmap_token = match body.jmap_token.as_deref().map(str::trim) {
+        Some("") | None => current.jmap_token,
+        Some(t) => t.to_string(),
+    };
     let tls = body.tls.unwrap_or(current.tls);
     if !matches!(tls.as_str(), "starttls" | "tls" | "none") {
         return Err(AppError(PdmError::BadRequest(
@@ -771,6 +793,7 @@ pub async fn put_mail_settings(
         Some(p) => p.to_string(),
     };
     let saved = crate::mail::MailSettings {
+        mode,
         host: body.host.unwrap_or(current.host),
         port: body.port.unwrap_or(current.port),
         username: body.username.unwrap_or(current.username),
@@ -778,21 +801,10 @@ pub async fn put_mail_settings(
         from: body.from.unwrap_or(current.from),
         tls,
         login_url: body.login_url.unwrap_or(current.login_url),
+        jmap_session_url,
+        jmap_token,
     };
-    pdm_db::set_mail_settings(
-        &state.pool,
-        org,
-        &serde_json::json!({
-            "host": saved.host,
-            "port": saved.port,
-            "username": saved.username,
-            "password": saved.password,
-            "from": saved.from,
-            "tls": saved.tls,
-            "login_url": saved.login_url,
-        }),
-    )
-    .await?;
+    pdm_db::set_mail_settings(&state.pool, org, &saved.to_stored_json()).await?;
     Ok(saved.public().into())
 }
 

@@ -29,6 +29,8 @@ futures = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true }
 lettre = { workspace = true }
+ring = "0.17"
+base64 = "0.22"
 rand = { workspace = true }
 zip = { workspace = true }
 
