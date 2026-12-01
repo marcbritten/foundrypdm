@@ -2124,6 +2124,7 @@ const EVENT_LABELS = {
   "user.created":"added user {t}", "user.invited":"invited {t}", "user.updated":"updated user {t}",
   "user.login":"signed in", "user.password_changed":"changed their password",
   "user.password_set":"set a new password for {t}",
+  "user.password_link_made":"made a password link for {t}", "user.password_set_by_link":"chose a password with a link",
   "user.sign_in_cleared":"unlocked the sign-in of {t}",
   "user.kind_changed":"changed the account kind of {t}",
   "outside.download":"downloaded {t} with an outside account",
@@ -6113,6 +6114,7 @@ function usersTable(list){
        "<td class='muted'>" + String(u.created_at || "").slice(0, 10) + "</td>" +
         "<td style='white-space:nowrap'><button class='small' data-edit='" + u.id + "'" + hostLock(u) + ">edit</button> " +
         "<button class='small' data-pw='" + u.id + "'" + hostLock(u) + ">password</button> " +
+        "<button class='small' data-link='" + u.id + "'" + hostLock(u) + " title='A one-time link to choose a password'>link</button> " +
         "<button class='small' data-unlock='" + u.id + "'" + hostLock(u) + " title='Clear failed sign-ins and any wait or hold'>unlock</button> " +
         "<button class='small' data-tok='" + u.id + "'" + hostLock(u) + ">＋ token</button> " +
         "<button class='small' data-active='" + u.id + "'" + hostLock(u) + ">" + (u.active ? "Disable" : "Enable") + "</button>" +
@@ -6226,7 +6228,7 @@ async function inviteUser(){
    } });
   if (!r) return;
   render(false);
-  if (r.made) await inviteMailFailed(r.email, r.err, r.made);
+  if (r.made) await inviteMailFailed(r.email, r.err);
   else toast("Invite emailed to " + r.email, "ok");
 }
 // Read the user list rather than the error text to learn whether the account exists.
@@ -6235,12 +6237,10 @@ async function findUserByEmail(email){
     .then(d => (d.users || []).find(u => String(u.email).toLowerCase() === email.toLowerCase()) || null)
     .catch(() => null);
 }
-async function inviteMailFailed(email, err, user){
-  const ok = await openModal("Invite email not sent", [], "Reset password",
+async function inviteMailFailed(email, err){
+  await openModal("Invite email not sent", [], "Close",
     "<p><b>" + esc(email) + "</b> was added, but the invite email failed: " + esc(err.detail || err.message) + "</p>" +
-    "<p>They cannot sign in yet. Reset their password and share it with them, or fix the mail settings " +
-    "and reset it later.</p>");
-  if (ok) await resetPassword(user);
+    "<p>They cannot sign in yet. Fix the mail settings, then send a new link from Administration.</p>");
 }
 
 async function editUser(u){
@@ -6434,6 +6434,66 @@ async function resetPassword(u){
   wireSecretField($("rp-done"), $("rp-done-show"), $("rp-done-copy"));
   await done;
 }
+// ── one-time password links ─────────────────────────────────────────────
+// The token is in the address fragment (#pw=...). Browsers don't send the fragment to the server.
+// It is taken out of the address at once, before the hash router reads the address.
+function takePasswordLinkToken(){
+  const h = location.hash || "";
+  if (!h.startsWith("#pw=")) return null;
+  history.replaceState(null, "", location.pathname + location.search);
+  try { return decodeURIComponent(h.slice(4)); } catch(e){ return h.slice(4); }
+}
+async function linkPost(path, body){
+  const r = await fetch(path, { method:"POST", headers:{ "Content-Type":"application/json" }, body: JSON.stringify(body) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok){
+    const err = new Error((d.error && d.error.message) || ("HTTP " + r.status));
+    err.code = d.error ? d.error.code : undefined;
+    throw err;
+  }
+  return d;
+}
+// Choose a password with a link: first whose link it is, then the password. The server checks the
+// password before it uses the link. Nobody is signed in: the person signs in with the new password.
+async function passwordLinkPage(token){
+  let info;
+  try { info = await linkPost("/auth/password-link/check", { token }); }
+  catch(e){ toast(e.message, "err", 12000); return "unusable"; }
+  for (;;){
+    const f = await openModal((info.purpose === "invite" ? "Welcome: choose your password" : "Choose a new password") + " for " + info.email, [
+      { id:"new", label:"New password (at least 4 characters)", required:true, type:"password" },
+      { id:"confirm", label:"Confirm new password", required:true, type:"password" }
+    ], "Set password");
+    if (!f) return "cancelled";
+    if (f.new !== f.confirm){ toast("The passwords don't match", "err"); continue; }
+    try {
+      await linkPost("/auth/password-link", { token, password: f.new });
+      toast("Password set. Sign in with it.", "ok", 8000);
+      const em = $("login_email"); if (em) em.value = info.email;
+      return "set";
+    } catch(e){
+      toast(e.message, "err", 10000);
+      if (e.code === "link_unusable") return "unusable";
+    }
+  }
+}
+// Admin: a one-time link for a user to choose a password. It is mailed, or shown to pass on by hand.
+async function passwordLink(u){
+  const who = u.display_name || u.email;
+  const f = await openModal("Password link for " + who, [
+    { id:"how", label:"How", type:"select", value:"send", options:[
+      { value:"send", label:"Email it to " + u.email },
+      { value:"show", label:"Show it here, to pass on yourself" }] }
+  ], "Make link");
+  if (!f) return;
+  try {
+    const r = await api("POST", "/users/" + u.id + "/password-link", { send: f.how === "send" });
+    if (r.link) await openModal("One-time link for " + who, [
+      { id:"link", label:"Works once, until " + fmtDate(r.expires_at) + ". Making another voids it.", value:r.link }], "Done");
+    else toast("Link emailed to " + u.email + ". It works until " + fmtDate(r.expires_at), "ok", 7000);
+  } catch(e){ toast("Password link: " + e.message, "err", 8000); }
+}
+
 // ── system (server + bundled SolidCraft CLI + infrastructure) ────────────
 function fmtUptime(sec){
   if (sec == null) return "—";
@@ -7205,6 +7265,7 @@ async function viewAdmin(v){
   wireThemePicker(v);
   v.querySelectorAll("[data-tok]").forEach(b => b.addEventListener("click", () => giveToken(UMAP[b.dataset.tok])));
   v.querySelectorAll("[data-pw]").forEach(b => b.addEventListener("click", () => resetPassword(UMAP[b.dataset.pw])));
+  v.querySelectorAll("[data-link]").forEach(b => b.addEventListener("click", () => passwordLink(UMAP[b.dataset.link])));
   v.querySelectorAll("[data-unlock]").forEach(b => b.addEventListener("click", () => unlockSignIn(UMAP[b.dataset.unlock])));
   v.querySelectorAll("[data-edit]").forEach(b => b.addEventListener("click", () => editUser(UMAP[b.dataset.edit])));
   v.querySelectorAll("[data-active]").forEach(b => b.addEventListener("click", () => toggleUserActive(UMAP[b.dataset.active])));
@@ -9382,6 +9443,8 @@ function liveBarHide(){
 
 // ── init ────────────────────────────────────────────────────────────────
 (function init(){
+  // The password link is read first, so the router sees a clean address.
+  const linkToken = takePasswordLinkToken();
   applyTheme(currentTheme());
   $("themebtn").onclick = () => {
     const i = THEMES.findIndex(t => t.id === currentTheme());
@@ -9398,6 +9461,10 @@ function liveBarHide(){
     }));
   $("skiplink").addEventListener("click", skipToContent);
   window.addEventListener("popstate", onHashNav);
+  window.addEventListener("hashchange", () => {
+    const t = takePasswordLinkToken();
+    if (t) passwordLinkPage(t);
+  });
   window.addEventListener("hashchange", onHashNav);
   let kbdQueued = false;
   new MutationObserver(recs => {
@@ -9495,7 +9562,8 @@ function liveBarHide(){
   }).catch(() => {});
   loadPublicBranding();
   startPolling();
-  if (TOKEN) connectFromToken();
+  if (linkToken){ $("login-view").classList.remove("hidden"); passwordLinkPage(linkToken); }
+  else if (TOKEN) connectFromToken();
   else $("login-view").classList.remove("hidden");
 })();
 })();

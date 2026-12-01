@@ -66,7 +66,8 @@ const row = (html, id) => html.split("<tr>").find(r => r.includes("data-edit='" 
 test("an org admin sees who is host admin but cannot touch that account or grant it", () => {
   const html = load({ host_admin:false, user:admin }).usersTable(users);
   assert.match(row(html, "h"), /host admin<\/span>/);
-  assert.equal((row(html, "h").match(/ disabled title=/g) || []).length, 5);
+  // Six locked controls: the link button is locked too, since a link sets the account's password.
+  assert.equal((row(html, "h").match(/ disabled title=/g) || []).length, 6);
   // The reason is also visible text, not only a tooltip on disabled buttons.
   assert.match(html, /<\/table><p class='dim'>Only a host admin can change a host admin's account\.<\/p>$/);
   assert.doesNotMatch(row(html, "a"), /disabled/);

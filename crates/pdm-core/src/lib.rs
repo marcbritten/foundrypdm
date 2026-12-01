@@ -51,6 +51,10 @@ pub enum PdmError {
     /// Too many failed sign-ins: try again after `retry_after_secs`.
     #[error("{message}")]
     TooManyRequests { retry_after_secs: i64, message: String },
+    /// A password link that can't be used. One answer covers every case (unknown, used, expired,
+    /// replaced, or an account that is off), so a guesser learns nothing from it.
+    #[error("This link can't be used. It has expired, was already used, or was replaced. Ask an administrator for a new one.")]
+    LinkUnusable,
 }
 
 impl PdmError {
@@ -69,6 +73,7 @@ impl PdmError {
             Self::Storage(_) => 502,
             Self::Internal(_) => 500,
             Self::TooManyRequests { .. } => 429,
+            Self::LinkUnusable => 400,
         }
     }
 
@@ -87,6 +92,7 @@ impl PdmError {
             Self::Storage(_) => "storage_error",
             Self::Internal(_) => "internal",
             Self::TooManyRequests { .. } => "too_many_requests",
+            Self::LinkUnusable => "link_unusable",
         }
     }
 }

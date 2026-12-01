@@ -47,6 +47,9 @@ fn is_public(path: &str) -> bool {
         || path == "/version"
         || path == "/"
         || path == "/auth/login"
+        // A one-time password link is used before any sign-in (see routes::password_link_use).
+        || path == "/auth/password-link/check"
+        || path == "/auth/password-link"
         || path.starts_with("/static/")
         // The bundled SolidCraft web editor's design-link fetch sends no token; the link
         // carries an expiry and a signature instead (see public_design_download).
@@ -169,6 +172,8 @@ mod tests {
             "/version",
             "/",
             "/auth/login",
+            "/auth/password-link",
+            "/auth/password-link/check",
             "/static/app.js",
             "/public/design/v/f.solvecraft",
             "/public/branding",
@@ -187,6 +192,9 @@ mod tests {
             "/public",
             "/me",
             "/auth/logout",
+            "/auth/password-link/checkx",
+            "/auth/password-linkx",
+            "/users/u1/password-link",
         ] {
             assert!(!is_public(path), "{path} should need a token");
         }

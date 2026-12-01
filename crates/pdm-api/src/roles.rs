@@ -64,6 +64,9 @@ use Need::{Admin, Editor, Operator, Public, Viewer};
 pub const POLICY: &[(&str, &str, Need)] = &[
     // Signing in and out, and one's own account.
     ("POST", "/auth/login", Public),
+    // One-time password links, used before any sign-in. The routes check the link itself.
+    ("POST", "/auth/password-link/check", Public),
+    ("POST", "/auth/password-link", Public),
     ("POST", "/auth/logout", Viewer),
     ("POST", "/me/password", Viewer),
     ("PUT", "/me/settings", Viewer),
@@ -145,6 +148,7 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/users/invite", Admin),
     ("PUT", "/users/{user_id}", Admin),
     ("POST", "/users/{user_id}/password", Admin),
+    ("POST", "/users/{user_id}/password-link", Admin),
     ("DELETE", "/users/{user_id}/sign-in-lock", Admin),
     ("POST", "/users/{user_id}/tokens", Admin),
     // Outside accounts and project members. The handlers check the admin role too.

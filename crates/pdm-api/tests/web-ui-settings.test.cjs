@@ -268,7 +268,7 @@ function inviteHarness(apiImpl, users){
   return { c, dialogs, notes, resets };
 }
 
-test("a failed invite that created the account says so and offers a password reset", async () => {
+test("a failed invite that created the account says so and names the next step: a new link", async () => {
   const made = { id:"u9", email:"new@example.test" };
   const h = inviteHarness(async (m, url) => {
     if (url === "/users/invite") throw new Error("user created but the invite email failed: smtp refused");
@@ -278,7 +278,8 @@ test("a failed invite that created the account says so and offers a password res
   assert.equal(h.dialogs.length, 2);
   assert.match(h.dialogs[1].extra, /was added/);
   assert.match(h.dialogs[1].extra, /smtp refused/);
-  assert.deepEqual([...h.resets], ["u9"]);
+  assert.match(h.dialogs[1].extra, /send a new link from Administration/);
+  assert.deepEqual([...h.resets], [], "no temporary password is set for the account");
 });
 
 test("a failed invite that created nothing keeps the invite dialog open with the error", async () => {

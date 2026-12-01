@@ -295,6 +295,8 @@ async fn run_db_command(command: &Command, pool: &sqlx::PgPool) -> Result<(), pd
             }
             let hash = pdm_db::hash_password(password)?;
             pdm_db::set_user_password(pool, user_row.id, &hash).await?;
+            // A new password voids the links sent before it.
+            pdm_db::void_password_links(pool, user_row.id).await?;
             // The new password ends a sign-in wait or hold, the way the portal's set-password does.
             let cleared =
                 pdm_db::clear_sign_in_failures_for_user(pool, org_row.id, &user_row.email).await?;
