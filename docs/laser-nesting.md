@@ -93,8 +93,11 @@ Creation body:
 values are inches and are converted. For a metric shop use `"units": "mm"` and
 millimetre values.)
 
-`stock_width_mm`, `stock_height_mm`, and `parts[].quantity` are required; the
-rest default sensibly. Per-part overrides: `file_version_id`, `layer_cut`,
+`parts[].quantity` is required. `stock_width_mm` and `stock_height_mm` are
+optional. When the request leaves them out, the org's nest default size
+applies, or the first sheet in `sheets`. With no size from any of these, the
+create fails with HTTP 422. The other values default as described under
+Defaults. Per-part overrides: `file_version_id`, `layer_cut`,
 `layers_mark`, `unit`, `mirror`, `allow_mirror`, `grain`, `step_angle`,
 `priority`, `label`, `use_bounding_box`, `common_edge`, `min_qty`,
 `filler_qty`. The same `item_id` may appear on multiple part lines with
@@ -105,8 +108,8 @@ sheet-size definitions the worker works through *in order*: it fills each size
 up to its `quantity` (`null` = as many as needed) and moves on to the next
 until every part line is placed. A part that does not fit one size is carried
 to the later, larger sizes. `stock_width_mm`/`stock_height_mm` record the
-primary (first) sheet and are still required; omitting `sheets` keeps the
-legacy single-size run.
+primary (first) sheet. When the request leaves them out, the first sheet fills
+them. Omitting `sheets` keeps the legacy single-size run.
 
 **Defaults.** `GET /settings/nest-defaults` returns the org's saved
 create-panel defaults (sheet size, units, margins, spacing, grain, corner,
@@ -115,14 +118,62 @@ field keeps the panel's built-in default. `GET
 /items/{id}/flat-pattern/preview` returns an SVG of a part's flat pattern for
 the picker thumbnails.
 
+`POST /laser-nests` uses the org's saved default for every choice that the
+request leaves out. Each choice takes the first value that is set, in this
+order:
+
+1. Sheet size: the request's `stock_width_mm` or `stock_height_mm`, then the
+   first entry of `sheets`, then the org's `width` and `length`.
+2. Grain: the request's `grain_direction`, then the org's `grainDirection`,
+   then `along_length`.
+3. Nesting corner: the request's `nesting_corner`, then the org's
+   `nestingCorner`, then `lower_left`.
+4. Guillotine: the request's `guillotine`, then the org's `guillotine`, then
+   false.
+5. Part labels: the request's `add_part_labels`, then the org's
+   `addPartLabels`, then false.
+6. Part unit: the request's `default_part_unit`, then the org's `partUnit`,
+   then mm.
+7. Margin and spacing: the request's `edge_margin_mm`, `spacing_x_mm`,
+   `spacing_y_mm` or `part_gap_mm`, then the org's `margin`, `spacingX` and
+   `spacingY`, then 10 mm and 5 mm.
+
+A blank text value counts as not set. An org sheet size, margin or spacing
+below 0 makes the create fail when the create uses that value. An org sheet
+size must be above 0. The error message names the setting.
+
+The create answer has one `sources` object. It has ten keys: `margin`,
+`spacing_x`, `spacing_y`, `sheet_width`, `sheet_height`, `grain`, `corner`,
+`guillotine`, `labels` and `part_unit`. Each value is `request`,
+`org nest defaults` or `server default`. With `sheets` sent, `sheet_width` and
+`sheet_height` say `request`. Example, when the request sends the sheet width
+and the guillotine choice:
+
+```json
+"sources": {
+  "margin": "org nest defaults",
+  "spacing_x": "org nest defaults",
+  "spacing_y": "org nest defaults",
+  "sheet_width": "request",
+  "sheet_height": "org nest defaults",
+  "grain": "org nest defaults",
+  "corner": "server default",
+  "guillotine": "request",
+  "labels": "server default",
+  "part_unit": "server default"
+}
+```
+
 ### Spacing, grain, and mirrors
 
 - **Spacing** is directional: `spacing_x_mm` (horizontal) and `spacing_y_mm`
   (vertical). The solver enforces them exactly by dilating each part's outline
   by the spacing box before packing, so parts sit at least `spacing_x` apart in
   x when their y-ranges overlap, and at least `spacing_y` apart in y when their
-  x-ranges overlap. Omitting both falls back to `part_gap_mm` (legacy uniform),
-  then to a 5 mm default.
+  x-ranges overlap. An axis the request leaves out falls back to `part_gap_mm`
+  (legacy uniform), then to the org's nest default for that axis (`spacingX` or
+  `spacingY`), then to 5 mm. If both chosen spacings are 0 and the request has
+  no `part_gap_mm`, the run stores `part_gap_mm` 0, so the worker uses 0 too.
 - **Grain.** `grain_direction` sets the sheet's grain (along the stock *length*
   — the vertical axis — or the *width*). Each part's `grain` says whether that
   part's grain should run along or across its own long axis. When both are set,
@@ -198,8 +249,11 @@ Two independent unit concerns are handled:
   default) and the `stock_width_mm`, `stock_height_mm`, `edge_margin_mm`, and
   `part_gap_mm` values are interpreted in that unit and converted to mm.
   Example: `"units": "in", "stock_width_mm": 48, "stock_height_mm": 96` nests
-  on a 48×96 in (1219×2438 mm) sheet. Omitted margin/gap fall back to physical
-  10 mm / 5 mm defaults.
+  on a 48×96 in (1219×2438 mm) sheet. A sheet size, margin or spacing that the
+  request leaves out comes from the org's nest defaults (see Defaults), in the
+  org's `units`. The org's `units` never change how the request's own lengths
+  are read. If the org has no margin or spacing, the margin is 10 mm and the
+  spacing is 5 mm.
 - **Part source unit.** Each part's DXF is converted to mm using this
   precedence: a per-part `unit` override → the file's `$INSUNITS` → the nest's
   `default_part_unit` → millimetres. So an inch drawing that declares
