@@ -98,6 +98,7 @@ async fn main() -> Result<(), MainError> {
         update: std::sync::Arc::new(tokio::sync::RwLock::new(pdm_update::UpdateState::default())),
         design_links,
         sessions,
+        auth: std::sync::Arc::new(pdm_api::AuthPolicy::from_env()),
         events: pdm_api::EventHub::default(),
     };
     // Live updates: pass audit hints (also from a separate worker process) to open streams.
@@ -254,7 +255,7 @@ async fn main() -> Result<(), MainError> {
         .await
         .map_err(|e| format!("bind {0} failed: {e}", args.listen))?;
     info!(listen = %args.listen, "PDM server listening");
-    axum::serve(listener, app)
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .await
         .map_err(|e| format!("server error: {e}"))?;
     Ok(())

@@ -145,6 +145,7 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/users/invite", Admin),
     ("PUT", "/users/{user_id}", Admin),
     ("POST", "/users/{user_id}/password", Admin),
+    ("DELETE", "/users/{user_id}/sign-in-lock", Admin),
     ("POST", "/users/{user_id}/tokens", Admin),
     ("PUT", "/users/{user_id}/host-admin", Admin),
     ("PUT", "/settings/gpu-policy", Admin),

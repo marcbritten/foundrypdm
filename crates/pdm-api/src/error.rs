@@ -60,6 +60,11 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        // A sign-in that must wait says when to try again.
+        let retry_after = match &self.0 {
+            PdmError::TooManyRequests { retry_after_secs, .. } => Some((*retry_after_secs).max(1)),
+            _ => None,
+        };
         let (status, code, message) = self.parts();
         let body = serde_json::json!({
             "error": {
@@ -67,7 +72,13 @@ impl IntoResponse for AppError {
                 "message": message,
             }
         });
-        (status, axum::Json(body)).into_response()
+        let mut response = (status, axum::Json(body)).into_response();
+        if let Some(secs) = retry_after
+            && let Ok(value) = axum::http::HeaderValue::from_str(&secs.to_string())
+        {
+            response.headers_mut().insert(axum::http::header::RETRY_AFTER, value);
+        }
+        response
     }
 }
 
@@ -86,6 +97,19 @@ mod tests {
             Some("conflict: this external ID is already on another project")
         );
         assert_eq!(unique_conflict_message("items_pkey"), None);
+    }
+
+    #[test]
+    fn a_sign_in_that_must_wait_says_when_to_try_again() {
+        let response = AppError(PdmError::TooManyRequests {
+            retry_after_secs: 0,
+            message: "wait".into(),
+        })
+        .into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers().get(axum::http::header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"));
+        let plain = AppError(PdmError::BadCredentials).into_response();
+        assert!(plain.headers().get(axum::http::header::RETRY_AFTER).is_none());
     }
 
     #[test]
