@@ -40,4 +40,8 @@ pub struct AppState {
     /// Leaver sync (SCIM): the settings, when `PDM_SCIM_TOKEN_FILE`, `PDM_OIDC_ORG` and
     /// `PDM_OIDC_ISSUER` are set (see `scim`).
     pub scim: Option<Arc<crate::scim::ScimConfig>>,
+    /// The mail OAuth test switch and its overrides, read once at start (see `mail_oauth`).
+    pub mail_oauth: crate::mail_oauth::MailOAuthEnv,
+    /// The provider handles of the mailbox connections, one per org (see `mail_oauth_routes`).
+    pub mail_oauth_providers: Arc<crate::mail_oauth_routes::MailOAuthProviders>,
 }

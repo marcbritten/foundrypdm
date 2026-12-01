@@ -9,6 +9,12 @@ Foundry PDM server. Dates are UTC.
   or a JMAP server, as well as SMTP. The Gmail API mode uses a Google Workspace service account with
   domain-wide delegation of `gmail.send`. Its key file is named by `PDM_GMAIL_SERVICE_ACCOUNT_FILE`.
   The JMAP mode uses a session address and an API token. SMTP stays the default.
+- **Mail through a signed-in account.** An admin connects a mailbox once with a browser sign-in. The
+  Google account (signed in) mode sends with the Gmail API. JMAP with OpenID Connect sends with the
+  access token of the provider. The server seals the refresh token with the settings key, and a
+  connect needs a ready key. See `docs/mail-accounts.md`.
+- `POST /settings/mail/oauth/start`, `POST /settings/mail/oauth/collect` and `DELETE /settings/mail/oauth`
+  (admin), and `GET /auth/oauth/mail/callback` (public).
 - `GET` and `PUT /settings/mail` accept `mode`, `jmap_session_url` and `jmap_token`. The answer reports
   `jmap_token_set` and, for the Gmail API, the client email and client ID. It never returns a token or
   the key.

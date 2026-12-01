@@ -102,7 +102,10 @@ test("a blank nest length says what the panel will use, in the unit shown", () =
 const SETTINGS_FNS = ["viewSettings", "setSectionState", "wireDirty", "unsavedEdits", "guardUnsavedEdits",
   "saveSection", "unsavedHTML", "setHint", "setInput", "setSelect", "secretHint", "nestDefaultsBody",
   "lengthToMm", "mmToText", "nestBlankHint", "fieldProblem", "prefixTable", "wirePrefixTable", "themePickerHTML",
-  "markPicked", "wireThemePicker", "gpuPickerHTML", "wireGpuPicker", "mailWarning", "mailWarnHTML", "myPasswordAllowed"];
+  "markPicked", "wireThemePicker", "gpuPickerHTML", "wireGpuPicker", "mailWarning", "mailWarnHTML", "myPasswordAllowed",
+  "mailSettingsRead", "mailCardHTML", "wireMail", "mailNeedsConnection", "mailOAuthStatus", "mailOAuthStatusHTML",
+  "mailOAuthHTML", "syncMailMode", "mailFormBody", "mailOrigin", "mailRefusedText", "takeMailFragment",
+  "mailConnectErrorText", "mailTakeSecret"];
 
 async function settingsHarness(mailGet, putError){
   const { $ } = stubDom();
@@ -120,6 +123,7 @@ async function settingsHarness(mailGet, putError){
     releaseApprovalCard(){}, // another Settings card, loaded on its own
     mountBrandingCard(){}, // the Branding card, tested on its own
     keyRefusal: (refusals => e => !!e && refusals.includes(e.reason))(constValue("KEY_REFUSALS")),
+    MAIL_MODES: constValue("MAIL_MODES"), MAIL_NOTE: "", MAIL_ANSWER: null, // the mail card's modes and connect state
     fontPickerHTML: () => "", wireFontPicker(){}, // font settings (reading-font PR), tested on their own
     THEME_SWATCHES: constValue("THEME_SWATCHES"), // the theme cards read these from the stylesheet
     isHostAdmin: () => false, hostOnlyNote: () => "", // host-admin gating, tested on its own

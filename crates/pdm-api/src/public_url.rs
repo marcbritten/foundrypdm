@@ -3,6 +3,34 @@
 
 use reqwest::Url;
 
+/// What the server does with `PDM_PUBLIC_URL` at start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublicUrlDecision {
+    /// Unset or blank: no address.
+    Unset,
+    /// A valid address, without a trailing `/`.
+    Use(String),
+    /// Not valid, and company sign-in is on: the start stops. The reason never holds the value.
+    Refuse(String),
+    /// Not valid, and company sign-in is off: the server starts without an address and warns. The
+    /// reason never holds the value.
+    Ignore(String),
+}
+
+/// Decides what to do with the raw `PDM_PUBLIC_URL`. Company sign-in and mailbox sign-in both need
+/// the address, but only company sign-in refuses a bad value at start.
+pub fn decide_public_url(raw: Option<&str>, company_sign_in_on: bool) -> PublicUrlDecision {
+    match raw {
+        None => PublicUrlDecision::Unset,
+        Some(value) if value.trim().is_empty() => PublicUrlDecision::Unset,
+        Some(value) => match parse_public_url(value) {
+            Ok(url) => PublicUrlDecision::Use(url),
+            Err(reason) if company_sign_in_on => PublicUrlDecision::Refuse(reason),
+            Err(reason) => PublicUrlDecision::Ignore(reason),
+        },
+    }
+}
+
 /// Checks a `PDM_PUBLIC_URL` value. Returns the address without one trailing `/`.
 ///
 /// A valid value is an absolute `https://` URL. `http://` is allowed only for `localhost`,
@@ -43,6 +71,41 @@ pub fn parse_public_url(value: &str) -> Result<String, String> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unset_or_blank_public_url_is_unset_either_way() {
+        for sso in [false, true] {
+            assert_eq!(decide_public_url(None, sso), PublicUrlDecision::Unset);
+            assert_eq!(decide_public_url(Some("  "), sso), PublicUrlDecision::Unset);
+        }
+    }
+
+    #[test]
+    fn a_good_public_url_is_used_with_or_without_company_sign_in() {
+        for sso in [false, true] {
+            assert_eq!(
+                decide_public_url(Some("https://pdm.example.com/"), sso),
+                PublicUrlDecision::Use("https://pdm.example.com".into())
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_public_url_stops_the_start_only_with_company_sign_in() {
+        assert!(matches!(decide_public_url(Some("ftp://pdm.example.com"), true), PublicUrlDecision::Refuse(_)));
+        assert!(matches!(decide_public_url(Some("ftp://pdm.example.com"), false), PublicUrlDecision::Ignore(_)));
+    }
+
+    #[test]
+    fn an_ignored_reason_never_holds_the_value() {
+        let secret = "https://user:hunter2@pdm.example.com/?token=abc";
+        match decide_public_url(Some(secret), false) {
+            PublicUrlDecision::Ignore(reason) => {
+                assert!(!reason.contains("hunter2") && !reason.contains("token=abc"), "{reason}");
+            }
+            other => panic!("expected Ignore, got {other:?}"),
+        }
+    }
 
     #[test]
     fn public_url_accepts_https() {

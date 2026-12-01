@@ -187,6 +187,12 @@ pub fn scim_ip_key(ip: &ClientIp) -> Option<String> {
     ip.0.as_ref().map(|a| format!("scim-ip:{a}"))
 }
 
+/// The key for failed mailbox connect callbacks and collects from an address. It has its own
+/// counter, so a bad connect cannot lock sign-in for others behind the address.
+pub fn mail_oauth_ip_key(ip: &ClientIp) -> Option<String> {
+    ip.0.as_ref().map(|a| format!("mailauth-ip:{a}"))
+}
+
 /// A hash to check a password against when there is no usable account, so the work and the time
 /// are the same as for a real account.
 pub fn dummy_hash() -> &'static str {
@@ -397,6 +403,7 @@ mod tests {
     #[test]
     fn ip_keys_carry_the_address() {
         assert_eq!(ip_key(&ClientIp(Some("10.0.0.7".into()))).as_deref(), Some("ip:10.0.0.7"));
+        assert_eq!(mail_oauth_ip_key(&ClientIp(Some("10.0.0.7".into()))).as_deref(), Some("mailauth-ip:10.0.0.7"));
         assert_eq!(ip_key(&ClientIp(None)), None);
     }
 

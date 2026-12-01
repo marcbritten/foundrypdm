@@ -42,7 +42,9 @@ pub const SECRET_UNREADABLE_MESSAGE: &str =
     "The saved mail secret does not open with this settings key. Enter the password or token again.";
 
 /// The ways to send, as `mode` names them.
-pub const MODES: &[&str] = &["smtp", "gmail_api", "jmap"];
+pub const MODES: &[&str] = &["smtp", "gmail_api", "jmap", "gmail_signed_in"];
+/// The default scopes of a connected JMAP account.
+pub const OAUTH_SCOPES_DEFAULT: &str = "openid email offline_access";
 /// The server setting that names the service account's key file (JSON, as Google gives it).
 pub const GMAIL_KEY_ENV: &str = "PDM_GMAIL_SERVICE_ACCOUNT_FILE";
 const GOOGLE_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
@@ -75,10 +77,23 @@ pub struct MailSettings {
     pub password_sealed: String,
     /// The JMAP token, sealed with the settings key (`sealed:v1:`). Empty when none is stored.
     pub jmap_token_sealed: String,
+    /// `token` (the static JMAP token) or `oidc` (a connected account).
+    pub jmap_auth: String,
+    /// The OpenID Connect issuer of a JMAP `oidc` connection.
+    pub oauth_issuer: String,
+    /// The client ID of a connection (`gmail_signed_in`, or JMAP `oidc`).
+    pub oauth_client_id: String,
+    /// The client secret, sealed with the settings key. Empty for a public client.
+    pub oauth_client_secret_sealed: String,
+    /// Space-separated scopes of a JMAP `oidc` connection.
+    pub oauth_scopes: String,
+    /// The access token for one send, taken from the connection. Never stored.
+    pub oauth_access_token: String,
 }
 
 /// What the server gives the senders besides the org's settings: the key file of the Gmail API
-/// mode, and the Google addresses. `allow_http` is set by unit tests only.
+/// mode, and the Google addresses. `allow_http` is true only under the mail OAuth test switch, and in
+/// unit tests.
 #[derive(Debug, Clone)]
 pub struct MailEnv {
     pub gmail_key_file: Option<PathBuf>,
@@ -89,7 +104,17 @@ pub struct MailEnv {
 impl MailEnv {
     /// The environment as the server runs. The key file path is read at each call.
     pub fn from_env() -> Self {
-        Self::with_key_var(std::env::var_os(GMAIL_KEY_ENV))
+        let mut env = Self::with_key_var(std::env::var_os(GMAIL_KEY_ENV));
+        // The mail OAuth test switch and its overrides. Only the switch changes anything, and the
+        // server logs the switch once at start.
+        let oauth = crate::mail_oauth::MailOAuthEnv::from_values(
+            std::env::var("PDM_MAIL_OAUTH_TEST").ok().as_deref(),
+            std::env::var("PDM_GOOGLE_ISSUER_OVERRIDE").ok().as_deref(),
+            std::env::var("PDM_GMAIL_API_BASE").ok().as_deref(),
+        );
+        env.gmail_api_url = oauth.gmail_api_base();
+        env.allow_http = oauth.allow_http();
+        env
     }
 
     /// The environment with the value of the key file variable given. An empty value means no file.
@@ -119,6 +144,12 @@ impl std::fmt::Debug for MailSettings {
             .field("jmap_token", &secret(&self.jmap_token))
             .field("password_sealed", &secret(&self.password_sealed))
             .field("jmap_token_sealed", &secret(&self.jmap_token_sealed))
+            .field("jmap_auth", &self.jmap_auth)
+            .field("oauth_issuer", &self.oauth_issuer)
+            .field("oauth_client_id", &self.oauth_client_id)
+            .field("oauth_client_secret_sealed", &secret(&self.oauth_client_secret_sealed))
+            .field("oauth_scopes", &self.oauth_scopes)
+            .field("oauth_access_token", &secret(&self.oauth_access_token))
             .finish()
     }
 }
@@ -144,6 +175,18 @@ impl MailSettings {
             jmap_token: str_field(v, "jmap_token"),
             password_sealed: str_field(v, "password_sealed"),
             jmap_token_sealed: str_field(v, "jmap_token_sealed"),
+            jmap_auth: {
+                let a = str_field(v, "jmap_auth");
+                if a.is_empty() { "token".into() } else { a }
+            },
+            oauth_issuer: str_field(v, "oauth_issuer"),
+            oauth_client_id: str_field(v, "oauth_client_id"),
+            oauth_client_secret_sealed: str_field(v, "oauth_client_secret_sealed"),
+            oauth_scopes: {
+                let s = str_field(v, "oauth_scopes");
+                if s.is_empty() { OAUTH_SCOPES_DEFAULT.into() } else { s }
+            },
+            oauth_access_token: String::new(),
         }
     }
 
@@ -160,12 +203,17 @@ impl MailSettings {
             "tls": self.tls,
             "login_url": self.login_url,
             "jmap_session_url": self.jmap_session_url,
+            "jmap_auth": self.jmap_auth,
+            "oauth_issuer": self.oauth_issuer,
+            "oauth_client_id": self.oauth_client_id,
+            "oauth_scopes": self.oauth_scopes,
         });
         let fields = [
             ("password", &self.password),
             ("password_sealed", &self.password_sealed),
             ("jmap_token", &self.jmap_token),
             ("jmap_token_sealed", &self.jmap_token_sealed),
+            ("oauth_client_secret_sealed", &self.oauth_client_secret_sealed),
         ];
         for (field, value) in fields {
             if !value.is_empty() {
@@ -173,6 +221,11 @@ impl MailSettings {
             }
         }
         v
+    }
+
+    /// True when a send needs an access token from a connected mailbox.
+    pub fn uses_oauth(&self) -> bool {
+        self.mode == "gmail_signed_in" || (self.mode == "jmap" && self.jmap_auth == "oidc")
     }
 
     /// A JMAP token is stored, plain or sealed.
@@ -190,6 +243,12 @@ impl MailSettings {
         let from = !self.from.trim().is_empty();
         match self.mode.as_str() {
             "gmail_api" => from && read_service_account(env).is_ok(),
+            "gmail_signed_in" => from && !self.oauth_client_id.is_empty(),
+            "jmap" if self.jmap_auth == "oidc" => {
+                from && !self.jmap_session_url.is_empty()
+                    && !self.oauth_issuer.is_empty()
+                    && !self.oauth_client_id.is_empty()
+            }
             "jmap" => from && !self.jmap_session_url.is_empty() && self.has_jmap_token(),
             _ => from && !self.host.trim().is_empty(),
         }
@@ -218,10 +277,12 @@ impl MailSettings {
     pub fn for_sending(&self, key: &SettingsKey, org_id: Uuid) -> Result<SendableMail, PdmError> {
         let mut s = self.clone();
         match self.mode.as_str() {
+            // A connected JMAP account sends with its access token, not the static token.
+            "jmap" if self.jmap_auth == "oidc" => {}
             "jmap" => {
                 s.jmap_token = secret_for_send(key, Purpose::MailJmapToken, org_id, &self.jmap_token, &self.jmap_token_sealed)?;
             }
-            "gmail_api" => {}
+            "gmail_api" | "gmail_signed_in" => {}
             _ => {
                 if !self.username.is_empty() {
                     s.password = secret_for_send(key, Purpose::MailPassword, org_id, &self.password, &self.password_sealed)?;
@@ -253,7 +314,14 @@ impl MailSettings {
         let password_state = secret_state(key, Purpose::MailPassword, org_id, &self.password, &self.password_sealed);
         let jmap_token_state = secret_state(key, Purpose::MailJmapToken, org_id, &self.jmap_token, &self.jmap_token_sealed);
         let secrets_plain = !self.password.is_empty() || !self.jmap_token.is_empty();
+        let oauth_secret_state = secret_state(key, Purpose::MailOAuthClientSecret, org_id, "", &self.oauth_client_secret_sealed);
         json!({
+            "jmap_auth": self.jmap_auth,
+            "oauth_issuer": self.oauth_issuer,
+            "oauth_client_id": self.oauth_client_id,
+            "oauth_scopes": self.oauth_scopes,
+            "oauth_client_secret_set": oauth_secret_state != "none",
+            "oauth_client_secret_state": oauth_secret_state,
             "mode": self.mode,
             "host": self.host,
             "port": self.port,
@@ -284,6 +352,15 @@ impl SendableMail {
     /// secrets, so never print or log them.
     pub fn as_settings(&self) -> &MailSettings {
         &self.0
+    }
+
+    /// Puts the access token of a connected mailbox into the send. JMAP takes it as its bearer
+    /// token. The caller takes the token from the connection just before the send.
+    pub fn use_oauth_token(&mut self, token: String) {
+        if self.0.mode == "jmap" {
+            self.0.jmap_token = token.clone();
+        }
+        self.0.oauth_access_token = token;
     }
 
     /// Settings for a unit test, which sends without the stored form or a key.
@@ -344,6 +421,9 @@ pub async fn send_mail_with(
         return jmap_send(sendable, env, &from, &to_box, subject, body).await;
     }
     let email = build_message(&from, &to_box, subject, body)?;
+    if settings.mode == "gmail_signed_in" {
+        return gmail_signed_in_send(sendable, env, &email).await;
+    }
     if settings.mode == "gmail_api" {
         return gmail_send(sendable, env, &from, &email).await;
     }
@@ -510,6 +590,88 @@ fn secret_state(key: &SettingsKey, purpose: Purpose, org_id: Uuid, plain: &str, 
     if plain.is_empty() { "none" } else { "plain" }
 }
 
+/// The stored client secret after a save. It is only ever sealed. A new value needs a ready key:
+/// with no key or a broken key the save is refused, because the secret protects a long-lived grant
+/// to send as the company. Without a new value, the stored sealed value stays.
+pub fn oauth_client_secret_for_save(
+    key: &SettingsKey,
+    org_id: Uuid,
+    typed: Option<&str>,
+    sealed: &str,
+) -> Result<String, PdmError> {
+    match typed.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(new) => {
+            let ready = key.ready().ok_or_else(|| key_refusal(key))?;
+            seal_value(ready, Purpose::MailOAuthClientSecret, org_id, new)
+        }
+        None => Ok(sealed.to_string()),
+    }
+}
+
+/// The client secret a token refresh or a connect uses. An empty stored value means a public
+/// client, and gives an empty secret. A sealed value needs the ready key.
+pub fn oauth_client_secret_for_send(key: &SettingsKey, org_id: Uuid, sealed: &str) -> Result<String, PdmError> {
+    secret_for_send(key, Purpose::MailOAuthClientSecret, org_id, "", sealed)
+}
+
+/// The JMAP check after a connect: one session read, then an Identity for the From address. A
+/// missing identity answers `mail_identity_missing`. The token is the new access token, not one
+/// from the store.
+pub async fn check_jmap_identity(settings: &MailSettings, env: &MailEnv, token: &str) -> Result<(), PdmError> {
+    let from: Mailbox = settings
+        .from
+        .parse()
+        .map_err(|e| PdmError::BadRequest(format!("mail from address: {e}")))?;
+    check_https_url(&settings.jmap_session_url, "the JMAP session address", env.allow_http)?;
+    let client = http_client()?;
+    let resp = client
+        .get(&settings.jmap_session_url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| not_sent(format!("JMAP session: {}", e.without_url())))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(not_sent(format!("the JMAP server refused the session request ({status})")));
+    }
+    let session: Value = resp
+        .json()
+        .await
+        .map_err(|_| not_sent("the JMAP session is not JSON"))?;
+    let api_url = session["apiUrl"].as_str().unwrap_or("").to_string();
+    check_https_url(&api_url, "the JMAP server's apiUrl", env.allow_http)?;
+    if !same_origin(&settings.jmap_session_url, &api_url) {
+        return Err(not_sent(
+            "the JMAP server's apiUrl must have the same scheme, host and port as the session address",
+        ));
+    }
+    let sub_acct = session["primaryAccounts"]["urn:ietf:params:jmap:submission"]
+        .as_str()
+        .ok_or_else(|| not_sent("the JMAP account cannot send mail. It has no submission account."))?;
+    let answers = jmap_call(
+        &client,
+        &api_url,
+        token,
+        json!([["Identity/get", { "accountId": sub_acct }, "i"]]),
+    )
+    .await?;
+    let want = from.email.to_string().to_lowercase();
+    let found = jmap_answer(&answers, "i")
+        .and_then(|r| r["list"].as_array())
+        .is_some_and(|list| {
+            list.iter()
+                .any(|i| i["email"].as_str().is_some_and(|e| e.to_lowercase() == want))
+        });
+    if found {
+        Ok(())
+    } else {
+        Err(PdmError::conflict_because(
+            "mail_identity_missing",
+            format!("The JMAP account has no identity for {}.", from.email),
+        ))
+    }
+}
+
 /// Seals the legacy plain mail secrets in one org's stored settings. Returns the new settings and
 /// whether a secret was sealed. It needs no database, so the tests run it alone.
 pub fn seal_legacy_mail_secrets(
@@ -616,6 +778,10 @@ struct ServiceAccountKey {
     private_key: String,
     #[serde(default)]
     token_uri: String,
+    /// SHA-256 of the key file's content, set by `read_service_account`. A rotated key file gets a
+    /// new cache key, so its first send asks Google for a new token.
+    #[serde(skip)]
+    fingerprint: String,
 }
 
 /// Read the key file that `env` names. The error text never quotes the file.
@@ -628,8 +794,9 @@ fn read_service_account(env: &MailEnv) -> Result<ServiceAccountKey, String> {
     let text = std::fs::read_to_string(path).map_err(|e| {
         format!("the service account key file cannot be read ({})", e.kind())
     })?;
-    let key: ServiceAccountKey = serde_json::from_str(&text)
+    let mut key: ServiceAccountKey = serde_json::from_str(&text)
         .map_err(|_| "the service account key file is not a JSON key file".to_string())?;
+    key.fingerprint = crate::oidc_routes::sha256_hex(&text);
     if key.kind != "service_account" || key.client_email.is_empty() || key.private_key.is_empty() {
         return Err(
             "the key file is not a service account key. It needs type service_account, client_email and private_key"
@@ -681,7 +848,7 @@ async fn gmail_access_token(
     key: &ServiceAccountKey,
     sub: &str,
     env: &MailEnv,
-) -> Result<String, PdmError> {
+) -> Result<(String, u64), PdmError> {
     let aud = match key.token_uri.trim() {
         "" => GOOGLE_TOKEN_URI.to_string(),
         uri => uri.to_string(),
@@ -711,14 +878,72 @@ async fn gmail_access_token(
             key.client_id
         )));
     }
-    v["access_token"]
+    let token = v["access_token"]
         .as_str()
         .filter(|t| !t.is_empty())
         .map(str::to_string)
-        .ok_or_else(|| not_sent("Google sent no access token"))
+        .ok_or_else(|| not_sent("Google sent no access token"))?;
+    // A missing lifetime keeps no cache entry (see `GmailTokenCache::put`).
+    Ok((token, v["expires_in"].as_u64().unwrap_or(0)))
 }
 
-/// Send the message as the From address's user, through the Gmail API.
+/// Gmail access tokens of the service account, kept until 60 seconds before they expire. The key
+/// is the token address, the service account, the sender and the key file's fingerprint, so no two
+/// keys share a token.
+static GMAIL_TOKENS: std::sync::OnceLock<std::sync::Mutex<GmailTokenCache>> = std::sync::OnceLock::new();
+
+/// The cached tokens by key, each with the instant it stops being usable.
+#[derive(Default)]
+struct GmailTokenCache {
+    entries: std::collections::HashMap<String, (String, std::time::Instant)>,
+}
+
+impl GmailTokenCache {
+    /// The token for `key` while it is usable at `now`.
+    fn get(&self, key: &str, now: std::time::Instant) -> Option<String> {
+        self.entries
+            .get(key)
+            .filter(|(_, until)| *until > now)
+            .map(|(token, _)| token.clone())
+    }
+
+    /// Keeps a token for its lifetime less 60 seconds. A lifetime of 60 seconds or less keeps nothing.
+    fn put(&mut self, key: String, token: String, lifetime: Duration, now: std::time::Instant) {
+        // Entries that are no longer usable go first, so the map keeps only live tokens.
+        self.entries.retain(|_, (_, until)| *until > now);
+        match lifetime.checked_sub(Duration::from_secs(60)) {
+            Some(usable) if !usable.is_zero() => {
+                self.entries.insert(key, (token, now + usable));
+            }
+            _ => {
+                self.entries.remove(&key);
+            }
+        }
+    }
+}
+
+/// A Gmail access token for the sender, from the cache when it is still usable.
+async fn cached_gmail_token(
+    client: &reqwest::Client,
+    key: &ServiceAccountKey,
+    sub: &str,
+    env: &MailEnv,
+) -> Result<String, PdmError> {
+    let cache_key = format!("{}|{}|{}|{}", key.token_uri, key.client_email, sub, key.fingerprint);
+    let now = std::time::Instant::now();
+    let cache = GMAIL_TOKENS.get_or_init(|| std::sync::Mutex::new(GmailTokenCache::default()));
+    let hit = cache.lock().ok().and_then(|c| c.get(&cache_key, now));
+    if let Some(token) = hit {
+        return Ok(token);
+    }
+    let (token, lifetime) = gmail_access_token(client, key, sub, env).await?;
+    if let Ok(mut c) = cache.lock() {
+        c.put(cache_key, token.clone(), Duration::from_secs(lifetime), now);
+    }
+    Ok(token)
+}
+
+/// Send the message as the From address's user, through the Gmail API with the service account.
 async fn gmail_send(
     sendable: &SendableMail,
     env: &MailEnv,
@@ -729,13 +954,29 @@ async fn gmail_send(
     let _ = &sendable.0.mode;
     let key = read_service_account(env).map_err(not_sent)?;
     let sub = from.email.to_string();
+    let client = http_client()?;
+    let token = cached_gmail_token(&client, &key, &sub, env).await?;
+    gmail_post(&client, env, &token, email).await
+}
+
+/// The send as the signed-in account. The access token comes from the connection, which the
+/// caller resolved before the send.
+async fn gmail_signed_in_send(sendable: &SendableMail, env: &MailEnv, email: &Message) -> Result<(), PdmError> {
+    let token = sendable.0.oauth_access_token.as_str();
+    if token.is_empty() {
+        return Err(not_sent("the mailbox sign-in is missing for this send"));
+    }
+    let client = http_client()?;
+    gmail_post(&client, env, token, email).await
+}
+
+/// Posts one message to the Gmail API's send method with a bearer token. No error holds the token.
+async fn gmail_post(client: &reqwest::Client, env: &MailEnv, token: &str, email: &Message) -> Result<(), PdmError> {
     let api = env.gmail_api_url.trim_end_matches('/');
     check_https_url(api, "the Gmail API address", env.allow_http)?;
-    let client = http_client()?;
-    let token = gmail_access_token(&client, &key, &sub, env).await?;
     let resp = client
         .post(format!("{api}/gmail/v1/users/me/messages/send"))
-        .bearer_auth(&token)
+        .bearer_auth(token)
         .json(&json!({ "raw": URL_SAFE.encode(email.formatted()) }))
         .send()
         .await
@@ -743,7 +984,7 @@ async fn gmail_send(
     let status = resp.status();
     if !status.is_success() {
         let v: Value = resp.json().await.unwrap_or(Value::Null);
-        let message = safe_text(v["error"]["message"].as_str().unwrap_or(""), &[token.as_str()]);
+        let message = safe_text(v["error"]["message"].as_str().unwrap_or(""), &[token]);
         return Err(not_sent(format!("Gmail refused the message ({status}): {message}")));
     }
     Ok(())
@@ -1470,6 +1711,60 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
     fn a_secret_the_server_repeats_is_removed_from_the_text() {
         assert_eq!(safe_text(" token abc123 bad ", &["abc123"]), "token [removed] bad");
         assert_eq!(safe_text("plain", &[""]), "plain", "an empty secret removes nothing");
+    }
+
+    #[test]
+    fn gmail_token_cache_keeps_a_token_until_sixty_seconds_before_it_expires() {
+        let now = std::time::Instant::now();
+        let mut cache = GmailTokenCache::default();
+        cache.put("a".into(), "token-a".into(), Duration::from_secs(3600), now);
+        assert_eq!(cache.get("a", now).as_deref(), Some("token-a"));
+        assert_eq!(cache.get("a", now + Duration::from_secs(3539)).as_deref(), Some("token-a"));
+        assert_eq!(cache.get("a", now + Duration::from_secs(3541)), None);
+        assert_eq!(cache.get("other", now), None);
+    }
+
+    #[test]
+    fn gmail_token_cache_keeps_nothing_for_a_short_lifetime() {
+        let now = std::time::Instant::now();
+        let mut cache = GmailTokenCache::default();
+        cache.put("a".into(), "token-a".into(), Duration::from_secs(60), now);
+        assert_eq!(cache.get("a", now), None);
+        cache.put("a".into(), "token-a".into(), Duration::from_secs(0), now);
+        assert_eq!(cache.get("a", now), None);
+    }
+
+    #[test]
+    fn the_token_cache_drops_expired_entries_when_it_stores_one() {
+        let now = std::time::Instant::now();
+        let mut cache = GmailTokenCache::default();
+        cache.entries.insert("old".into(), ("t1".into(), now));
+        cache.put("new".into(), "t2".into(), Duration::from_secs(3600), now);
+        assert!(!cache.entries.contains_key("old"));
+        assert!(cache.entries.contains_key("new"));
+    }
+
+    #[test]
+    fn a_client_secret_is_only_ever_sealed_and_needs_a_ready_key() {
+        let typed = Some(" client-secret-typed-3 ");
+        assert_eq!(
+            oauth_client_secret_for_save(&SettingsKey::NotSet, org(), typed, "").unwrap_err().reason(),
+            Some("settings_key_not_set")
+        );
+        assert_eq!(
+            oauth_client_secret_for_save(&SettingsKey::Broken("bad"), org(), typed, "").unwrap_err().reason(),
+            Some("settings_key_broken")
+        );
+        let sealed = oauth_client_secret_for_save(&ready_key(), org(), typed, "").expect("sealed");
+        assert!(sealed.starts_with("sealed:v1:"), "{sealed}");
+        assert!(!sealed.contains("client-secret-typed-3"));
+        assert_eq!(oauth_client_secret_for_save(&SettingsKey::NotSet, org(), None, &sealed).unwrap(), sealed);
+        assert_eq!(oauth_client_secret_for_send(&SettingsKey::NotSet, org(), "").unwrap(), "");
+        assert_eq!(
+            oauth_client_secret_for_send(&SettingsKey::NotSet, org(), &sealed).unwrap_err().reason(),
+            Some("settings_key_not_set")
+        );
+        assert_eq!(oauth_client_secret_for_send(&ready_key(), org(), &sealed).unwrap(), "client-secret-typed-3");
     }
 
     #[test]

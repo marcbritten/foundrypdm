@@ -20,13 +20,14 @@ use chrono::{DateTime, Utc};
 use openidconnect::core::{
     CoreClient, CoreClientAuthMethod, CoreIdToken, CoreIdTokenClaims, CoreIdTokenVerifier,
     CoreJsonWebKeySet, CoreJwsSigningAlgorithm, CoreProviderMetadata, CoreResponseType,
-    CoreUserInfoClaims,
+    CoreTokenResponse, CoreUserInfoClaims,
 };
 use openidconnect::reqwest;
+use openidconnect::url::form_urlencoded;
 use openidconnect::{
     AuthType, AuthenticationFlow, AuthorizationCode, ClaimsVerificationError, ClientId,
     ClientSecret, CsrfToken, IssuerUrl, JsonWebKey, Nonce, OAuth2TokenResponse, PkceCodeChallenge,
-    PkceCodeVerifier, RedirectUrl, Scope, UserInfoError,
+    HttpRequest, HttpResponse, PkceCodeVerifier, RedirectUrl, Scope, UserInfoError,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 
@@ -109,6 +110,96 @@ pub struct VerifiedLogin {
     pub email_verified: Option<bool>,
 }
 
+/// The tokens of a token answer. The values are secrets: the Debug output hides them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TokenSet {
+    pub access_token: String,
+    /// Present when the grant gave one. A refresh answer may rotate it.
+    pub refresh_token: Option<String>,
+    /// Seconds until the access token expires, when the provider says so.
+    pub expires_in: Option<u64>,
+}
+
+impl fmt::Debug for TokenSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenSet")
+            .field("access_token", &"<hidden>")
+            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "<hidden>"))
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
+}
+
+/// Why a refresh grant failed. `Refused` means the provider answered with status 400, 401 or 403
+/// (for example `invalid_grant`). `Unreachable` covers a network error, any other status, a
+/// missing endpoint and an answer that cannot be read. Each holds a fixed message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshError {
+    /// The grant is gone: status 400 or 401 with the OAuth error `invalid_grant`. Only this marks
+    /// the connection for reconnect.
+    Refused,
+    /// The provider refused for another reason (another OAuth error, a 403, or an unreadable
+    /// body). The connection keeps its status.
+    Rejected,
+    Unreachable(&'static str),
+}
+
+/// The largest token or discovery answer that is read. A larger body is treated as unreadable.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Reads a response body up to `MAX_RESPONSE_BYTES`. A larger body is an error.
+async fn read_capped(mut response: reqwest::Response) -> Result<Vec<u8>, CappedHttpError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| CappedHttpError)? {
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(CappedHttpError);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// The HTTP failure of a capped exchange. It holds no provider text.
+#[derive(Debug)]
+pub struct CappedHttpError;
+
+impl fmt::Display for CappedHttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the provider answer could not be read")
+    }
+}
+
+impl std::error::Error for CappedHttpError {}
+
+/// The token exchange over the shared client, with the answer capped at `MAX_RESPONSE_BYTES`.
+/// It does the same request as the crate's reqwest client, and it follows no redirect.
+async fn capped_exchange(client: reqwest::Client, request: HttpRequest) -> Result<HttpResponse, CappedHttpError> {
+    let mut builder = client.request(request.method().clone(), request.uri().to_string());
+    for (name, value) in request.headers() {
+        builder = builder.header(name.as_str(), value.as_bytes());
+    }
+    let response = builder
+        .body(request.into_body())
+        .send()
+        .await
+        .map_err(|_| CappedHttpError)?;
+    let mut out = axum::http::Response::builder().status(response.status().as_u16());
+    for (name, value) in response.headers() {
+        out = out.header(name.as_str(), value.as_bytes());
+    }
+    let body = read_capped(response).await?;
+    out.body(body).map_err(|_| CappedHttpError)
+}
+
+/// The OAuth error code of a token error answer, when the body holds one.
+fn oauth_error_code(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    value.get("error")?.as_str().map(str::to_string)
+}
+
+/// The fixed message for a refresh that could not reach the provider.
+const MSG_REFRESH_UNREACHABLE: &str = "the provider did not answer the refresh";
+
 /// The random values for one sign-in. The flow stores all three.
 /// The state and the nonce are 32 random bytes in base64url. The PKCE verifier is 43 characters.
 #[derive(Clone, PartialEq, Eq)]
@@ -144,19 +235,19 @@ fn random_token() -> Result<String, OidcError> {
 /// Builds the crate client for one set of metadata. It is a macro so the client keeps the type
 /// that `from_provider_metadata` returns, which the crate needs for `exchange_code` and `user_info`.
 /// Basic client authentication is the default. Post is used only when discovery lists
-/// `client_secret_post` and nothing else.
+/// `client_secret_post` and nothing else. An empty secret means a public client: no secret is sent.
 macro_rules! provider_client {
     ($config:expr, $redirect:expr, $metadata:expr) => {{
-        let post_only = $metadata
-            .token_endpoint_auth_methods_supported()
-            .map(|methods| {
-                !methods.is_empty() && methods.iter().all(|m| *m == CoreClientAuthMethod::ClientSecretPost)
-            })
-            .unwrap_or(false);
+        let post_only = uses_post_auth(&$metadata);
+        let secret = if $config.client_secret.is_empty() {
+            None
+        } else {
+            Some(ClientSecret::new($config.client_secret.clone()))
+        };
         let client = CoreClient::from_provider_metadata(
             $metadata.clone(),
             ClientId::new($config.client_id.clone()),
-            Some(ClientSecret::new($config.client_secret.clone())),
+            secret,
         )
         .set_redirect_uri($redirect.clone());
         if post_only {
@@ -169,23 +260,39 @@ macro_rules! provider_client {
 
 /// Builds the authorization URL for one flow, from a client made by `provider_client!`. It is a
 /// macro for the same typestate reason. It asks for `openid email profile` with an S256 challenge.
+/// The scopes and extra parameters are optional. `openid` is always sent by the crate, so a
+/// caller's `openid` is skipped.
 macro_rules! build_authorize_url {
-    ($client:expr, $state:expr, $nonce:expr, $verifier:expr) => {{
+    ($client:expr, $state:expr, $nonce:expr, $verifier:expr) => {
+        build_authorize_url!(
+            $client,
+            $state,
+            $nonce,
+            $verifier,
+            &["email", "profile"],
+            &[] as &[(&str, &str)]
+        )
+    };
+    ($client:expr, $state:expr, $nonce:expr, $verifier:expr, $scopes:expr, $extra:expr) => {{
         let csrf = CsrfToken::new(($state).to_string());
         let nonce = Nonce::new(($nonce).to_string());
         let challenge = PkceCodeChallenge::from_code_verifier_sha256(&PkceCodeVerifier::new(
             ($verifier).to_string(),
         ));
-        let (url, _state, _nonce) = $client
-            .authorize_url(
-                AuthenticationFlow::<CoreResponseType>::AuthorizationCode,
-                move || csrf,
-                move || nonce,
-            )
-            .add_scope(Scope::new("email".to_string()))
-            .add_scope(Scope::new("profile".to_string()))
-            .set_pkce_challenge(challenge)
-            .url();
+        let mut request = $client.authorize_url(
+            AuthenticationFlow::<CoreResponseType>::AuthorizationCode,
+            move || csrf,
+            move || nonce,
+        );
+        for scope in $scopes {
+            if *scope != "openid" {
+                request = request.add_scope(Scope::new(scope.to_string()));
+            }
+        }
+        for (name, value) in $extra {
+            request = request.add_extra_param(name.to_string(), value.to_string());
+        }
+        let (url, _state, _nonce) = request.set_pkce_challenge(challenge).url();
         url.to_string()
     }};
 }
@@ -315,6 +422,23 @@ impl OidcProvider {
         Ok(build_authorize_url!(client, state, nonce, pkce_verifier))
     }
 
+    /// The URL for the browser with the given scopes and extra parameters. The scopes replace the
+    /// default `email profile`. `openid` in the list is skipped, because the crate always sends it.
+    /// The extra parameters go on the URL as they are (for example `access_type=offline`).
+    pub async fn authorization_url_with(
+        &self,
+        state: &str,
+        nonce: &str,
+        pkce_verifier: &str,
+        scopes: &[&str],
+        extra: &[(&str, &str)],
+    ) -> Result<String, OidcError> {
+        check_extra_params(extra)?;
+        let snapshot = self.snapshot().await?;
+        let client = provider_client!(self.config, self.redirect, snapshot.metadata);
+        Ok(build_authorize_url!(client, state, nonce, pkce_verifier, scopes, extra))
+    }
+
     /// Trades the code for tokens and checks the ID token. If the ID token has no
     /// email and the provider has a userinfo endpoint, it asks userinfo and requires the same `sub`.
     pub async fn exchange_and_verify(
@@ -323,6 +447,19 @@ impl OidcProvider {
         pkce_verifier: &str,
         nonce: &str,
     ) -> Result<VerifiedLogin, OidcError> {
+        self.exchange_and_verify_with_tokens(code, pkce_verifier, nonce)
+            .await
+            .map(|(login, _)| login)
+    }
+
+    /// The same checks as `exchange_and_verify`, and the raw tokens of the answer too. The refresh
+    /// token is `None` when the provider gave none.
+    pub async fn exchange_and_verify_with_tokens(
+        &self,
+        code: &str,
+        pkce_verifier: &str,
+        nonce: &str,
+    ) -> Result<(VerifiedLogin, TokenSet), OidcError> {
         let snapshot = self.snapshot().await?;
         let client = provider_client!(self.config, self.redirect, snapshot.metadata);
 
@@ -330,7 +467,7 @@ impl OidcProvider {
             .exchange_code(AuthorizationCode::new(code.to_string()))
             .map_err(|_| OidcError::ProviderError("the provider has no token endpoint"))?
             .set_pkce_verifier(PkceCodeVerifier::new(pkce_verifier.to_string()))
-            .request_async(&self.http)
+            .request_async(&move |request| capped_exchange(self.http.clone(), request))
             .await
             .map_err(|_| OidcError::ProviderError("the token endpoint refused the code or did not answer"))?;
 
@@ -367,11 +504,90 @@ impl OidcProvider {
             email_verified = info.email_verified();
         }
 
-        Ok(VerifiedLogin {
-            subject,
-            email,
-            email_verified,
-        })
+        let tokens = token_set(&token);
+        Ok((
+            VerifiedLogin {
+                subject,
+                email,
+                email_verified,
+            },
+            tokens,
+        ))
+    }
+
+    /// Trades a refresh token for a new access token. The answer may carry a rotated refresh
+    /// token. The error says whether the provider refused the grant.
+    pub async fn refresh_access_token(&self, refresh_token: &str) -> Result<TokenSet, RefreshError> {
+        let snapshot = self
+            .snapshot()
+            .await
+            .map_err(|_| RefreshError::Unreachable(MSG_REFRESH_UNREACHABLE))?;
+        let endpoint = snapshot
+            .metadata
+            .token_endpoint()
+            .ok_or(RefreshError::Unreachable("the provider has no token endpoint"))?;
+        let secret = (!self.config.client_secret.is_empty()).then_some(self.config.client_secret.as_str());
+        let request = refresh_request(
+            refresh_token,
+            &self.config.client_id,
+            secret,
+            uses_post_auth(&snapshot.metadata),
+        );
+        let mut builder = self
+            .http
+            .post(endpoint.as_str())
+            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(request.body);
+        if let Some((user, pass)) = request.basic {
+            builder = builder.basic_auth(user, Some(pass));
+        }
+        let response = builder
+            .send()
+            .await
+            .map_err(|_| RefreshError::Unreachable(MSG_REFRESH_UNREACHABLE))?;
+        let status = response.status();
+        // A body that cannot be read leaves the body empty. Then the parse below fails.
+        let body = read_capped(response).await.unwrap_or_default();
+        refresh_outcome(status, &body)
+    }
+
+    /// Asks the provider to revoke a refresh token (RFC 7009). The caller decides what a failure
+    /// means. The token is never logged or returned.
+    pub async fn revoke_refresh_token(&self, token: &str) -> Result<(), RevokeError> {
+        let doc: serde_json::Value = {
+            let response = self
+                .http
+                .get(discovery_url(&self.config.issuer))
+                .send()
+                .await
+                .map_err(|_| RevokeError::Failed)?;
+            if !response.status().is_success() {
+                return Err(RevokeError::Failed);
+            }
+            let body = read_capped(response).await.map_err(|_| RevokeError::Failed)?;
+            serde_json::from_slice(&body).map_err(|_| RevokeError::Failed)?
+        };
+        let endpoint = revocation_endpoint(&doc, self.config.allow_http).ok_or(RevokeError::NoEndpoint)?;
+        let (body, basic) = revoke_form(
+            token,
+            &self.config.client_id,
+            &self.config.client_secret,
+            post_auth_from_discovery(&doc),
+        );
+        let mut builder = self
+            .http
+            .post(endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body);
+        if let Some((user, pass)) = basic {
+            builder = builder.basic_auth(user, Some(pass));
+        }
+        let response = builder.send().await.map_err(|_| RevokeError::Failed)?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(RevokeError::Failed)
+        }
     }
 
     /// Returns the keys that hold the token's `kid`. If the kid is unknown, it refetches the keys
@@ -519,6 +735,191 @@ fn check_metadata_endpoints(metadata: &CoreProviderMetadata, allow_http: bool) -
         Ok(())
     } else {
         Err(OidcError::ProviderError("a discovery endpoint is not https"))
+    }
+}
+
+/// The raw tokens of a token answer, as a `TokenSet`.
+fn token_set(token: &CoreTokenResponse) -> TokenSet {
+    TokenSet {
+        access_token: token.access_token().secret().to_string(),
+        refresh_token: token.refresh_token().map(|r| r.secret().to_string()),
+        expires_in: token.expires_in().map(|d| d.as_secs()),
+    }
+}
+
+/// The revocation address of a discovery document, when it has one that the server may call.
+pub fn revocation_endpoint(discovery: &serde_json::Value, allow_http: bool) -> Option<String> {
+    let url = discovery.get("revocation_endpoint")?.as_str()?;
+    scheme_allowed(url, allow_http).then(|| url.to_string())
+}
+
+/// True when a discovery document lists `client_secret_post` and nothing else.
+pub fn post_auth_from_discovery(discovery: &serde_json::Value) -> bool {
+    discovery
+        .get("token_endpoint_auth_methods_supported")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|methods| {
+            !methods.is_empty() && methods.iter().all(|m| m.as_str() == Some("client_secret_post"))
+        })
+}
+
+/// The revoke body (RFC 7009) and, for basic client authentication, the basic pair. Built here, not
+/// in the async caller, so no serializer is held across an await. A public client sends its ID only.
+fn revoke_form(
+    token: &str,
+    client_id: &str,
+    client_secret: &str,
+    post_auth: bool,
+) -> (String, Option<(String, String)>) {
+    let mut form = form_urlencoded::Serializer::new(String::new());
+    form.append_pair("token", token);
+    form.append_pair("token_type_hint", "refresh_token");
+    if client_secret.is_empty() {
+        form.append_pair("client_id", client_id);
+        return (form.finish(), None);
+    }
+    if post_auth {
+        form.append_pair("client_id", client_id);
+        form.append_pair("client_secret", client_secret);
+        return (form.finish(), None);
+    }
+    let basic = (
+        form_urlencoded::byte_serialize(client_id.as_bytes()).collect::<String>(),
+        form_urlencoded::byte_serialize(client_secret.as_bytes()).collect::<String>(),
+    );
+    (form.finish(), Some(basic))
+}
+
+/// Why a revoke did not happen. Neither holds provider text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevokeError {
+    /// The discovery document lists no revocation address the server may call.
+    NoEndpoint,
+    /// The discovery or the revoke request failed, or the provider refused it.
+    Failed,
+}
+
+/// True when discovery lists `client_secret_post` and nothing else. Otherwise basic is used.
+pub fn uses_post_auth(metadata: &CoreProviderMetadata) -> bool {
+    metadata
+        .token_endpoint_auth_methods_supported()
+        .map(|methods| {
+            !methods.is_empty() && methods.iter().all(|m| *m == CoreClientAuthMethod::ClientSecretPost)
+        })
+        .unwrap_or(false)
+}
+
+/// The refresh grant as sent: the form body, and the basic pair when basic authentication is used.
+/// The client secret sits in one of the two, never in both.
+pub struct RefreshRequest {
+    pub body: String,
+    pub basic: Option<(String, String)>,
+}
+
+impl fmt::Debug for RefreshRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefreshRequest")
+            .field("body", &"<hidden>")
+            .field("basic", &self.basic.as_ref().map(|_| "<hidden>"))
+            .finish()
+    }
+}
+
+/// Builds the refresh grant (RFC 6749, section 6). Pure, so tests can check the form. With no
+/// secret the client is public and sends its ID in the body. With a secret it sends both in the
+/// body (`post_auth`), or in a basic header with both values form-encoded.
+pub fn refresh_request(
+    refresh_token: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    post_auth: bool,
+) -> RefreshRequest {
+    let mut form = form_urlencoded::Serializer::new(String::new());
+    form.append_pair("grant_type", "refresh_token");
+    form.append_pair("refresh_token", refresh_token);
+    match client_secret {
+        None => {
+            form.append_pair("client_id", client_id);
+            RefreshRequest {
+                body: form.finish(),
+                basic: None,
+            }
+        }
+        Some(secret) if post_auth => {
+            form.append_pair("client_id", client_id);
+            form.append_pair("client_secret", secret);
+            RefreshRequest {
+                body: form.finish(),
+                basic: None,
+            }
+        }
+        Some(secret) => RefreshRequest {
+            body: form.finish(),
+            basic: Some((
+                form_urlencoded::byte_serialize(client_id.as_bytes()).collect(),
+                form_urlencoded::byte_serialize(secret.as_bytes()).collect(),
+            )),
+        },
+    }
+}
+
+/// Maps a refresh answer to the outcome. Status 400, 401 and 403 are `Refused`, whatever the body
+/// says. Every other error status is `Unreachable`, including 5xx. A 200 answer is read for
+/// `access_token` (required), `refresh_token` and `expires_in`. A bad 200 body is `Unreachable`.
+pub fn refresh_outcome(status: reqwest::StatusCode, body: &[u8]) -> Result<TokenSet, RefreshError> {
+    if matches!(status.as_u16(), 400 | 401) {
+        return Err(if oauth_error_code(body).as_deref() == Some("invalid_grant") {
+            RefreshError::Refused
+        } else {
+            RefreshError::Rejected
+        });
+    }
+    if status.as_u16() == 403 {
+        return Err(RefreshError::Rejected);
+    }
+    if !status.is_success() {
+        return Err(RefreshError::Unreachable(MSG_REFRESH_UNREACHABLE));
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| RefreshError::Unreachable(MSG_REFRESH_UNREACHABLE))?;
+    let access_token = value
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|t| !t.is_empty())
+        .ok_or(RefreshError::Unreachable(MSG_REFRESH_UNREACHABLE))?;
+    Ok(TokenSet {
+        access_token: access_token.to_string(),
+        refresh_token: value
+            .get("refresh_token")
+            .and_then(serde_json::Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string),
+        expires_in: value.get("expires_in").and_then(serde_json::Value::as_u64),
+    })
+}
+
+/// Parameter names that the client sets itself. An extra parameter may not use one of them,
+/// in any letter case.
+const PROTOCOL_PARAMS: [&str; 8] = [
+    "response_type",
+    "client_id",
+    "redirect_uri",
+    "scope",
+    "state",
+    "nonce",
+    "code_challenge",
+    "code_challenge_method",
+];
+
+/// Refuses an extra parameter whose name is a protocol parameter. Pure, so tests can call it.
+pub fn check_extra_params(extra: &[(&str, &str)]) -> Result<(), OidcError> {
+    let clash = extra
+        .iter()
+        .any(|(name, _)| PROTOCOL_PARAMS.iter().any(|p| p.eq_ignore_ascii_case(name)));
+    if clash {
+        Err(OidcError::Config("an extra parameter names a protocol parameter"))
+    } else {
+        Ok(())
     }
 }
 
@@ -994,6 +1395,187 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
         assert_eq!(e.reason(), "token_invalid");
         assert_eq!(e.to_string(), "token_invalid: the nonce does not match");
         assert_eq!(OidcError::ProviderError("x").reason(), "provider_error");
+    }
+
+    #[test]
+    fn invalid_grant_on_400_or_401_marks_the_grant_refused() {
+        for code in [400u16, 401] {
+            let status = reqwest::StatusCode::from_u16(code).expect("status");
+            assert_eq!(refresh_outcome(status, br#"{"error":"invalid_grant"}"#), Err(RefreshError::Refused));
+        }
+    }
+
+    #[test]
+    fn other_oauth_errors_on_400_or_401_keep_the_status() {
+        for code in [400u16, 401] {
+            let status = reqwest::StatusCode::from_u16(code).expect("status");
+            for body in [
+                br#"{"error":"invalid_client"}"#.as_slice(),
+                br#"{"error":"unauthorized_client"}"#.as_slice(),
+                br#"{"error":"invalid_scope"}"#.as_slice(),
+                b"<html>no</html>".as_slice(),
+                b"".as_slice(),
+            ] {
+                assert_eq!(refresh_outcome(status, body), Err(RefreshError::Rejected));
+            }
+        }
+    }
+
+    #[test]
+    fn a_403_keeps_the_status_whatever_the_body() {
+        let status = reqwest::StatusCode::FORBIDDEN;
+        assert_eq!(refresh_outcome(status, br#"{"error":"invalid_grant"}"#), Err(RefreshError::Rejected));
+    }
+
+    #[test]
+    fn revocation_needs_an_endpoint_the_server_may_call() {
+        let with = serde_json::json!({ "revocation_endpoint": "https://auth.example.test/revoke" });
+        assert_eq!(revocation_endpoint(&with, false).as_deref(), Some("https://auth.example.test/revoke"));
+        let plain = serde_json::json!({ "revocation_endpoint": "http://auth.example.test/revoke" });
+        assert_eq!(revocation_endpoint(&plain, false), None, "http is refused without the test switch");
+        assert!(revocation_endpoint(&serde_json::json!({}), false).is_none());
+    }
+
+    #[test]
+    fn post_auth_is_read_from_the_discovery_methods() {
+        let post = serde_json::json!({ "token_endpoint_auth_methods_supported": ["client_secret_post"] });
+        assert!(post_auth_from_discovery(&post));
+        let both = serde_json::json!({ "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"] });
+        assert!(!post_auth_from_discovery(&both));
+        assert!(!post_auth_from_discovery(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn refresh_5xx_and_other_errors_are_unreachable() {
+        for code in [500u16, 502, 503, 404, 429] {
+            let status = reqwest::StatusCode::from_u16(code).expect("status");
+            assert_eq!(
+                refresh_outcome(status, br#"{"error":"invalid_grant"}"#),
+                Err(RefreshError::Unreachable(MSG_REFRESH_UNREACHABLE))
+            );
+        }
+    }
+
+    #[test]
+    fn a_good_refresh_answer_gives_the_tokens() {
+        let ok = reqwest::StatusCode::OK;
+        let set = refresh_outcome(
+            ok,
+            br#"{"access_token":"new-access","expires_in":3599,"refresh_token":"rotated"}"#,
+        )
+        .expect("tokens");
+        assert_eq!(set.access_token, "new-access");
+        assert_eq!(set.expires_in, Some(3599));
+        assert_eq!(set.refresh_token.as_deref(), Some("rotated"));
+        let plain = refresh_outcome(ok, br#"{"access_token":"a"}"#).expect("tokens");
+        assert_eq!(plain.refresh_token, None);
+        assert_eq!(plain.expires_in, None);
+    }
+
+    #[test]
+    fn a_bad_200_body_is_unreachable() {
+        let ok = reqwest::StatusCode::OK;
+        let unreachable = Err(RefreshError::Unreachable(MSG_REFRESH_UNREACHABLE));
+        assert_eq!(refresh_outcome(ok, b"not json"), unreachable);
+        assert_eq!(refresh_outcome(ok, b""), unreachable);
+        assert_eq!(refresh_outcome(ok, br#"{"access_token":""}"#), unreachable);
+        assert_eq!(refresh_outcome(ok, br#"{"expires_in":3600}"#), unreachable);
+    }
+
+    #[test]
+    fn a_public_client_sends_its_id_and_no_secret() {
+        let req = refresh_request("r+1", "pdm client", None, false);
+        assert_eq!(req.body, "grant_type=refresh_token&refresh_token=r%2B1&client_id=pdm+client");
+        assert_eq!(req.basic, None);
+    }
+
+    #[test]
+    fn post_auth_puts_both_values_in_the_body() {
+        let req = refresh_request("r", "id", Some("s3cret"), true);
+        assert!(req.body.contains("client_id=id"));
+        assert!(req.body.contains("client_secret=s3cret"));
+        assert_eq!(req.basic, None);
+    }
+
+    #[test]
+    fn basic_auth_keeps_the_secret_out_of_the_body_and_encodes_it() {
+        let req = refresh_request("r", "id", Some("a b+c"), false);
+        assert!(!req.body.contains("client_secret"));
+        assert!(!req.body.contains("client_id"));
+        assert_eq!(req.basic, Some(("id".to_string(), "a+b%2Bc".to_string())));
+        assert!(!format!("{req:?}").contains("a+b"));
+    }
+
+    #[test]
+    fn extra_parameters_may_not_name_a_protocol_parameter_in_any_case() {
+        assert!(check_extra_params(&[("access_type", "offline"), ("prompt", "consent")]).is_ok());
+        for name in ["state", "STATE", "Redirect_URI", "code_challenge_method", "scope", "Nonce"] {
+            assert_eq!(
+                check_extra_params(&[(name, "x")]),
+                Err(OidcError::Config("an extra parameter names a protocol parameter")),
+                "{name} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn token_set_keeps_the_tokens_and_hides_them_in_debug() {
+        let token: CoreTokenResponse = serde_json::from_value(json!({
+            "access_token": "access-value-under-test",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "refresh-value-under-test",
+        }))
+        .expect("token response");
+        let set = token_set(&token);
+        assert_eq!(set.access_token, "access-value-under-test");
+        assert_eq!(set.refresh_token.as_deref(), Some("refresh-value-under-test"));
+        assert_eq!(set.expires_in, Some(3600));
+        let shown = format!("{set:?}");
+        assert!(!shown.contains("access-value-under-test"));
+        assert!(!shown.contains("refresh-value-under-test"));
+    }
+
+    #[test]
+    fn token_set_without_refresh_token_or_expiry() {
+        let token: CoreTokenResponse = serde_json::from_value(json!({
+            "access_token": "a", "token_type": "Bearer",
+        }))
+        .expect("token response");
+        let set = token_set(&token);
+        assert_eq!(set.refresh_token, None);
+        assert_eq!(set.expires_in, None);
+    }
+
+    #[test]
+    fn authorization_url_takes_scopes_and_extra_parameters_once() {
+        let metadata: CoreProviderMetadata =
+            serde_json::from_value(metadata_json("https://auth.example.test/application/o/pdm/")).expect("metadata");
+        let config = settings(ISSUER, false);
+        let redirect = RedirectUrl::new(config.redirect_uri.clone()).expect("redirect");
+        let client = provider_client!(config, redirect, metadata);
+        let verifier = "v".repeat(43);
+        let scopes = ["openid", "email", "https://www.googleapis.com/auth/gmail.send"];
+        let extra = [("access_type", "offline"), ("prompt", "consent")];
+        let url = build_authorize_url!(client, "state-value", NONCE, verifier, &scopes, &extra);
+        assert!(url.contains("access_type=offline"));
+        assert!(url.contains("prompt=consent"));
+        assert!(url.contains("gmail.send"));
+        assert!(!url.contains("profile"));
+        assert_eq!(url.matches("openid").count(), 1, "openid is sent once: {url}");
+    }
+
+    #[test]
+    fn default_authorization_url_is_unchanged_by_the_new_macro_arm() {
+        let metadata: CoreProviderMetadata =
+            serde_json::from_value(metadata_json("https://auth.example.test/application/o/pdm/")).expect("metadata");
+        let config = settings(ISSUER, false);
+        let redirect = RedirectUrl::new(config.redirect_uri.clone()).expect("redirect");
+        let client = provider_client!(config, redirect, metadata);
+        let verifier = "v".repeat(43);
+        let url = build_authorize_url!(client, "state-value", NONCE, verifier);
+        assert!(!url.contains("access_type"));
+        assert!(url.contains("scope=openid+email+profile") || url.contains("scope=openid%20email%20profile"));
     }
 
     fn metadata_json(base: &str) -> Value {
