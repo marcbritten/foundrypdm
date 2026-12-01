@@ -6124,6 +6124,10 @@ pub struct CreateLaserNestReq {
     /// Optimize part pairs (preference).
     #[serde(default)]
     pub optimized_pairs: bool,
+    /// Seat remaining copies in the cut-outs of already-placed parts, which
+    /// saves material (fewer sheets).
+    #[serde(default)]
+    pub nest_in_cutouts: bool,
     /// Source unit for part DXFs that declare no `$INSUNITS` and have no
     /// per-part override: "mm", "in", or "auto" (default — honour the file's
     /// `$INSUNITS`, falling back to mm when the file is unitless). When
@@ -7360,6 +7364,7 @@ pub async fn create_laser_nest(
         auto_sheet_origins: body.auto_sheet_origins,
         fill_all_sheets: body.fill_all_sheets,
         optimized_pairs: body.optimized_pairs,
+        nest_in_cutouts: body.nest_in_cutouts,
         sheet_defs,
         chord_tol_mm: pdm_nesting::part::DEFAULT_CHORD_TOL,
         join_tol_mm: pdm_nesting::part::DEFAULT_JOIN_TOL,
@@ -7521,6 +7526,7 @@ pub async fn rerun_laser_nest(
         auto_sheet_origins: parent.auto_sheet_origins,
         fill_all_sheets: parent.fill_all_sheets,
         optimized_pairs: parent.optimized_pairs,
+        nest_in_cutouts: parent.nest_in_cutouts,
         sheet_defs: parent.sheet_defs.0.clone(),
         chord_tol_mm: parent.chord_tol_mm,
         join_tol_mm: parent.join_tol_mm,

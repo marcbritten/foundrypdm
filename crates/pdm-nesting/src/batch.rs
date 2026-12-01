@@ -348,6 +348,19 @@ pub fn run_batch<F: Fn(&SolverInstance) -> Result<SolverSolution, solver::Solver
             layout,
             strip_width,
         });
+        // Copies that would need another sheet can still sit inside a
+        // cut-out of one already placed (opt-in, `cfg.nest_in_cutouts`).
+        if cfg.nest_in_cutouts {
+            crate::cutouts::pull_into_cutouts(
+                &mut remaining,
+                &mut sheets,
+                lines,
+                parts,
+                cfg,
+                &mapping,
+                start + budget,
+            );
+        }
     }
 
     if remaining.is_empty() {
