@@ -2869,6 +2869,7 @@ function ncDefaultState(){
     margin: 0.39, grain: "along_length", corner: "lower_left", fill: "auto",
     guillotine: false, autoOrigins: true, ssd: 0, originX: 0, originY: 0,
     spacingX: 0.2, spacingY: 0.2, addLabels: false, optPairs: false, fillAll: false,
+    nestInCutouts: false,
     partUnit: "auto",
     // Panel bookkeeping. The org defaults are applied once per fresh panel, so
     // leaving the view and coming back keeps the user's edits.
@@ -2894,6 +2895,7 @@ function ncApplyDefaults(d){
   if (d.nestingCorner) NC.corner = d.nestingCorner;
   if (d.guillotine != null) NC.guillotine = d.guillotine;
   if (d.addPartLabels != null) NC.addLabels = d.addPartLabels;
+  if (d.nestInCutouts != null) NC.nestInCutouts = d.nestInCutouts;
   if (d.partUnit) NC.partUnit = d.partUnit;
 }
 
@@ -3372,6 +3374,7 @@ function ncPartParamsHtml(){
         ncLenInput("nc_spy", "Part spacing, vertical", NC.spacingY, "spacingY") +
       "</div>" +
       "<div class='nc-row'><label class='nc-check'><input id='nc_addlabels' type='checkbox'" + (NC.addLabels?" checked":"") + "> Add part labels</label></div>" +
+      "<div class='nc-row'><label class='nc-check'><input id='nc_nestcutouts' type='checkbox'" + (NC.nestInCutouts?" checked":"") + "> Nest in cut-outs</label></div>" +
       "<div class='nc-row'><label>Part source unit<select id='nc_punit'>" + ncOpt([["auto","Auto (file units)"],["in","Inches"],["mm","Millimetres"]], NC.partUnit) + "</select></label></div>" +
       ncAdvisory("ncAdvAll",
         "<div class='nc-row2'>" +
@@ -3451,6 +3454,7 @@ function ncBindParams(){
   ncBindLen("nc_spx", v => { NC.spacingX = v; });
   ncBindLen("nc_spy", v => { NC.spacingY = v; });
   ncBind("nc_addlabels", t => NC.addLabels = t.checked);
+  ncBind("nc_nestcutouts", t => NC.nestInCutouts = t.checked);
   ncBind("nc_optpairs", t => NC.optPairs = t.checked);
   ncBind("nc_fillall", t => NC.fillAll = t.checked);
   ncBind("nc_punit", t => NC.partUnit = t.value);
@@ -3580,6 +3584,7 @@ async function queueLaserNest(){
     auto_sheet_origins: NC.autoOrigins,
     fill_all_sheets: NC.fillAll,
     optimized_pairs: NC.optPairs,
+    nest_in_cutouts: NC.nestInCutouts,
     default_part_unit: NC.partUnit !== "auto" ? NC.partUnit : undefined,
     parts: lines,
   };
@@ -3588,18 +3593,37 @@ async function queueLaserNest(){
     NC.busy = true; q.disabled = true; q.textContent = "Queueing…";
     const pre = await api("POST", "/laser-nests/validate", body);
     if (pre && pre.ok === false){
-      // Show each problem on its part line, and what to do, on the Parts tab.
-      NC.preflight = {};
-      (pre.problems || []).forEach(p => { NC.preflight[p.item_id] = p.problem; });
       const n = (pre.problems || []).length, msgs = [];
       if (n) msgs.push(n === 1 ? "One part line needs attention (marked below)." : n + " part lines need attention (marked below).");
       if (pre.mixed_material) msgs.push("The parts are different materials: nest each material separately.");
       if (pre.mixed_thickness) msgs.push("The parts are different thicknesses: nest each thickness separately.");
-      NC.preflightMsg = msgs.join(" ");
-      NC.busy = false; q.textContent = "Queue nest";
-      ncSwitchTab("parts");
-      ncRerenderParts();
-      return;
+      // Only materials or thicknesses differ, no part line is broken: that is
+      // the user's call, not an error — ask to nest them together anyway.
+      const mixedOnly = n === 0 && (pre.mixed_material || pre.mixed_thickness);
+      if (mixedOnly){
+        const reasons = [];
+        if (pre.mixed_material) reasons.push("materials");
+        if (pre.mixed_thickness) reasons.push("thicknesses");
+        if (!confirm("The selected parts have different " + reasons.join(" and ") +
+            ". Nest them in the same run anyway?")){
+          NC.preflight = {};
+          NC.preflightMsg = msgs.join(" ");
+          NC.busy = false; q.textContent = "Queue nest";
+          ncSwitchTab("parts");
+          ncRerenderParts();
+          return;
+        }
+        body.mixed_ok = true;
+      } else {
+        // Show each problem on its part line, and what to do, on the Parts tab.
+        NC.preflight = {};
+        (pre.problems || []).forEach(p => { NC.preflight[p.item_id] = p.problem; });
+        NC.preflightMsg = msgs.join(" ");
+        NC.busy = false; q.textContent = "Queue nest";
+        ncSwitchTab("parts");
+        ncRerenderParts();
+        return;
+      }
     }
     const r = await api("POST", "/laser-nests", body);
     NC = ncDefaultState();
@@ -3643,6 +3667,7 @@ function editNestAsNew(n, parts){
   NC.fill = n.fill_direction || "auto";
   NC.guillotine = !!n.guillotine; NC.autoOrigins = n.auto_sheet_origins !== false;
   NC.addLabels = !!n.add_part_labels; NC.optPairs = !!n.optimized_pairs; NC.fillAll = !!n.fill_all_sheets;
+  NC.nestInCutouts = !!n.nest_in_cutouts;
   // Stored as a concrete unit; "mm" behaves like Auto (a file's own units win).
   NC.partUnit = n.default_part_unit === "in" ? "in" : "auto";
   NC.lines = [...parts].sort((a, b) => (a.ordinal || 0) - (b.ordinal || 0)).map(p => ({
@@ -6845,7 +6870,8 @@ const NEST_LEN_FIELDS = [["nd-width","width","Sheet width"],["nd-length","length
   ["nd-margin","margin","Sheet margin"],["nd-spx","spacingX","Part spacing (H)"],["nd-spy","spacingY","Part spacing (V)"]];
 function nestDefaultsBody(f){
   const body = { units: f.units, partUnit: f.partUnit, grainDirection: f.grainDirection,
-    nestingCorner: f.nestingCorner, guillotine: !!f.guillotine, addPartLabels: !!f.addPartLabels };
+    nestingCorner: f.nestingCorner, guillotine: !!f.guillotine, addPartLabels: !!f.addPartLabels,
+    nestInCutouts: !!f.nestInCutouts };
   const bad = [];
   for (const [, key, label] of NEST_LEN_FIELDS){
     const s = String(f[key] ?? "").trim();
@@ -6996,6 +7022,7 @@ async function viewSettings(v){
         nd.nestingCorner || "lower_left", Object.assign({ hint:"Default: Lower left." }, ro)) +
       "<div class='modal-field'><label><input id='nd-gull' type='checkbox' style='width:auto'" + (nd.guillotine?" checked":"") + (canEdit?"":" disabled") + "> Guillotine cut</label>" + setHint("nd-gull", "Default: off.") + "</div>" +
       "<div class='modal-field'><label><input id='nd-labels' type='checkbox' style='width:auto'" + (nd.addPartLabels?" checked":"") + (canEdit?"":" disabled") + "> Add part labels</label>" + setHint("nd-labels", "Default: off.") + "</div>" +
+      "<div class='modal-field'><label><input id='nd-cutouts' type='checkbox' style='width:auto'" + (nd.nestInCutouts?" checked":"") + (canEdit?"":" disabled") + "> Nest in cut-outs</label>" + setHint("nd-cutouts", "Seat part copies inside open cut-outs of already-placed parts, so a run finishes on fewer sheets. Default: off.") + "</div>" +
     "</div>" +
     (canEdit ? "<div class='row' style='margin-top:10px'><button id='nd-save'>Save nesting defaults</button>" + unsavedHTML() + "</div>" : "") +
     "</div>" +
@@ -7134,7 +7161,8 @@ async function viewSettings(v){
   if (ndSave) ndSave.onclick = async () => {
     const f = { units: $("nd-units").value, partUnit: $("nd-punit").value,
       grainDirection: $("nd-grain").value, nestingCorner: $("nd-corner").value,
-      guillotine: $("nd-gull").checked, addPartLabels: $("nd-labels").checked };
+      guillotine: $("nd-gull").checked, addPartLabels: $("nd-labels").checked,
+      nestInCutouts: $("nd-cutouts").checked };
     for (const [id, key] of NEST_LEN_FIELDS) f[key] = $(id).value;
     const { body, bad } = nestDefaultsBody(f);
     if (bad.length){

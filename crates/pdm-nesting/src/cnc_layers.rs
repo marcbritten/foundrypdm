@@ -10,6 +10,10 @@
 //! each pocket on `POCKET_<side>_Z<z0>_TO_<z1>_MM`, with z measured up from the flat's bottom
 //! face. [`relayer_solidcraft_flat`] renames those layers in the DXF text, so the depth comes
 //! from the model, not from a hand-named layer.
+//!
+//! An island, a boss left standing inside a pocket, is a hole of the pocket's region. SolidCraft
+//! writes it on the pocket's layer too, so it becomes `DEPTH_<mm>` with its pocket. Router CAM
+//! must take the pocket and its islands as one region, or the pocket cuts the boss away.
 
 use std::fmt;
 
