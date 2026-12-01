@@ -6138,6 +6138,11 @@ pub struct CreateLaserNestReq {
     pub seed: Option<i64>,
     #[serde(default)]
     pub parts: Vec<NestPartReq>,
+    /// When set, parts that don't all share the same material/thickness are
+    /// allowed in one run: the user was asked and confirmed to nest them
+    /// together anyway.
+    #[serde(default)]
+    pub mixed_ok: bool,
 }
 
 #[derive(Deserialize)]
@@ -7320,17 +7325,20 @@ pub async fn create_laser_nest(
     for p in &body.parts {
         resolved.push(resolve_part_source(&state, org, p).await?);
     }
-    // Mixed material/thickness within one run is rejected.
-    for w in resolved.windows(2) {
-        if w[0].material != w[1].material {
-            return Err(AppError(PdmError::Validation(
-                "all parts in a nest must share the same material (use separate runs)".into(),
-            )));
-        }
-        if w[0].thickness_mm != w[1].thickness_mm {
-            return Err(AppError(PdmError::Validation(
-                "all parts in a nest must share the same thickness (use separate runs)".into(),
-            )));
+    // Mixed material/thickness within one run is rejected unless the user
+    // confirmed to nest the different parts together anyway (mixed_ok).
+    if !body.mixed_ok {
+        for w in resolved.windows(2) {
+            if w[0].material != w[1].material {
+                return Err(AppError(PdmError::Validation(
+                    "all parts in a nest must share the same material (use separate runs)".into(),
+                )));
+            }
+            if w[0].thickness_mm != w[1].thickness_mm {
+                return Err(AppError(PdmError::Validation(
+                    "all parts in a nest must share the same thickness (use separate runs)".into(),
+                )));
+            }
         }
     }
     let material = body

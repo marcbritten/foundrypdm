@@ -3587,18 +3587,37 @@ async function queueLaserNest(){
     NC.busy = true; q.disabled = true; q.textContent = "Queueing…";
     const pre = await api("POST", "/laser-nests/validate", body);
     if (pre && pre.ok === false){
-      // Show each problem on its part line, and what to do, on the Parts tab.
-      NC.preflight = {};
-      (pre.problems || []).forEach(p => { NC.preflight[p.item_id] = p.problem; });
       const n = (pre.problems || []).length, msgs = [];
       if (n) msgs.push(n === 1 ? "One part line needs attention (marked below)." : n + " part lines need attention (marked below).");
       if (pre.mixed_material) msgs.push("The parts are different materials: nest each material separately.");
       if (pre.mixed_thickness) msgs.push("The parts are different thicknesses: nest each thickness separately.");
-      NC.preflightMsg = msgs.join(" ");
-      NC.busy = false; q.textContent = "Queue nest";
-      ncSwitchTab("parts");
-      ncRerenderParts();
-      return;
+      // Only materials or thicknesses differ, no part line is broken: that is
+      // the user's call, not an error — ask to nest them together anyway.
+      const mixedOnly = n === 0 && (pre.mixed_material || pre.mixed_thickness);
+      if (mixedOnly){
+        const reasons = [];
+        if (pre.mixed_material) reasons.push("materials");
+        if (pre.mixed_thickness) reasons.push("thicknesses");
+        if (!confirm("The selected parts have different " + reasons.join(" and ") +
+            ". Nest them in the same run anyway?")){
+          NC.preflight = {};
+          NC.preflightMsg = msgs.join(" ");
+          NC.busy = false; q.textContent = "Queue nest";
+          ncSwitchTab("parts");
+          ncRerenderParts();
+          return;
+        }
+        body.mixed_ok = true;
+      } else {
+        // Show each problem on its part line, and what to do, on the Parts tab.
+        NC.preflight = {};
+        (pre.problems || []).forEach(p => { NC.preflight[p.item_id] = p.problem; });
+        NC.preflightMsg = msgs.join(" ");
+        NC.busy = false; q.textContent = "Queue nest";
+        ncSwitchTab("parts");
+        ncRerenderParts();
+        return;
+      }
     }
     const r = await api("POST", "/laser-nests", body);
     NC = ncDefaultState();

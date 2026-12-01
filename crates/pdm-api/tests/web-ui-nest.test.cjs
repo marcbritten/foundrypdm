@@ -369,6 +369,34 @@ test("preflight problems show on their part line, not in a passing toast", async
   assert.equal(ctx.dom.$("ncQueue").textContent, "Queue nest");
 });
 
+test("mixed material/thickness only asks to nest anyway and creates when confirmed", async () => {
+  const created = [];
+  const ctx = loadNest({ confirm: () => true, api: async (m, url, body) => {
+    if (url === "/laser-nests/validate") return { ok: false, problems: [], mixed_material: true };
+    created.push(body); return { nest: { status: "queued" } };
+  } });
+  const NC = ctx.nc(); NC.cands = cands; NC.lines = [ctx.ncDefaultLine("a"), ctx.ncDefaultLine("b")];
+  ctx.dom.$("nc_name").value = "N";
+  await ctx.queueLaserNest();
+  assert.equal(created.length, 1, "confirms and queues the run");
+  assert.equal(created[0].mixed_ok, true, "tells the server the mix was confirmed");
+});
+
+test("declining the 'nest anyway' prompt keeps the panel open and does not create", async () => {
+  const created = [];
+  const ctx = loadNest({ confirm: () => false, api: async (m, url, body) => {
+    if (url === "/laser-nests/validate") return { ok: false, problems: [], mixed_thickness: true };
+    created.push(body); return { nest: { status: "queued" } };
+  } });
+  const NC = ctx.nc(); NC.cands = cands; NC.lines = [ctx.ncDefaultLine("a"), ctx.ncDefaultLine("b")];
+  ctx.dom.$("nc_name").value = "N";
+  await ctx.queueLaserNest();
+  assert.equal(created.length, 0, "declining does not queue a run");
+  assert.equal(ctx.nc().tab, "parts", "stays on the parts tab");
+  assert.match(ctx.nc().preflightMsg, /different thicknesses/);
+  assert.equal(ctx.dom.$("ncQueue").textContent, "Queue nest");
+});
+
 test("nest previews take drawing colors from theme tokens", () => {
   const ctx = loadNest();
   const NC = ctx.nc(); NC.cands = cands;
