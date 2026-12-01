@@ -64,6 +64,11 @@ use Need::{Admin, Editor, Operator, Public, Viewer};
 pub const POLICY: &[(&str, &str, Need)] = &[
     // Signing in and out, and one's own account.
     ("POST", "/auth/login", Public),
+    // Company sign-in: the config, the start, the provider's return and the collect. No one is signed in yet.
+    ("GET", "/auth/oidc/config", Public),
+    ("POST", "/auth/oidc/start", Public),
+    ("GET", "/auth/oidc/callback", Public),
+    ("POST", "/auth/oidc/collect", Public),
     // One-time password links, used before any sign-in. The routes check the link itself.
     ("POST", "/auth/password-link/check", Public),
     ("POST", "/auth/password-link", Public),
@@ -153,6 +158,10 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/users/{user_id}/tokens", Admin),
     // Outside accounts and project members. The handlers check the admin role too.
     ("PUT", "/users/{user_id}/kind", Admin),
+    // Company sign-in admin controls. The handlers also check the sign-in rules and the link rules.
+    ("PUT", "/users/{user_id}/sign-in", Admin),
+    ("POST", "/users/{user_id}/sso-link/confirm", Admin),
+    ("DELETE", "/users/{user_id}/sso-link", Admin),
     ("GET", "/projects/{project_id}/members", Admin),
     ("PUT", "/projects/{project_id}/members/{user_id}", Admin),
     ("DELETE", "/projects/{project_id}/members/{user_id}", Admin),

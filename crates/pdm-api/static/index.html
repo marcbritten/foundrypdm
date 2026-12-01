@@ -96,6 +96,9 @@ try { if (/[?&]nobrand(?:[=&]|$)/.test(location.search)) document.getElementById
   <div class="auth-card">
     <div class="auth-logo"><span class="mark" data-brand-mark>⬢</span><span data-brand-name>Foundry PDM</span></div>
     <p class="auth-sub">Engineering product-data workspace</p>
+    <div id="sso-box" class="f" hidden><button id="sso-start" type="button" class="primary"></button>
+      <p id="sso-note" class="auth-note" hidden>Staff: use the company sign-in. Outside accounts: use your email and password.</p></div>
+    <div id="sso-msg" class="errbox" role="alert" hidden></div>
     <form id="signin-form">
       <h3 class="auth-h">Sign in</h3>
       <div class="f"><label for="login_email">Email</label><input id="login_email" inputmode="email" autocomplete="username" spellcheck="false"></div>

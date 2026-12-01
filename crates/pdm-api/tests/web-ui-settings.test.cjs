@@ -102,7 +102,7 @@ test("a blank nest length says what the panel will use, in the unit shown", () =
 const SETTINGS_FNS = ["viewSettings", "setSectionState", "wireDirty", "unsavedEdits", "guardUnsavedEdits",
   "saveSection", "unsavedHTML", "setHint", "setInput", "setSelect", "secretHint", "nestDefaultsBody",
   "lengthToMm", "mmToText", "nestBlankHint", "fieldProblem", "prefixTable", "wirePrefixTable", "themePickerHTML",
-  "markPicked", "wireThemePicker", "gpuPickerHTML", "wireGpuPicker", "mailWarning", "mailWarnHTML"];
+  "markPicked", "wireThemePicker", "gpuPickerHTML", "wireGpuPicker", "mailWarning", "mailWarnHTML", "myPasswordAllowed"];
 
 async function settingsHarness(mailGet, putError){
   const { $ } = stubDom();
@@ -110,7 +110,7 @@ async function settingsHarness(mailGet, putError){
   let renders = 0;
   const v = stubEl("view");
   const ctx = loadFunctions(SETTINGS_FNS, {
-    $, ROUTE:{ name:"settings" }, TOOL:{}, window:{ addEventListener(){} }, document:{ querySelector: () => null },
+    $, ROUTE:{ name:"settings" }, TOOL:{}, ME: null, window:{ addEventListener(){} }, document:{ querySelector: () => null },
     location:{ origin:"http://pdm.test" }, localStorage:{ getItem: () => null },
     esc: s => String(s ?? ""), isRole: () => true, myName: () => "Admin", currentTheme: () => "dark",
     THEMES: constValue("THEMES"), GPU_POLICIES: constValue("GPU_POLICIES"),
@@ -374,8 +374,8 @@ test("reset password shows the new password after it is set", async () => {
 
 function inviteHarness(apiImpl, users){
   const dialogs = [], notes = [], resets = [];
-  const c = loadFunctions(["roleOptions", "inviteUser", "findUserByEmail", "inviteMailFailed"], {
-    USERS: users || [], esc: s => String(s), render(){}, toast: m => notes.push(m), resetPassword: async u => resets.push(u.id),
+  const c = loadFunctions(["roleOptions", "inviteUser", "findUserByEmail", "inviteMailFailed", "userPasswordAllowed"], {
+    USERS: users || [], SSO_ON: false, esc: s => String(s), render(){}, toast: m => notes.push(m), resetPassword: async u => resets.push(u.id),
     api: apiImpl,
     openModal: async (title, fields, submit, extra) => {
       dialogs.push({ title, submit, extra });
@@ -418,7 +418,7 @@ test("a failed invite that created nothing keeps the invite dialog open with the
 test("Invite user is disabled with a reason when no mail server is set up", async () => {
   const { $ } = stubDom();
   const v = stubEl("view");
-  const c = loadFunctions(["viewAdmin", "usersTable", "auditTable", "themePickerHTML", "wireThemePicker", "markPicked"], {
+  const c = loadFunctions(["viewAdmin", "usersTable", "auditTable", "themePickerHTML", "wireThemePicker", "markPicked", "ssoLoadConfig", "ssoSignInCell", "ssoButtons", "userPasswordAllowed", "myPasswordAllowed"], {
     $, v, esc: s => String(s ?? ""), isRole: () => true, myName: () => "Admin", ME:{ user:{ role:"admin" } },
     currentTheme: () => "dark", THEMES: constValue("THEMES"), THEME_SWATCHES: constValue("THEME_SWATCHES"), userAv: () => "", fmtDate: () => "", actorName: () => "",
     USERS: [], UMAP: {}, go(){}, addUser(){}, inviteUser(){}, giveToken(){}, resetPassword(){}, editUser(){}, toggleUserActive(){},
@@ -426,7 +426,7 @@ test("Invite user is disabled with a reason when no mail server is set up", asyn
   await c.viewAdmin(v);
   assert.match(v.innerHTML, /id='invbtn' disabled/);
   assert.match(v.innerHTML, /needs a mail server/);
-  const withMail = loadFunctions(["viewAdmin", "usersTable", "auditTable", "themePickerHTML", "wireThemePicker", "markPicked"], {
+  const withMail = loadFunctions(["viewAdmin", "usersTable", "auditTable", "themePickerHTML", "wireThemePicker", "markPicked", "ssoLoadConfig", "ssoSignInCell", "ssoButtons", "userPasswordAllowed", "myPasswordAllowed"], {
     $, esc: s => String(s ?? ""), isRole: () => true, myName: () => "Admin", ME:{ user:{ role:"admin" } },
     currentTheme: () => "dark", THEMES: constValue("THEMES"), THEME_SWATCHES: constValue("THEME_SWATCHES"), userAv: () => "", fmtDate: () => "", actorName: () => "",
     USERS: [], UMAP: {}, go(){}, addUser(){}, inviteUser(){}, giveToken(){}, resetPassword(){}, editUser(){}, toggleUserActive(){},

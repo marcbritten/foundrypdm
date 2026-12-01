@@ -1112,6 +1112,194 @@ async function signout(){
   location.reload();
 }
 
+// ── company sign-in (OpenID Connect) ─────────────────────────────────────
+// The flow starts and ends on the public origin, where sessionStorage and crypto.subtle work.
+// The browser secret stays in sessionStorage. The server keeps only its SHA-256 hash.
+let SSO_ON = false, SSO_CFG = null;
+// Reads the company sign-in fragment and clears it at once, before the router or the password link
+// reads the address.
+function takeSsoFragment(){
+  const h = location.hash || "";
+  let found = null;
+  if (h.startsWith("#sso=")) found = { handoff: h.slice(5) };
+  else if (h.startsWith("#sso_error=")) found = { error: h.slice(11) };
+  else if (h === "#sso_start") found = { start: true };
+  if (found){ try { history.replaceState(null, "", location.pathname + location.search); } catch(e){} }
+  return found;
+}
+// A same-origin path only: one "/" at the start, no "//" or "/\", no control characters or
+// backslash, 512 characters at most.
+function ssoSafeReturnPath(p){
+  if (typeof p !== "string" || p.length > 512 || !/^\/(?![\/\\])/.test(p) || /[\x00-\x1f\x7f\\]/.test(p)) return "/";
+  return p;
+}
+function ssoHex(bytes){ return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join(""); }
+function ssoRandomHex(n){ const b = new Uint8Array(n); crypto.getRandomValues(b); return ssoHex(b); }
+async function ssoSha256Hex(text){
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return ssoHex(new Uint8Array(d));
+}
+// The sign-in view's text for a refusal reason. No reason, or a reason not listed, gives the generic text.
+function ssoErrorText(reason){
+  const text = {
+    no_account: "You have no PDM account. Ask a PDM admin.",
+    not_staff: "This account cannot use the company sign-in. Sign in with your password.",
+    inactive: "Your PDM account is turned off. Ask a PDM admin.",
+    password_account: "Your PDM account uses a password. Sign in with your password.",
+    link_pending: "Another PDM admin must confirm the link to your company account. Ask a PDM admin, then sign in again.",
+    link_conflict: "Your PDM account is linked to another company account. Ask a PDM admin.",
+    no_email: "The company sign-in did not send an email address. Ask your IT admin.",
+    email_unverified: "The company sign-in says your email address is not checked. Ask your IT admin."
+  };
+  return Object.prototype.hasOwnProperty.call(text, reason) ? text[reason] : "The company sign-in did not finish. Try again.";
+}
+function ssoShowError(reason){
+  const msg = $("sso-msg");
+  if (msg){ msg.textContent = ssoErrorText(reason); msg.hidden = false; }
+}
+// GET /auth/oidc/config: shows the company sign-in button when the server has it on.
+async function ssoLoadConfig(){
+  let cfg = null;
+  try { cfg = await api("GET", "/auth/oidc/config"); } catch(e){ cfg = null; }
+  SSO_CFG = cfg && cfg.enabled ? cfg : null;
+  SSO_ON = !!SSO_CFG;
+  const box = $("sso-box"), btn = $("sso-start");
+  if (box && btn){
+    btn.textContent = SSO_ON ? (cfg.button || "Sign in with company account") : "";
+    box.hidden = !SSO_ON;
+  }
+  const note = $("sso-note");
+  if (note) note.hidden = !SSO_ON;
+  return SSO_CFG;
+}
+// The flow starts on the public origin. From another origin this sends the page there with #sso_start
+// and returns true, so nothing else runs here. Returns false when the page is already on that origin.
+function ssoHopToPublic(cfg){
+  let origin = "";
+  try { origin = new URL(cfg.public_url).origin; }
+  catch(e){ toast("The company sign-in address is not valid. Ask a PDM admin.", "err", 6000); return true; }
+  if (origin === location.origin) return false;
+  location.assign(cfg.public_url.replace(/\/+$/, "") + location.pathname + location.search + "#sso_start");
+  return true;
+}
+// Makes the browser secret, sends its hash, then opens the provider's sign-in page.
+async function ssoBegin(){
+  const btn = $("sso-start");
+  if (btn) btn.disabled = true;
+  try {
+    const secret = ssoRandomHex(32);
+    sessionStorage.setItem("pdm_sso_secret", secret);
+    const hash = await ssoSha256Hex(secret);
+    const r = await api("POST", "/auth/oidc/start", { browser_hash: hash, return_path: "/" });
+    if (!r || typeof r.url !== "string") throw new Error("the server sent no sign-in address");
+    location.assign(r.url);
+  } catch(e){
+    try { sessionStorage.removeItem("pdm_sso_secret"); } catch(_){}
+    if (btn) btn.disabled = false;
+    toast("Company sign-in: " + e.message, "err", 6000);
+  }
+}
+// Collects the hand-off with the browser secret. The secret is removed first, on every path. Without a
+// secret the server is not asked, so a failure does not count in the sign-in throttle.
+async function ssoCollect(handoff){
+  let secret = "";
+  try {
+    secret = sessionStorage.getItem("pdm_sso_secret") || "";
+    sessionStorage.removeItem("pdm_sso_secret");
+  } catch(e){ secret = ""; }
+  let d = null;
+  if (handoff && secret){
+    try { d = await api("POST", "/auth/oidc/collect", { handoff: handoff, browser_secret: secret }); }
+    catch(e){ d = null; }
+  }
+  if (!d || !d.token || !d.user){ ssoShowError(); return false; }
+  // The same sign-in state as a password sign-in, then the normal start-up.
+  TOKEN = d.token; localStorage.setItem("pdm_token", TOKEN);
+  // The sign-in method comes from the server: the hand-off's user, else GET /me, before the password controls render.
+  let signIn = d.user.sign_in || d.sign_in;
+  if (!signIn){ try { signIn = (await api("GET", "/me")).sign_in; } catch(e){ signIn = undefined; } }
+  ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", sign_in: signIn };
+  try { history.replaceState(null, "", ssoSafeReturnPath(d.return_path)); } catch(e){}
+  enterWorkspace();
+  return true;
+}
+// Start-up for the company sign-in fragment. Returns true when it took over the start-up. The start
+// never hops: only the button hops, so a public address that redirects cannot make a loop.
+function ssoOnLoad(frag, cfgPromise){
+  if (!frag) return false;
+  if (frag.handoff !== undefined){ $("login-view").classList.remove("hidden"); ssoCollect(frag.handoff); return true; }
+  if (frag.error !== undefined){ $("login-view").classList.remove("hidden"); ssoShowError(frag.error); return true; }
+  if (frag.start){
+    $("login-view").classList.remove("hidden");
+    cfgPromise.then(cfg => {
+      if (!cfg) return;
+      let pub = "";
+      try { pub = new URL(cfg.public_url).origin; } catch(e){}
+      if (pub === location.origin){ ssoBegin(); return; }
+      // Only the public origin holds the browser secret, so this page stops and names that address.
+      const msg = $("sso-msg");
+      if (msg){ msg.textContent = "Open the PDM at " + cfg.public_url + " to use the company sign-in."; msg.hidden = false; }
+    });
+    return true;
+  }
+  return false;
+}
+// Company sign-in: an account that uses it has no PDM password, so the portal shows no password control for it.
+function userPasswordAllowed(u){ return !(u && u.sign_in === "sso"); }
+function myPasswordAllowed(){ return !(ME && ME.sign_in === "sso"); }
+const SSO_STAFF_NOTE = "<p class='modal-note'>This person signs in with the company account.</p>";
+// Company sign-in cell of a user row: the sign-in method, the link state and, for a link, its details.
+function ssoSignInCell(u){
+  if (u.kind === "outside") return "<span class='muted'>Password</span>";
+  const method = u.sign_in === "sso" ? "Company sign-in" : "Password";
+  const link = u.sso_link || "none";
+  const state = link === "pending" ? "Link pending" : link === "linked" ? "Linked" : "No link";
+  let html = "<span>" + esc(method) + "</span><br><span class='dim'>" + esc(state) + "</span>";
+  if (link !== "none") html += "<br><span class='dim mono'>Email at link: " + esc(u.sso_link_email || "—") + "</span>" +
+    "<br><span class='dim mono'>Subject: " + esc(u.sso_link_subject || "—") + "</span>" +
+    "<br><span class='dim'>Link made " + esc(fmtDate(u.sso_link_created_at)) + "</span>";
+  return html;
+}
+// Company sign-in buttons of a user row. Admin only. Confirm link is not offered on your own row.
+function ssoButtons(u, ssoOn){
+  let b = "";
+  if (ssoOn && u.kind !== "outside" && (u.sign_in || "password") === "password")
+    b += " <button class='small' data-sso-use='" + esc(u.id) + "'" + hostLock(u) + ">Use company sign-in</button>";
+  if (u.sso_link === "pending" && u.id !== myId())
+    b += " <button class='small' data-sso-confirm='" + esc(u.id) + "'" + hostLock(u) + ">Confirm link</button>";
+  if (u.sso_link === "pending" || u.sso_link === "linked")
+    b += " <button class='small' data-sso-remove='" + esc(u.id) + "'" + hostLock(u) + ">Remove link</button>";
+  return b;
+}
+// Admin: makes a staff user's sign-in the company sign-in. Only pdm-cli moves a user back to a password.
+async function ssoUseCompany(u){
+  const ok = await openModal("Use company sign-in for " + u.email + "?", [],
+    { label: "Use company sign-in", busyLabel: "Saving…", onSubmit: async () => {
+      await api("PUT", "/users/" + u.id + "/sign-in", { sign_in: "sso" }); return true; } },
+    "<p class='modal-note'>The sign-in method changes to the company account. Only pdm-cli on the server can move this user back to a password.</p>");
+  if (!ok) return;
+  toast("Company sign-in set for “" + u.email + "”", "ok");
+  render(false);
+}
+// Admin: confirms a pending company link. The server refuses a confirm by the user themself.
+async function ssoConfirmLink(u){
+  try {
+    await api("POST", "/users/" + u.id + "/sso-link/confirm");
+    toast("Company link confirmed for “" + u.email + "”", "ok");
+    render(false);
+  } catch(e){ toast("Confirm link: " + e.message, "err"); }
+}
+// Admin: removes a user's company link after a confirm dialog.
+async function ssoRemoveLink(u){
+  const ok = await openModal("Remove the company link for " + u.email + "?", [],
+    { label: "Remove link", busyLabel: "Removing…", danger: true, onSubmit: async () => {
+      await api("DELETE", "/users/" + u.id + "/sso-link"); return true; } },
+    "<p class='modal-note'>The link to this company account is removed. The next company sign-in makes a new link.</p>");
+  if (!ok) return;
+  toast("Company link removed for “" + u.email + "”", "ok");
+  render(false);
+}
+
 async function loadCommon(){
   const [pj, us] = await Promise.all([api("GET", "/projects?include_archived=true"), api("GET", "/users")]);
   PROJECTS = pj.projects || []; USERS = us.users || [];
@@ -2144,6 +2332,13 @@ const EVENT_LABELS = {
   "production_job.status_changed":"changed the status of a production job for {t}",
   "print_job.created":"added a print job for {t}",
   "print_job.status_changed":"changed the status of a print job for {t}",
+  // Company sign-in and its admin controls.
+  "user.sign_in_sso":"signed in with the company account",
+  "user.sso_link":"linked the company account of {t}",
+  "user.sso_link_pending":"asked for a link to the company account of {t}",
+  "user.sso_link_confirmed":"confirmed the company account link of {t}",
+  "user.sso_link_removed":"removed the company account link of {t}",
+  "user.sign_in_method":"changed the sign-in method of {t}",
 };
 // The event as HTML: its phrase with the object linked, or the humanised code.
 function eventSentence(ev, targetHtml){
@@ -2166,11 +2361,15 @@ const DETAIL_LABELS = {
 };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function clipText(s, n){ s = String(s); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
+// The sign-in values an audit event carries (user.sign_in_method) as the portal names them.
+function signInLabel(v){ return v === "password" ? "Password" : v === "sso" ? "Company sign-in" : String(v); }
 function formatDetail(ev){
   const d = ev && ev.detail;
   if (!d || typeof d !== "object" || Array.isArray(d)) return [];
   const out = [];
-  if (d.from != null && d.to != null) out.push(["Lifecycle state", lifecycleLabel(d.from) + " to " + lifecycleLabel(d.to)]);
+  const signIn = ev && ev.action === "user.sign_in_method";
+  const stateLabel = v => (signIn ? signInLabel(v) : lifecycleLabel(v));
+  if (d.from != null && d.to != null) out.push([signIn ? "Sign-in method" : "Lifecycle state", stateLabel(d.from) + " to " + stateLabel(d.to)]);
   // The key feedTarget names the object by, and a project's own name, are already in the sentence.
   const named = d.part_number ? "part_number" : d.name ? "name" : d.filename ? "filename" : "";
   const userName = id => { const u = UMAP[id]; return u ? (u.display_name || u.email) : ""; };
@@ -2196,7 +2395,7 @@ function formatDetail(ev){
       out.push([DETAIL_LABELS.external_id, clipText(String(v), 120)]); continue;
     }
     if (k === "status") val = humanize(v);
-    else if (k === "from" || k === "to") val = lifecycleLabel(v);
+    else if (k === "from" || k === "to") val = stateLabel(v);
     else if (k === "owner_id"){ val = userName(v); if (!val) continue; }
     else if (k === "assignees"){
       const ids = Array.isArray(v) ? v : [v];
@@ -6102,25 +6301,26 @@ function wireGpuPicker(root, canEdit){
 }
 
 // ── administration ──────────────────────────────────────────────────────
-function usersTable(list){
+function usersTable(list, ssoOn){
   if (!list.length) return "<div class='empty'>No users.</div>";
-  return "<table><thead><tr><th>User</th><th>Email</th><th>Role</th><th>Status</th><th>Since</th><th></th></tr></thead><tbody>" +
+  return "<table><thead><tr><th>User</th><th>Email</th><th>Role</th><th>Status</th><th>Sign-in</th><th>Since</th><th></th></tr></thead><tbody>" +
     list.map(u => "<tr>" +
       "<td><span style='display:inline-flex;gap:8px;align-items:center'>" + userAv(u, !u.active) +
         "<span>" + esc(u.display_name || "—") + "</span></span></td>" +
       "<td class='mono'>" + esc(u.email) + "</td>" +
       "<td>" + esc(u.role) + (u.is_host_admin ? " <span class='dim'>· host admin</span>" : "") + "</td>" +
       "<td class='muted'>" + (u.active ? "Active" : "Disabled") + "</td>" +
+      "<td>" + ssoSignInCell(u) + "</td>" +
        "<td class='muted'>" + String(u.created_at || "").slice(0, 10) + "</td>" +
         "<td style='white-space:nowrap'><button class='small' data-edit='" + u.id + "'" + hostLock(u) + ">edit</button> " +
-        "<button class='small' data-pw='" + u.id + "'" + hostLock(u) + ">password</button> " +
-        "<button class='small' data-link='" + u.id + "'" + hostLock(u) + " title='A one-time link to choose a password'>link</button> " +
+        (userPasswordAllowed(u) ? "<button class='small' data-pw='" + u.id + "'" + hostLock(u) + ">password</button> " : "") +
+        (userPasswordAllowed(u) ? "<button class='small' data-link='" + u.id + "'" + hostLock(u) + " title='A one-time link to choose a password'>link</button> " : "") +
         "<button class='small' data-unlock='" + u.id + "'" + hostLock(u) + " title='Clear failed sign-ins and any wait or hold'>unlock</button> " +
         "<button class='small' data-tok='" + u.id + "'" + hostLock(u) + ">＋ token</button> " +
         "<button class='small' data-active='" + u.id + "'" + hostLock(u) + ">" + (u.active ? "Disable" : "Enable") + "</button>" +
         (isHostAdmin() && u.active && u.role === "admin"
           ? " <button class='small' data-hostadm='" + u.id + "'>" + (u.is_host_admin ? "Revoke host admin" : "Make host admin") + "</button>"
-          : "") + "</td>" +
+          : "") + ssoButtons(u, ssoOn) + "</td>" +
        "</tr>").join("") + "</tbody></table>" +
     (list.some(u => hostLock(u)) ? "<p class='dim'>Only a host admin can change a host admin's account.</p>" : "");
 }
@@ -6192,17 +6392,19 @@ function roleOptions(){
   ];
 }
 async function addUser(){
-  const f = await openModal("Add user", [
+  // With SSO on, a new staff account signs in with the company account: the form has no password field.
+  const fields = [
     { id:"email", label:"Email", required:true, placeholder:"name@company.com", type:"text" },
     { id:"display_name", label:"Display name", placeholder:"e.g. Jane" },
     { id:"role", label:"Role", type:"select",
-      options:roleOptions(), value:"editor" },
-    { id:"password", label:"Password (min 4 characters)", required:true, type:"password" }
-  ], { label:"Add user", busyLabel:"Adding…", onSubmit: async f => {
-    await api("POST", "/users", {
-      email: f.email, display_name: f.display_name || null, role: f.role, password: f.password
-    });
-  } });
+      options:roleOptions(), value:"editor" }
+  ];
+  if (!SSO_ON) fields.push({ id:"password", label:"Password (min 4 characters)", required:true, type:"password" });
+  const f = await openModal("Add user", fields, { label:"Add user", busyLabel:"Adding…", onSubmit: async f => {
+    const body = { email: f.email, display_name: f.display_name || null, role: f.role };
+    if (!SSO_ON) body.password = f.password;
+    await api("POST", "/users", body);
+  } }, SSO_ON ? SSO_STAFF_NOTE : undefined);
   if (!f) return;
   toast("User “" + f.email + "” added", "ok");
   render(false);
@@ -6225,10 +6427,11 @@ async function inviteUser(){
        if (!made) throw e;
        return { email, made, err: e };
      }
-   } });
+   } }, SSO_ON ? SSO_STAFF_NOTE : undefined);
   if (!r) return;
   render(false);
-  if (r.made) await inviteMailFailed(r.email, r.err);
+  if (r.made) await inviteMailFailed(r.email, r.err, r.made);
+  else if (SSO_ON) toast("Invite emailed to " + r.email + ": they sign in with the company account", "ok", 7000);
   else toast("Invite emailed to " + r.email, "ok");
 }
 // Read the user list rather than the error text to learn whether the account exists.
@@ -6237,7 +6440,13 @@ async function findUserByEmail(email){
     .then(d => (d.users || []).find(u => String(u.email).toLowerCase() === email.toLowerCase()) || null)
     .catch(() => null);
 }
-async function inviteMailFailed(email, err){
+async function inviteMailFailed(email, err, user){
+  if (user && !userPasswordAllowed(user)){
+    await openModal("Invite email not sent", [], "Close",
+      "<p><b>" + esc(email) + "</b> was added, but the notice email failed: " + esc(err.detail || err.message) + "</p>" +
+      "<p>They sign in with the company account, so they need no password. Fix the mail settings, then tell them to sign in at the portal.</p>");
+    return;
+  }
   await openModal("Invite email not sent", [], "Close",
     "<p><b>" + esc(email) + "</b> was added, but the invite email failed: " + esc(err.detail || err.message) + "</p>" +
     "<p>They cannot sign in yet. Fix the mail settings, then send a new link from Administration.</p>");
@@ -6314,7 +6523,7 @@ function showUserMenu(ev){
   if (!m.classList.contains("hidden") && m._trigger === trigger){ hideKebab(); return; }
   hideCtx();
   const entries = ME && ME.user ? [
-    { label: "Change password", act: () => changePassword() },
+    ...(myPasswordAllowed() ? [{ label: "Change password", act: () => changePassword() }] : []),
     { label: "Change appearance", act: () => {
       if ($("sidebar").classList.contains("open")) setNavDrawer(false, document, false);
       go("settings"); } },
@@ -7028,10 +7237,10 @@ async function viewSettings(v){
     "<div id='pn-table'>" + prefixTable(prefixes, canEdit) + "</div>" +
     "<p class='dim muted' style='margin-top:10px'>Existing items keep their part numbers. A new prefix applies only to part numbers that the server assigns after the change.</p></div>" +
     "<div id='release-approval'></div>" +
-    "<h2 class='sec'>My account</h2>" +
+    (myPasswordAllowed() ? "<h2 class='sec'>My account</h2>" +
     "<div class='card'><p class='dim'>Password for your account (" + esc(myName()) + "). " +
     "Admins can also reset the password of any user in Administration.</p>" +
-    "<div class='row'><button id='changepw'>Change password…</button></div></div>";
+    "<div class='row'><button id='changepw'>Change password…</button></div></div>" : "");
   const addBtn = $("pn-add");
   if (addBtn) addBtn.onclick = () => addPrefix();
   const cpBtn = $("changepw");
@@ -7297,7 +7506,8 @@ async function viewAdmin(v){
     api("GET", "/users"),
     api("GET", "/audit?limit=100").catch(() => ({ events: [] })),
     api("GET", "/version").catch(() => ({})),
-    api("GET", "/settings/mail").catch(() => null)
+    api("GET", "/settings/mail").catch(() => null),
+    ssoLoadConfig()
   ]);
   USERS = us.users || [];
   UMAP = {};
@@ -7313,7 +7523,7 @@ async function viewAdmin(v){
     "<h2 class='sec'>Appearance</h2>" +
     "<div class='card'><p class='dim'>Colour theme for the web workspace. Stored in this browser.</p>" +
     themePickerHTML() + "</div>" +
-    "<h2 class='sec'>Users</h2>" + usersTable(us.users || []) +
+    "<h2 class='sec'>Users</h2>" + usersTable(us.users || [], SSO_ON) +
     "<h2 class='sec'>Audit log</h2>" +
     "<div style='max-height:420px;overflow:auto'>" + auditTable(aud.events || []) + "</div>" +
     "<h2 class='sec'>My client settings (JSON)</h2>" +
@@ -7335,6 +7545,9 @@ async function viewAdmin(v){
   v.querySelectorAll("[data-edit]").forEach(b => b.addEventListener("click", () => editUser(UMAP[b.dataset.edit])));
   v.querySelectorAll("[data-active]").forEach(b => b.addEventListener("click", () => toggleUserActive(UMAP[b.dataset.active])));
   v.querySelectorAll("[data-hostadm]").forEach(b => b.addEventListener("click", () => toggleHostAdmin(UMAP[b.dataset.hostadm])));
+  v.querySelectorAll("[data-sso-use]").forEach(b => b.addEventListener("click", () => ssoUseCompany(UMAP[b.dataset.ssoUse])));
+  v.querySelectorAll("[data-sso-confirm]").forEach(b => b.addEventListener("click", () => ssoConfirmLink(UMAP[b.dataset.ssoConfirm])));
+  v.querySelectorAll("[data-sso-remove]").forEach(b => b.addEventListener("click", () => ssoRemoveLink(UMAP[b.dataset.ssoRemove])));
   $("setsave").onclick = async () => {
     try {
       const payload = JSON.parse($("setjson").value || "{}");
@@ -9508,7 +9721,9 @@ function liveBarHide(){
 
 // ── init ────────────────────────────────────────────────────────────────
 (function init(){
-  // The password link is read first, so the router sees a clean address.
+  // The company sign-in fragment and the password link are read first, so the router sees a clean
+  // address.
+  const sso = takeSsoFragment();
   const linkToken = takePasswordLinkToken();
   applyTheme(currentTheme());
   $("themebtn").onclick = () => {
@@ -9604,6 +9819,7 @@ function liveBarHide(){
   $("userkebab").onclick = showUserMenu;
   $("signin-form").onsubmit = e => { e.preventDefault(); signin(); };
   $("token-form").onsubmit = e => { e.preventDefault(); connectFromToken(); };
+  $("sso-start").onclick = () => { if (SSO_CFG && !ssoHopToPublic(SSO_CFG)) ssoBegin(); };
   $("globsearch").addEventListener("keydown", e => {
     if (e.key === "Enter"){
       const q = e.target.value.trim();
@@ -9627,7 +9843,10 @@ function liveBarHide(){
   }).catch(() => {});
   loadPublicBranding();
   startPolling();
+  const ssoCfg = ssoLoadConfig();
   if (linkToken){ $("login-view").classList.remove("hidden"); passwordLinkPage(linkToken); }
+  // The company sign-in fragment takes the start-up, so a saved token cannot race its collect.
+  else if (ssoOnLoad(sso, ssoCfg)){ /* the company sign-in runs the start-up */ }
   else if (TOKEN) connectFromToken();
   else $("login-view").classList.remove("hidden");
 })();

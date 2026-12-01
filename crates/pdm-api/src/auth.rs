@@ -47,6 +47,11 @@ fn is_public(path: &str) -> bool {
         || path == "/version"
         || path == "/"
         || path == "/auth/login"
+        // Company sign-in: the config, the start, the provider's return and the collect. Exact paths only.
+        || path == "/auth/oidc/config"
+        || path == "/auth/oidc/start"
+        || path == "/auth/oidc/callback"
+        || path == "/auth/oidc/collect"
         // A one-time password link is used before any sign-in (see routes::password_link_use).
         || path == "/auth/password-link/check"
         || path == "/auth/password-link"

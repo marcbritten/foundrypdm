@@ -97,6 +97,13 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_TRUST_PROXY` | off | Set to `1` behind your own proxy. The address is then the last `X-Forwarded-For` entry. Without it, every client behind the proxy shares one address |
 | `PDM_INVITE_LINK_HOURS` | `72` | How long an invitation's password link works, in hours (`1` to `720`). The link points to the portal address in Settings > Mail. A value below `1` keeps the default, and a larger one counts as `720` |
 | `PDM_RESET_LINK_MINUTES` | `60` | How long a new-password link that an administrator sends works, in minutes (`1` to `1440`). A value below `1` keeps the default, and a larger one counts as `1440` |
+| `PDM_PUBLIC_URL` | unset | The address that browsers use, for example `https://pdm.example.com`. The company sign-in redirect address is this address plus `/auth/oidc/callback`. Required when `PDM_OIDC_ISSUER` is set. A value that is not valid stops the start. |
+| `PDM_OIDC_ISSUER` | unset | The issuer URL of the company sign-in provider, with its path and trailing slash. Empty or unset turns company sign-in off. Must use `https://` unless `PDM_OIDC_ALLOW_HTTP=1`. See [Company sign-in](company-sign-in.md). |
+| `PDM_OIDC_CLIENT_ID` | unset | The client ID of the OIDC client at the provider. Required when `PDM_OIDC_ISSUER` is set. |
+| `PDM_OIDC_CLIENT_SECRET_FILE` | unset | File that holds the client secret of the OIDC client, trimmed. Required when `PDM_OIDC_ISSUER` is set. The server never prints the secret. |
+| `PDM_OIDC_ORG` | unset | The name of the organization that company sign-ins use. Required when `PDM_OIDC_ISSUER` is set. |
+| `PDM_OIDC_BUTTON` | `Sign in with company account` | The text of the company sign-in button. Empty or unset keeps the default. |
+| `PDM_OIDC_ALLOW_HTTP` | off | Set to `1` to allow an `http://` issuer. Use it on test stacks only. It is accepted only when `PDM_PUBLIC_URL` is `127.0.0.1`, `::1` or `localhost`, or the server refuses to start. The server logs a warning at start when it is on. |
 
 If a held administrator cannot sign in, and no other administrator can clear the hold, run `pdm-cli set-password` on the server. It sets a new password for the user and clears the hold. This is the recovery route for a held sole administrator.
 | `PDM_MAX_UPLOAD_BYTES` | `2147483648` | Upload cap (2 GiB) |

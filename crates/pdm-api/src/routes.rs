@@ -13,6 +13,7 @@ use tokio::process::Command;
 use crate::auth::{Authed, require_user};
 use crate::design_link;
 use crate::error::AppError;
+use crate::oidc_routes;
 use crate::state::AppState;
 
 // ── Request body types ──────────────────────────────────────────────────
@@ -526,15 +527,24 @@ pub async fn system_info(
 }
 
 /// GET /me
-pub async fn me(Extension(authed): Extension<Authed>) -> Result<Json<serde_json::Value>, AppError> {
+pub async fn me(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
     let user = authed.user.clone();
     // "staff" or "outside". Null for a token with no user.
     let kind = user.as_ref().map(|_| if authed.outside { "outside" } else { "staff" });
     let host_admin = user.as_ref().is_some_and(is_host_admin);
+    // How the account signs in: "password" or "sso"; null for a token with no user.
+    let sign_in = match user.as_ref() {
+        Some(u) => Some(pdm_db::get_user_sign_in(&state.pool, u.id).await?.unwrap_or_else(|| "password".into())),
+        None => None,
+    };
     Ok(serde_json::json!({
         "org_id": authed.org_id,
         "user": user,
         "kind": kind,
+        "sign_in": sign_in,
         "host_admin": host_admin,
         "scopes": authed.scopes
     })
@@ -579,6 +589,10 @@ pub async fn change_own_password(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let user = require_user(&authed)?.clone();
     let org = require_org(&authed);
+    // An account on the company sign-in has no password to change.
+    if pdm_db::get_user_sign_in(&state.pool, user.id).await?.as_deref() == Some("sso") {
+        return Err(sso_account_refusal());
+    }
     // Wrong guesses at the current password use the account's slot, as a sign-in does (see `security`).
     let key = pdm_db::sign_in_key(&user.email, Some(org));
     crate::security::take_slot(&state, &key).await?;
@@ -603,7 +617,9 @@ pub async fn change_own_password(
         return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
     }
     let hash = pdm_db::hash_password(&body.new)?;
-    pdm_db::set_user_password(&state.pool, user.id, &hash).await?;
+    if !pdm_db::set_user_password(&state.pool, user.id, &hash).await? {
+        return Err(sso_account_refusal());
+    }
     // A new password voids the links sent before it.
     pdm_db::void_password_links(&state.pool, user.id).await?;
     pdm_db::record_audit(
@@ -3741,10 +3757,12 @@ pub async fn login(
     let outcome = security::take_slot(&state, &key).await?;
     // A password longer than any we check is wrong. It is not looked up or hashed.
     let too_long = body.password.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some();
+    // The sign-in method comes in the same row as the account. An account on the company sign-in
+    // has no password to check, so it takes the same path as an unknown account (see below).
     let mut users = if too_long {
         Vec::new()
     } else {
-        pdm_db::get_users_by_email(&state.pool, &body.username).await?
+        pdm_db::get_login_candidates(&state.pool, &body.username).await?
     };
     if !too_long {
         match (&body.org, &org) {
@@ -3759,15 +3777,16 @@ pub async fn login(
                 ))));
             }
             (None, _) => {}
-            (Some(_), Some(org)) => users.retain(|u| u.org_id == org.id),
+            (Some(_), Some(org)) => users.retain(|c| c.user.org_id == org.id),
             (Some(_), None) => users.clear(),
         }
     }
     let known = users.into_iter().next();
+    let company_sign_in = known.as_ref().is_some_and(|c| c.sign_in == "sso");
     let usable_hash = known
         .as_ref()
-        .filter(|u| u.active)
-        .and_then(|u| u.password_hash.as_deref())
+        .filter(|c| c.user.active && !company_sign_in)
+        .and_then(|c| c.user.password_hash.as_deref())
         .filter(|h| !h.is_empty());
     let verified = if too_long {
         false
@@ -3782,7 +3801,7 @@ pub async fn login(
         }
     };
     let user = match (verified, known) {
-        (true, Some(user)) => user,
+        (true, Some(candidate)) => candidate.user,
         (_, known) => {
             security::note_ip_failure(&state, ip_key.as_deref()).await?;
             let event = match &outcome {
@@ -3797,7 +3816,8 @@ pub async fn login(
             };
             // The audit row is written in the background, so a known account gets the same answer
             // and the same time as an unknown one. A failed write is logged, not returned.
-            if let (Some(u), Some((action, detail))) = (&known, event) {
+            if let (Some(c), Some((action, detail))) = (&known, event) {
+                let u = &c.user;
                 let pool = state.pool.clone();
                 let (org_id, user_id) = (u.org_id, u.id);
                 tokio::spawn(async move {
@@ -3821,7 +3841,12 @@ pub async fn login(
         hex::encode(h.finalize())
     };
     // A web sign-in, which ends after an idle spell or at its lifetime (unlike API tokens).
-    let _tok = pdm_db::create_session_token(&state.pool, user.org_id, user.id, &token_hash).await?;
+    // The session is made only while the account can still sign in with its password. A move to the
+    // company sign-in that committed after the check above refuses here, as a wrong password does.
+    if !pdm_db::create_web_session_token_if(&state.pool, user.org_id, user.id, &token_hash, "password").await? {
+        security::note_ip_failure(&state, ip_key.as_deref()).await?;
+        return Err(bad_credentials);
+    }
     let org = pdm_db::get_org_by_id(&state.pool, user.org_id)
         .await?
         .ok_or_else(|| AppError(PdmError::Internal("org not found".into())))?;
@@ -3920,7 +3945,12 @@ pub async fn create_user_handler(
     let org = require_org(&authed);
     let (kind, role) = kind_and_role(&body)?;
     let display = body.display_name.as_deref().unwrap_or("");
+    let password_given = body.password.as_deref().is_some_and(|p| !p.is_empty());
+    let sign_in =
+        new_account_sign_in(kind, state.oidc.is_some(), password_given).map_err(|_| sso_no_password_refusal())?;
     let hash = match body.password.as_deref() {
+        // A company sign-in account gets no password hash.
+        _ if sign_in == "sso" => None,
         Some(pw) if pw.len() < 4 => {
             return Err(AppError(PdmError::Validation("password too short".into())));
         }
@@ -3938,6 +3968,7 @@ pub async fn create_user_handler(
         role,
         hash.as_deref(),
         kind,
+        sign_in,
     )
     .await?;
     pdm_db::record_audit(
@@ -3948,10 +3979,10 @@ pub async fn create_user_handler(
         "user.created",
         "user",
         Some(user.id),
-        Some(serde_json::json!({ "email": user.email, "role": role, "kind": kind })),
+        Some(serde_json::json!({ "email": user.email, "role": role, "kind": kind, "sign_in": sign_in })),
     )
     .await?;
-    Ok(serde_json::json!({ "user": user, "kind": kind }).into())
+    Ok(serde_json::json!({ "user": user_answer(&state, &user).await?, "kind": kind }).into())
 }
 
 /// The answer when a password link needs the portal address first.
@@ -3983,7 +4014,21 @@ pub async fn invite_user_handler(
     let (kind, role) = kind_and_role(&body)?;
     let display = body.display_name.as_deref().unwrap_or("");
     let org_name = org_name_of(&state, org).await?;
-    let user = pdm_db::create_user_of_kind(&state.pool, org, &body.email, display, role, None, kind).await?;
+    // A staff invitation with company sign-in on makes a company sign-in account and mails a notice,
+    // not a password link.
+    let sign_in = new_account_sign_in(kind, state.oidc.is_some(), false).map_err(|_| sso_no_password_refusal())?;
+    let user = pdm_db::create_user_of_kind(&state.pool, org, &body.email, display, role, None, kind, sign_in).await?;
+    if sign_in == "sso" {
+        let sent = mail_sso_notice(&state, &mail, &sendable, &user).await;
+        record_invite(&state, org, admin.id, &user, role, kind, sent.is_ok()).await?;
+        return match sent {
+            Ok(()) => Ok(serde_json::json!({ "user": user, "kind": kind, "emailed": true }).into()),
+            // The account exists already. The notice is the only mail, so the answer names the sign-in.
+            Err(AppError(e)) => Err(AppError(PdmError::Internal(format!(
+                "user created but the notice email failed: {e}. Fix mail in Settings. They can sign in with the company sign-in at the portal address."
+            )))),
+        };
+    }
     // Making the link is not a mail step: a failure here keeps its own error.
     let (expires, link) = match new_password_link(&state, &mail, &user, "invite", Some(admin.id)).await {
         Ok(made) => made,
@@ -4002,6 +4047,68 @@ pub async fn invite_user_handler(
             "user created but the invite email failed: {e}. Fix mail in Settings, then send a new link from Administration."
         )))),
     }
+}
+
+/// Mails a company sign-in account the notice that replaces a password link. The notice holds no
+/// link and no password. `sendable` is resolved by the caller, as for links.
+async fn mail_sso_notice(
+    state: &AppState,
+    mail: &crate::mail::MailSettings,
+    sendable: &crate::mail::SendableMail,
+    user: &pdm_core::User,
+) -> Result<(), AppError> {
+    let portal = mail
+        .portal_link("")
+        .map(|l| l.trim_end_matches('#').to_string())
+        .unwrap_or_default();
+    let button = state
+        .oidc
+        .as_ref()
+        .map_or_else(|| crate::oidc_config::DEFAULT_BUTTON.to_owned(), |s| s.config.button.clone());
+    let name = match user.display_name.trim() {
+        "" => user.email.as_str(),
+        name => name,
+    };
+    let text = crate::mail::sso_invite_body(name, &portal, &button);
+    crate::mail::send_mail(sendable, &user.email, "Your PDM account", &text).await?;
+    Ok(())
+}
+
+/// The refusal for an account on the company sign-in that is given a password.
+pub(crate) fn sso_account_refusal() -> AppError {
+    AppError(PdmError::conflict_because(SSO_ACCOUNT_REASON, SSO_ACCOUNT_MESSAGE))
+}
+
+/// The refusal for a password sent with a new staff account while company sign-in is on.
+fn sso_no_password_refusal() -> AppError {
+    AppError(PdmError::conflict_because(SSO_NO_PASSWORD_REASON, SSO_NO_PASSWORD_MESSAGE))
+}
+
+/// `error.reason` of every refusal that says the account uses the company sign-in.
+pub(crate) const SSO_ACCOUNT_REASON: &str = "sso_account";
+/// The message of [`SSO_ACCOUNT_REASON`].
+pub(crate) const SSO_ACCOUNT_MESSAGE: &str =
+    "This account uses the company sign-in. Its password lives in the company account.";
+/// `error.reason` for a password sent with a new staff account while company sign-in is on.
+pub(crate) const SSO_NO_PASSWORD_REASON: &str = "sso_account_no_password";
+/// The message of [`SSO_NO_PASSWORD_REASON`].
+pub(crate) const SSO_NO_PASSWORD_MESSAGE: &str = "Staff accounts use the company sign-in. Leave the password empty.";
+
+/// How a new account signs in. With company sign-in on, a staff account is `sso` and takes no
+/// password. Any other account is `password`. `Err` holds the reason for a password given to a
+/// company sign-in account.
+pub(crate) fn new_account_sign_in(
+    kind: &str,
+    sso_on: bool,
+    password_given: bool,
+) -> Result<&'static str, &'static str> {
+    if kind != "staff" || !sso_on {
+        return Ok("password");
+    }
+    if password_given {
+        return Err(SSO_NO_PASSWORD_REASON);
+    }
+    Ok("sso")
 }
 
 /// The audit row of an invitation. `emailed` is false when the link or its mail failed.
@@ -4148,6 +4255,10 @@ pub async fn create_password_link_handler(
     }
     // A password link lets its holder choose the password, so it is a password change.
     require_may_manage(admin, &target)?;
+    // A company sign-in account has no password to choose, so no link is made.
+    if pdm_db::get_user_sign_in(&state.pool, target.id).await?.as_deref() == Some("sso") {
+        return Err(sso_account_refusal());
+    }
     if !target.active {
         return Err(AppError(PdmError::BadRequest("the account is disabled. Enable it first".into())));
     }
@@ -4199,6 +4310,15 @@ async fn usable_link(
     token: &str,
 ) -> Result<pdm_db::PasswordLinkFound, AppError> {
     crate::security::check_ip_locked(state, ip_key).await?;
+    // A link of a company sign-in account is refused, also one made before the move. The link is
+    // marked used, so it can't be tried again.
+    if well_formed_link_token(token) {
+        let hash = link_hash(token);
+        if pdm_db::password_link_sign_in(&state.pool, &hash).await?.as_deref() == Some("sso") {
+            pdm_db::void_password_link(&state.pool, &hash).await?;
+            return Err(sso_account_refusal());
+        }
+    }
     let found = if well_formed_link_token(token) {
         pdm_db::find_password_link(&state.pool, &link_hash(token)).await?
     } else {
@@ -4243,10 +4363,15 @@ pub async fn password_link_use(
         return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
     }
     let hash = pdm_db::hash_password(&body.password)?;
-    let Some(link) = pdm_db::use_password_link(&state.pool, &link_hash(&body.token), &hash).await? else {
+    let link = match pdm_db::use_password_link(&state.pool, &link_hash(&body.token), &hash).await? {
+        pdm_db::PasswordLinkUse::Done(link) => link,
         // The link was used or expired between the check and this use.
-        crate::security::note_ip_failure(&state, ip_key.as_deref()).await?;
-        return Err(AppError(PdmError::LinkUnusable));
+        pdm_db::PasswordLinkUse::Unusable => {
+            crate::security::note_ip_failure(&state, ip_key.as_deref()).await?;
+            return Err(AppError(PdmError::LinkUnusable));
+        }
+        // The account moved to the company sign-in after the link was made.
+        pdm_db::PasswordLinkUse::SsoAccount => return Err(sso_account_refusal()),
     };
     pdm_db::clear_sign_in_failures_for_user(&state.pool, link.org_id, &found.email).await?;
     pdm_db::record_audit(
@@ -4277,14 +4402,24 @@ pub async fn list_users_handler(
     let users = pdm_db::list_users(&state.pool, org).await?;
     // Each account with its kind, from one query for the whole list.
     let kinds = pdm_db::user_kinds(&state.pool, org).await?;
+    // Each account's sign-in method and company link. Three queries for the whole list, not one
+    // per user.
+    let methods = pdm_db::sign_in_methods(&state.pool, org).await?;
+    let identities = pdm_db::list_org_identities(&state.pool, org).await?;
+    let caller_is_admin = authed.user.as_ref().is_some_and(|u| u.role == "admin");
     let users: Vec<serde_json::Value> = users
         .iter()
         .map(|u| {
             let mut v = serde_json::json!(u);
             let kind = kinds.iter().find(|(id, _)| *id == u.id).map(|(_, k)| k.as_str());
+            let sign_in = methods.iter().find(|(id, _)| *id == u.id).map_or("password", |(_, m)| m.as_str());
+            let links: Vec<pdm_db::UserIdentity> =
+                identities.iter().filter(|i| i.user_id == u.id).cloned().collect();
             if let Some(o) = v.as_object_mut() {
                 o.insert("kind".into(), serde_json::json!(kind));
+                o.extend(sign_in_fields(sign_in, &links));
             }
+            hide_sso_link_fields(&mut v, caller_is_admin);
             v
         })
         .collect();
@@ -4307,6 +4442,10 @@ pub async fn set_user_password_handler(
         return Err(AppError(PdmError::Forbidden("user not in this org".into())));
     }
     require_may_manage(admin, &target)?;
+    // An account on the company sign-in gets no password from an admin.
+    if pdm_db::get_user_sign_in(&state.pool, user_id).await?.as_deref() == Some("sso") {
+        return Err(sso_account_refusal());
+    }
     if body.password.len() < 4 {
         return Err(AppError(PdmError::Validation("password too short".into())));
     }
@@ -4314,7 +4453,9 @@ pub async fn set_user_password_handler(
         return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
     }
     let hash = pdm_db::hash_password(&body.password)?;
-    pdm_db::set_user_password(&state.pool, user_id, &hash).await?;
+    if !pdm_db::set_user_password(&state.pool, user_id, &hash).await? {
+        return Err(sso_account_refusal());
+    }
     // A new password voids the links sent before it.
     let links_voided = pdm_db::void_password_links(&state.pool, user_id).await?;
     // A new password ends a sign-in wait or hold on the account.
@@ -4394,7 +4535,7 @@ pub async fn update_user_handler(
     }
     let display = body.display_name.as_deref().unwrap_or(&target.display_name);
     let active = body.active.unwrap_or(target.active);
-    let user = pdm_db::update_user(&state.pool, org, user_id, display, role, active).await?;
+    let user = pdm_db::update_user(&state.pool, org, user_id, display, role, active, state.oidc.is_some()).await?;
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -4406,7 +4547,7 @@ pub async fn update_user_handler(
         Some(serde_json::json!({ "display_name": display, "role": role, "active": active })),
     )
     .await?;
-    Ok(serde_json::json!({ "user": user }).into())
+    Ok(serde_json::json!({ "user": user_answer(&state, &user).await? }).into())
 }
 
 #[derive(Deserialize)]
@@ -4443,7 +4584,14 @@ pub async fn set_user_kind_handler(
             "A host admin's account stays staff. Revoke host admin first.".into(),
         )));
     }
-    let user = pdm_db::set_user_kind(&state.pool, org, user_id, &body.kind).await?;
+    // An account that signs in through the company must move back to a password first with
+    // pdm-cli. An outside account always has a password.
+    if body.kind == "outside" && pdm_db::get_user_sign_in(&state.pool, user_id).await?.as_deref() == Some("sso") {
+        return Err(AppError(PdmError::Conflict(
+            "Move this user back to a password with pdm-cli first.".into(),
+        )));
+    }
+    let user = pdm_db::set_user_kind(&state.pool, org, user_id, &body.kind, state.oidc.is_some()).await?;
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -4455,7 +4603,241 @@ pub async fn set_user_kind_handler(
         Some(serde_json::json!({ "kind": body.kind, "role": user.role })),
     )
     .await?;
-    Ok(Json(serde_json::json!({ "user": user, "kind": body.kind })))
+    Ok(Json(serde_json::json!({ "user": user_answer(&state, &user).await?, "kind": body.kind })))
+}
+
+// ── Company sign-in admin controls ───────────────────────────────────────
+
+/// Why `PUT /users/{user_id}/sign-in` refuses a move (see [`sign_in_move`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SignInRefusal {
+    /// The requested value is neither `sso` nor `password`.
+    Value,
+    /// Only pdm-cli moves a user back to a password.
+    Password,
+    /// Company sign-in is off on this server.
+    SsoOff,
+    /// Outside accounts always sign in with a password.
+    Outside,
+}
+
+/// What `PUT /users/{user_id}/sign-in` does with a request: `Ok(true)` moves the user to the
+/// company sign-in, `Ok(false)` finds the user there already.
+pub(crate) fn sign_in_move(
+    kind: &str,
+    current: &str,
+    requested: &str,
+    sso_on: bool,
+) -> Result<bool, SignInRefusal> {
+    match requested {
+        "sso" => {}
+        "password" => return Err(SignInRefusal::Password),
+        _ => return Err(SignInRefusal::Value),
+    }
+    if !sso_on {
+        return Err(SignInRefusal::SsoOff);
+    }
+    if kind != "staff" {
+        return Err(SignInRefusal::Outside);
+    }
+    Ok(current != "sso")
+}
+
+/// The company link of a user from its identity rows (`confirmed` per row): `none` with no row,
+/// `pending` when a row is not confirmed yet, else `linked`.
+pub(crate) fn sso_link_state(confirmed: &[bool]) -> &'static str {
+    if confirmed.is_empty() {
+        "none"
+    } else if confirmed.iter().any(|c| !c) {
+        "pending"
+    } else {
+        "linked"
+    }
+}
+
+/// The company-link fields of an answer. Only an admin may see them, because they hold emails and
+/// subjects of other people's accounts.
+const SSO_LINK_FIELDS: [&str; 4] = ["sso_link", "sso_link_email", "sso_link_subject", "sso_link_created_at"];
+
+/// Removes the company-link fields from an answer unless the caller is an admin. `sign_in` stays.
+pub(crate) fn hide_sso_link_fields(v: &mut serde_json::Value, caller_is_admin: bool) {
+    if caller_is_admin {
+        return;
+    }
+    if let Some(o) = v.as_object_mut() {
+        for field in SSO_LINK_FIELDS {
+            o.remove(field);
+        }
+    }
+}
+
+/// The sign-in fields of an admin answer: the method, the link state, and the first link's email
+/// at link time, subject and creation time (null when there is no link).
+fn sign_in_fields(sign_in: &str, links: &[pdm_db::UserIdentity]) -> serde_json::Map<String, serde_json::Value> {
+    let confirmed: Vec<bool> = links.iter().map(|l| l.confirmed_at.is_some()).collect();
+    let first = links.first();
+    let mut m = serde_json::Map::new();
+    m.insert("sign_in".into(), serde_json::json!(sign_in));
+    m.insert("sso_link".into(), serde_json::json!(sso_link_state(&confirmed)));
+    m.insert("sso_link_email".into(), serde_json::json!(first.map(|l| l.email_at_link.as_str())));
+    m.insert("sso_link_subject".into(), serde_json::json!(first.map(|l| l.subject.as_str())));
+    m.insert("sso_link_created_at".into(), serde_json::json!(first.map(|l| l.created_at)));
+    m
+}
+
+/// One user as an admin answer: the account JSON with its sign-in fields.
+async fn user_answer(state: &AppState, user: &User) -> Result<serde_json::Value, AppError> {
+    let sign_in = pdm_db::get_user_sign_in(&state.pool, user.id)
+        .await?
+        .unwrap_or_else(|| "password".into());
+    let links = pdm_db::list_user_identities(&state.pool, user.id).await?;
+    let mut v = serde_json::json!(user);
+    if let Some(o) = v.as_object_mut() {
+        o.extend(sign_in_fields(&sign_in, &links));
+    }
+    Ok(v)
+}
+
+/// The user with this id in the caller's organization. An unknown user and one in another
+/// organization both answer 404, so ids can't be probed across organizations.
+async fn org_user(state: &AppState, org: Uuid, user_id: Uuid) -> Result<User, AppError> {
+    pdm_db::get_user_by_id(&state.pool, user_id)
+        .await?
+        .filter(|u| u.org_id == org)
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("user {user_id}"))))
+}
+
+#[derive(Deserialize)]
+pub struct SetSignInReq {
+    pub sign_in: String,
+}
+
+/// PUT /users/{user_id}/sign-in: moves a staff account to the company sign-in (admin). Only
+/// pdm-cli moves an account back to a password (`pdm-cli set-sign-in`).
+pub async fn set_sign_in_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_id): Path<Uuid>,
+    Json(body): Json<SetSignInReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let admin = require_role(&authed, "admin")?.clone();
+    let org = require_org(&authed);
+    let target = org_user(&state, org, user_id).await?;
+    require_may_manage(&admin, &target)?;
+    if admin.id == user_id {
+        return Err(AppError(PdmError::Conflict(pdm_db::SELF_SSO_MESSAGE.into())));
+    }
+    let facts = pdm_db::get_user_sso_facts(&state.pool, user_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("user {user_id}"))))?;
+    let moved = match sign_in_move(&facts.kind, &facts.sign_in, &body.sign_in, state.oidc.is_some()) {
+        Ok(moved) => moved,
+        Err(SignInRefusal::Value) => {
+            return Err(AppError(PdmError::Validation("sign_in must be 'sso' or 'password'".into())));
+        }
+        Err(SignInRefusal::Password) => {
+            return Err(AppError(PdmError::Forbidden(
+                "Only pdm-cli on the server can move a user back to a password.".into(),
+            )));
+        }
+        Err(SignInRefusal::SsoOff) => {
+            return Err(AppError(PdmError::Conflict("Company sign-in is off on this server.".into())));
+        }
+        Err(SignInRefusal::Outside) => {
+            return Err(AppError(PdmError::Conflict(
+                "Only staff accounts can use the company sign-in. Outside accounts use a password.".into(),
+            )));
+        }
+    };
+    // Runs also when the account is already on the company sign-in, so a stale hash, an open link
+    // or a web token is always cleaned. It refuses a move that would leave no admin on a password.
+    let cleared = pdm_db::move_user_to_sso_guarded(&state.pool, user_id).await?;
+    if moved || cleared.changed {
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(admin.id),
+            "",
+            "user.sign_in_method",
+            "user",
+            Some(user_id),
+            Some(serde_json::json!({ "from": facts.sign_in, "to": "sso", "sessions_ended": cleared.sessions_ended })),
+        )
+        .await?;
+    }
+    Ok(Json(serde_json::json!({
+        "user": user_answer(&state, &target).await?,
+        "sessions_ended": cleared.sessions_ended,
+    })))
+}
+
+/// POST /users/{user_id}/sso-link/confirm: an admin confirms the company link that a pending
+/// sign-in made (admin). The confirming admin may not be the user.
+pub async fn confirm_sso_link_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let admin = require_role(&authed, "admin")?.clone();
+    let org = require_org(&authed);
+    let target = org_user(&state, org, user_id).await?;
+    if admin.id == user_id {
+        return Err(AppError(PdmError::Forbidden(
+            "an administrator can't confirm their own company sign-in link".into(),
+        )));
+    }
+    require_may_manage(&admin, &target)?;
+    let pending = pdm_db::list_user_identities(&state.pool, user_id)
+        .await?
+        .into_iter()
+        .find(|i| i.confirmed_at.is_none())
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("no pending company sign-in link for user {user_id}"))))?;
+    if !pdm_db::confirm_user_identity(&state.pool, pending.id, admin.id).await? {
+        return Err(AppError(PdmError::Conflict(
+            "the company sign-in link is no longer pending: reload the user list".into(),
+        )));
+    }
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(admin.id),
+        "",
+        "user.sso_link_confirmed",
+        "user",
+        Some(user_id),
+        None,
+    )
+    .await?;
+    Ok(Json(serde_json::json!({ "user": user_answer(&state, &target).await? })))
+}
+
+/// DELETE /users/{user_id}/sso-link: removes every company sign-in link of a user (admin). The
+/// next company sign-in makes a new link by email. No link: 404.
+pub async fn remove_sso_link_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let admin = require_role(&authed, "admin")?.clone();
+    let org = require_org(&authed);
+    let target = org_user(&state, org, user_id).await?;
+    require_may_manage(&admin, &target)?;
+    if pdm_db::list_user_identities(&state.pool, user_id).await?.is_empty() {
+        return Err(AppError(PdmError::NotFound(format!("no company sign-in link for user {user_id}"))));
+    }
+    let removed = pdm_db::delete_user_identities(&state.pool, user_id).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(admin.id),
+        "",
+        "user.sso_link_removed",
+        "user",
+        Some(user_id),
+        Some(serde_json::json!({ "removed": removed })),
+    )
+    .await?;
+    Ok(Json(serde_json::json!({ "removed": removed, "user": user_answer(&state, &target).await? })))
 }
 
 /// GET /projects/{project_id}/members: the outside accounts that may see a project (admin).
@@ -4545,7 +4927,8 @@ pub async fn set_host_admin_handler(
             "an outside account can't be a host administrator".into(),
         )));
     }
-    let (user, changed) = pdm_db::set_host_admin(&state.pool, user_id, body.host_admin).await?;
+    let (user, changed) =
+        pdm_db::set_host_admin(&state.pool, user_id, body.host_admin, state.oidc.is_some()).await?;
     if changed {
         let action = if body.host_admin {
             "user.host_admin_granted"
@@ -4571,7 +4954,7 @@ pub async fn set_host_admin_handler(
             .await?;
         }
     }
-    Ok(serde_json::json!({ "user": user }).into())
+    Ok(serde_json::json!({ "user": user_answer(&state, &user).await? }).into())
 }
 
 /// GET /host-admins — every host admin on the server and their organization (host admin only).
@@ -7705,6 +8088,9 @@ pub fn api_router() -> Router<AppState> {
         .route("/users/{user_id}/sign-in-lock", delete(clear_sign_in_lock_handler))
         .route("/users/{user_id}/tokens", post(create_token_handler))
         .route("/users/{user_id}/kind", put(set_user_kind_handler))
+        .route("/users/{user_id}/sign-in", put(set_sign_in_handler))
+        .route("/users/{user_id}/sso-link", delete(remove_sso_link_handler))
+        .route("/users/{user_id}/sso-link/confirm", post(confirm_sso_link_handler))
         .route("/users/{user_id}/host-admin", put(set_host_admin_handler))
         .route("/host-admins", get(list_host_admins_handler))
         .route("/jobs", get(list_jobs_handler))
@@ -7819,6 +8205,10 @@ pub fn api_router() -> Router<AppState> {
             get(download_laser_nest_package),
         )
         .route("/auth/login", post(login))
+        .route("/auth/oidc/config", get(oidc_routes::config))
+        .route("/auth/oidc/start", post(oidc_routes::start))
+        .route("/auth/oidc/callback", get(oidc_routes::callback))
+        .route("/auth/oidc/collect", post(oidc_routes::collect))
         .route("/auth/logout", post(logout))
         .route("/auth/password-link/check", post(password_link_check))
         .route("/auth/password-link", post(password_link_use))
@@ -7926,5 +8316,53 @@ mod tests {
         assert_eq!(legacy.latest, None);
         assert!(!legacy.update_available);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod sso_admin_tests {
+    use super::{SignInRefusal, hide_sso_link_fields, sign_in_move, sso_link_state};
+
+    #[test]
+    fn non_admins_do_not_see_the_company_link() {
+        let full = serde_json::json!({
+            "id": "x", "sign_in": "sso", "sso_link": "linked", "sso_link_email": "a@b.c",
+            "sso_link_subject": "s", "sso_link_created_at": "2026-11-30T00:00:00Z"
+        });
+        let mut admin = full.clone();
+        hide_sso_link_fields(&mut admin, true);
+        assert_eq!(admin, full, "an admin sees every field");
+        let mut viewer = full;
+        hide_sso_link_fields(&mut viewer, false);
+        assert_eq!(viewer, serde_json::json!({ "id": "x", "sign_in": "sso" }));
+    }
+
+    #[test]
+    fn sign_in_move_follows_the_rules() {
+        // Moving a staff user to the company sign-in, with SSO on.
+        assert_eq!(sign_in_move("staff", "password", "sso", true), Ok(true));
+        // Already there: nothing changes.
+        assert_eq!(sign_in_move("staff", "sso", "sso", true), Ok(false));
+        // Back to a password is pdm-cli's job, whatever else holds.
+        assert_eq!(sign_in_move("staff", "sso", "password", true), Err(SignInRefusal::Password));
+        assert_eq!(sign_in_move("staff", "sso", "password", false), Err(SignInRefusal::Password));
+        // SSO off refuses a move to sso.
+        assert_eq!(sign_in_move("staff", "password", "sso", false), Err(SignInRefusal::SsoOff));
+        // Outside accounts always use a password.
+        assert_eq!(sign_in_move("outside", "password", "sso", true), Err(SignInRefusal::Outside));
+        // Any other value is refused.
+        assert_eq!(sign_in_move("staff", "password", "saml", true), Err(SignInRefusal::Value));
+        assert_eq!(sign_in_move("staff", "password", "", true), Err(SignInRefusal::Value));
+    }
+
+    #[test]
+    fn sso_link_state_from_identity_rows() {
+        assert_eq!(sso_link_state(&[]), "none");
+        assert_eq!(sso_link_state(&[true]), "linked");
+        assert_eq!(sso_link_state(&[false]), "pending");
+        // A pending row among confirmed ones still shows as pending.
+        assert_eq!(sso_link_state(&[true, false]), "pending");
+        assert_eq!(sso_link_state(&[true, true]), "linked");
     }
 }

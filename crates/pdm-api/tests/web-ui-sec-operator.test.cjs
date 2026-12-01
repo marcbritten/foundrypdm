@@ -48,7 +48,7 @@ test("Add user, Invite user and Edit user all offer the operator role", async ()
   const ctx = loadFunctions(["roleOptions", "addUser", "inviteUser", "editUser"], {
     openModal: async (title, fields) => { seen.push({ title, role: fields.find(f => f.id === "role") }); return null; },
     api: async () => { throw new Error("no request expected"); }, toast(){}, render(){}, myId: () => "me",
-    USERS: [] // the user list the invite dialog reads before it opens
+    SSO_ON: false, USERS: [] // the user list the invite dialog reads before it opens
   });
   await ctx.addUser();
   await ctx.inviteUser();

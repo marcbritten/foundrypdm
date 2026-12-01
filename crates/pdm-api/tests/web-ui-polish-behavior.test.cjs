@@ -85,7 +85,7 @@ test("Add user: a refused email stays in the dialog with every typed value, and 
     ], log),
     api: async (m, url, body) => { sent.push(plain(body));
       if (sent.length === 1) throw new Error("a user with this email already exists"); return { user: {} }; },
-    toast: (m, k) => notices.push([m, k]), render(){},
+    SSO_ON: false, toast: (m, k) => notices.push([m, k]), render(){},
   });
   await ctx.addUser();
   assert.deepEqual(log.errors, [{ message: "a user with this email already exists", field: null }]);

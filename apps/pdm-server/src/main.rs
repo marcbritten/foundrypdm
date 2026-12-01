@@ -28,6 +28,21 @@ struct Args {
 
 type MainError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Stops the start: `PDM_PUBLIC_URL` is set but not valid. The reason never holds a secret.
+fn refuse_public_url(reason: &str) -> ! {
+    eprintln!(
+        "PDM_PUBLIC_URL is not valid: {reason}. Use the address that browsers use, for example https://pdm.example.com."
+    );
+    std::process::exit(1);
+}
+
+/// Stops the start: company sign-in settings are missing or not valid. The message names the
+/// variable and never holds the client secret.
+fn refuse_oidc(message: &str) -> ! {
+    eprintln!("company sign-in cannot start: {message}");
+    std::process::exit(1);
+}
+
 #[tokio::main]
 async fn main() -> Result<(), MainError> {
     let args = Args::parse();
@@ -53,6 +68,42 @@ async fn main() -> Result<(), MainError> {
             "settings key file can be read by other users. Set its mode to 0600."
         );
     }
+
+    // The host's public address. It is the base of the company sign-in redirect. An invalid
+    // address stops the start.
+    // Read and checked only when company sign-in is on. With it off, the server starts as it did
+    // before, whatever PDM_PUBLIC_URL holds.
+    let sso_on = std::env::var("PDM_OIDC_ISSUER").is_ok_and(|v| !v.trim().is_empty());
+    let public_url = match std::env::var("PDM_PUBLIC_URL") {
+        _ if !sso_on => None,
+        Ok(value) if value.trim().is_empty() => None,
+        Ok(value) => match pdm_api::public_url::parse_public_url(&value) {
+            Ok(url) => Some(url),
+            Err(reason) => refuse_public_url(&reason),
+        },
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => refuse_public_url("not valid text"),
+    };
+
+    // Company sign-in (OpenID Connect). A setting that is missing or not valid stops the start.
+    // The messages name the variable and never hold the secret. The provider is not contacted here.
+    let oidc = match pdm_api::oidc_config::from_env() {
+        Err(message) => refuse_oidc(&message),
+        Ok(None) => {
+            info!("company sign-in: off");
+            None
+        }
+        Ok(Some(config)) => {
+            let issuer = config.issuer.clone();
+            match pdm_api::oidc_routes::OidcSetup::new(config) {
+                Ok(setup) => {
+                    info!("company sign-in: on (issuer {issuer})");
+                    Some(Arc::new(setup))
+                }
+                Err(err) => refuse_oidc(&err.to_string()),
+            }
+        }
+    };
 
     let database_url = args
         .database_url
@@ -146,6 +197,8 @@ async fn main() -> Result<(), MainError> {
         auth: std::sync::Arc::new(pdm_api::AuthPolicy::from_env()),
         events: pdm_api::EventHub::default(),
         settings_key,
+        public_url,
+        oidc,
     };
     // Live updates: pass audit hints (also from a separate worker process) to open streams.
     pdm_api::spawn_event_listener(pool.clone(), state.events.clone());

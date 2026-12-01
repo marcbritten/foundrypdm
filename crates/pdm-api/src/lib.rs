@@ -26,8 +26,13 @@ mod events;
 mod mail;
 mod menu;
 mod onshape;
+pub mod oidc_client;
+pub mod oidc_config;
+pub mod oidc_link;
+pub mod oidc_routes;
 mod outside;
 mod portal;
+pub mod public_url;
 mod reading_font;
 mod release_approval;
 mod roles;
@@ -105,7 +110,16 @@ pub fn build_router(state: AppState) -> Router {
         ))
         // Records the client address that the sign-in throttle counts (outside the auth check).
         .layer(middleware::from_fn_with_state(state.clone(), security::client_ip_layer))
-        .layer(TraceLayer::new_for_http());
+        // The span holds the method and the path only. The default span also records the URI, and
+        // the callback's query holds the provider's code and state.
+        .layer(TraceLayer::new_for_http().make_span_with(|request: &axum::http::Request<axum::body::Body>| {
+            tracing::debug_span!(
+                "request",
+                method = %request.method(),
+                path = %request.uri().path(),
+                version = ?request.version(),
+            )
+        }));
 
     router.with_state(state)
 }

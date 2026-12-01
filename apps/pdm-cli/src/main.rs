@@ -4,6 +4,7 @@
 //!   pdm-cli create-org --name "Acme"
 //!   pdm-cli create-user --org acme --email a@acme.com --role editor [--password s3kr3t]
 //!   pdm-cli set-password --org acme --email a@acme.com --password s3kr3t
+//!   pdm-cli set-sign-in --org acme --email a@acme.com --method password|sso
 //!   pdm-cli create-token --org acme --user a@acme.com
 //!   pdm-cli host-admin grant --email a@acme.com [--org acme]   (also: revoke, list)
 //!   pdm-cli update check [--json]
@@ -73,6 +74,17 @@ enum Command {
         email: String,
         #[arg(long)]
         password: String,
+    },
+    /// Set how a user signs in: a password or the company sign-in. This is the only way to move
+    /// a user back to a password.
+    SetSignIn {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        email: String,
+        /// 'password' or 'sso'
+        #[arg(long, value_parser = ["password", "sso"])]
+        method: String,
     },
     /// Create an API token for a user.
     CreateToken {
@@ -246,7 +258,8 @@ async fn run_db_command(command: &Command, pool: &sqlx::PgPool) -> Result<(), pd
             HostAdminCmd::Grant { email, org } | HostAdminCmd::Revoke { email, org } => {
                 let grant = matches!(cmd, HostAdminCmd::Grant { .. });
                 let user = find_user(pool, email, org.as_deref()).await?;
-                let (user, changed) = pdm_db::set_host_admin(pool, user.id, grant).await?;
+                // The host shell is unguarded by the company sign-in rule, as before (break-glass).
+                let (user, changed) = pdm_db::set_host_admin(pool, user.id, grant, false).await?;
                 if changed {
                     let action = if grant {
                         "user.host_admin_granted"
@@ -294,7 +307,13 @@ async fn run_db_command(command: &Command, pool: &sqlx::PgPool) -> Result<(), pd
                 ));
             }
             let hash = pdm_db::hash_password(password)?;
-            pdm_db::set_user_password(pool, user_row.id, &hash).await?;
+            // The database writes nothing for an account on the company sign-in.
+            if !pdm_db::set_user_password(pool, user_row.id, &hash).await? {
+                return Err(pdm_core::PdmError::conflict_because(
+                    "sso_account",
+                    "This account uses the company sign-in. Move it back with pdm-cli set-sign-in --method password first.",
+                ));
+            }
             // A new password voids the links sent before it.
             pdm_db::void_password_links(pool, user_row.id).await?;
             // The new password ends a sign-in wait or hold, the way the portal's set-password does.
@@ -305,6 +324,67 @@ async fn run_db_command(command: &Command, pool: &sqlx::PgPool) -> Result<(), pd
             if cleared {
                 println!("sign-in unlocked for {email} (failed sign-ins and any hold cleared)");
             }
+        }
+
+        Command::SetSignIn { org, email, method } => {
+            let org_row = pdm_db::get_org_by_name(pool, org)
+                .await?
+                .ok_or_else(|| pdm_core::PdmError::NotFound(format!("org '{org}'")))?;
+            let user_row = pdm_db::get_user_by_email(pool, org_row.id, email)
+                .await?
+                .ok_or_else(|| pdm_core::PdmError::NotFound(format!("user '{email}'")))?;
+            let kind = pdm_db::user_kind(pool, user_row.id).await?.unwrap_or_default();
+            if method == "sso" && kind != "staff" {
+                return Err(pdm_core::PdmError::Validation(format!(
+                    "'{email}' is an outside account: outside accounts use a password"
+                )));
+            }
+            let current = pdm_db::get_user_sign_in(pool, user_row.id).await?.unwrap_or_default();
+            if current == "password" && method == "password" {
+                println!("{email} already signs in with password");
+                return Ok(());
+            }
+            // The CLI reads the same environment as the server (run it where the server runs).
+            let sso_on = std::env::var("PDM_OIDC_ISSUER").is_ok_and(|v| !v.trim().is_empty());
+            // The same refusal as the server's move (see `set_sign_in_handler`).
+            if method == "sso" && !sso_on {
+                return Err(pdm_core::PdmError::Conflict("Company sign-in is off on this server.".into()));
+            }
+            // To the company sign-in: the same transaction as the portal. Back to a password: only the
+            // sign-in changes. A move to sso also runs for an account already on sso, to clean a stale
+            // hash, open links and web tokens. Nothing changed means nothing to audit.
+            let sessions_ended = if method == "sso" {
+                // The same guard as the portal: it refuses a move that leaves no admin who can sign in
+                // with a password. The CLI has no signed-in admin, so the self-move rule does not apply.
+                let cleared = pdm_db::move_user_to_sso_guarded(pool, user_row.id).await?;
+                if current == "sso" && !cleared.changed {
+                    println!("{email} already signs in with sso");
+                    return Ok(());
+                }
+                Some(cleared.sessions_ended)
+            } else {
+                pdm_db::set_user_sign_in(pool, user_row.id, method).await?;
+                None
+            };
+            if method == "password" {
+                println!("Existing web sessions of this user stay signed in until they expire or sign out.");
+                if user_row.password_hash.as_deref().unwrap_or("").is_empty() {
+                    println!("Set a password with pdm-cli set-password, or send a reset link from the portal.");
+                }
+            }
+            pdm_db::record_audit(
+                pool,
+                user_row.org_id,
+                None,
+                "pdm-cli",
+                "user.sign_in_method",
+                "user",
+                Some(user_row.id),
+                Some(serde_json::json!({ "from": current, "to": method, "sessions_ended": sessions_ended })),
+            )
+            .await?;
+            info!(email = %email, method = %method, "sign-in method set");
+            println!("{email} signs in with {method}");
         }
 
         Command::CreateToken { org, user, name } => {

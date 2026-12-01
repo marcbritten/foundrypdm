@@ -925,6 +925,19 @@ async fn jmap_send(
     Ok(())
 }
 
+/// The invitation for a company sign-in account. It holds no link and no password. `portal` is the
+/// portal address and `button` the company sign-in button text.
+pub fn sso_invite_body(display_name: &str, portal: &str, button: &str) -> String {
+    // A line break in a name would split the greeting, so each one becomes a space.
+    let name: String = display_name.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).collect();
+    format!(
+        "Hello {name},\n\n\
+A PDM admin made an account for you.\n\
+Sign in at {portal} with \"{button}\".\n\
+You do not need a PDM password.\n"
+    )
+}
+
 /// The mail that invites a user. It holds a one-time link to choose a password, and the time the
 /// link stops working.
 pub fn invite_link_body(org_name: &str, email: &str, link: &str, until: &str) -> String {
@@ -982,6 +995,18 @@ mod tests {
         assert_eq!(settings("").portal_link("pw=abc"), None);
         assert_eq!(settings("   ").portal_link("pw=abc"), None);
         assert_eq!(settings("#/items").portal_link("pw=abc"), None);
+    }
+
+    #[test]
+    fn the_company_sign_in_notice_names_the_portal_and_button_and_holds_no_link() {
+        let body = sso_invite_body("Dana Ruiz", "https://pdm.example.com/", "Sign in with company account");
+        assert!(body.starts_with("Hello Dana Ruiz,\n\nA PDM admin made an account for you.\n"));
+        assert!(body.contains("Sign in at https://pdm.example.com/ with \"Sign in with company account\".\n"));
+        assert!(body.ends_with("You do not need a PDM password.\n"));
+        assert!(!body.contains("#pw="));
+        // A name with line breaks stays on the greeting line.
+        let split = sso_invite_body("Dana\r\nRuiz\nX", "https://pdm.example.com/", "B");
+        assert!(split.starts_with("Hello Dana  Ruiz X,\n\n"));
     }
 
     #[test]
