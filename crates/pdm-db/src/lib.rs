@@ -3267,13 +3267,13 @@ pub async fn queue_preview_render(
         .fetch_one(&mut *tx)
         .await
         .map_err(PdmError::Db)?;
-    let pending: Option<Job> = sqlx::query_as("SELECT id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at FROM jobs WHERE org_id = $1 AND kind = 'preview.render' AND payload->>'version_id' = $2 AND status IN ('queued', 'running') ORDER BY created_at DESC LIMIT 1")
+    let pending: Option<Job> = sqlx::query_as(&format!("SELECT {JOB_COLS} FROM jobs WHERE org_id = $1 AND kind = 'preview.render' AND payload->>'version_id' = $2 AND status IN ('queued', 'running') ORDER BY created_at DESC LIMIT 1"))
         .bind(org).bind(version_id.to_string()).fetch_optional(&mut *tx).await.map_err(PdmError::Db)?;
     let job = match pending {
         Some(job) => job,
         None => {
             let payload = serde_json::json!({"version_id":version_id,"item_id":source.item_id,"filename":source.filename});
-            sqlx::query_as("INSERT INTO jobs (org_id, kind, payload) VALUES ($1, 'preview.render', $2) RETURNING id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at")
+            sqlx::query_as(&format!("INSERT INTO jobs (org_id, kind, payload) VALUES ($1, 'preview.render', $2) RETURNING {JOB_COLS}"))
                 .bind(org).bind(payload).fetch_one(&mut *tx).await.map_err(PdmError::Db)?
         }
     };
@@ -6472,10 +6472,10 @@ pub async fn create_laser_nest_run(
     }
 
     let payload = serde_json::json!({ "nest_id": nest.id });
-    let job: pdm_core::Job = sqlx::query_as(
+    let job: pdm_core::Job = sqlx::query_as(&format!(
         "INSERT INTO jobs (org_id, kind, payload) VALUES ($1, 'laser.nest', $2)
-         RETURNING id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at",
-    )
+         RETURNING {JOB_COLS}"
+    ))
     .bind(org_id)
     .bind(&payload)
     .fetch_one(&mut *tx)
@@ -7107,6 +7107,50 @@ pub async fn server_secret(pool: &PgPool, name: &str, len: usize) -> Result<Vec<
 mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn preview_jobs_read_every_job_column() -> Result<(), Box<dyn std::error::Error>> {
+        // queue_preview_render decodes a Job: a column list without progress failed at run time.
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("preview-job-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "p@test.invalid", "P", "editor", None).await?;
+        let project = create_project(&pool, org.id, "P", "").await?;
+        let sha = format!("{0}{0}", stamp.simple());
+        let blob = upload_blob(&pool, org.id, &sha, 1, &sha).await?;
+        let item = create_item(&pool, org.id, project.id, None, "PJ-1", "", "BE", None).await?;
+        let file = ensure_file(&pool, item.id, "p.scdesign", "application/octet-stream").await?;
+        let v = create_version(&pool, file.id, blob.id, editor.id, "", None, "", false).await?;
+        let source = VersionSource {
+            item_id: item.id,
+            filename: "p.scdesign".into(),
+            seq: v.seq,
+            native_format: String::new(),
+        };
+        let first = queue_preview_render(&pool, org.id, v.id, &source).await?;
+        assert_eq!(first.kind, "preview.render");
+        assert_eq!(first.progress, None, "queued work has no progress yet");
+        assert_eq!(first.progress_note, "");
+        let again = queue_preview_render(&pool, org.id, v.id, &source).await?;
+        assert_eq!(
+            again.id, first.id,
+            "a queued preview is reused, read back with every column"
+        );
+        // Items first: their versions point at the org's user.
+        for sql in [
+            "DELETE FROM items WHERE org_id = $1",
+            "DELETE FROM file_blobs WHERE org_id = $1",
+            "DELETE FROM organizations WHERE id = $1",
+        ] {
+            sqlx::query(sql).bind(org.id).execute(&pool).await?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn audit_events_find_the_item_they_are_about() {
