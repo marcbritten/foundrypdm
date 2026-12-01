@@ -8,6 +8,9 @@
 //! default 6.35, its pocket's depth). The Sparrow test skips unless `SPARROW_BIN` names the pinned
 //! `sparrow`; `PDM_SHEET_DXF_OUT` (optional) is where it writes the sheet DXF.
 //!
+//! `tests/fixtures/solidcraft-flat-panel-island.dxf` is a second export: the same panel with a
+//! boss standing inside its pocket. The island test reads it with no solver.
+//!
 //! The panel is nested at the lower-left corner and again at the lower-right, which is reached
 //! by reflecting the layout and must still not mirror it.
 //!
@@ -163,6 +166,46 @@ fn a_solidcraft_panel_nests_with_its_router_layers() {
         }
         check_router_layers(&out, depth);
     }
+}
+
+/// An island (a boss standing inside a pocket) is on its pocket's layer, and it stays its own
+/// hole of the same part: the pocket does not cut it away.
+#[test]
+fn an_island_in_a_pocket_keeps_the_pocket_layer_and_stays_its_own_hole() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/solidcraft-flat-panel-island.dxf");
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        raw.contains("POCKET_TOP_Z12.650000_TO_19.000000_MM"),
+        "the pocket and the boss share one layer"
+    );
+    let p = router_part(&raw);
+    assert_eq!(p.outer.layer, "OUTLINE");
+    assert_eq!(
+        p.holes.len(),
+        3,
+        "the through cut-out, the pocket and the boss"
+    );
+    let depth = cnc_layers::depth_layer(6.35);
+    assert_hole_at(&p, cnc_layers::THROUGH, (20.0, 20.0, 30.0, 30.0));
+    assert_hole_at(&p, &depth, (60.0, 45.0, 140.0, 105.0));
+    assert_hole_at(&p, &depth, (85.0, 65.0, 115.0, 85.0));
+    assert!(p.has_blind_features());
+    // The outline (30000 mm²) less the through cut-out (100 mm²) only.
+    assert!((p.area - 29900.0).abs() < 1e-6, "{}", p.area);
+}
+
+/// Asserts that the part has a hole on `layer` with the bounding box `(min_x, min_y, max_x, max_y)`.
+fn assert_hole_at(p: &part::Part, layer: &str, bbox: (f64, f64, f64, f64)) {
+    let found = p.holes.iter().any(|h| {
+        let b = &h.bbox;
+        h.layer == layer
+            && (b.min_x - bbox.0).abs() < 1e-6
+            && (b.min_y - bbox.1).abs() < 1e-6
+            && (b.max_x - bbox.2).abs() < 1e-6
+            && (b.max_y - bbox.3).abs() < 1e-6
+    });
+    assert!(found, "no hole on {layer} at {bbox:?}");
 }
 
 /// Signed area (shoelace): its sign is the outline's orientation.
