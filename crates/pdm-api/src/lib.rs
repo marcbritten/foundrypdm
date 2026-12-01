@@ -29,6 +29,7 @@ mod onshape;
 mod portal;
 mod reading_font;
 mod release_approval;
+mod roles;
 mod routes;
 mod session;
 mod state;
@@ -56,11 +57,14 @@ fn portal_dir() -> Option<std::path::PathBuf> {
 /// `/`; if a `static/` directory is present it is mounted at `/static/*` and its
 /// `index.html` (if any) takes precedence over the embedded one.
 pub fn build_router(state: AppState) -> Router {
-    let api = routes::api_router();
+    // Every API route's least role, checked after routing (see `roles`). The portal page and the
+    // static files added below are outside it, and public.
+    let api = routes::api_router()
+        .merge(branding::router())
+        .route_layer(middleware::from_fn(roles::role_middleware));
 
     let mut router: Router<AppState> = Router::new();
     router = router.merge(api);
-    router = router.merge(branding::router());
 
     if let Some(dir) = portal_dir() {
         // `no-cache` makes browsers revalidate on every load so a redeployed
