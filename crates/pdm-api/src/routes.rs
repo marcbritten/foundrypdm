@@ -750,7 +750,9 @@ pub async fn get_mail_settings(
     require_admin(&authed)?;
     let org = require_org(&authed);
     let raw = pdm_db::get_mail_settings(&state.pool, org).await?;
-    Ok(crate::mail::MailSettings::from_json(&raw).public().into())
+    Ok(crate::mail::MailSettings::from_json(&raw)
+        .public(org, &state.settings_key)
+        .into())
 }
 
 /// PUT /settings/mail — save org mail settings (admin). An empty password or JMAP token keeps the
@@ -778,34 +780,45 @@ pub async fn put_mail_settings(
         crate::mail::check_https_url(&jmap_session_url, "the JMAP session address", false)
             .map_err(AppError)?;
     }
-    let jmap_token = match body.jmap_token.as_deref().map(str::trim) {
-        Some("") | None => current.jmap_token,
-        Some(t) => t.to_string(),
-    };
     let tls = body.tls.unwrap_or(current.tls);
     if !matches!(tls.as_str(), "starttls" | "tls" | "none") {
         return Err(AppError(PdmError::BadRequest(
             "tls must be starttls, tls or none".into(),
         )));
     }
-    let password = match body.password.as_deref().map(str::trim) {
-        Some("") | None => current.password,
-        Some(p) => p.to_string(),
-    };
+    // A new secret needs a ready key (409 otherwise). A blank one keeps the stored value.
+    let (password, password_sealed) = crate::mail::secret_for_save(
+        &state.settings_key,
+        crate::secrets::Purpose::MailPassword,
+        org,
+        body.password.as_deref(),
+        &current.password,
+        &current.password_sealed,
+    )?;
+    let (jmap_token, jmap_token_sealed) = crate::mail::secret_for_save(
+        &state.settings_key,
+        crate::secrets::Purpose::MailJmapToken,
+        org,
+        body.jmap_token.as_deref(),
+        &current.jmap_token,
+        &current.jmap_token_sealed,
+    )?;
     let saved = crate::mail::MailSettings {
         mode,
         host: body.host.unwrap_or(current.host),
         port: body.port.unwrap_or(current.port),
         username: body.username.unwrap_or(current.username),
         password,
+        password_sealed,
         from: body.from.unwrap_or(current.from),
         tls,
         login_url: body.login_url.unwrap_or(current.login_url),
         jmap_session_url,
         jmap_token,
+        jmap_token_sealed,
     };
     pdm_db::set_mail_settings(&state.pool, org, &saved.to_stored_json()).await?;
-    Ok(saved.public().into())
+    Ok(saved.public(org, &state.settings_key).into())
 }
 
 /// POST /settings/mail/test — send a test message to the signed-in admin.
@@ -815,8 +828,8 @@ pub async fn test_mail_settings(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let admin = require_admin(&authed)?;
     let org = require_org(&authed);
-    let mail =
-        crate::mail::MailSettings::from_json(&pdm_db::get_mail_settings(&state.pool, org).await?);
+    let mail = crate::mail::MailSettings::from_json(&pdm_db::get_mail_settings(&state.pool, org).await?)
+        .for_sending(&state.settings_key, org)?;
     crate::mail::send_mail(
         &mail,
         &admin.email,
@@ -3965,6 +3978,8 @@ pub async fn invite_user_handler(
     if mail.portal_link("").is_none() {
         return Err(AppError(PdmError::BadRequest(PORTAL_ADDRESS_NEEDED.into())));
     }
+    // The secrets are opened before the account exists, so a refused key creates nothing.
+    let sendable = mail.for_sending(&state.settings_key, org)?;
     let (kind, role) = kind_and_role(&body)?;
     let display = body.display_name.as_deref().unwrap_or("");
     let org_name = org_name_of(&state, org).await?;
@@ -3978,7 +3993,7 @@ pub async fn invite_user_handler(
         }
     };
     let (subject, text) = link_mail(&org_name, &user, "invite", expires, &link);
-    let sent = crate::mail::send_mail(&mail, &user.email, &subject, &text).await;
+    let sent = crate::mail::send_mail(&sendable, &user.email, &subject, &text).await;
     record_invite(&state, org, admin.id, &user, role, kind, sent.is_ok()).await?;
     match sent {
         Ok(()) => Ok(serde_json::json!({ "user": user, "kind": kind, "emailed": true, "link_expires_at": expires }).into()),
@@ -4073,15 +4088,15 @@ async fn new_password_link(
 /// Make a one-time password link for `user` and mail it. Returns when it stops working.
 async fn mail_password_link(
     state: &AppState,
-    mail: &crate::mail::MailSettings,
+    sendable: &crate::mail::SendableMail,
     user: &pdm_core::User,
     purpose: &str,
     by: Option<Uuid>,
 ) -> Result<chrono::DateTime<chrono::Utc>, AppError> {
     let org_name = org_name_of(state, user.org_id).await?;
-    let (expires, link) = new_password_link(state, mail, user, purpose, by).await?;
+    let (expires, link) = new_password_link(state, sendable.as_settings(), user, purpose, by).await?;
     let (subject, text) = link_mail(&org_name, user, purpose, expires, &link);
-    crate::mail::send_mail(mail, &user.email, &subject, &text).await?;
+    crate::mail::send_mail(sendable, &user.email, &subject, &text).await?;
     Ok(expires)
 }
 
@@ -4143,7 +4158,9 @@ pub async fn create_password_link_handler(
         if !mail.configured() {
             return Err(AppError(PdmError::BadRequest("mail is not configured. Set it in Settings".into())));
         }
-        (mail_password_link(&state, &mail, &target, purpose, Some(admin.id)).await?, None)
+        // The secrets are opened before the link row exists, so a refused key creates nothing.
+        let sendable = mail.for_sending(&state.settings_key, org)?;
+        (mail_password_link(&state, &sendable, &target, purpose, Some(admin.id)).await?, None)
     } else {
         let (expires, link) = new_password_link(&state, &mail, &target, purpose, Some(admin.id)).await?;
         (expires, Some(link))

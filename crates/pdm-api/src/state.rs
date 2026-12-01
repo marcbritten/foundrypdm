@@ -30,4 +30,6 @@ pub struct AppState {
     pub auth: Arc<crate::security::AuthPolicy>,
     /// Passes live change hints to `GET /events/stream` (see `events::spawn_listener`).
     pub events: EventHub,
+    /// The settings key that seals the mail secrets, read once at start (see `secrets`).
+    pub settings_key: crate::secrets::SettingsKey,
 }

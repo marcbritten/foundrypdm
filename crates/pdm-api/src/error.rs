@@ -65,10 +65,12 @@ impl IntoResponse for AppError {
             PdmError::TooManyRequests { retry_after_secs, .. } => Some((*retry_after_secs).max(1)),
             _ => None,
         };
+        let reason = self.0.reason();
         let (status, code, message) = self.parts();
         let body = serde_json::json!({
             "error": {
                 "code": code,
+                "reason": reason,
                 "message": message,
             }
         });
@@ -83,6 +85,7 @@ impl IntoResponse for AppError {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -110,6 +113,20 @@ mod tests {
         assert_eq!(response.headers().get(axum::http::header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"));
         let plain = AppError(PdmError::BadCredentials).into_response();
         assert!(plain.headers().get(axum::http::header::RETRY_AFTER).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_conflict_with_a_reason_names_it_in_the_body() {
+        let response = AppError(PdmError::conflict_because("settings_key_not_set", "no key")).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["error"]["code"], "conflict");
+        assert_eq!(body["error"]["reason"], "settings_key_not_set");
+        let plain = AppError(PdmError::Conflict("x".into())).into_response();
+        let bytes = axum::body::to_bytes(plain.into_body(), usize::MAX).await.expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert!(body["error"]["reason"].is_null(), "{body}");
     }
 
     #[test]

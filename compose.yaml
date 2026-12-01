@@ -24,6 +24,7 @@ services:
         condition: service_healthy
     environment:
       PDM_DATABASE_URL: postgresql://pdm:pdm@postgres:5432/pdm
+      # PDM_SETTINGS_KEY_FILE: /run/secrets/settings.key   # optional: the key that seals the mail secrets (docs/docker-server.md, "Settings key")
       PDM_STORAGE_LOCAL: /var/lib/pdm/blobs
       PDM_CLI_UPDATE: "0"
       PDM_WEB_UPDATE: "0"

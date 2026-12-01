@@ -3,7 +3,9 @@
 HTTP/JSON, bearer-token auth (except `/version`, `/healthz`, `/readyz`, `/auth/login` and the
 sign-in page's `/public/branding`, `/public/branding.css` and `/public/branding/logo`). All
 tenant-scoped routes operate in the caller's `org_id`. Errors: `4xx/5xx` with body
-`{ "error": { "code", "message" } }` (some include structured detail, e.g. check-in conflict).
+`{ "error": { "code", "reason", "message" } }` (some include structured detail, e.g. check-in conflict).
+`reason` is `null` unless the error has a fixed reason code, such as the settings key codes under
+`PUT /settings/mail`.
 Base URL in the dev image: `http://<host>:8080`.
 
 ## Endpoints (as implemented, `crates/pdm-api/src/routes.rs`)
@@ -190,6 +192,9 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   releasing at once; the revision is made when the request is approved.
 - `GET /settings/mail` (admin) returns the mail settings: `mode`, `host`, `port`, `username`, `from`,
   `tls`, `login_url`, `password_set`, `jmap_session_url`, `jmap_token_set`, `configured`, and `gmail`.
+  `password_state` and `jmap_token_state` are each `none`, `plain` (stored in plain text, from before the
+  settings key), `sealed`, or `unreadable` (sealed, but not open with the current key). `secrets_key` is
+  `not_set`, `ready` or `broken`. `secrets_plain` is `true` when a secret is still stored in plain text.
   `gmail` holds `key_file_set`, `client_email`, `client_id` and `problem` (why the key file cannot be
   used, or `null`). It never holds the key. The answer never holds the SMTP password or the JMAP token.
   `mode` is `smtp` (the default when nothing is stored), `gmail_api` or `jmap`.
@@ -197,7 +202,19 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   `jmap_token` is write-only. A blank `jmap_token` or `password` keeps the stored value. A
   `jmap_session_url` that is set must start with `https://`, and `jmap` mode needs one. The answer is
   the `GET` shape.
+  With no settings key set, a new `password` or `jmap_token` is stored in plain text. With a broken
+  key, a new one is refused with `409` and `error.reason` `settings_key_broken`: the key file is
+  missing, unreadable, too large or not 64 hex characters. With a ready key, a new one is sealed.
+  A send that needs a sealed secret answers `409` in these cases:
+  - `settings_key_not_set`: the secret is sealed, but no key file is set (`PDM_SETTINGS_KEY_FILE`).
+  - `settings_key_broken`: the key file is broken.
+  - `settings_secret_unreadable`: the sealed secret does not open with the current key. A new save
+    replaces it.
+  A sealed secret that cannot be opened makes the mail not configured. The answer never holds a
+  secret, a sealed value or the key.
 - `POST /settings/mail/test` (admin) sends a test message to the signed-in admin, with the saved mode.
+  The reasons above apply: `409` with `settings_key_not_set`, `settings_key_broken` or
+  `settings_secret_unreadable`.
 - Approvals: `GET /approvals?status=&mine=`, `POST /approvals` `{ item_id, assignee_ids?, note? }`
   (editor) and `POST /approvals/{id}/decide` `{ decision: "approve" | "reject", note? }`. Every
   assignee in `assignee_ids` (here and on `POST /items/{id}/release`) must be an active user of

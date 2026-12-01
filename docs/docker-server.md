@@ -79,6 +79,7 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_CLI_UPDATE_HOURS` | `6` | Hours between SolidCraft CLI release checks |
 | `PDM_WEB_UPDATE` | `1` | Auto-update the bundled SolidCraft web editor (boot + every 6 h); `0` opts out |
 | `PDM_GMAIL_SERVICE_ACCOUNT_FILE` | `/run/secrets/pdm-gmail-sa.json` | Key file (JSON) of the Google service account for the Gmail API mail mode. Read at each send. Set it on the service that sends the mail, and mount the file read-only. |
+| `PDM_SETTINGS_KEY_FILE` | unset | File that holds the settings key. It seals the SMTP password and the JMAP token. Read once at start. See "Settings key". |
 | `PDM_WEB_UPDATE_HOURS` | `6` | Hours between SolidCraft web release checks |
 | `PDM_CRAFT_UPDATE` | `1` | Auto-update the bundled ArtCraft editors (PdfCraft / CadCraft, boot + every 6 h); `0` opts out |
 | `PDM_CRAFT_UPDATE_HOURS` | `6` | Hours between ArtCraft editor release checks |
@@ -172,6 +173,34 @@ The process runs migrations on boot. The DB user needs permission to create tabl
 ### External S3
 
 Set `PDM_S3_*` to AWS, MinIO, Garage, etc. Create the bucket before starting PDM.
+
+### Settings key
+
+When a settings key is set, the SMTP password and the JMAP token are stored sealed, with AES-256-GCM. The server seals them with a key that it reads from a file outside the database. Set `PDM_SETTINGS_KEY_FILE` to the path of that file. You choose the path. Without a key, the secrets are stored in plain text, as before.
+
+The file holds 64 hex characters, which is one 32-byte key. Make it with:
+
+```
+openssl rand -hex 32 > /srv/pdm/secrets/settings.key
+chmod 600 /srv/pdm/secrets/settings.key
+```
+
+- Set the file mode to 0600, so only the account that runs the server can read it. On Unix, a key file that other users can read is logged at start with its mode, and the server still uses it.
+- The file holds one key. The server reads at most 1 KiB of it. A larger file is broken, with the reason `key file too large`. A byte order mark at the start of the file is ignored.
+- Keep the key out of database and file backups. Keep a copy of the key in a place of your own. A backup of the database holds the sealed secrets, and without the key they cannot be opened.
+- In a container, mount the file into the container and set the variable to the path inside it.
+- The server reads the key once at start. Restart the server after you change the file.
+
+The state of the key shows in **Settings → Mail server**. The server log names the state at start: `not set`, `ready` or `broken`. It never names the key itself.
+
+What happens in each state:
+
+- **No key set.** The server starts. A new password or token is stored in plain text, as it was before the settings key existed. The mail card shows a warning: "Secrets are stored without encryption." Plain secrets still send. A stored sealed secret that cannot be opened makes the mail not configured.
+- **Key file missing, unreadable or not 64 hex characters.** The server starts. A new password or token is refused with `settings_key_broken`. Sends that need a sealed secret fail with `settings_key_broken`. Secrets stored in plain text still send.
+- **Key changed.** A sealed secret that does not open with the current key fails its send with `settings_secret_unreadable`. Restore the old key file and restart the server, or enter the password or token again. A new save replaces the sealed value.
+- **Ready key at start.** The server seals each secret that is still stored in plain text, in one database transaction. The log counts the organizations it changed. A new password or token is sealed when you save it.
+
+**Secrets saved before the key was set.** A password or token that was stored in plain text before the key existed is still in old database backups and in the row history of the database. Sealing it at start does not remove those copies. After the first start with a key, change the SMTP password and the JMAP token at the mail provider, then enter the new values in Settings.
 
 ## GPU (thumbnails)
 

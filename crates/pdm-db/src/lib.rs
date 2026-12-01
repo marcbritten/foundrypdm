@@ -529,6 +529,48 @@ pub async fn get_mail_settings(pool: &PgPool, org_id: Uuid) -> Result<serde_json
     Ok(v.unwrap_or_else(|| serde_json::json!({})))
 }
 
+/// The mail settings of every org that has them, with the org id (read only).
+pub async fn all_mail_settings(pool: &PgPool) -> Result<Vec<(Uuid, serde_json::Value)>, PdmError> {
+    sqlx::query_as::<_, (Uuid, serde_json::Value)>(
+        "SELECT id, settings->'mail' FROM organizations WHERE settings->'mail' IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The orgs whose mail settings hold a plain `password` or `jmap_token`. Their rows stay locked
+/// until `tx` ends.
+pub async fn mail_settings_with_plain_secrets(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<Vec<(Uuid, serde_json::Value)>, PdmError> {
+    sqlx::query_as::<_, (Uuid, serde_json::Value)>(
+        "SELECT id, settings->'mail' FROM organizations \
+         WHERE (settings->'mail') ? 'password' OR (settings->'mail') ? 'jmap_token' \
+         FOR UPDATE",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Replaces an org's mail settings inside `tx` (see `mail_settings_with_plain_secrets`).
+pub async fn set_mail_settings_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: Uuid,
+    mail: &serde_json::Value,
+) -> Result<(), PdmError> {
+    sqlx::query(
+        "UPDATE organizations SET settings = jsonb_set(COALESCE(settings, '{}'::jsonb), '{mail}', $1, true) WHERE id = $2",
+    )
+    .bind(mail)
+    .bind(org_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
 pub async fn get_onshape_settings(
     pool: &PgPool,
     org_id: Uuid,

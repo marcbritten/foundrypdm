@@ -102,9 +102,9 @@ test("a blank nest length says what the panel will use, in the unit shown", () =
 const SETTINGS_FNS = ["viewSettings", "setSectionState", "wireDirty", "unsavedEdits", "guardUnsavedEdits",
   "saveSection", "unsavedHTML", "setHint", "setInput", "setSelect", "secretHint", "nestDefaultsBody",
   "lengthToMm", "mmToText", "nestBlankHint", "fieldProblem", "prefixTable", "wirePrefixTable", "themePickerHTML",
-  "markPicked", "wireThemePicker", "gpuPickerHTML", "wireGpuPicker"];
+  "markPicked", "wireThemePicker", "gpuPickerHTML", "wireGpuPicker", "mailWarning", "mailWarnHTML"];
 
-async function settingsHarness(mailGet){
+async function settingsHarness(mailGet, putError){
   const { $ } = stubDom();
   const calls = [], notes = [];
   let renders = 0;
@@ -119,6 +119,7 @@ async function settingsHarness(mailGet){
     addPrefix(){}, changePassword(){}, editPrefix(){}, deletePrefix(){}, applyTheme(){},
     releaseApprovalCard(){}, // another Settings card, loaded on its own
     mountBrandingCard(){}, // the Branding card, tested on its own
+    keyRefusal: (refusals => e => !!e && refusals.includes(e.reason))(constValue("KEY_REFUSALS")),
     fontPickerHTML: () => "", wireFontPicker(){}, // font settings (reading-font PR), tested on their own
     THEME_SWATCHES: constValue("THEME_SWATCHES"), // the theme cards read these from the stylesheet
     isHostAdmin: () => false, hostOnlyNote: () => "", // host-admin gating, tested on its own
@@ -133,6 +134,7 @@ async function settingsHarness(mailGet){
         if (url.endsWith("preview-style")) return { preview_style:"transparent" };
         if (url.endsWith("nest-defaults")) return { defaults: null };
       }
+      if (url === "/settings/mail" && method === "PUT" && putError) throw putError;
       if (url === "/settings/mail"){
         // Like the server: no secret is returned, and a blank JMAP token keeps the stored one.
         const { password, jmap_token, ...rest } = body;
@@ -223,6 +225,67 @@ test("a blank JMAP token is sent blank, so the stored token is kept", async () =
   const put = h.calls.find(c => c.url === "/settings/mail" && c.method === "PUT").body;
   assert.equal(put.jmap_token, "", "a blank token is sent as blank, not as a new token");
   assert.equal(h.$("mail-jmap-token-hint").textContent, "Set. Leave blank to keep the current one.");
+});
+
+// ── Mail card: the settings key and sealed secrets ──────────────────────
+
+const MAIL_READY = { secrets_key:"ready", secrets_plain:false, password_state:"sealed", jmap_token_state:"none" };
+const KEY_BROKEN_TEXT = "The settings key file is missing or not valid. Restore it, then restart the server.";
+function mailWarning(mail){
+  return loadFunctions(["mailWarning"], {}).mailWarning(mail);
+}
+function mailWarnText(markup){
+  const m = /<div class='banner' id='mail-warn'[^>]*><span[^>]*>([^<]*)<\/span>/.exec(markup);
+  return m ? m[1] : "";
+}
+
+test("the mail warning names a broken settings key before anything else", () => {
+  assert.equal(mailWarning({ ...MAIL_READY, secrets_key:"broken", secrets_plain:true, password_state:"unreadable" }), KEY_BROKEN_TEXT);
+});
+
+test("the mail warning says secrets are stored without encryption when no key is set", () => {
+  assert.equal(mailWarning({ ...MAIL_READY, secrets_key:"not_set", secrets_plain:true }),
+    "Secrets are stored without encryption. Set PDM_SETTINGS_KEY_FILE to seal them.");
+});
+
+test("the mail warning names a saved secret that cannot be opened when no key is set", () => {
+  assert.match(mailWarning({ ...MAIL_READY, secrets_key:"not_set", password_state:"unreadable" }),
+    /cannot be opened, because no settings key is set/);
+});
+
+test("the mail warning is empty when no key is set and no secret is in plain text", () => {
+  assert.equal(mailWarning({ ...MAIL_READY, secrets_key:"not_set", secrets_plain:false }), "");
+});
+
+test("the mail warning names a saved secret that does not open with a ready key", () => {
+  const expected = "A saved password or token does not open with this settings key. Restore the old key file and restart the server, or enter the password or token again.";
+  assert.equal(mailWarning({ ...MAIL_READY, password_state:"unreadable" }), expected);
+  assert.equal(mailWarning({ ...MAIL_READY, jmap_token_state:"unreadable" }), expected);
+  assert.equal(mailWarning({ ...MAIL_READY, password_state:"sealed", jmap_token_state:"sealed" }), "", "nothing to warn about");
+});
+
+test("the mail card shows the key warning from the saved settings", async () => {
+  const h = await settingsHarness({ host:"", port:587, configured:false, ...MAIL_READY, secrets_key:"broken" });
+  assert.equal(mailWarnText(h.v.innerHTML), KEY_BROKEN_TEXT);
+});
+
+test("a save refused for the settings key says so under the form and makes no toast", async () => {
+  const message = "The settings key file is missing or not valid. Restore it, then restart the server.";
+  const refused = Object.assign(new Error("conflict: " + message), { status: 409, reason: "settings_key_broken", detail: message });
+  const h = await settingsHarness(undefined, refused);
+  h.$("mail-from").value = "pdm@example.test";
+  await h.$("mail-save").onclick(); await flush();
+  assert.equal(h.$("mail-err").textContent, message);
+  assert.deepEqual(h.notes, [], "a key refusal also raised a toast");
+});
+
+test("an API error keeps the server's reason beside its message", () => {
+  const c = loadFunctions(["apiErrorText"], { bytes: n => String(n) });
+  const body = { error: { code:"conflict", reason:"settings_secret_unreadable",
+    message:"conflict: The saved mail secret does not open with this settings key." } };
+  const info = c.apiErrorText(409, body);
+  assert.equal(info.reason, "settings_secret_unreadable");
+  assert.equal(info.detail, "The saved mail secret does not open with this settings key.");
 });
 
 test("a failed section save keeps the button usable and says what was not saved", async () => {
