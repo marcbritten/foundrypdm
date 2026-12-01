@@ -79,6 +79,12 @@ The text at the start of each part number in a category. An admin sets one prefi
 
 Not: none found.
 
+### External ID
+
+The ID that an outside system, such as a CRM or an ERP, uses for a project. An external ID is a pair of a system name, such as `crm`, and an ID value. A project has at most one external ID for each system name. An editor adds and removes them in the project's Settings tab. The API field is `external_ids`, which maps each system name to its ID value.
+
+Not: system ID, foreign key.
+
 ### File
 
 The CAD model, drawing or other content that an item holds. Each item has one file. Each check-in adds a new version of that file.

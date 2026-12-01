@@ -19,22 +19,36 @@ fn unique_violation(e: &sqlx::Error) -> Option<&str> {
         .and_then(|d| d.constraint())
 }
 
+/// The 409 message for a unique constraint that a request broke, when the constraint is one
+/// that a caller can hit: a project name in use, or an external ID already on another project
+/// (a create that races a PUT).
+fn unique_conflict_message(constraint: &str) -> Option<&'static str> {
+    match constraint {
+        "projects_org_id_name_key" => Some("conflict: a project with this name already exists"),
+        "project_external_ids_org_system_id_key" => {
+            Some("conflict: this external ID is already on another project")
+        }
+        _ => None,
+    }
+}
+
 impl AppError {
     /// The status, code and message sent for this error. Two database errors that are the
     /// caller's, not the server's, are answered as such; they were 500s:
     /// - a query that expected a row and found none (e.g. releasing an NC program that isn't
     ///   there): 404;
-    /// - a project name the organization already uses (creating or renaming): 409.
+    /// - a unique constraint a request broke (a project name the organization already uses,
+    ///   or an external ID already on another project): 409.
     fn parts(&self) -> (StatusCode, &'static str, String) {
+        if let PdmError::Db(e) = &self.0
+            && let Some(message) = unique_violation(e).and_then(unique_conflict_message)
+        {
+            return (StatusCode::CONFLICT, "conflict", message.to_string());
+        }
         match &self.0 {
             PdmError::Db(sqlx::Error::RowNotFound) => {
                 (StatusCode::NOT_FOUND, "not_found", "not found".to_string())
             }
-            PdmError::Db(e) if unique_violation(e) == Some("projects_org_id_name_key") => (
-                StatusCode::CONFLICT,
-                "conflict",
-                "conflict: a project with this name already exists".to_string(),
-            ),
             e => (
                 StatusCode::from_u16(e.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 e.code(),
@@ -60,6 +74,19 @@ impl IntoResponse for AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clash_on_a_project_name_or_an_external_id_is_a_conflict() {
+        assert_eq!(
+            unique_conflict_message("projects_org_id_name_key"),
+            Some("conflict: a project with this name already exists")
+        );
+        assert_eq!(
+            unique_conflict_message("project_external_ids_org_system_id_key"),
+            Some("conflict: this external ID is already on another project")
+        );
+        assert_eq!(unique_conflict_message("items_pkey"), None);
+    }
 
     #[test]
     fn a_missing_row_is_not_found_and_other_errors_keep_their_status() {

@@ -143,6 +143,69 @@ pub struct Project {
     pub main_assembly_id: Option<Uuid>,
 }
 
+/// One external ID of a project: the ID that an outside system (`system`) uses for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, FromRow)]
+pub struct ProjectExternalId {
+    pub project_id: Uuid,
+    pub system: String,
+    pub external_id: String,
+}
+
+/// The most external IDs one project can hold (at most one per outside system).
+pub const MAX_EXTERNAL_IDS_PER_PROJECT: usize = 20;
+
+/// The longest system name, in characters.
+const MAX_EXTERNAL_SYSTEM_LEN: usize = 40;
+
+/// The longest external ID, in characters.
+const MAX_EXTERNAL_ID_LEN: usize = 200;
+
+/// The system name as stored (trimmed, lowercase), or why it is refused.
+pub fn normalize_external_system(raw: &str) -> Result<String, PdmError> {
+    let system = raw.trim().to_ascii_lowercase();
+    if system.is_empty() {
+        return Err(PdmError::Validation("a system name is required".into()));
+    }
+    if system.chars().count() > MAX_EXTERNAL_SYSTEM_LEN {
+        return Err(PdmError::Validation(
+            "a system name is at most 40 characters".into(),
+        ));
+    }
+    let allowed =
+        |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-');
+    let starts_well = system
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    if !starts_well || !system.chars().all(allowed) {
+        return Err(PdmError::Validation(
+            "a system name uses only lowercase letters, digits, dots, hyphens and underscores, \
+             and starts with a letter or a digit"
+                .into(),
+        ));
+    }
+    Ok(system)
+}
+
+/// The external ID as stored (trimmed, case kept), or why it is refused.
+pub fn normalize_external_id(raw: &str) -> Result<String, PdmError> {
+    let id = raw.trim();
+    if id.is_empty() {
+        return Err(PdmError::Validation("an external ID is required".into()));
+    }
+    if id.chars().count() > MAX_EXTERNAL_ID_LEN {
+        return Err(PdmError::Validation(
+            "an external ID is at most 200 characters".into(),
+        ));
+    }
+    if id.chars().any(char::is_control) {
+        return Err(PdmError::Validation(
+            "an external ID cannot contain control characters".into(),
+        ));
+    }
+    Ok(id.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Folder {
     pub id: Uuid,
@@ -1623,5 +1686,85 @@ mod tests {
         assert_eq!(PdmError::Db(sqlx::Error::RowNotFound).status_code(), 500);
         assert_eq!(PdmError::Storage("x".into()).status_code(), 502);
         assert_eq!(PdmError::Internal("x".into()).status_code(), 500);
+    }
+
+    /// The message of a refused value, or an empty string when it was accepted.
+    fn refusal(result: Result<String, PdmError>) -> String {
+        match result {
+            Err(PdmError::Validation(msg)) => msg,
+            Err(other) => format!("unexpected error: {other}"),
+            Ok(_) => String::new(),
+        }
+    }
+
+    /// The value of an accepted input, or `None` when it was refused.
+    fn accepted(result: Result<String, PdmError>) -> Option<String> {
+        result.ok()
+    }
+
+    #[test]
+    fn external_system_is_trimmed_lowercased_and_checked() {
+        assert_eq!(
+            accepted(normalize_external_system(" CRM ")),
+            Some("crm".into())
+        );
+        assert_eq!(
+            accepted(normalize_external_system("erp.v2")),
+            Some("erp.v2".into())
+        );
+        assert_eq!(
+            accepted(normalize_external_system("3d-cloud_1")),
+            Some("3d-cloud_1".into())
+        );
+        assert_eq!(
+            accepted(normalize_external_system(&"a".repeat(40))),
+            Some("a".repeat(40))
+        );
+        assert_eq!(
+            refusal(normalize_external_system("   ")),
+            "a system name is required"
+        );
+        assert_eq!(
+            refusal(normalize_external_system(&"a".repeat(41))),
+            "a system name is at most 40 characters"
+        );
+        for bad in ["bad system!", ".crm", "-crm", "_crm", "crm/x", "crm\u{e9}"] {
+            assert_eq!(
+                refusal(normalize_external_system(bad)),
+                "a system name uses only lowercase letters, digits, dots, hyphens and \
+                 underscores, and starts with a letter or a digit",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_id_is_trimmed_case_kept_and_checked() {
+        assert_eq!(
+            accepted(normalize_external_id("  J-55 ")),
+            Some("J-55".into())
+        );
+        assert_eq!(accepted(normalize_external_id("AbC")), Some("AbC".into()));
+        assert_eq!(
+            accepted(normalize_external_id(&"é".repeat(200))),
+            Some("é".repeat(200))
+        );
+        assert_eq!(
+            refusal(normalize_external_id(" \t ")),
+            "an external ID is required"
+        );
+        assert_eq!(
+            refusal(normalize_external_id(&"x".repeat(201))),
+            "an external ID is at most 200 characters"
+        );
+        assert_eq!(
+            refusal(normalize_external_id("12\n34")),
+            "an external ID cannot contain control characters"
+        );
+    }
+
+    #[test]
+    fn external_id_limit_is_twenty() {
+        assert_eq!(MAX_EXTERNAL_IDS_PER_PROJECT, 20);
     }
 }
