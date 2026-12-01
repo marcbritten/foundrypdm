@@ -68,6 +68,7 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("GET", "/auth/oidc/config", Public),
     ("POST", "/auth/oidc/start", Public),
     ("GET", "/auth/oidc/callback", Public),
+    ("GET", "/auth/oauth/mail/callback", Public),
     ("POST", "/auth/oidc/collect", Public),
     // Leaver sync: the identity provider's SCIM writes. The routes sit outside the layers of this
     // table and check the SCIM token themselves, so no user role applies (like /auth/oidc/start).
@@ -192,6 +193,9 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("PUT", "/settings/auto-update", Admin),
     ("PUT", "/settings/mail", Admin),
     ("POST", "/settings/mail/test", Admin),
+    ("DELETE", "/settings/mail/oauth", Admin),
+    ("POST", "/settings/mail/oauth/start", Admin),
+    ("POST", "/settings/mail/oauth/collect", Admin),
     ("PUT", "/settings/onshape", Admin),
     ("POST", "/settings/part-number-prefixes", Admin),
     ("DELETE", "/settings/part-number-prefixes/{category}", Admin),

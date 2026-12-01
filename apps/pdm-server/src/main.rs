@@ -81,16 +81,30 @@ async fn main() -> Result<(), MainError> {
     // Read and checked only when company sign-in is on. With it off, the server starts as it did
     // before, whatever PDM_PUBLIC_URL holds.
     let sso_on = std::env::var("PDM_OIDC_ISSUER").is_ok_and(|v| !v.trim().is_empty());
-    let public_url = match std::env::var("PDM_PUBLIC_URL") {
-        _ if !sso_on => None,
-        Ok(value) if value.trim().is_empty() => None,
-        Ok(value) => match pdm_api::public_url::parse_public_url(&value) {
-            Ok(url) => Some(url),
-            Err(reason) => refuse_public_url(&reason),
-        },
+    // PDM_PUBLIC_URL is read whenever it is set. Mailbox sign-in needs it even without company sign-in.
+    let raw_public_url = match std::env::var("PDM_PUBLIC_URL") {
+        Ok(value) => Some(value),
         Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => refuse_public_url("not valid text"),
+        Err(std::env::VarError::NotUnicode(_)) => Some("not valid text".to_owned()),
     };
+    let public_url = match pdm_api::public_url::decide_public_url(raw_public_url.as_deref(), sso_on) {
+        pdm_api::public_url::PublicUrlDecision::Unset => None,
+        pdm_api::public_url::PublicUrlDecision::Use(url) => Some(url),
+        pdm_api::public_url::PublicUrlDecision::Refuse(reason) => refuse_public_url(&reason),
+        pdm_api::public_url::PublicUrlDecision::Ignore(reason) => {
+            warn!("PDM_PUBLIC_URL is not valid ({reason}) and is ignored. Set it to the address that browsers use, for example https://pdm.example.com. Company sign-in and mailbox sign-in need it.");
+            None
+        }
+    };
+    // The mail OAuth test switch reads its variables once here. With the switch on, the public
+    // address must be a loopback address, or the start stops.
+    let mail_oauth = pdm_api::MailOAuthEnv::from_env();
+    if mail_oauth.test_switch
+        && let Err(message) = pdm_api::test_switch_guard(public_url.as_deref())
+    {
+        eprintln!("mail sign-in test switch cannot start: {message}");
+        std::process::exit(1);
+    }
 
     // Company sign-in (OpenID Connect). A setting that is missing or not valid stops the start.
     // The messages name the variable and never hold the secret. The provider is not contacted here.
@@ -226,6 +240,8 @@ async fn main() -> Result<(), MainError> {
         public_url,
         oidc,
         scim,
+        mail_oauth,
+        mail_oauth_providers: std::sync::Arc::new(pdm_api::MailOAuthProviders::default()),
     };
     // Live updates: pass audit hints (also from a separate worker process) to open streams.
     pdm_api::spawn_event_listener(pool.clone(), state.events.clone());

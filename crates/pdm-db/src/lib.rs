@@ -9762,3 +9762,429 @@ pub async fn list_org_identities(pool: &PgPool, org_id: Uuid) -> Result<Vec<User
     .await
     .map_err(PdmError::Db)
 }
+
+// ── Mail through a connected mailbox ─────────────────────────────────────
+//
+// The caller seals every token before it reaches this module (secrets.rs), so the database holds
+// only sealed values. Every expiry uses the database clock (now()).
+
+/// One mailbox connection of an org. The sealed fields hold no plain token. The Debug output
+/// hides them anyway.
+#[derive(Clone, sqlx::FromRow)]
+pub struct MailOAuthConnection {
+    pub org_id: Uuid,
+    /// 'google' | 'oidc'
+    pub kind: String,
+    pub issuer: String,
+    pub client_id: String,
+    pub account_email: String,
+    pub refresh_token_sealed: String,
+    pub access_token_sealed: Option<String>,
+    pub access_expires_at: Option<DateTime<Utc>>,
+    /// 'ok' | 'reconnect'
+    pub status: String,
+    /// The JMAP session address of a JMAP `oidc` connection. It is empty for Google.
+    pub jmap_session_url: String,
+    /// A fixed reason word, never provider text.
+    pub last_error: Option<String>,
+    pub connected_by: Option<Uuid>,
+    pub connected_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for MailOAuthConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailOAuthConnection")
+            .field("org_id", &self.org_id)
+            .field("kind", &self.kind)
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("account_email", &self.account_email)
+            .field("refresh_token_sealed", &"<hidden>")
+            .field("access_token_sealed", &self.access_token_sealed.as_ref().map(|_| "<hidden>"))
+            .field("access_expires_at", &self.access_expires_at)
+            .field("status", &self.status)
+            .field("last_error", &self.last_error)
+            .field("connected_by", &self.connected_by)
+            .field("connected_at", &self.connected_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+/// The values for a new or replaced connection. The caller seals the tokens.
+pub struct NewMailOAuthConnection<'a> {
+    pub org_id: Uuid,
+    pub kind: &'a str,
+    pub issuer: &'a str,
+    pub client_id: &'a str,
+    pub account_email: &'a str,
+    pub refresh_token_sealed: &'a str,
+    pub access_token_sealed: Option<&'a str>,
+    pub access_expires_at: Option<DateTime<Utc>>,
+    pub jmap_session_url: &'a str,
+    pub connected_by: Option<Uuid>,
+}
+
+/// The connection of an org, if any.
+pub async fn get_mail_oauth_connection(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<Option<MailOAuthConnection>, PdmError> {
+    sqlx::query_as::<_, MailOAuthConnection>(
+        "SELECT org_id, kind, issuer, client_id, account_email, refresh_token_sealed,
+                access_token_sealed, access_expires_at, status, last_error, connected_by,
+                connected_at, updated_at, jmap_session_url
+           FROM mail_oauth_connections WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Stores the connection of an org, replacing any earlier one. The status becomes 'ok' and the
+/// last error clears.
+pub async fn upsert_mail_oauth_connection<'e, E>(exec: E, c: &NewMailOAuthConnection<'_>) -> Result<(), PdmError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query(
+        "INSERT INTO mail_oauth_connections
+             (org_id, kind, issuer, client_id, account_email, refresh_token_sealed,
+              access_token_sealed, access_expires_at, status, last_error, connected_by, jmap_session_url)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ok', NULL, $9, $10)
+         ON CONFLICT (org_id) DO UPDATE SET
+             kind = EXCLUDED.kind,
+             issuer = EXCLUDED.issuer,
+             client_id = EXCLUDED.client_id,
+             account_email = EXCLUDED.account_email,
+             refresh_token_sealed = EXCLUDED.refresh_token_sealed,
+             access_token_sealed = EXCLUDED.access_token_sealed,
+             access_expires_at = EXCLUDED.access_expires_at,
+             status = 'ok',
+             last_error = NULL,
+             connected_by = EXCLUDED.connected_by,
+             jmap_session_url = EXCLUDED.jmap_session_url,
+             connected_at = now(),
+             updated_at = now()",
+    )
+    .bind(c.org_id)
+    .bind(c.kind)
+    .bind(c.issuer)
+    .bind(c.client_id)
+    .bind(c.account_email)
+    .bind(c.refresh_token_sealed)
+    .bind(c.access_token_sealed)
+    .bind(c.access_expires_at)
+    .bind(c.connected_by)
+    .bind(c.jmap_session_url)
+    .execute(exec)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// Removes the connection of an org. Returns false when the org had none.
+pub async fn delete_mail_oauth_connection(pool: &PgPool, org_id: Uuid) -> Result<bool, PdmError> {
+    let done = sqlx::query("DELETE FROM mail_oauth_connections WHERE org_id = $1")
+        .bind(org_id)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Sets the status of the connection and its fixed last error word. It runs on a pool or inside
+/// a transaction, so the refresh can commit the status before it returns an error. Returns false
+/// when the org has no connection.
+pub async fn set_mail_oauth_status<'e, E>(
+    exec: E,
+    org_id: Uuid,
+    status: &str,
+    last_error: Option<&str>,
+) -> Result<bool, PdmError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let done = sqlx::query(
+        "UPDATE mail_oauth_connections
+            SET status = $2, last_error = $3, updated_at = now()
+          WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .bind(status)
+    .bind(last_error)
+    .execute(exec)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Locks the connection row of an org (SELECT ... FOR UPDATE) inside the caller's transaction.
+/// Two refreshes of one org wait here, so only one of them refreshes. The lock lasts until the
+/// transaction ends.
+pub async fn lock_mail_oauth_connection(
+    tx: &mut sqlx::PgConnection,
+    org_id: Uuid,
+) -> Result<Option<MailOAuthConnection>, PdmError> {
+    sqlx::query_as::<_, MailOAuthConnection>(
+        "SELECT org_id, kind, issuer, client_id, account_email, refresh_token_sealed,
+                access_token_sealed, access_expires_at, status, last_error, connected_by,
+                connected_at, updated_at, jmap_session_url
+           FROM mail_oauth_connections WHERE org_id = $1 FOR UPDATE",
+    )
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Saves a renewed access token inside the refresh transaction. A rotated refresh token is saved
+/// too when `refresh_token_sealed` is given.
+pub async fn save_mail_oauth_tokens(
+    tx: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    access_token_sealed: &str,
+    access_expires_at: Option<DateTime<Utc>>,
+    refresh_token_sealed: Option<&str>,
+) -> Result<(), PdmError> {
+    sqlx::query(
+        "UPDATE mail_oauth_connections
+            SET access_token_sealed = $2,
+                access_expires_at = $3,
+                refresh_token_sealed = COALESCE($4, refresh_token_sealed),
+                updated_at = now()
+          WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .bind(access_token_sealed)
+    .bind(access_expires_at)
+    .bind(refresh_token_sealed)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// The mail settings of an org, read inside the caller's transaction with the org row locked
+/// (`FOR UPDATE`). A settings save waits for this transaction, so the check and the write of a
+/// connection see the same settings.
+pub async fn get_mail_settings_locked(tx: &mut sqlx::PgConnection, org_id: Uuid) -> Result<serde_json::Value, PdmError> {
+    let v: Option<serde_json::Value> = sqlx::query_scalar::<_, Option<serde_json::Value>>(
+        "SELECT settings->'mail' FROM organizations WHERE id = $1 FOR UPDATE",
+    )
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?
+    .flatten();
+    Ok(v.unwrap_or_else(|| serde_json::json!({})))
+}
+
+/// The values for a new connect flow. The caller hashes the state and the browser secret.
+pub struct NewMailOAuthFlow<'a> {
+    pub org_id: Uuid,
+    pub admin_user_id: Uuid,
+    pub state_hash: &'a str,
+    pub nonce: &'a str,
+    pub pkce_verifier: &'a str,
+    pub browser_hash: &'a str,
+    /// The connection the flow makes: 'google' | 'oidc', its issuer, client ID and JMAP session
+    /// address. Collect refuses when the settings differ from these.
+    pub kind: &'a str,
+    pub issuer: &'a str,
+    pub client_id: &'a str,
+    pub jmap_session_url: &'a str,
+}
+
+/// What the callback needs from a connect flow. The nonce and the PKCE verifier are secrets of
+/// the flow: the Debug output hides them.
+#[derive(Clone, sqlx::FromRow)]
+pub struct MailOAuthFlowTaken {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub admin_user_id: Uuid,
+    pub nonce: String,
+    pub pkce_verifier: String,
+    pub browser_hash: String,
+    pub kind: String,
+    pub issuer: String,
+    pub client_id: String,
+    pub jmap_session_url: String,
+}
+
+impl std::fmt::Debug for MailOAuthFlowTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailOAuthFlowTaken")
+            .field("id", &self.id)
+            .field("org_id", &self.org_id)
+            .field("admin_user_id", &self.admin_user_id)
+            .field("nonce", &"<hidden>")
+            .field("pkce_verifier", &"<hidden>")
+            .field("browser_hash", &self.browser_hash)
+            .finish()
+    }
+}
+
+/// What the collect call gets for a hand-off. `result_sealed` is the sealed JSON of the connection
+/// (purpose `mail.oauth_flow_result`). The Debug output hides it.
+#[derive(Clone, sqlx::FromRow)]
+pub struct MailOAuthHandoff {
+    pub org_id: Uuid,
+    pub admin_user_id: Uuid,
+    pub browser_hash: String,
+    pub result_sealed: Option<String>,
+    pub kind: String,
+    pub issuer: String,
+    pub client_id: String,
+    pub jmap_session_url: String,
+}
+
+impl std::fmt::Debug for MailOAuthHandoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailOAuthHandoff")
+            .field("org_id", &self.org_id)
+            .field("admin_user_id", &self.admin_user_id)
+            .field("browser_hash", &self.browser_hash)
+            .field("result_sealed", &self.result_sealed.as_ref().map(|_| "<hidden>"))
+            .finish()
+    }
+}
+
+/// The connect flows in progress (not expired and not yet used at the callback): all of them,
+/// and those of one admin.
+#[derive(Debug, Clone, Copy, sqlx::FromRow)]
+pub struct MailOAuthFlowCounts {
+    pub total: i64,
+    pub per_admin: i64,
+}
+
+/// Stores a new connect flow. It expires 10 minutes from now (database clock).
+pub async fn insert_mail_oauth_flow(pool: &PgPool, flow: &NewMailOAuthFlow<'_>) -> Result<Uuid, PdmError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO mail_oauth_flows
+             (org_id, admin_user_id, state_hash, nonce, pkce_verifier, browser_hash, kind, issuer,
+              client_id, jmap_session_url, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now() + interval '10 minutes')
+         RETURNING id",
+    )
+    .bind(flow.org_id)
+    .bind(flow.admin_user_id)
+    .bind(flow.state_hash)
+    .bind(flow.nonce)
+    .bind(flow.pkce_verifier)
+    .bind(flow.browser_hash)
+    .bind(flow.kind)
+    .bind(flow.issuer)
+    .bind(flow.client_id)
+    .bind(flow.jmap_session_url)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Counts the connect flows in progress, in total and for one admin.
+pub async fn count_mail_oauth_flows(pool: &PgPool, admin_user_id: Uuid) -> Result<MailOAuthFlowCounts, PdmError> {
+    sqlx::query_as::<_, MailOAuthFlowCounts>(
+        "SELECT count(*) AS total,
+                count(*) FILTER (WHERE admin_user_id = $1) AS per_admin
+           FROM mail_oauth_flows
+          WHERE expires_at > now() AND used_at IS NULL",
+    )
+    .bind(admin_user_id)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Deletes the connect flows that are no longer needed. An uncollected flow holds a sealed live
+/// refresh token, so this runs on every start and callback. Returns how many were deleted.
+pub async fn delete_old_mail_oauth_flows(pool: &PgPool) -> Result<u64, PdmError> {
+    // A flow holds a nonce, a verifier and maybe a sealed result. It goes when its hand-off ended
+    // (a minute of slack), when it was used or collected after its 10 minutes, or, as a backstop,
+    // when it is an hour old. A used flow stays for 2 minutes after it was used, so a slow token
+    // exchange cannot lose its flow, and keeps a live hand-off until that hand-off ends.
+    sqlx::query(
+        "DELETE FROM mail_oauth_flows
+          WHERE created_at < now() - interval '1 hour'
+             OR (handoff_expires_at IS NOT NULL AND handoff_expires_at < now() - interval '1 minute')
+             OR (used_at IS NOT NULL AND used_at < now() - interval '2 minutes'
+                 AND (handoff_expires_at IS NULL OR handoff_expires_at < now()))
+             OR (expires_at < now() AND collected_at IS NOT NULL)",
+    )
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected())
+        .map_err(PdmError::Db)
+}
+
+/// Takes the flow with this state hash, if it is unused and unexpired, and marks it used in the
+/// same statement. A second call with the same hash finds nothing.
+pub async fn take_mail_oauth_flow_by_state(
+    pool: &PgPool,
+    state_hash: &str,
+) -> Result<Option<MailOAuthFlowTaken>, PdmError> {
+    sqlx::query_as::<_, MailOAuthFlowTaken>(
+        "UPDATE mail_oauth_flows SET used_at = now()
+          WHERE state_hash = $1 AND used_at IS NULL AND expires_at > now()
+         RETURNING id, org_id, admin_user_id, nonce, pkce_verifier, browser_hash, kind, issuer, client_id,
+                   jmap_session_url",
+    )
+    .bind(state_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Sets the hand-off of a flow: its hash, a 60 second expiry (database clock), and the sealed
+/// result. Returns false when no flow has this id.
+pub async fn set_mail_oauth_flow_handoff(
+    pool: &PgPool,
+    flow_id: Uuid,
+    handoff_hash: &str,
+    result_sealed: &str,
+) -> Result<bool, PdmError> {
+    let done = sqlx::query(
+        "UPDATE mail_oauth_flows
+            SET handoff_hash = $2,
+                handoff_expires_at = now() + interval '60 seconds',
+                result_sealed = $3
+          WHERE id = $1",
+    )
+    .bind(flow_id)
+    .bind(handoff_hash)
+    .bind(result_sealed)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Takes the flow with this hand-off hash, if it is not collected and not expired, and marks it
+/// collected in the same statement. Every collect attempt uses up the hand-off, also one that
+/// fails later.
+pub async fn take_mail_oauth_flow_by_handoff(
+    pool: &PgPool,
+    handoff_hash: &str,
+) -> Result<Option<MailOAuthHandoff>, PdmError> {
+    // RETURNING shows the new row, so the sealed result is read in the CTE (the old value) and
+    // cleared by the same statement. A collected flow then holds no sealed token.
+    sqlx::query_as::<_, MailOAuthHandoff>(
+        "WITH taken AS (
+             SELECT id, result_sealed FROM mail_oauth_flows
+              WHERE handoff_hash = $1 AND collected_at IS NULL AND handoff_expires_at > now()
+              FOR UPDATE
+         )
+         UPDATE mail_oauth_flows f
+            SET collected_at = now(), result_sealed = NULL
+           FROM taken
+          WHERE f.id = taken.id
+         RETURNING f.org_id, f.admin_user_id, f.browser_hash, taken.result_sealed, f.kind, f.issuer, f.client_id,
+                   f.jmap_session_url",
+    )
+    .bind(handoff_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}

@@ -79,6 +79,9 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_CLI_UPDATE_HOURS` | `6` | Hours between SolidCraft CLI release checks |
 | `PDM_WEB_UPDATE` | `1` | Auto-update the bundled SolidCraft web editor (boot + every 6 h); `0` opts out |
 | `PDM_GMAIL_SERVICE_ACCOUNT_FILE` | `/run/secrets/pdm-gmail-sa.json` | Key file (JSON) of the Google service account for the Gmail API mail mode. Read at each send. Set it on the service that sends the mail, and mount the file read-only. |
+| `PDM_MAIL_OAUTH_TEST` | off | Set to `1` to allow `http://` for mail addresses, including the mail sign-in and session addresses, and to read the two overrides below. Tests only. The server logs a warning at start when it is on, and it refuses to start unless `PDM_PUBLIC_URL` is a loopback address. See [Mail accounts](mail-accounts.md). |
+| `PDM_GOOGLE_ISSUER_OVERRIDE` | unset | Replaces the Google issuer address of the signed-in Google mail mode. Read only with `PDM_MAIL_OAUTH_TEST=1`. Tests only. |
+| `PDM_GMAIL_API_BASE` | unset | Replaces the Gmail API address. Read only with `PDM_MAIL_OAUTH_TEST=1`. Tests only. |
 | `PDM_SETTINGS_KEY_FILE` | unset | File that holds the settings key. It seals the SMTP password and the JMAP token. Read once at start. See "Settings key". |
 | `PDM_WEB_UPDATE_HOURS` | `6` | Hours between SolidCraft web release checks |
 | `PDM_CRAFT_UPDATE` | `1` | Auto-update the bundled ArtCraft editors (PdfCraft / CadCraft, boot + every 6 h); `0` opts out |
@@ -97,7 +100,7 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_TRUST_PROXY` | off | Set to `1` behind your own proxy. The address is then the last `X-Forwarded-For` entry. Without it, every client behind the proxy shares one address |
 | `PDM_INVITE_LINK_HOURS` | `72` | How long an invitation's password link works, in hours (`1` to `720`). The link points to the portal address in Settings > Mail. A value below `1` keeps the default, and a larger one counts as `720` |
 | `PDM_RESET_LINK_MINUTES` | `60` | How long a new-password link that an administrator sends works, in minutes (`1` to `1440`). A value below `1` keeps the default, and a larger one counts as `1440` |
-| `PDM_PUBLIC_URL` | unset | The address that browsers use, for example `https://pdm.example.com`. The company sign-in redirect address is this address plus `/auth/oidc/callback`. Required when `PDM_OIDC_ISSUER` is set. A value that is not valid stops the start. |
+| `PDM_PUBLIC_URL` | unset | The address that browsers use, for example `https://pdm.example.com`. The company sign-in redirect address is this address plus `/auth/oidc/callback`. It is needed for company sign-in (`PDM_OIDC_ISSUER`) and for mailbox sign-in, see [Mail accounts](mail-accounts.md). A value that is not valid stops the start when company sign-in is on. Otherwise the server logs a warning, names the variable, and ignores the value. With `PDM_MAIL_OAUTH_TEST=1` the value must be a loopback address, or the start stops. |
 | `PDM_OIDC_ISSUER` | unset | The issuer URL of the company sign-in provider, with its path and trailing slash. Empty or unset turns company sign-in off. Must use `https://` unless `PDM_OIDC_ALLOW_HTTP=1`. See [Company sign-in](company-sign-in.md). |
 | `PDM_OIDC_CLIENT_ID` | unset | The client ID of the OIDC client at the provider. Required when `PDM_OIDC_ISSUER` is set. |
 | `PDM_OIDC_CLIENT_SECRET_FILE` | unset | File that holds the client secret of the OIDC client, trimmed. Required when `PDM_OIDC_ISSUER` is set. The server never prints the secret. |
@@ -184,7 +187,7 @@ Set `PDM_S3_*` to AWS, MinIO, Garage, etc. Create the bucket before starting PDM
 
 ### Settings key
 
-When a settings key is set, the SMTP password and the JMAP token are stored sealed, with AES-256-GCM. The server seals them with a key that it reads from a file outside the database. Set `PDM_SETTINGS_KEY_FILE` to the path of that file. You choose the path. Without a key, the secrets are stored in plain text, as before.
+When a settings key is set, the SMTP password and the JMAP token are stored sealed, with AES-256-GCM. The server seals them with a key that it reads from a file outside the database. Set `PDM_SETTINGS_KEY_FILE` to the path of that file. You choose the path. Without a key, the secrets are stored in plain text, as before. A mailbox sign-in is the exception: a connect needs a ready key, and a new OAuth client secret needs one too. The refresh token of a mailbox is a long-lived grant to send mail, so it is never stored in plain text. See [Mail accounts](mail-accounts.md).
 
 The file holds 64 hex characters, which is one 32-byte key. Make it with:
 

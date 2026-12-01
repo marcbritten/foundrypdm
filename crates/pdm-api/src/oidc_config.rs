@@ -141,7 +141,7 @@ where
 
 /// True when the URL's host is this machine: `localhost`, `127.0.0.1` or `[::1]`. A URL that does
 /// not parse is not loopback.
-fn is_loopback_url(url: &str) -> bool {
+pub(crate) fn is_loopback_url(url: &str) -> bool {
     Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(|h| matches!(h, "localhost" | "127.0.0.1" | "[::1]")))

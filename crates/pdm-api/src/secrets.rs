@@ -165,6 +165,14 @@ pub enum Purpose {
     MailPassword,
     /// The JMAP token of an org.
     MailJmapToken,
+    /// The client secret of the mail OAuth client.
+    MailOAuthClientSecret,
+    /// The refresh token of the connected mailbox.
+    MailOAuthRefreshToken,
+    /// The access token of the connected mailbox.
+    MailOAuthAccessToken,
+    /// The result of a mail connect flow, held until the admin's browser collects it.
+    MailOAuthFlowResult,
 }
 
 impl Purpose {
@@ -173,6 +181,10 @@ impl Purpose {
         match self {
             Self::MailPassword => "mail.password",
             Self::MailJmapToken => "mail.jmap_token",
+            Self::MailOAuthClientSecret => "mail.oauth_client_secret",
+            Self::MailOAuthRefreshToken => "mail.oauth_refresh_token",
+            Self::MailOAuthAccessToken => "mail.oauth_access_token",
+            Self::MailOAuthFlowResult => "mail.oauth_flow_result",
         }
     }
 }
@@ -514,6 +526,25 @@ mod tests {
         assert_eq!(
             associated_data(Purpose::MailPassword, org_a()),
             "pdm-settings:v1:mail.password:00000000-0000-0000-0000-000000000007"
+        );
+    }
+
+    #[test]
+    fn secrets_mail_oauth_labels_are_permanent_and_separate() {
+        assert_eq!(Purpose::MailOAuthClientSecret.label(), "mail.oauth_client_secret");
+        assert_eq!(Purpose::MailOAuthRefreshToken.label(), "mail.oauth_refresh_token");
+        assert_eq!(Purpose::MailOAuthAccessToken.label(), "mail.oauth_access_token");
+        assert_eq!(Purpose::MailOAuthFlowResult.label(), "mail.oauth_flow_result");
+        let key = key_of(KEY_HEX);
+        let stored = seal(&key, Purpose::MailOAuthRefreshToken, org_a(), SECRET).unwrap();
+        assert_eq!(open(&key, Purpose::MailOAuthRefreshToken, org_a(), &stored).unwrap(), SECRET);
+        assert_eq!(
+            open(&key, Purpose::MailOAuthAccessToken, org_a(), &stored),
+            Err(OpenError::Rejected)
+        );
+        assert_eq!(
+            open(&key, Purpose::MailOAuthFlowResult, org_a(), &stored),
+            Err(OpenError::Rejected)
         );
     }
 }

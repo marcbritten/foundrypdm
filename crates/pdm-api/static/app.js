@@ -2286,6 +2286,8 @@ function feedIcon(action){
 // Activity tab and the audit log. "{t}" is where the event's object goes; a phrase
 // without it names no object. Codes missing here are shown humanised (eventSentence).
 const EVENT_LABELS = {
+  "mail.oauth_connected":"connected the mail sign-in", "mail.oauth_disconnected":"disconnected the mail sign-in",
+  "mail.oauth_reconnect_needed":"the mail sign-in needs a reconnect",
   "item.created":"created {t}", "item.updated":"updated {t}",
   "item.checkin":"checked in {t}", "item.checkout":"checked out {t}",
   "item.undo_checkout":"ended the lock on {t}",
@@ -7022,7 +7024,8 @@ function guardUnsavedEdits(){
 // Run one section's save with a busy button; say "Saved" only when nothing was typed
 // while the request ran. Resolves to the server's answer, or null on failure.
 // The refusals about the settings key or a saved secret. They show under the mail form, not as a toast.
-const KEY_REFUSALS = ["settings_key_not_set", "settings_key_broken", "settings_secret_unreadable"];
+const KEY_REFUSALS = ["settings_key_not_set", "settings_key_broken", "settings_secret_unreadable",
+  "mail_account_mismatch", "mail_identity_missing", "mail_reconnect_needed"];
 const keyRefusal = e => !!e && KEY_REFUSALS.includes(e.reason);
 // The one warning line for the mail card. The settings key comes first, then the saved secrets.
 function mailWarning(mail){
@@ -7038,6 +7041,259 @@ function mailWarning(mail){
 // The warning banner, or nothing. The save handler redraws it from the saved settings.
 function mailWarnHTML(text){
   return text ? "<div class='banner' id='mail-warn' role='status'><span style='flex:1 1 16rem'>" + esc(text) + "</span></div>" : "";
+}
+// ── Mail card and sign-in ───────────────────────────────────────────────
+// The send modes of the mail card. A signed-in Google account sends through the Gmail API.
+const MAIL_MODES = [["smtp","SMTP"],["gmail_api","Gmail API (Google Workspace)"],["gmail_signed_in","Google account (signed in)"],["jmap","JMAP"]];
+// The answer of the mail connect step, shown once on the Settings page. The state the page reads next.
+let MAIL_NOTE = "", MAIL_ANSWER = null;
+// A signed-in Google account and JMAP with OpenID Connect need one browser sign-in by an admin.
+function mailNeedsConnection(mode, auth){ return mode === "gmail_signed_in" || (mode === "jmap" && auth === "oidc"); }
+// The connection line. A token is never shown. The server sends the account email and the status.
+function mailOAuthStatus(o){
+  if (!o || !o.connected) return "Not connected";
+  return o.status === "reconnect" ? "Reconnect needed" : "Connected as " + (o.account_email || "");
+}
+// The callback address, the connection line and the two buttons. Only this part is redrawn.
+function mailOAuthStatusHTML(mail, canEdit){
+  const o = mail.oauth || {}, cb = o.callback_url;
+  return "<div class='modal-field'><label for='mail-oauth-callback'>Callback address</label>" +
+    (cb ? "<input id='mail-oauth-callback' readonly value='" + esc(cb) + "'>"
+      : "<p class='dim' id='mail-oauth-callback-note'>Set PDM_PUBLIC_URL on the server to connect a mailbox.</p>") +
+    "</div><p class='dim' id='mail-oauth-state'>" + esc(mailOAuthStatus(o)) + "</p>" +
+    (canEdit ? "<div class='row'><button id='mail-oauth-connect'>Connect mailbox</button>" +
+      "<button id='mail-oauth-disconnect'" + (o.connected ? "" : " disabled") + ">Disconnect mailbox</button></div>" : "");
+}
+// The client fields of the connect block, then the status part. The client secret is write-only.
+function mailOAuthHTML(mail, canEdit){
+  return "<div class='grid2'>" +
+    setInput("mail-oauth-client-id", "Client ID", mail.oauth_client_id || "", { canEdit }) +
+    setInput("mail-oauth-secret", "Client secret", "", { canEdit, type:"password",
+      hint: secretHint(mail.oauth_client_secret_set) }) +
+    "</div><div id='mail-oauth-status'>" + mailOAuthStatusHTML(mail, canEdit) + "</div>";
+}
+// The mail card: the send mode and its fields, the sign-in block, and the save and test buttons.
+function mailCardHTML(mail, canEdit){
+  const ro = { canEdit };
+  const mailMode = mail.mode || "smtp";
+  const auth = mail.jmap_auth === "oidc" ? "oidc" : "token";
+  const gm = mail.gmail || {};
+  return "<div class='card' data-section='mail'><p class='dim'>Mail sent when you invite a user or send a password link.</p>" +
+    "<div id='mail-warn-slot'>" + mailWarnHTML(mailWarning(mail)) + "</div>" +
+    "<div class='grid2'>" +
+      setSelect("mail-mode", "Mode", MAIL_MODES, mailMode, Object.assign({ hint:"Default: SMTP." }, ro)) +
+      setInput("mail-from", "From address", mail.from, Object.assign({ placeholder:"Foundry PDM <pdm@example.com>" }, ro)) +
+      setInput("mail-url", "Sign-in URL (optional)", mail.login_url, Object.assign({ wide:true, placeholder:"https://pdm.example.com" }, ro)) +
+    "</div>" +
+    "<div id='mail-part-smtp'" + (mailMode === "smtp" ? "" : " hidden") + "><div class='grid2'>" +
+      setInput("mail-host", "Host", mail.host, ro) +
+      setInput("mail-port", "Port", mail.port || 587, Object.assign({ inputmode:"numeric", hint:"Default: 587." }, ro)) +
+      setInput("mail-user", "Username", mail.username, ro) +
+      setInput("mail-pass", "Password", "", Object.assign({ type:"password", hint: secretHint(mail.password_set) }, ro)) +
+      setSelect("mail-tls", "Encryption", [["starttls","STARTTLS (587)"],["tls","TLS (465)"],["none","None"]],
+        mail.tls || "starttls", Object.assign({ hint:"Default: STARTTLS." }, ro)) +
+    "</div></div>" +
+    "<div id='mail-part-gmail'" + (mailMode === "gmail_api" ? "" : " hidden") + ">" +
+      "<p class='dim'>The key comes from the server file named by <span class='mono'>PDM_GMAIL_SERVICE_ACCOUNT_FILE</span>. This page never takes or shows the key. Give the client ID to Google Workspace with the <span class='mono'>gmail.send</span> scope for domain-wide delegation.</p>" +
+      "<div class='grid2'>" +
+        setInput("mail-gmail-email", "Client email", gm.client_email || "",
+          { canEdit:false, hint: gm.key_file_set ? "" : "No key file is set on the server." }) +
+        setInput("mail-gmail-id", "Client ID", gm.client_id || "", { canEdit:false }) +
+      "</div>" +
+      (gm.problem ? "<div class='errbox'>" + esc(gm.problem) + "</div>" : "") +
+    "</div>" +
+    "<div id='mail-part-signed'" + (mailMode === "gmail_signed_in" ? "" : " hidden") + ">" +
+      "<p class='dim'>Sign in once with the Google account that matches the From address. Mail goes through the Gmail API.</p>" +
+    "</div>" +
+    "<div id='mail-part-jmap'" + (mailMode === "jmap" ? "" : " hidden") + "><div class='grid2'>" +
+      setInput("mail-jmap-url", "Session address", mail.jmap_session_url,
+        Object.assign({ wide:true, placeholder:"https://jmap.example.com/.well-known/jmap" }, ro)) +
+      setSelect("mail-jmap-auth", "Sign-in method", [["token","Token"],["oidc","OpenID Connect"]], auth,
+        Object.assign({ hint:"Default: Token." }, ro)) +
+      "</div>" +
+      "<div class='grid2' id='mail-auth-token'" + (auth === "token" ? "" : " hidden") + ">" +
+        setInput("mail-jmap-token", "API token", "", Object.assign({ type:"password", hint: secretHint(mail.jmap_token_set) }, ro)) +
+      "</div>" +
+      "<div class='grid2' id='mail-auth-oidc'" + (auth === "oidc" ? "" : " hidden") + ">" +
+        setInput("mail-oauth-issuer", "Issuer address", mail.oauth_issuer,
+          Object.assign({ wide:true, placeholder:"https://auth.example.com" }, ro)) +
+        setInput("mail-oauth-scopes", "Scopes", mail.oauth_scopes,
+          Object.assign({ wide:true, placeholder:"openid email offline_access" }, ro)) +
+      "</div>" +
+    "</div>" +
+    "<div class='mail-oauth' id='mail-oauth'" + (mailNeedsConnection(mailMode, auth) ? "" : " hidden") + ">" +
+      mailOAuthHTML(mail, canEdit) + "</div>" +
+    (canEdit ? "<p class='errtext' id='mail-err' role='alert'></p><div class='row' style='margin-top:10px'><button id='mail-save'>Save mail</button><button id='mail-test'>Send test</button>" +
+      "<span class='dim' id='mail-stat'>" + (mail.configured ? "Status: configured" : "Status: not configured") + "</span>" + unsavedHTML() + "</div>" : "") +
+    "</div>";
+}
+// The settings to save, from the mail card. A blank secret keeps the stored value on the server.
+function mailFormBody(port){
+  const field = (id, fallback) => ($(id) ? $(id).value : fallback);
+  return {
+    mode: $("mail-mode").value || "smtp", host: $("mail-host").value.trim(), port,
+    username: $("mail-user").value.trim(), password: $("mail-pass").value, from: $("mail-from").value.trim(),
+    tls: $("mail-tls").value, login_url: $("mail-url").value.trim(),
+    jmap_session_url: $("mail-jmap-url").value.trim(), jmap_token: $("mail-jmap-token").value,
+    jmap_auth: field("mail-jmap-auth", "token"),
+    oauth_issuer: field("mail-oauth-issuer", "").trim(),
+    oauth_client_id: field("mail-oauth-client-id", "").trim(),
+    oauth_client_secret: field("mail-oauth-secret", ""),
+    oauth_scopes: field("mail-oauth-scopes", "").trim()
+  };
+}
+// Shows the parts of the chosen send mode and sign-in method. The connect block shows only when it applies.
+function syncMailMode(){
+  const mode = $("mail-mode").value, auth = $("mail-jmap-auth").value;
+  $("mail-part-smtp").hidden = mode !== "smtp";
+  $("mail-part-gmail").hidden = mode !== "gmail_api";
+  $("mail-part-signed").hidden = mode !== "gmail_signed_in";
+  $("mail-part-jmap").hidden = mode !== "jmap";
+  $("mail-auth-token").hidden = !(mode === "jmap" && auth === "token");
+  $("mail-auth-oidc").hidden = !(mode === "jmap" && auth === "oidc");
+  $("mail-oauth").hidden = !mailNeedsConnection(mode, auth);
+}
+// The origin of a callback address, or "" when the address is not valid.
+function mailOrigin(url){ try { return new URL(url).origin; } catch(e){ return ""; } }
+// The text for a refusal from the server, or the generic text when the server sent none.
+function mailRefusedText(e){ return (e && (e.detail || e.message)) || "The mailbox was not connected. Try again."; }
+// The mail connect fragment, #mailconnect=<hand-off> or #mailconnect_error=<reason>. The address is cleared first.
+function takeMailFragment(){
+  const h = location.hash || "";
+  let found = null;
+  if (h.startsWith("#mailconnect=")) found = { handoff: h.slice(13) };
+  else if (h.startsWith("#mailconnect_error=")) found = { error: h.slice(19) };
+  if (found){ try { history.replaceState(null, "", location.pathname + location.search); } catch(e){} }
+  return found;
+}
+// The message for a connect error reason. Any other reason gives the generic message.
+function mailConnectErrorText(reason){
+  const text = {
+    provider_error: "The provider did not finish the sign-in. Try again.",
+    flow_invalid: "The connect step expired. Start it again.",
+    token_invalid: "The provider's answer did not pass the checks. Try again or ask your IT admin.",
+    no_email: "The provider did not send an email address. Add the email scope.",
+    no_refresh_token: "The provider gave no refresh token. Check the offline access setting and connect again."
+  };
+  return Object.prototype.hasOwnProperty.call(text, reason) ? text[reason] : "The mailbox was not connected. Try again.";
+}
+// Reads and removes the browser secret of the mail connect. It is removed on every path.
+function mailTakeSecret(){
+  let secret = "";
+  try { secret = sessionStorage.getItem("pdm_mail_secret") || ""; sessionStorage.removeItem("pdm_mail_secret"); } catch(e){ secret = ""; }
+  return secret;
+}
+// The mail settings for the Settings page: the collect answer once, else a fresh read.
+function mailSettingsRead(){
+  const a = MAIL_ANSWER; MAIL_ANSWER = null;
+  return a ? Promise.resolve(a) : api("GET", "/settings/mail");
+}
+// Start-up for a mail connect fragment. Without the browser secret the server is not asked.
+// The result shows on the Settings page, in the mail card.
+async function mailConnectOnLoad(frag){
+  const secret = mailTakeSecret();
+  let d = null, note = mailConnectErrorText(frag.error);
+  if (frag.error === undefined && frag.handoff && secret && TOKEN){
+    try { d = await api("POST", "/settings/mail/oauth/collect", { handoff: frag.handoff, browser_secret: secret }); }
+    catch(e){ note = ["mail_account_mismatch", "mail_identity_missing", "mail_reconnect_needed"].includes(e.reason) ? mailRefusedText(e) : mailConnectErrorText(); }
+  }
+  if (d){ MAIL_ANSWER = d; MAIL_NOTE = ""; } else MAIL_NOTE = note;
+  if (TOKEN) go("settings");
+}
+// The mail card's behaviour: the mode and sign-in method switches, Save, Send test, and Connect or
+// Disconnect mailbox. Every message goes under the form.
+function wireMail(v){
+  const mailErr = text => { if ($("mail-err")) $("mail-err").textContent = text; };
+  const showRefusal = e => { const k = keyRefusal(e); if (k) mailErr(e.detail || e.message); return k; };
+  const wireConnect = () => {
+    const connect = $("mail-oauth-connect");
+    if (connect) connect.onclick = async () => {
+      mailErr("");
+      const cb = $("mail-oauth-callback"), origin = cb ? mailOrigin(cb.value) : "";
+      if (!origin){ mailErr("Set PDM_PUBLIC_URL on the server to connect a mailbox."); return; }
+      if (origin !== location.origin){ mailErr("Open the PDM at " + origin + " to connect the mailbox."); return; }
+      const ps = $("mail-port").value.trim();
+      const port = ps === "" ? 587 : Number(ps);
+      if (!Number.isInteger(port) || port < 1 || port > 65535){
+        fieldProblem("mail-port", "Enter a whole number from 1 to 65535, or leave it blank for 587.");
+        $("mail-port").focus();
+        return;
+      }
+      let refused = null;
+      const d = await saveSection(connect, "Connecting…", "Mail settings", () => api("PUT", "/settings/mail", mailFormBody(port)).catch(e => { refused = e; e.quiet = true; throw e; }));
+      if (!d){ if (!showRefusal(refused)) mailErr(mailRefusedText(refused)); return; }
+      try {
+        const secret = ssoRandomHex(32);
+        sessionStorage.setItem("pdm_mail_secret", secret);
+        const r = await api("POST", "/settings/mail/oauth/start", { browser_hash: await ssoSha256Hex(secret) });
+        if (!r || typeof r.url !== "string") throw new Error("the server sent no sign-in address");
+        location.assign(r.url);
+      } catch(e){
+        try { sessionStorage.removeItem("pdm_mail_secret"); } catch(_){}
+        mailErr(mailRefusedText(e));
+      }
+    };
+    const disc = $("mail-oauth-disconnect");
+    if (disc) disc.onclick = async () => {
+      if (!confirm("Disconnect the mailbox? Mail stops until an admin connects it again.")) return;
+      mailErr("");
+      try {
+        const d = await api("DELETE", "/settings/mail/oauth");
+        $("mail-oauth-status").innerHTML = mailOAuthStatusHTML(d, true);
+        wireConnect();
+        // The server tried to revoke the grant at the provider. When it could not, the admin revokes it there.
+        if (d.revoked === false) mailErr("The mailbox is disconnected here, but the access was not revoked at the provider. Revoke it in the provider's account settings.");
+      } catch(e){ if (!showRefusal(e)) toast("Mailbox: " + e.message, "err"); }
+    };
+  };
+  if ($("mail-mode")) $("mail-mode").onchange = syncMailMode;
+  if ($("mail-jmap-auth")) $("mail-jmap-auth").onchange = syncMailMode;
+  wireConnect();
+  const mailSave = $("mail-save");
+  if (mailSave) mailSave.onclick = async () => {
+    const ps = $("mail-port").value.trim();
+    const port = ps === "" ? 587 : Number(ps);
+    if (!Number.isInteger(port) || port < 1 || port > 65535){
+      fieldProblem("mail-port", "Enter a whole number from 1 to 65535, or leave it blank for 587.");
+      $("mail-port").focus();
+      return;
+    }
+    const sentPass = $("mail-pass").value;
+    const sentToken = $("mail-jmap-token").value;
+    const sentSecret = $("mail-oauth-secret") ? $("mail-oauth-secret").value : "";
+    mailErr("");
+    let refused = null;
+    const d = await saveSection(mailSave, "Saving…", "Mail settings", () => api("PUT", "/settings/mail", mailFormBody(port)).catch(e => { refused = e; if (keyRefusal(e)) e.quiet = true; throw e; }));
+    if (!d){ showRefusal(refused); return; }
+    // The saved settings decide the warning again, so a fixed key or secret clears it without a reload.
+    if ($("mail-warn-slot")) $("mail-warn-slot").innerHTML = mailWarnHTML(mailWarning(d));
+    GS_ADMIN = null; // the dashboard guide reads mail status again
+    if ($("mail-pass").value === sentPass) $("mail-pass").value = "";
+    if ($("mail-pass-hint")) $("mail-pass-hint").textContent = secretHint(d.password_set);
+    if ($("mail-jmap-token").value === sentToken) $("mail-jmap-token").value = "";
+    if ($("mail-jmap-token-hint")) $("mail-jmap-token-hint").textContent = secretHint(d.jmap_token_set);
+    if ($("mail-oauth-secret-hint")) $("mail-oauth-secret-hint").textContent = secretHint(d.oauth_client_secret_set);
+    if ($("mail-oauth-secret") && $("mail-oauth-secret").value === sentSecret){ $("mail-oauth-secret").value = ""; }
+    if ($("mail-port").value.trim() === ps) $("mail-port").value = String(d.port || port);
+    if ($("mail-stat")) $("mail-stat").textContent = d.configured ? "Status: configured" : "Status: not configured";
+    if ($("mail-oauth-status")){ $("mail-oauth-status").innerHTML = mailOAuthStatusHTML(d, true); wireConnect(); }
+  };
+  const mailTest = $("mail-test");
+  if (mailTest) mailTest.onclick = async () => {
+    if (mailTest.disabled) return;
+    mailTest.disabled = true; mailTest.textContent = "Sending…";
+    mailErr("");
+    try {
+      const d = await api("POST", "/settings/mail/test", {});
+      toast("Test message sent to " + (d.to || "you"), "ok");
+    } catch(e){
+      if (!showRefusal(e)) toast("Test message not sent: " + e.message, "err");
+    }
+    finally { mailTest.disabled = false; mailTest.textContent = "Send test"; }
+  };
+  // The result of the connect step, from the start-up fragment, shows once.
+  const mailNote = MAIL_NOTE; MAIL_NOTE = "";
+  if (mailNote) mailErr(mailNote);
 }
 async function saveSection(btn, busyLabel, what, send){
   if (!btn || btn.disabled) return null;
@@ -7136,7 +7392,7 @@ async function viewSettings(v){
   const [d, gp, mail, osh, proj, preview, nestDef, taskLim] = await Promise.all([
     api("GET", "/settings/part-number-prefixes").catch(() => ({ prefixes: [] })),
     api("GET", "/settings/gpu-policy").catch(() => ({ gpu_policy: "auto" })),
-    api("GET", "/settings/mail").catch(() => ({})),
+    mailSettingsRead().catch(() => ({})),
     api("GET", "/settings/onshape").catch(() => ({})),
     api("GET", "/projects").catch(() => ({ projects: [] })),
     api("GET", "/settings/preview-style").catch(() => ({preview_style:"transparent"})),
@@ -7147,8 +7403,6 @@ async function viewSettings(v){
   const prefixes = d.prefixes || [];
   const gpuPolicy = gp.gpu_policy || "auto";
   const ro = { canEdit };
-  const mailMode = mail.mode || "smtp";
-  const gm = mail.gmail || {};
   const ndUnits = nd.units === "mm" ? "mm" : "in";
   v.innerHTML =
     "<div class='head'><h2>Settings</h2>" +
@@ -7184,39 +7438,7 @@ async function viewSettings(v){
     (isHostAdmin() ? "<div class='row' style='margin-top:10px'><button id='task-lim-save'>Save task limits</button>" + unsavedHTML() + "</div>" : "") +
     hostOnlyNote() + "</div>" +
     "<h2 class='sec'>Mail server</h2>" +
-    "<div class='card' data-section='mail'><p class='dim'>Mail sent when you invite a user or send a password link.</p>" +
-    "<div id='mail-warn-slot'>" + mailWarnHTML(mailWarning(mail)) + "</div>" +
-    "<div class='grid2'>" +
-      setSelect("mail-mode", "Mode", [["smtp","SMTP"],["gmail_api","Gmail API (Google Workspace)"],["jmap","JMAP"]],
-        mailMode, Object.assign({ hint:"Default: SMTP." }, ro)) +
-      setInput("mail-from", "From address", mail.from, Object.assign({ placeholder:"Foundry PDM <pdm@example.com>" }, ro)) +
-      setInput("mail-url", "Sign-in URL (optional)", mail.login_url, Object.assign({ wide:true, placeholder:"https://pdm.example.com" }, ro)) +
-    "</div>" +
-    "<div id='mail-part-smtp'" + (mailMode === "smtp" ? "" : " hidden") + "><div class='grid2'>" +
-      setInput("mail-host", "Host", mail.host, ro) +
-      setInput("mail-port", "Port", mail.port || 587, Object.assign({ inputmode:"numeric", hint:"Default: 587." }, ro)) +
-      setInput("mail-user", "Username", mail.username, ro) +
-      setInput("mail-pass", "Password", "", Object.assign({ type:"password", hint: secretHint(mail.password_set) }, ro)) +
-      setSelect("mail-tls", "Encryption", [["starttls","STARTTLS (587)"],["tls","TLS (465)"],["none","None"]],
-        mail.tls || "starttls", Object.assign({ hint:"Default: STARTTLS." }, ro)) +
-    "</div></div>" +
-    "<div id='mail-part-gmail'" + (mailMode === "gmail_api" ? "" : " hidden") + ">" +
-      "<p class='dim'>The key comes from the server file named by <span class='mono'>PDM_GMAIL_SERVICE_ACCOUNT_FILE</span>. This page never takes or shows the key. Give the client ID to Google Workspace with the <span class='mono'>gmail.send</span> scope for domain-wide delegation.</p>" +
-      "<div class='grid2'>" +
-        setInput("mail-gmail-email", "Client email", gm.client_email || "",
-          { canEdit:false, hint: gm.key_file_set ? "" : "No key file is set on the server." }) +
-        setInput("mail-gmail-id", "Client ID", gm.client_id || "", { canEdit:false }) +
-      "</div>" +
-      (gm.problem ? "<div class='errbox'>" + esc(gm.problem) + "</div>" : "") +
-    "</div>" +
-    "<div id='mail-part-jmap'" + (mailMode === "jmap" ? "" : " hidden") + "><div class='grid2'>" +
-      setInput("mail-jmap-url", "Session address", mail.jmap_session_url,
-        Object.assign({ wide:true, placeholder:"https://jmap.example.com/.well-known/jmap" }, ro)) +
-      setInput("mail-jmap-token", "API token", "", Object.assign({ type:"password", hint: secretHint(mail.jmap_token_set) }, ro)) +
-    "</div></div>" +
-    (canEdit ? "<p class='errtext' id='mail-err' role='alert'></p><div class='row' style='margin-top:10px'><button id='mail-save'>Save mail</button><button id='mail-test'>Send test</button>" +
-      "<span class='dim' id='mail-stat'>" + (mail.configured ? "Status: configured" : "Status: not configured") + "</span>" + unsavedHTML() + "</div>" : "") +
-    "</div>" +
+    mailCardHTML(mail, canEdit) +
     "<h2 class='sec'>Onshape</h2>" +
     "<div class='card' data-section='os'><p class='dim'>Register an Onshape OAuth app, then an <b>Element right panel</b> extension (Part Studio and Assembly) whose Action URL is:</p>" +
     "<p class='mono' style='word-break:break-all'>" + esc(location.origin) + "/static/onshape.html?documentId={$documentId}&amp;workspaceId={$workspaceOrVersionId}&amp;elementId={$elementId}&amp;server=https://cad.onshape.com</p>" +
@@ -7305,67 +7527,7 @@ async function viewSettings(v){
         if ($("task-cores").value.trim() === coresRaw) $("task-cores").value = String(saved.cpu_cores);
       });
   };
-  // Show the fields of the chosen mode only. The other modes' fields keep their values.
-  const mailModeSel = $("mail-mode");
-  const showMailPart = () => {
-    const m = mailModeSel.value || "smtp";
-    $("mail-part-smtp").hidden = m !== "smtp";
-    $("mail-part-gmail").hidden = m !== "gmail_api";
-    $("mail-part-jmap").hidden = m !== "jmap";
-  };
-  if (mailModeSel) mailModeSel.onchange = showMailPart;
-  const mailSave = $("mail-save");
-  if (mailSave) mailSave.onclick = async () => {
-    const ps = $("mail-port").value.trim();
-    const port = ps === "" ? 587 : Number(ps);
-    if (!Number.isInteger(port) || port < 1 || port > 65535){
-      fieldProblem("mail-port", "Enter a whole number from 1 to 65535, or leave it blank for 587.");
-      $("mail-port").focus();
-      return;
-    }
-    const sentPass = $("mail-pass").value;
-    const sentToken = $("mail-jmap-token").value;
-    if ($("mail-err")) $("mail-err").textContent = "";
-    let refused = null;
-    const d = await saveSection(mailSave, "Saving…", "Mail settings", () => api("PUT", "/settings/mail", {
-      mode: $("mail-mode").value || "smtp",
-      host: $("mail-host").value.trim(), port,
-      username: $("mail-user").value.trim(),
-      password: $("mail-pass").value,
-      from: $("mail-from").value.trim(),
-      tls: $("mail-tls").value,
-      login_url: $("mail-url").value.trim(),
-      jmap_session_url: $("mail-jmap-url").value.trim(),
-      jmap_token: $("mail-jmap-token").value
-    }).catch(e => { refused = e; if (keyRefusal(e)) e.quiet = true; throw e; }));
-    if (!d){
-      if (keyRefusal(refused) && $("mail-err")) $("mail-err").textContent = refused.detail || refused.message;
-      return;
-    }
-    // The saved settings decide the warning again, so a fixed key or secret clears it without a reload.
-    if ($("mail-warn-slot")) $("mail-warn-slot").innerHTML = mailWarnHTML(mailWarning(d));
-    GS_ADMIN = null; // the dashboard guide reads mail status again
-    if ($("mail-pass").value === sentPass) $("mail-pass").value = "";
-    if ($("mail-pass-hint")) $("mail-pass-hint").textContent = secretHint(d.password_set);
-    if ($("mail-jmap-token").value === sentToken) $("mail-jmap-token").value = "";
-    if ($("mail-jmap-token-hint")) $("mail-jmap-token-hint").textContent = secretHint(d.jmap_token_set);
-    if ($("mail-port").value.trim() === ps) $("mail-port").value = String(d.port || port);
-    if ($("mail-stat")) $("mail-stat").textContent = d.configured ? "Status: configured" : "Status: not configured";
-  };
-  const mailTest = $("mail-test");
-  if (mailTest) mailTest.onclick = async () => {
-    if (mailTest.disabled) return;
-    mailTest.disabled = true; mailTest.textContent = "Sending…";
-    if ($("mail-err")) $("mail-err").textContent = "";
-    try {
-      const d = await api("POST", "/settings/mail/test", {});
-      toast("Test message sent to " + (d.to || "you"), "ok");
-    } catch(e){
-      if (keyRefusal(e) && $("mail-err")) $("mail-err").textContent = e.detail || e.message;
-      else toast("Test message not sent: " + e.message, "err");
-    }
-    finally { mailTest.disabled = false; mailTest.textContent = "Send test"; }
-  };
+  wireMail(v);
   const osSave = $("os-save");
   if (osSave) osSave.onclick = async () => {
     const sentSecret = $("os-secret").value;
@@ -9779,6 +9941,8 @@ function liveBarHide(){
   // The company sign-in fragment and the password link are read first, so the router sees a clean
   // address.
   const sso = takeSsoFragment();
+  // The mail connect fragment is read and cleared next. The SSO take leaves a #mailconnect address alone.
+  const mailFrag = takeMailFragment();
   const linkToken = takePasswordLinkToken();
   applyTheme(currentTheme());
   $("themebtn").onclick = () => {
@@ -9899,6 +10063,7 @@ function liveBarHide(){
   loadPublicBranding();
   startPolling();
   const ssoCfg = ssoLoadConfig();
+  if (mailFrag) mailConnectOnLoad(mailFrag);
   if (linkToken){ $("login-view").classList.remove("hidden"); passwordLinkPage(linkToken); }
   // The company sign-in fragment takes the start-up, so a saved token cannot race its collect.
   else if (ssoOnLoad(sso, ssoCfg)){ /* the company sign-in runs the start-up */ }

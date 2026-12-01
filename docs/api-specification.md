@@ -202,8 +202,12 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   `not_set`, `ready` or `broken`. `secrets_plain` is `true` when a secret is still stored in plain text.
   `gmail` holds `key_file_set`, `client_email`, `client_id` and `problem` (why the key file cannot be
   used, or `null`). It never holds the key. The answer never holds the SMTP password or the JMAP token.
-  `mode` is `smtp` (the default when nothing is stored), `gmail_api` or `jmap`.
-- `PUT /settings/mail` (admin) saves the same fields. `mode` must be one of those three values.
+  `mode` is `smtp` (the default when nothing is stored), `gmail_api`, `gmail_signed_in` or `jmap`.
+  The answer also holds `jmap_auth` (`token` or `oidc`), `oauth_issuer`, `oauth_client_id`,
+  `oauth_scopes`, `oauth_client_secret_set`, `oauth_client_secret_state` and `oauth`. `oauth` holds
+  `connected`, `kind`, `account_email`, `status` (`ok` or `reconnect`), `connected_at` and `callback_url`.
+  It never holds the client secret.
+- `PUT /settings/mail` (admin) saves the same fields. `mode` must be one of those four values. `jmap_auth` is `token` or `oidc`. `oauth_client_secret` is write-only and needs a ready settings key.
   `jmap_token` is write-only. A blank `jmap_token` or `password` keeps the stored value. A
   `jmap_session_url` that is set must start with `https://`, and `jmap` mode needs one. The answer is
   the `GET` shape.
@@ -218,6 +222,11 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   A sealed secret that cannot be opened makes the mail not configured. The answer never holds a
   secret, a sealed value or the key.
 - `POST /settings/mail/test` (admin) sends a test message to the signed-in admin, with the saved mode.
+- `POST /settings/mail/oauth/start` (admin) takes `{ browser_hash }` and returns `{ url }`, the provider's sign-in address. It needs `PDM_PUBLIC_URL`, a ready settings key and a mode that signs in. Over the flow limits: 429.
+- `GET /auth/oauth/mail/callback?code&state` is the provider's redirect. It answers 303 to `<PDM_PUBLIC_URL>/#mailconnect=<hand-off>` or `#mailconnect_error=<reason>`. Its failures count only against their own address throttle.
+- `POST /settings/mail/oauth/collect` (admin) takes `{ handoff, browser_secret }` and returns the mail settings. A bad hand-off or browser secret answers 400 with `error.reason` `mail_handoff_invalid`. A Google account that is not the From address answers 409 `mail_account_mismatch`.
+- `DELETE /settings/mail/oauth` (admin) revokes the refresh token at the provider when it can, removes the connection and returns the mail settings. `revoked` is `true` or `false` (`null` when no connection was stored). A failed revoke does not stop the removal.
+- `GET /settings/mail` and the answers of `PUT /settings/mail`, collect and disconnect hold `oauth`, with `connected`, `kind`, `account_email`, `status`, `connected_at` and `callback_url`. They never hold a token or a secret.
   The reasons above apply: `409` with `settings_key_not_set`, `settings_key_broken` or
   `settings_secret_unreadable`.
 - Approvals: `GET /approvals?status=&mine=`, `POST /approvals` `{ item_id, assignee_ids?, note? }`

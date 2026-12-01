@@ -756,6 +756,11 @@ pub struct MailSettingsReq {
     pub login_url: Option<String>,
     pub jmap_session_url: Option<String>,
     pub jmap_token: Option<String>,
+    pub jmap_auth: Option<String>,
+    pub oauth_issuer: Option<String>,
+    pub oauth_client_id: Option<String>,
+    pub oauth_client_secret: Option<String>,
+    pub oauth_scopes: Option<String>,
 }
 
 /// GET /settings/mail — org SMTP settings (password never returned).
@@ -765,10 +770,7 @@ pub async fn get_mail_settings(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_admin(&authed)?;
     let org = require_org(&authed);
-    let raw = pdm_db::get_mail_settings(&state.pool, org).await?;
-    Ok(crate::mail::MailSettings::from_json(&raw)
-        .public(org, &state.settings_key)
-        .into())
+    Ok(crate::mail_oauth_routes::settings_view(&state, org).await?.into())
 }
 
 /// PUT /settings/mail — save org mail settings (admin). An empty password or JMAP token keeps the
@@ -782,10 +784,17 @@ pub async fn put_mail_settings(
     let org = require_org(&authed);
     let current =
         crate::mail::MailSettings::from_json(&pdm_db::get_mail_settings(&state.pool, org).await?);
+    let was_signed_in = current.uses_oauth();
     let mode = body.mode.map(|m| m.trim().to_string()).unwrap_or(current.mode);
     if !crate::mail::MODES.contains(&mode.as_str()) {
         return Err(AppError(PdmError::BadRequest(
-            "mode must be smtp, gmail_api or jmap".into(),
+            "mode must be smtp, gmail_api, gmail_signed_in or jmap".into(),
+        )));
+    }
+    let jmap_auth = body.jmap_auth.map(|a| a.trim().to_string()).unwrap_or(current.jmap_auth);
+    if !matches!(jmap_auth.as_str(), "token" | "oidc") {
+        return Err(AppError(PdmError::BadRequest(
+            "jmap_auth must be token or oidc".into(),
         )));
     }
     let jmap_session_url = body
@@ -793,7 +802,11 @@ pub async fn put_mail_settings(
         .map(|u| u.trim().to_string())
         .unwrap_or(current.jmap_session_url);
     if mode == "jmap" || !jmap_session_url.is_empty() {
-        crate::mail::check_https_url(&jmap_session_url, "the JMAP session address", false)
+        crate::mail::check_https_url(
+            &jmap_session_url,
+            "the JMAP session address",
+            crate::mail::MailEnv::from_env().allow_http,
+        )
             .map_err(AppError)?;
     }
     let tls = body.tls.unwrap_or(current.tls);
@@ -819,6 +832,12 @@ pub async fn put_mail_settings(
         &current.jmap_token,
         &current.jmap_token_sealed,
     )?;
+    let oauth_client_secret_sealed = crate::mail::oauth_client_secret_for_save(
+        &state.settings_key,
+        org,
+        body.oauth_client_secret.as_deref(),
+        &current.oauth_client_secret_sealed,
+    )?;
     let saved = crate::mail::MailSettings {
         mode,
         host: body.host.unwrap_or(current.host),
@@ -832,9 +851,20 @@ pub async fn put_mail_settings(
         jmap_session_url,
         jmap_token,
         jmap_token_sealed,
+        jmap_auth,
+        oauth_issuer: body.oauth_issuer.map(|i| i.trim().to_string()).unwrap_or(current.oauth_issuer),
+        oauth_client_id: body.oauth_client_id.map(|c| c.trim().to_string()).unwrap_or(current.oauth_client_id),
+        oauth_client_secret_sealed,
+        oauth_scopes: body.oauth_scopes.map(|s| s.trim().to_string()).unwrap_or(current.oauth_scopes),
+        oauth_access_token: String::new(),
     };
     pdm_db::set_mail_settings(&state.pool, org, &saved.to_stored_json()).await?;
-    Ok(saved.public(org, &state.settings_key).into())
+    // A mode that no longer signs in drops its mailbox connection in the same request, so the
+    // answer shows the mailbox as not connected.
+    if was_signed_in && !saved.uses_oauth() {
+        pdm_db::delete_mail_oauth_connection(&state.pool, org).await?;
+    }
+    Ok(crate::mail_oauth_routes::settings_view(&state, org).await?.into())
 }
 
 /// POST /settings/mail/test — send a test message to the signed-in admin.
@@ -844,8 +874,8 @@ pub async fn test_mail_settings(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let admin = require_admin(&authed)?;
     let org = require_org(&authed);
-    let mail = crate::mail::MailSettings::from_json(&pdm_db::get_mail_settings(&state.pool, org).await?)
-        .for_sending(&state.settings_key, org)?;
+    let settings = crate::mail::MailSettings::from_json(&pdm_db::get_mail_settings(&state.pool, org).await?);
+    let mail = crate::mail_oauth_routes::sendable(&state, org, &settings).await?;
     crate::mail::send_mail(
         &mail,
         &admin.email,
@@ -4011,7 +4041,7 @@ pub async fn invite_user_handler(
         return Err(AppError(PdmError::BadRequest(PORTAL_ADDRESS_NEEDED.into())));
     }
     // The secrets are opened before the account exists, so a refused key creates nothing.
-    let sendable = mail.for_sending(&state.settings_key, org)?;
+    let sendable = crate::mail_oauth_routes::sendable(&state, org, &mail).await?;
     let (kind, role) = kind_and_role(&body)?;
     let display = body.display_name.as_deref().unwrap_or("");
     let org_name = org_name_of(&state, org).await?;
@@ -4376,7 +4406,7 @@ pub async fn create_password_link_handler(
             return Err(AppError(PdmError::BadRequest("mail is not configured. Set it in Settings".into())));
         }
         // The secrets are opened before the link row exists, so a refused key creates nothing.
-        let sendable = mail.for_sending(&state.settings_key, org)?;
+        let sendable = crate::mail_oauth_routes::sendable(&state, org, &mail).await?;
         (mail_password_link(&state, &sendable, &target, purpose, Some(admin.id)).await?, None)
     } else {
         let (expires, link) = new_password_link(&state, &mail, &target, purpose, Some(admin.id)).await?;
@@ -8908,6 +8938,9 @@ pub fn api_router() -> Router<AppState> {
             get(get_mail_settings).put(put_mail_settings),
         )
         .route("/settings/mail/test", post(test_mail_settings))
+        .route("/settings/mail/oauth", delete(crate::mail_oauth_routes::disconnect))
+        .route("/settings/mail/oauth/start", post(crate::mail_oauth_routes::start))
+        .route("/settings/mail/oauth/collect", post(crate::mail_oauth_routes::collect))
         .route(
             "/settings/onshape",
             get(get_onshape_settings).put(put_onshape_settings),
@@ -9163,6 +9196,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/auth/oidc/config", get(oidc_routes::config))
         .route("/auth/oidc/start", post(oidc_routes::start))
         .route("/auth/oidc/callback", get(oidc_routes::callback))
+        .route("/auth/oauth/mail/callback", get(crate::mail_oauth_routes::callback))
         .route("/auth/oidc/collect", post(oidc_routes::collect))
         .route("/auth/logout", post(logout))
         .route("/auth/password-link/check", post(password_link_check))

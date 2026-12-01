@@ -52,6 +52,8 @@ fn is_public(path: &str) -> bool {
         || path == "/auth/oidc/start"
         || path == "/auth/oidc/callback"
         || path == "/auth/oidc/collect"
+        // The mailbox connect callback: the provider's return. Exact path only.
+        || path == "/auth/oauth/mail/callback"
         // A one-time password link is used before any sign-in (see routes::password_link_use).
         || path == "/auth/password-link/check"
         || path == "/auth/password-link"
