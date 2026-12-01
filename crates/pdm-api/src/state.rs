@@ -32,4 +32,9 @@ pub struct AppState {
     pub events: EventHub,
     /// The settings key that seals the mail secrets, read once at start (see `secrets`).
     pub settings_key: crate::secrets::SettingsKey,
+    /// The host's public address from `PDM_PUBLIC_URL`, checked at start (see `public_url`).
+    pub public_url: Option<String>,
+    /// Company sign-in (OpenID Connect): the settings and the provider, when `PDM_OIDC_ISSUER` is
+    /// set (see `oidc_routes`).
+    pub oidc: Option<Arc<crate::oidc_routes::OidcSetup>>,
 }

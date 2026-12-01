@@ -19,6 +19,11 @@ Base URL in the dev image: `http://<host>:8080`.
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
   `session_expired` and the token is deleted, so later ones get 401 `auth_failed`. Tokens from
   `POST /users/{id}/tokens` never expire on their own.
+- Company sign-in (see `docs/company-sign-in.md`). All four routes are public and answer 404 when `PDM_OIDC_ISSUER` is unset.
+  - `GET /auth/oidc/config` → `{ enabled, button?, public_url? }`.
+  - `POST /auth/oidc/start` takes `{ browser_hash, return_path }`. `browser_hash` is 64 lower-case hex characters, and `return_path` starts with one `/`. It returns `{ url }`, the provider's sign-in address. Over the flow limits: 429.
+  - `GET /auth/oidc/callback?code&state` is the provider's redirect. It always answers 303 to `<PDM_PUBLIC_URL>/#sso=<hand-off>` or `#sso_error=<reason>`. The reasons are listed in `docs/company-sign-in.md`.
+  - `POST /auth/oidc/collect` takes `{ handoff, browser_secret }` and returns `{ token, user, org, return_path }`, the same shape as `POST /auth/login`. Any failure gives 400 with `error.reason` `sso_handoff_invalid`. The audit action is `user.sign_in_sso`.
 - `POST /auth/password-link/check`: public. Body `{ token }`. For a usable link it returns
   `{ email, purpose }`, where `purpose` is `invite` or `reset`, and nothing else. Any other case
   gets 400 with code `link_unusable`: an unknown, used, expired or replaced link, or an account
@@ -227,6 +232,10 @@ An outside account is a designer or customer from outside the company. Its `user
 `outside`, and its role is always `viewer`. It sees and downloads only in the projects it is a
 member of. Staff accounts see every project.
 
+- `PUT /users/{id}/sign-in` `{ sign_in: "sso" }` (admin). Moves a staff account to the company sign-in in one transaction: it clears the password, marks unused password links used, ends its web sessions (agent and API tokens stay) and clears its failed sign-ins. The answer gives `sessions_ended`. `password` is refused: only `pdm-cli set-sign-in` moves an account back. 409 when company sign-in is off, the account is an outside account, the move would leave no admin with a password, or the admin moves their own account.
+- Password routes refuse a company sign-in account with 409 `sso_account`: `/me/password`, `POST /users/{id}/password`, `POST /users/{id}/password-link`, and the use of a password link. `POST /users` refuses a password for a staff account while company sign-in is on (409 `sso_account_no_password`). `POST /auth/login` answers a company sign-in account with the same 401 as a wrong password.
+- `POST /users/{id}/sso-link/confirm` (admin). Confirms a pending company link. An admin cannot confirm their own link.
+- `DELETE /users/{id}/sso-link` (admin). Removes the company link of the account. 404 when there is none.
 - `PUT /users/{id}/kind` `{ kind: "staff" | "outside" }` (admin). An account that becomes outside
   gets the viewer role. An account that becomes staff loses its project memberships. The change is
   refused while the account holds check-outs, for the last active administrator, and for a host

@@ -271,7 +271,7 @@ test("the account button opens the account menu and says when it is open, and a 
   const shown = [], watchers = [];
   const menu = node({ _trigger: null });
   menu.classList.add("hidden");
-  const ctx = loadFunctions(["showUserMenu"], {
+  const ctx = loadFunctions(["showUserMenu", "myPasswordAllowed"], {
     $: id => (id === "kebabmenu" ? menu : node()), hideCtx(){}, hideKebab(){}, go(){}, signout(){}, changePassword(){}, setNavDrawer(){},
     showMenu: (m, entries, trigger) => shown.push({ m, labels: entries.map(e => e === "sep" ? "-" : e.label), trigger }),
     ME: { user: { id: "u1" } },

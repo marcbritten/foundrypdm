@@ -902,18 +902,21 @@ pub async fn get_user_by_id(pool: &PgPool, id: Uuid) -> Result<Option<User>, Pdm
     .map_err(PdmError::Db)
 }
 
+/// Sets a password for a user who signs in with one. Returns false, and changes nothing, when the
+/// user is on the company sign-in (`sign_in = 'sso'`) or does not exist. The caller turns false
+/// into the `sso_account` refusal.
 pub async fn set_user_password(
     pool: &PgPool,
     user_id: Uuid,
     password_hash: &str,
-) -> Result<(), PdmError> {
-    sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+) -> Result<bool, PdmError> {
+    let done = sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1 AND sign_in = 'password'")
         .bind(user_id)
         .bind(password_hash)
         .execute(pool)
         .await
         .map_err(PdmError::Db)?;
-    Ok(())
+    Ok(done.rows_affected() > 0)
 }
 
 /// Delete a user's unused password links, so an older link can't set the password after a new one
@@ -1005,14 +1008,50 @@ pub async fn find_password_link(pool: &PgPool, token_hash: &str) -> Result<Optio
     .map_err(PdmError::Db)
 }
 
+/// The outcome of [`use_password_link`].
+pub enum PasswordLinkUse {
+    /// The link was used and the password is set.
+    Done(PasswordLink),
+    /// The link can't be used: unknown, used, expired, or its account is inactive.
+    Unusable,
+    /// The account is on the company sign-in. The link is marked used, and no password is set.
+    SsoAccount,
+}
+
+/// The sign-in method (`'password'` or `'sso'`) of the account that a link belongs to. Unlike
+/// [`find_password_link`] this ignores whether the link is used, expired or its account active,
+/// so a link made before the move still answers with the company sign-in. `None` for no link.
+pub async fn password_link_sign_in(pool: &PgPool, token_hash: &str) -> Result<Option<String>, PdmError> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT u.sign_in FROM password_links l JOIN users u ON u.id = l.user_id WHERE l.token_hash = $1",
+    )
+    .bind(token_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Marks a link used without setting a password. Used for a link whose account is on the company
+/// sign-in. Returns false when no link has this hash.
+pub async fn void_password_link(pool: &PgPool, token_hash: &str) -> Result<bool, PdmError> {
+    let done = sqlx::query("UPDATE password_links SET used_at = now() WHERE token_hash = $1 AND used_at IS NULL")
+        .bind(token_hash)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// Use a link. In one transaction: mark it used (only if it is unused, unexpired and its account
-/// is active), set the password, delete the user's other unused links and end the user's web
-/// sign-ins. `None` when the link can't be used, so of two uses at once, one wins.
+/// active), set the password, delete the user's other unused links and end the user's web
+/// sign-ins. The password is set only when the account signs in with a password. On an account on
+/// the company sign-in, the link is still marked used and nothing else changes. `Unusable` when the
+/// link can't be used, so of two uses at once, one wins.
 pub async fn use_password_link(
     pool: &PgPool,
     token_hash: &str,
     password_hash: &str,
-) -> Result<Option<PasswordLink>, PdmError> {
+) -> Result<PasswordLinkUse, PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     // Lock the user row before the link row, so every change to both takes them in one order.
     let owner = sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM password_links WHERE token_hash = $1")
@@ -1022,7 +1061,7 @@ pub async fn use_password_link(
         .map_err(PdmError::Db)?;
     let Some(owner) = owner else {
         tx.rollback().await.map_err(PdmError::Db)?;
-        return Ok(None);
+        return Ok(PasswordLinkUse::Unusable);
     };
     sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
         .bind(owner)
@@ -1042,14 +1081,20 @@ pub async fn use_password_link(
     .map_err(PdmError::Db)?;
     let Some(link) = link else {
         tx.rollback().await.map_err(PdmError::Db)?;
-        return Ok(None);
+        return Ok(PasswordLinkUse::Unusable);
     };
-    sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+    let set = sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1 AND sign_in = 'password'")
         .bind(link.user_id)
         .bind(password_hash)
         .execute(&mut *tx)
         .await
         .map_err(PdmError::Db)?;
+    if set.rows_affected() == 0 {
+        // The account is on the company sign-in (or was just moved). Keep the used mark, set
+        // nothing else.
+        tx.commit().await.map_err(PdmError::Db)?;
+        return Ok(PasswordLinkUse::SsoAccount);
+    }
     sqlx::query("DELETE FROM password_links WHERE user_id = $1 AND used_at IS NULL")
         .bind(link.user_id)
         .execute(&mut *tx)
@@ -1061,7 +1106,313 @@ pub async fn use_password_link(
         .await
         .map_err(PdmError::Db)?;
     tx.commit().await.map_err(PdmError::Db)?;
-    Ok(Some(link))
+    Ok(PasswordLinkUse::Done(link))
+}
+
+/// Moves a staff account to the company sign-in, in one transaction: sets `sign_in = 'sso'`,
+/// clears the password hash, marks the account's unused password links used, and deletes its web
+/// sign-in tokens (kind `web`). Agent and API tokens (kind `api`) stay. `NotFound` when the user
+/// does not exist. This is the unguarded move, used by `pdm-cli`.
+pub async fn move_user_to_sso(pool: &PgPool, user_id: Uuid) -> Result<SsoMove, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let moved = move_user_to_sso_in(&mut tx, user_id).await?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(moved)
+}
+
+/// The refusal for the admin's own move (the web route).
+pub const SELF_SSO_MESSAGE: &str = "You cannot move your own account to the company sign-in. Ask another admin.";
+/// The refusal for a move that would leave no active admin (or host admin) on a password.
+pub const LAST_PASSWORD_ADMIN_MESSAGE: &str = "Keep at least one admin with a password for emergencies.";
+
+/// An active admin, read for the last-password-admin guard. `can_sign_in` is the one definition of
+/// "can sign in with a password" in this guard: the account is active, `sign_in = 'password'`, and
+/// a password hash is stored. An invited admin with no password set does not count.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AdminSignIn {
+    pub id: Uuid,
+    pub is_host_admin: bool,
+    pub can_sign_in: bool,
+}
+
+/// A change to an admin account that can remove the last administrator who can sign in with a
+/// password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminChange {
+    /// The account moves to the company sign-in and loses its password.
+    Move,
+    /// The account is disabled.
+    Disable,
+    /// The account stops being an admin: a role change, or an outside account.
+    Demote,
+    /// Host admin is revoked. The account stays an admin.
+    RevokeHost,
+}
+
+/// The refusal for a change to the admin account `target`, given the active admins of its
+/// organization and the active host admins of the server (each lists `target` when it qualifies).
+/// It refuses when the change removes the last admin who can sign in with a password from the
+/// organization, or the last host admin who can sign in with a password from the server. Pure, so
+/// tests can call it.
+pub fn admin_change_refusal(
+    org_admins: &[AdminSignIn],
+    hosts: &[AdminSignIn],
+    target: Uuid,
+    change: AdminChange,
+) -> Option<&'static str> {
+    let others_can_sign_in = |rows: &[AdminSignIn]| rows.iter().any(|a| a.id != target && a.can_sign_in);
+    // Every change but a host revoke takes the account out of the organization's admins.
+    let org_loses = change != AdminChange::RevokeHost
+        && org_admins.iter().any(|a| a.id == target && a.can_sign_in);
+    // Every change takes the host status away from the account, too.
+    let host_loses = hosts.iter().any(|a| a.id == target && a.can_sign_in);
+    if (org_loses && !others_can_sign_in(org_admins)) || (host_loses && !others_can_sign_in(hosts)) {
+        Some(LAST_PASSWORD_ADMIN_MESSAGE)
+    } else {
+        None
+    }
+}
+
+/// Locks what the guard reads, in the one order every guarded change uses: the host-admin lock
+/// (as `set_host_admin` takes it), then the admin rows of the organization, then the host admin
+/// rows of the server. The caller locks the organization row first.
+async fn lock_admin_capacity(
+    tx: &mut sqlx::PgConnection,
+    org_id: Uuid,
+) -> Result<(Vec<AdminSignIn>, Vec<AdminSignIn>), PdmError> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(HOST_ADMIN_LOCK)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let org_admins = sqlx::query_as::<_, AdminSignIn>(
+        "SELECT id, is_host_admin, (sign_in = 'password' AND password_hash IS NOT NULL) AS can_sign_in
+           FROM users WHERE org_id = $1 AND role = 'admin' AND active
+          ORDER BY id FOR UPDATE",
+    )
+    .bind(org_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let hosts = sqlx::query_as::<_, AdminSignIn>(
+        "SELECT id, is_host_admin, (sign_in = 'password' AND password_hash IS NOT NULL) AS can_sign_in
+           FROM users WHERE is_host_admin AND active
+          ORDER BY id FOR UPDATE",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok((org_admins, hosts))
+}
+
+/// Locks the organization row. Account changes in one organization run one at a time (see
+/// `update_user`), so this comes first in every guarded change.
+async fn lock_organization(tx: &mut sqlx::PgConnection, org_id: Uuid) -> Result<(), PdmError> {
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM organizations WHERE id = $1 FOR UPDATE")
+        .bind(org_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?
+        .ok_or_else(|| PdmError::NotFound(format!("organization {org_id}")))?;
+    Ok(())
+}
+
+/// Like [`move_user_to_sso`], but refuses in the same transaction when the move would leave no
+/// admin on a password. The org's active admin rows are locked first (one lock order), so two moves
+/// at once cannot both pass the check.
+pub async fn move_user_to_sso_guarded(pool: &PgPool, user_id: Uuid) -> Result<SsoMove, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let org_id: Uuid = sqlx::query_scalar("SELECT org_id FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?
+        .ok_or_else(|| PdmError::NotFound(format!("user {user_id}")))?;
+    lock_organization(&mut tx, org_id).await?;
+    let (org_admins, hosts) = lock_admin_capacity(&mut tx, org_id).await?;
+    if let Some(message) = admin_change_refusal(&org_admins, &hosts, user_id, AdminChange::Move) {
+        return Err(PdmError::Conflict(message.into()));
+    }
+    let moved = move_user_to_sso_in(&mut tx, user_id).await?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(moved)
+}
+
+/// Creates a web sign-in token only while the account still signs in the way the token says:
+/// active, `sign_in` equal to `sign_in`, and, for a password, a password hash stored. The account
+/// row is locked (`FOR SHARE`) in the same transaction as the insert, and a move to the company
+/// sign-in takes the row lock too. So a move that commits first is seen here, and an insert that
+/// commits first is seen by the move, which then ends it. `false` when nothing was inserted.
+pub async fn create_web_session_token_if(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    token_hash: &str,
+    sign_in: &str,
+) -> Result<bool, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let still = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM users
+          WHERE id = $1 AND org_id = $2 AND active AND sign_in = $3
+            AND ($3 <> 'password' OR password_hash IS NOT NULL)
+          FOR SHARE",
+    )
+    .bind(user_id)
+    .bind(org_id)
+    .bind(sign_in)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if still.is_none() {
+        tx.rollback().await.map_err(PdmError::Db)?;
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO api_tokens (org_id, user_id, name, token_hash, scopes, kind)
+         VALUES ($1, $2, 'web-login', $3, 'full', 'web')",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .bind(token_hash)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(true)
+}
+
+/// The move itself, inside the caller's transaction: see [`move_user_to_sso`].
+async fn move_user_to_sso_in(tx: &mut sqlx::PgConnection, user_id: Uuid) -> Result<SsoMove, PdmError> {
+    // Lock the user row first, as `use_password_link` does, so both take locks in one order.
+    let had_hash = sqlx::query_scalar::<_, bool>(
+        "SELECT password_hash IS NOT NULL FROM users WHERE id = $1 FOR UPDATE",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?
+    .ok_or_else(|| PdmError::NotFound(format!("user {user_id}")))?;
+    // Runs on every call, also for an account already on the company sign-in, so a stale hash,
+    // an open link or a web token left behind is always cleaned.
+    sqlx::query("UPDATE users SET sign_in = 'sso', password_hash = NULL WHERE id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let links_used = sqlx::query("UPDATE password_links SET used_at = now() WHERE user_id = $1 AND used_at IS NULL")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?
+        .rows_affected();
+    let sessions_ended = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1 AND kind = 'web'")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?
+        .rows_affected();
+    // The account's failed sign-ins and any wait or hold start again, as with a new password.
+    let (org_id, email) = sqlx::query_as::<_, (Uuid, String)>("SELECT org_id, email FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let cleared = clear_sign_in_failures_in(tx, org_id, &email).await?;
+    Ok(SsoMove {
+        sessions_ended,
+        changed: had_hash || links_used > 0 || sessions_ended > 0 || cleared,
+    })
+}
+
+/// What [`move_user_to_sso`] cleared. `changed` is false when there was nothing to clear.
+pub struct SsoMove {
+    /// Web sign-in tokens deleted.
+    pub sessions_ended: u64,
+    /// The account had a password hash, a link was marked used, or a web token was deleted.
+    pub changed: bool,
+}
+
+#[cfg(test)]
+mod sso_move_tests {
+    use super::*;
+
+    fn row(id: u128, host: bool, can_sign_in: bool) -> AdminSignIn {
+        AdminSignIn { id: Uuid::from_u128(id), is_host_admin: host, can_sign_in }
+    }
+    fn u(id: u128) -> Uuid {
+        Uuid::from_u128(id)
+    }
+
+    #[test]
+    fn the_last_admin_who_can_sign_in_cannot_move_to_the_company_sign_in() {
+        let only = [row(1, true, true)];
+        assert_eq!(admin_change_refusal(&only, &only, u(1), AdminChange::Move), Some(LAST_PASSWORD_ADMIN_MESSAGE));
+        let two = [row(1, false, true), row(2, false, true)];
+        assert_eq!(admin_change_refusal(&two, &[], u(1), AdminChange::Move), None, "another admin keeps a password");
+    }
+
+    #[test]
+    fn an_invited_admin_with_no_password_does_not_count() {
+        // Admin 2 is invited and has no password set, so admin 1 is still the last one who can sign in.
+        let org = [row(1, false, true), row(2, false, false)];
+        assert_eq!(admin_change_refusal(&org, &[], u(1), AdminChange::Demote), Some(LAST_PASSWORD_ADMIN_MESSAGE));
+        assert_eq!(admin_change_refusal(&org, &[], u(1), AdminChange::Disable), Some(LAST_PASSWORD_ADMIN_MESSAGE));
+    }
+
+    #[test]
+    fn the_last_host_admin_who_can_sign_in_cannot_be_revoked_or_moved() {
+        // The host list holds active host admins only, so admin 3 is not in it.
+        let hosts = [row(1, true, true), row(2, true, false)];
+        assert_eq!(admin_change_refusal(&[], &hosts, u(1), AdminChange::RevokeHost), Some(LAST_PASSWORD_ADMIN_MESSAGE));
+        let with_host = [row(1, true, true), row(2, true, true)];
+        assert_eq!(admin_change_refusal(&[], &with_host, u(1), AdminChange::RevokeHost), None);
+    }
+
+    #[test]
+    fn a_host_revoke_keeps_the_organization_admin() {
+        // The target stays an org admin after a revoke, so the org check does not apply.
+        let org = [row(1, true, true)];
+        let hosts = [row(1, true, true), row(2, true, true)];
+        assert_eq!(admin_change_refusal(&org, &hosts, u(1), AdminChange::RevokeHost), None);
+    }
+
+    #[test]
+    fn a_host_admin_in_another_organization_counts_for_the_server() {
+        // The server's host admins include one in another organization, so this one may move.
+        let org_a = [row(1, true, true), row(2, false, true)];
+        let hosts = [row(1, true, true), row(9, true, true)];
+        assert_eq!(admin_change_refusal(&org_a, &hosts, u(1), AdminChange::Move), None);
+    }
+
+    #[test]
+    fn an_account_that_is_not_a_password_admin_changes_freely() {
+        let rows = [row(1, true, true), row(4, false, true)];
+        assert_eq!(admin_change_refusal(&rows, &rows, u(4), AdminChange::Move), None, "not an admin");
+        assert_eq!(admin_change_refusal(&rows, &rows, u(9), AdminChange::Disable), None, "not an active admin");
+        let sso = [row(1, true, false)];
+        assert_eq!(admin_change_refusal(&sso, &sso, u(1), AdminChange::Move), None, "already on the company sign-in");
+    }
+}
+
+/// An account found by email at sign-in, with its sign-in method in the same row.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct LoginCandidate {
+    #[sqlx(flatten)]
+    pub user: User,
+    /// `'password'` or `'sso'`.
+    pub sign_in: String,
+}
+
+/// [`get_users_by_email`] with each account's sign-in method, in one query (sign-in only).
+pub async fn get_login_candidates(pool: &PgPool, email: &str) -> Result<Vec<LoginCandidate>, PdmError> {
+    sqlx::query_as::<_, LoginCandidate>(
+        "SELECT id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash, sign_in
+             FROM users WHERE email = $1",
+    )
+    .bind(email)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
 }
 
 pub async fn update_user(
@@ -1071,6 +1422,7 @@ pub async fn update_user(
     display_name: &str,
     role: &str,
     active: bool,
+    guard_password_admins: bool,
 ) -> Result<User, PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     // Serialize account changes within an org so concurrent requests cannot
@@ -1081,6 +1433,13 @@ pub async fn update_user(
         .await
         .map_err(PdmError::Db)?
         .ok_or_else(|| PdmError::NotFound(format!("organization {org_id}")))?;
+    // With company sign-in on, the admins who can sign in with a password are read under the locks
+    // first (see `lock_admin_capacity`), before the target row.
+    let capacity = if guard_password_admins {
+        Some(lock_admin_capacity(&mut tx, org_id).await?)
+    } else {
+        None
+    };
     let target = sqlx::query_as::<_, User>(
         "SELECT id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash
          FROM users WHERE id = $1 AND org_id = $2 FOR UPDATE",
@@ -1112,6 +1471,16 @@ pub async fn update_user(
             return Err(PdmError::Conflict(
                 "cannot disable or demote the last active administrator".into(),
             ));
+        }
+    }
+    if let Some((org_admins, hosts)) = &capacity
+        && target.active
+        && target.role == "admin"
+        && (!active || role != "admin")
+    {
+        let change = if !active { AdminChange::Disable } else { AdminChange::Demote };
+        if let Some(message) = admin_change_refusal(org_admins, hosts, user_id, change) {
+            return Err(PdmError::Conflict(message.into()));
         }
     }
     let user = sqlx::query_as::<_, User>(
@@ -1168,6 +1537,7 @@ pub async fn set_host_admin(
     pool: &PgPool,
     user_id: Uuid,
     grant: bool,
+    guard_password_admins: bool,
 ) -> Result<(User, bool), PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -1204,6 +1574,14 @@ pub async fn set_host_admin(
             return Err(PdmError::BadRequest(
                 "an outside account can't be a host administrator".into(),
             ));
+        }
+    }
+    // With company sign-in on, a revoke also refuses when it leaves no host admin who can sign in with
+    // a password. The host lock is held already, so the read below sees every other change.
+    if !grant && guard_password_admins {
+        let (_, hosts) = lock_admin_capacity(&mut tx, target.org_id).await?;
+        if let Some(message) = admin_change_refusal(&[], &hosts, user_id, AdminChange::RevokeHost) {
+            return Err(PdmError::Conflict(message.into()));
         }
     }
     if !grant {
@@ -2134,8 +2512,10 @@ pub async fn user_kinds(pool: &PgPool, org_id: Uuid) -> Result<Vec<(Uuid, String
         .map_err(PdmError::Db)
 }
 
-/// [`create_user`] with the account's kind. An outside account must have the viewer role. The
-/// database refuses any other role for it.
+/// [`create_user`] with the account's kind and sign-in method (`'password'` or `'sso'`). An outside
+/// account with a role other than viewer is refused by the database, and so is an outside account
+/// on the company sign-in. A company sign-in account never gets a password hash: the SQL writes
+/// NULL for it, whatever `password_hash` holds.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_user_of_kind(
     pool: &PgPool,
@@ -2145,10 +2525,13 @@ pub async fn create_user_of_kind(
     role: &str,
     password_hash: Option<&str>,
     kind: &str,
+    sign_in: &str,
 ) -> Result<User, PdmError> {
     sqlx::query_as::<_, User>(
-        "INSERT INTO users (org_id, email, display_name, role, password_hash, kind)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO users (org_id, email, display_name, role, password_hash, kind, sign_in)
+         VALUES ($1, $2, $3, $4,
+                 CASE WHEN $7::text = 'sso' THEN NULL ELSE $5::text END,
+                 $6, $7)
          RETURNING id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash",
     )
     .bind(org_id)
@@ -2157,6 +2540,7 @@ pub async fn create_user_of_kind(
     .bind(role)
     .bind(password_hash)
     .bind(kind)
+    .bind(sign_in)
     .fetch_one(pool)
     .await
     .map_err(PdmError::Db)
@@ -2170,6 +2554,7 @@ pub async fn set_user_kind(
     org_id: Uuid,
     user_id: Uuid,
     kind: &str,
+    guard_password_admins: bool,
 ) -> Result<User, PdmError> {
     if !matches!(kind, "staff" | "outside") {
         return Err(PdmError::Validation(format!("invalid account kind '{kind}'")));
@@ -2182,6 +2567,12 @@ pub async fn set_user_kind(
         .await
         .map_err(PdmError::Db)?
         .ok_or_else(|| PdmError::NotFound(format!("organization {org_id}")))?;
+    // With company sign-in on, the capacity locks come before the target row (see `update_user`).
+    let capacity = if guard_password_admins {
+        Some(lock_admin_capacity(&mut tx, org_id).await?)
+    } else {
+        None
+    };
     let target = sqlx::query_as::<_, User>(
         "SELECT id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash
          FROM users WHERE id = $1 AND org_id = $2 FOR UPDATE",
@@ -2222,6 +2613,14 @@ pub async fn set_user_kind(
                 "cannot make the last active administrator an outside account".into(),
             ));
         }
+    }
+    if let Some((org_admins, hosts)) = &capacity
+        && kind == "outside"
+        && target.active
+        && target.role == "admin"
+        && let Some(message) = admin_change_refusal(org_admins, hosts, user_id, AdminChange::Demote)
+    {
+        return Err(PdmError::Conflict(message.into()));
     }
     let user = sqlx::query_as::<_, User>(
         "UPDATE users SET kind = $2, role = CASE WHEN $2 = 'outside' THEN 'viewer' ELSE role END
@@ -7828,21 +8227,21 @@ mod tests {
         let first = create_user(&pool, org.id, "first@test.dev", "First", "admin", None).await?;
 
         for (role, active) in [("admin", false), ("viewer", true)] {
-            let result = update_user(&pool, org.id, first.id, "First", role, active).await;
+            let result = update_user(&pool, org.id, first.id, "First", role, active, false).await;
             assert!(matches!(result, Err(PdmError::Conflict(_))));
         }
         // Profile edits remain possible for the sole administrator.
-        let edited = update_user(&pool, org.id, first.id, "Renamed", "admin", true).await?;
+        let edited = update_user(&pool, org.id, first.id, "Renamed", "admin", true, false).await?;
         assert_eq!(edited.display_name, "Renamed");
         assert!(matches!(
-            update_user(&pool, org.id, Uuid::new_v4(), "", "viewer", false).await,
+            update_user(&pool, org.id, Uuid::new_v4(), "", "viewer", false, false).await,
             Err(PdmError::NotFound(_))
         ));
 
         let second = create_user(&pool, org.id, "second@test.dev", "Second", "admin", None).await?;
         let (a, b) = tokio::join!(
-            update_user(&pool, org.id, first.id, "First", "admin", false),
-            update_user(&pool, org.id, second.id, "Second", "viewer", true),
+            update_user(&pool, org.id, first.id, "First", "admin", false, false),
+            update_user(&pool, org.id, second.id, "Second", "viewer", true, false),
         );
         assert!(
             (a.is_ok() && matches!(&b, Err(PdmError::Conflict(_))))
@@ -7856,13 +8255,13 @@ mod tests {
                 .count(),
             1
         );
-        let restored = update_user(&pool, org.id, first.id, "First", "admin", true).await?;
+        let restored = update_user(&pool, org.id, first.id, "First", "admin", true, false).await?;
         assert!(restored.active);
-        update_user(&pool, org.id, second.id, "Second", "viewer", true).await?;
+        update_user(&pool, org.id, second.id, "Second", "viewer", true, false).await?;
 
         let other = create_org(&pool, &format!("other-test-{}", Uuid::new_v4())).await?;
         assert!(matches!(
-            update_user(&pool, other.id, first.id, "", "viewer", false).await,
+            update_user(&pool, other.id, first.id, "", "viewer", false, false).await,
             Err(PdmError::NotFound(_))
         ));
         sqlx::query("DELETE FROM organizations WHERE id = ANY($1)")
@@ -8054,7 +8453,7 @@ mod tests {
         let editor = create_user(&pool, a.id, "e@test.invalid", "E", "editor", None).await?;
         let viewer = create_user(&pool, a.id, "v@test.invalid", "V", "viewer", None).await?;
         let gone = create_user(&pool, a.id, "g@test.invalid", "G", "editor", None).await?;
-        update_user(&pool, a.id, gone.id, "G", "editor", false).await?;
+        update_user(&pool, a.id, gone.id, "G", "editor", false, false).await?;
         let user_b = create_user(&pool, b.id, "b@test.invalid", "B", "editor", None).await?;
         let project = create_project(&pool, a.id, "A", "").await?;
         let item = create_item(&pool, a.id, project.id, None, "A-1", "", "BE", None).await?;
@@ -8490,12 +8889,12 @@ mod tests {
 
         // Only an active admin can be granted; granting twice changes nothing.
         assert!(matches!(
-            set_host_admin(&pool, editor.id, true).await,
+            set_host_admin(&pool, editor.id, true, false).await,
             Err(PdmError::Conflict(_))
         ));
-        let (u, changed) = set_host_admin(&pool, admin_a.id, true).await?;
+        let (u, changed) = set_host_admin(&pool, admin_a.id, true, false).await?;
         assert!(u.is_host_admin && changed);
-        assert!(!set_host_admin(&pool, admin_a.id, true).await?.1);
+        assert!(!set_host_admin(&pool, admin_a.id, true, false).await?.1);
         // With a host admin on the server, a new admin is not bootstrapped.
         assert!(!bootstrap_host_admin(&pool, admin_b.id).await?);
 
@@ -8503,21 +8902,21 @@ mod tests {
         // the last-administrator rule is not what refuses it).
         create_user(&pool, a.id, "a2@test.dev", "A2", "admin", None).await?;
         for (role, active) in [("admin", false), ("editor", true)] {
-            let refused = update_user(&pool, a.id, admin_a.id, "A", role, active).await;
+            let refused = update_user(&pool, a.id, admin_a.id, "A", role, active, false).await;
             assert!(matches!(&refused, Err(PdmError::Conflict(m)) if m.contains("host admin")));
         }
         if before.is_empty() {
             assert!(matches!(
-                set_host_admin(&pool, admin_a.id, false).await,
+                set_host_admin(&pool, admin_a.id, false, false).await,
                 Err(PdmError::Conflict(_))
             ));
         }
         // Across organizations: grant B, then A can go; B is then the last one.
-        set_host_admin(&pool, admin_b.id, true).await?;
-        let (u, changed) = set_host_admin(&pool, admin_a.id, false).await?;
+        set_host_admin(&pool, admin_b.id, true, false).await?;
+        let (u, changed) = set_host_admin(&pool, admin_a.id, false, false).await?;
         assert!(!u.is_host_admin && changed);
         // Once revoked, the usual rules apply.
-        update_user(&pool, a.id, admin_a.id, "A", "editor", true).await?;
+        update_user(&pool, a.id, admin_a.id, "A", "editor", true, false).await?;
         let listed: Vec<Uuid> = list_host_admins(&pool)
             .await?
             .into_iter()
@@ -8826,6 +9225,13 @@ pub fn sign_in_key_org_name(email: &str, org_name: &str) -> String {
 /// with no organization only when no user in another organization has the same email (that key
 /// is shared by every organization's user with the email). True when any row went.
 pub async fn clear_sign_in_failures_for_user(pool: &PgPool, org_id: Uuid, email: &str) -> Result<bool, PdmError> {
+    let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
+    clear_sign_in_failures_in(&mut conn, org_id, email).await
+}
+
+/// [`clear_sign_in_failures_for_user`] on one connection, so a caller can clear inside its own
+/// transaction.
+async fn clear_sign_in_failures_in(conn: &mut sqlx::PgConnection, org_id: Uuid, email: &str) -> Result<bool, PdmError> {
     let done = sqlx::query(
         "DELETE FROM sign_in_failures
           WHERE key = $2
@@ -8837,7 +9243,7 @@ pub async fn clear_sign_in_failures_for_user(pool: &PgPool, org_id: Uuid, email:
     .bind(sign_in_key(email, Some(org_id)))
     .bind(email)
     .bind(org_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .map_err(PdmError::Db)?;
     Ok(done.rows_affected() > 0)
@@ -8922,4 +9328,375 @@ pub async fn take_sign_in_slot(
     .map_err(PdmError::Db)?;
     tx.commit().await.map_err(PdmError::Db)?;
     Ok(SignInSlot::Granted { failures: count, locked_until: until, held: held_after })
+}
+
+// ── Company sign-in (OpenID Connect) ─────────────────────────────────────
+//
+// Hashes are computed by the caller (SHA-256 hex). Every expiry uses the database clock (now()),
+// so the app clock never mixes in.
+
+/// The values a sign-in flow needs when the provider redirects back. The nonce and the PKCE
+/// verifier are secrets of the flow: the Debug output hides them.
+#[derive(Clone, sqlx::FromRow)]
+pub struct OidcFlowTaken {
+    pub id: Uuid,
+    pub nonce: String,
+    pub pkce_verifier: String,
+    pub browser_hash: String,
+    pub return_path: String,
+}
+
+impl std::fmt::Debug for OidcFlowTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcFlowTaken")
+            .field("id", &self.id)
+            .field("nonce", &"<hidden>")
+            .field("pkce_verifier", &"<hidden>")
+            .field("browser_hash", &self.browser_hash)
+            .field("return_path", &self.return_path)
+            .finish()
+    }
+}
+
+/// The values for a new sign-in flow. The caller hashes the state and the browser secret.
+pub struct NewOidcFlow<'a> {
+    pub state_hash: &'a str,
+    pub nonce: &'a str,
+    pub pkce_verifier: &'a str,
+    pub browser_hash: &'a str,
+    pub return_path: &'a str,
+    pub client_addr: &'a str,
+}
+
+/// The number of sign-in flows that have not expired: all of them, and those from one address.
+#[derive(Debug, Clone, Copy, sqlx::FromRow)]
+pub struct OidcFlowCounts {
+    pub total: i64,
+    pub from_addr: i64,
+}
+
+/// What the hand-off collect needs from a flow.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct OidcHandoff {
+    pub browser_hash: String,
+    pub user_id: Option<Uuid>,
+    pub return_path: String,
+}
+
+/// A link between a PDM user and one account at a provider (issuer and subject).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct UserIdentity {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub issuer: String,
+    pub subject: String,
+    pub email_at_link: String,
+    pub created_at: DateTime<Utc>,
+    pub confirmed_at: Option<DateTime<Utc>>,
+    pub confirmed_by: Option<Uuid>,
+}
+
+/// The facts of a user that the link rules need. `email` is the email in PDM.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SsoUserFacts {
+    pub id: Uuid,
+    pub email: String,
+    /// 'staff' | 'outside'
+    pub kind: String,
+    /// 'viewer' | 'operator' | 'editor' | 'admin'
+    pub role: String,
+    pub is_host_admin: bool,
+    pub active: bool,
+    /// 'password' | 'sso'
+    pub sign_in: String,
+}
+
+/// Stores a new sign-in flow. It expires 10 minutes from now (database clock).
+pub async fn insert_oidc_flow(pool: &PgPool, flow: &NewOidcFlow<'_>) -> Result<Uuid, PdmError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO oidc_flows
+             (state_hash, nonce, pkce_verifier, browser_hash, return_path, client_addr, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, now() + interval '10 minutes')
+         RETURNING id",
+    )
+    .bind(flow.state_hash)
+    .bind(flow.nonce)
+    .bind(flow.pkce_verifier)
+    .bind(flow.browser_hash)
+    .bind(flow.return_path)
+    .bind(flow.client_addr)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Counts the sign-in flows in progress (not expired and not yet used at the callback), in total
+/// and from one client address. Finished sign-ins do not count.
+pub async fn count_unexpired_oidc_flows(
+    pool: &PgPool,
+    client_addr: &str,
+) -> Result<OidcFlowCounts, PdmError> {
+    sqlx::query_as::<_, OidcFlowCounts>(
+        "SELECT count(*) AS total,
+                count(*) FILTER (WHERE client_addr = $1) AS from_addr
+           FROM oidc_flows
+          WHERE expires_at > now() AND used_at IS NULL",
+    )
+    .bind(client_addr)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Deletes the sign-in flows created more than 1 hour ago. Returns how many were deleted.
+pub async fn delete_old_oidc_flows(pool: &PgPool) -> Result<u64, PdmError> {
+    sqlx::query("DELETE FROM oidc_flows WHERE created_at < now() - interval '1 hour'")
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected())
+        .map_err(PdmError::Db)
+}
+
+/// Takes the flow with this state hash, if it is unused and unexpired, and marks it used in the
+/// same statement. A second call with the same hash finds nothing.
+pub async fn take_oidc_flow_by_state(
+    pool: &PgPool,
+    state_hash: &str,
+) -> Result<Option<OidcFlowTaken>, PdmError> {
+    sqlx::query_as::<_, OidcFlowTaken>(
+        "UPDATE oidc_flows SET used_at = now()
+          WHERE state_hash = $1 AND used_at IS NULL AND expires_at > now()
+         RETURNING id, nonce, pkce_verifier, browser_hash, return_path",
+    )
+    .bind(state_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Sets the hand-off of a flow: its hash, a 60 second expiry (database clock), and the user.
+/// Returns false when no flow has this id.
+pub async fn set_oidc_flow_handoff(
+    pool: &PgPool,
+    flow_id: Uuid,
+    handoff_hash: &str,
+    user_id: Uuid,
+) -> Result<bool, PdmError> {
+    let done = sqlx::query(
+        "UPDATE oidc_flows
+            SET handoff_hash = $2,
+                handoff_expires_at = now() + interval '60 seconds',
+                user_id = $3
+          WHERE id = $1",
+    )
+    .bind(flow_id)
+    .bind(handoff_hash)
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Takes the flow with this hand-off hash, if it is not collected and not expired, and marks it
+/// collected in the same statement. The caller checks the browser secret against `browser_hash`.
+/// The take happens before that check, so a wrong browser secret still uses the hand-off.
+pub async fn take_oidc_flow_by_handoff(
+    pool: &PgPool,
+    handoff_hash: &str,
+) -> Result<Option<OidcHandoff>, PdmError> {
+    sqlx::query_as::<_, OidcHandoff>(
+        "UPDATE oidc_flows SET collected_at = now()
+          WHERE handoff_hash = $1 AND collected_at IS NULL AND handoff_expires_at > now()
+         RETURNING browser_hash, user_id, return_path",
+    )
+    .bind(handoff_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The identity for one provider account, if any.
+pub async fn get_user_identity(
+    pool: &PgPool,
+    issuer: &str,
+    subject: &str,
+) -> Result<Option<UserIdentity>, PdmError> {
+    sqlx::query_as::<_, UserIdentity>(
+        "SELECT id, user_id, issuer, subject, email_at_link, created_at, confirmed_at, confirmed_by
+           FROM user_identities WHERE issuer = $1 AND subject = $2",
+    )
+    .bind(issuer)
+    .bind(subject)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// All identities of one user (at most one per issuer).
+pub async fn list_user_identities(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<Vec<UserIdentity>, PdmError> {
+    sqlx::query_as::<_, UserIdentity>(
+        "SELECT id, user_id, issuer, subject, email_at_link, created_at, confirmed_at, confirmed_by
+           FROM user_identities WHERE user_id = $1 ORDER BY created_at, id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Stores an identity. `confirmed` true sets `confirmed_at` now and leaves `confirmed_by` empty.
+/// Returns None when nothing was stored: the subject already has a user, or the user already has
+/// an identity for this issuer (`ON CONFLICT DO NOTHING`).
+pub async fn insert_user_identity(
+    pool: &PgPool,
+    user_id: Uuid,
+    issuer: &str,
+    subject: &str,
+    email_at_link: &str,
+    confirmed: bool,
+) -> Result<Option<UserIdentity>, PdmError> {
+    sqlx::query_as::<_, UserIdentity>(
+        "INSERT INTO user_identities
+             (user_id, issuer, subject, email_at_link, confirmed_at)
+         VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN now() ELSE NULL END)
+         ON CONFLICT DO NOTHING
+         RETURNING id, user_id, issuer, subject, email_at_link, created_at, confirmed_at, confirmed_by",
+    )
+    .bind(user_id)
+    .bind(issuer)
+    .bind(subject)
+    .bind(email_at_link)
+    .bind(confirmed)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Confirms a pending identity. Returns false when the identity is missing, already confirmed, or
+/// `confirmed_by` is the identity's own user (the user may not confirm their own link).
+pub async fn confirm_user_identity(
+    pool: &PgPool,
+    identity_id: Uuid,
+    confirmed_by: Uuid,
+) -> Result<bool, PdmError> {
+    let done = sqlx::query(
+        "UPDATE user_identities SET confirmed_at = now(), confirmed_by = $2
+          WHERE id = $1 AND confirmed_at IS NULL AND user_id <> $2",
+    )
+    .bind(identity_id)
+    .bind(confirmed_by)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Removes every identity of one user. Returns how many were removed.
+pub async fn delete_user_identities(pool: &PgPool, user_id: Uuid) -> Result<u64, PdmError> {
+    sqlx::query("DELETE FROM user_identities WHERE user_id = $1")
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected())
+        .map_err(PdmError::Db)
+}
+
+/// The users of the organization with this name whose email equals `email` (case-insensitive).
+/// Staff and outside users both appear, in creation order. A caller that needs one user must
+/// choose by `kind` itself.
+pub async fn find_users_by_email_in_org(
+    pool: &PgPool,
+    org_name: &str,
+    email: &str,
+) -> Result<Vec<SsoUserFacts>, PdmError> {
+    sqlx::query_as::<_, SsoUserFacts>(
+        "SELECT u.id, u.email, u.kind, u.role, u.is_host_admin, u.active, u.sign_in
+           FROM users u
+           JOIN organizations o ON o.id = u.org_id
+          WHERE o.name = $1 AND lower(u.email) = lower($2)
+          ORDER BY u.created_at, u.id",
+    )
+    .bind(org_name)
+    .bind(email)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The facts of one user, by id.
+pub async fn get_user_sso_facts(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<Option<SsoUserFacts>, PdmError> {
+    sqlx::query_as::<_, SsoUserFacts>(
+        "SELECT id, email, kind, role, is_host_admin, active, sign_in FROM users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// How a user signs in: 'password' or 'sso'. None when the user does not exist.
+pub async fn get_user_sign_in(pool: &PgPool, user_id: Uuid) -> Result<Option<String>, PdmError> {
+    sqlx::query_scalar::<_, String>("SELECT sign_in FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Sets how a user signs in. The caller checks the value and the rules first. Returns false when
+/// the user does not exist.
+pub async fn set_user_sign_in(
+    pool: &PgPool,
+    user_id: Uuid,
+    sign_in: &str,
+) -> Result<bool, PdmError> {
+    let done = sqlx::query("UPDATE users SET sign_in = $2 WHERE id = $1")
+        .bind(user_id)
+        .bind(sign_in)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// The id of the organization with this name, if any.
+pub async fn find_org_id_by_name(pool: &PgPool, name: &str) -> Result<Option<Uuid>, PdmError> {
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM organizations WHERE name = $1")
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Each user's sign-in method in one organization, for the admin user list (one batched query).
+pub async fn sign_in_methods(pool: &PgPool, org_id: Uuid) -> Result<Vec<(Uuid, String)>, PdmError> {
+    sqlx::query_as::<_, (Uuid, String)>("SELECT id, sign_in FROM users WHERE org_id = $1")
+        .bind(org_id)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Every identity of the organization's users, oldest first (one batched query for the admin
+/// user list).
+pub async fn list_org_identities(pool: &PgPool, org_id: Uuid) -> Result<Vec<UserIdentity>, PdmError> {
+    sqlx::query_as::<_, UserIdentity>(
+        "SELECT i.id, i.user_id, i.issuer, i.subject, i.email_at_link, i.created_at,
+                i.confirmed_at, i.confirmed_by
+           FROM user_identities i
+           JOIN users u ON u.id = i.user_id
+          WHERE u.org_id = $1
+          ORDER BY i.created_at, i.id",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
 }

@@ -23,7 +23,7 @@ function loadFunctions(names, globals){
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
 const admin = { role:"admin", active:true };
-const load = ME => loadFunctions(["isHostAdmin", "hostOnlyNote", "hostLock", "gpuPickerHTML", "usersTable"], {
+const load = ME => loadFunctions(["isHostAdmin", "hostOnlyNote", "hostLock", "gpuPickerHTML", "usersTable", "ssoSignInCell", "ssoButtons", "fmtDate", "userPasswordAllowed"], {
   ME, esc, userAv:() => "",
   GPU_POLICIES:[{ id:"auto", name:"Auto", desc:"" }, { id:"cpu", name:"CPU", desc:"" }],
 });

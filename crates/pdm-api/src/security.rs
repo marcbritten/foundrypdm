@@ -28,7 +28,9 @@
 //! (3600), `PDM_LOGIN_MAX_FAILURES` (100), `PDM_LOGIN_IP_FAILURES` (100, 0 off),
 //! `PDM_LOGIN_IP_WINDOW_SECS` (900) and `PDM_TRUST_PROXY` (off). Failed password-link tries
 //! count against the address on their own counter, with the same thresholds. The password links (see
-//! `routes`) work for `PDM_INVITE_LINK_HOURS` (72) and `PDM_RESET_LINK_MINUTES` (60).
+//! `routes`) work for `PDM_INVITE_LINK_HOURS` (72) and `PDM_RESET_LINK_MINUTES` (60). Failed
+//! company sign-in collects count on their own address counter too (`sso-ip:`), so they cannot lock
+//! password sign-in. A company sign-in clears no counter.
 
 use crate::error::AppError;
 use crate::state::AppState;
@@ -170,6 +172,13 @@ pub fn ip_key(ip: &ClientIp) -> Option<String> {
 /// The thresholds are the same.
 pub fn link_ip_key(ip: &ClientIp) -> Option<String> {
     ip.0.as_ref().map(|a| format!("link-ip:{a}"))
+}
+
+/// The key for failed company sign-in collects from an address. It has its own counter, apart
+/// from the sign-in counter ([`ip_key`]), so failed company sign-ins can't lock password sign-in
+/// for others behind the address. The thresholds are the same.
+pub fn sso_ip_key(ip: &ClientIp) -> Option<String> {
+    ip.0.as_ref().map(|a| format!("sso-ip:{a}"))
 }
 
 /// A hash to check a password against when there is no usable account, so the work and the time
@@ -315,6 +324,15 @@ mod tests {
         assert_eq!(link_ip_key(&ip).as_deref(), Some("link-ip:203.0.113.7"));
         assert_ne!(ip_key(&ip), link_ip_key(&ip));
         assert_eq!(link_ip_key(&ClientIp(None)), None);
+    }
+
+    #[test]
+    fn company_sign_in_collects_have_their_own_address_key() {
+        let ip = ClientIp(Some("203.0.113.7".into()));
+        assert_eq!(sso_ip_key(&ip).as_deref(), Some("sso-ip:203.0.113.7"));
+        assert_ne!(sso_ip_key(&ip), ip_key(&ip));
+        assert_ne!(sso_ip_key(&ip), link_ip_key(&ip));
+        assert_eq!(sso_ip_key(&ClientIp(None)), None);
     }
 
     #[test]
