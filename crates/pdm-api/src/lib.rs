@@ -31,6 +31,7 @@ mod reading_font;
 mod release_approval;
 mod roles;
 mod routes;
+mod security;
 mod session;
 mod state;
 
@@ -39,6 +40,7 @@ pub use design_link::DesignLinks;
 pub use error::AppError;
 pub use events::{EventHub, spawn_listener as spawn_event_listener};
 pub use routes::version_info;
+pub use security::AuthPolicy;
 pub use session::SessionLimits;
 pub use state::AppState;
 
@@ -95,6 +97,8 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             auth_middleware,
         ))
+        // Records the client address that the sign-in throttle counts (outside the auth check).
+        .layer(middleware::from_fn_with_state(state.clone(), security::client_ip_layer))
         .layer(TraceLayer::new_for_http());
 
     router.with_state(state)

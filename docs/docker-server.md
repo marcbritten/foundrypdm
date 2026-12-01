@@ -86,6 +86,15 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_LOCK_LEASE_HOURS` | `24` | Check-out lease |
 | `PDM_SESSION_IDLE_MINUTES` | `120` | A web sign-in ends after this many minutes without a request (`0` = never); see [Sign-in sessions](#sign-in-sessions) |
 | `PDM_SESSION_LIFETIME_MINUTES` | `720` | A web sign-in ends this many minutes after it was made, however busy (`0` = no limit) |
+| `PDM_LOGIN_FREE_ATTEMPTS` | `5` | Failed sign-ins on an account before its next attempt waits |
+| `PDM_LOGIN_BASE_WAIT_SECS` | `30` | The first wait after the free attempts. Each further failure doubles it |
+| `PDM_LOGIN_MAX_WAIT_SECS` | `3600` | The longest wait on an account |
+| `PDM_LOGIN_MAX_FAILURES` | `100` | Failed sign-ins on an account before sign-in is held until an administrator unlocks it or sets a new password |
+| `PDM_LOGIN_IP_FAILURES` | `100` | Failed sign-ins from one address within the window before that address waits (`0` = no limit) |
+| `PDM_LOGIN_IP_WINDOW_SECS` | `900` | The window for the address limit |
+| `PDM_TRUST_PROXY` | off | Set to `1` behind your own proxy. The address is then the last `X-Forwarded-For` entry. Without it, every client behind the proxy shares one address |
+
+If a held administrator cannot sign in, and no other administrator can clear the hold, run `pdm-cli set-password` on the server. It sets a new password for the user and clears the hold. This is the recovery route for a held sole administrator.
 | `PDM_MAX_UPLOAD_BYTES` | `2147483648` | Upload cap (2 GiB) |
 | `SOLIDCRAFT_GPU` | `auto` | `auto` / `hardware` / `software` / `cpu`. Previews do not use it: each preview job passes the server-wide **Preview renderer** choice instead (see [GPU](#gpu-thumbnails)) |
 | `PDM_PORTAL_DIR` | `/opt/pdm/portal` | Static web UI (index.html, app.js) |

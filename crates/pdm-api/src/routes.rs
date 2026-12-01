@@ -576,15 +576,28 @@ pub async fn change_own_password(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let user = require_user(&authed)?.clone();
     let org = require_org(&authed);
+    // Wrong guesses at the current password use the account's slot, as a sign-in does (see `security`).
+    let key = pdm_db::sign_in_key(&user.email, Some(org));
+    crate::security::take_slot(&state, &key).await?;
     let stored = match &user.password_hash {
         Some(h) if !h.is_empty() => h,
         _ => return Err(AppError(PdmError::BadCredentials)),
     };
+    // A current password over the limit is wrong, and is not hashed (as in a sign-in).
+    if body.current.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() {
+        return Err(AppError(PdmError::BadCredentials));
+    }
     if !pdm_db::verify_password(&body.current, stored)? {
         return Err(AppError(PdmError::BadCredentials));
     }
+    // The current password is right, so the count starts again now. A refused new password
+    // below then leaves no count behind.
+    pdm_db::clear_sign_in_failures_for_user(&state.pool, org, &user.email).await?;
     if body.new.len() < 4 {
         return Err(AppError(PdmError::Validation("password too short".into())));
+    }
+    if body.new.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() {
+        return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
     }
     let hash = pdm_db::hash_password(&body.new)?;
     pdm_db::set_user_password(&state.pool, user.id, &hash).await?;
@@ -3661,43 +3674,114 @@ pub struct LoginReq {
 
 /// POST /auth/login — username/password login; issues a fresh web sign-in token, which ends
 /// after an idle spell or at its lifetime (see `SessionLimits`).
+///
+/// The account's slot is taken before the password is checked, so attempts sent together cannot
+/// all be checked before the first failure counts. An email in two organizations, with no
+/// organization named, gets the answer that it exists in several (upstream's answer). Otherwise an
+/// unknown account, an inactive one and one with no password get the same answer and the same
+/// password-hashing work as a wrong password (see `security`).
 pub async fn login(
     State(state): State<AppState>,
+    Extension(ip): Extension<crate::security::ClientIp>,
     Json(body): Json<LoginReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    use crate::security::{self, FailureOutcome};
     let bad_credentials = AppError(PdmError::BadCredentials);
-    let mut users = pdm_db::get_users_by_email(&state.pool, &body.username).await?;
-    if users.is_empty() {
+    let ip_key = security::ip_key(&ip);
+    // A username or organization name too long for any account is not looked up. It counts
+    // against the address only.
+    let org_name_too_long = body.org.as_ref().is_some_and(|o| o.len() > security::MAX_ORG_NAME_BYTES);
+    if body.username.len() > security::MAX_USERNAME_BYTES || org_name_too_long {
+        security::check_ip_locked(&state, ip_key.as_deref()).await?;
+        security::note_ip_failure(&state, ip_key.as_deref()).await?;
         return Err(bad_credentials);
     }
-    if let Some(org_name) = &body.org {
-        let org = match pdm_db::get_org_by_name(&state.pool, org_name).await? {
-            Some(o) => o,
-            None => return Err(bad_credentials),
-        };
-        users.retain(|u| u.org_id == org.id);
-        if users.is_empty() {
+    security::check_ip_locked(&state, ip_key.as_deref()).await?;
+    // The key is built from what the request states, so it never shows whether an account exists.
+    let org = match &body.org {
+        Some(org_name) => pdm_db::get_org_by_name(&state.pool, org_name).await?,
+        None => None,
+    };
+    let key = match (&body.org, &org) {
+        (None, _) => pdm_db::sign_in_key(&body.username, None),
+        (Some(_), Some(org)) => pdm_db::sign_in_key(&body.username, Some(org.id)),
+        (Some(org_name), None) => pdm_db::sign_in_key_org_name(&body.username, org_name),
+    };
+    // The account's slot is taken before any lookup or check. Attempts that arrive together take turns.
+    let outcome = security::take_slot(&state, &key).await?;
+    // A password longer than any we check is wrong. It is not looked up or hashed.
+    let too_long = body.password.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some();
+    let mut users = if too_long {
+        Vec::new()
+    } else {
+        pdm_db::get_users_by_email(&state.pool, &body.username).await?
+    };
+    if !too_long {
+        match (&body.org, &org) {
+            (None, _) if users.len() > 1 => {
+                // Upstream's answer, kept. It is given before the password is checked, and it
+                // counts against the address.
+                security::note_ip_failure(&state, ip_key.as_deref()).await?;
+                return Err(AppError(PdmError::BadRequest(format!(
+                    "email '{}' exists in {} organizations; pass \"org\" to pick one",
+                    body.username,
+                    users.len()
+                ))));
+            }
+            (None, _) => {}
+            (Some(_), Some(org)) => users.retain(|u| u.org_id == org.id),
+            (Some(_), None) => users.clear(),
+        }
+    }
+    let known = users.into_iter().next();
+    let usable_hash = known
+        .as_ref()
+        .filter(|u| u.active)
+        .and_then(|u| u.password_hash.as_deref())
+        .filter(|h| !h.is_empty());
+    let verified = if too_long {
+        false
+    } else {
+        match usable_hash {
+            Some(hash) => pdm_db::verify_password(&body.password, hash)?,
+            None => {
+                // The same work as a real check, so the time does not show whether the account exists.
+                let _ = pdm_db::verify_password(&body.password, security::dummy_hash());
+                false
+            }
+        }
+    };
+    let user = match (verified, known) {
+        (true, Some(user)) => user,
+        (_, known) => {
+            security::note_ip_failure(&state, ip_key.as_deref()).await?;
+            let event = match &outcome {
+                FailureOutcome::Counted => None,
+                FailureOutcome::Locked { secs, failures } => Some((
+                    "user.sign_in_locked",
+                    serde_json::json!({ "failures": failures, "wait_secs": secs }),
+                )),
+                FailureOutcome::Held { failures } => {
+                    Some(("user.sign_in_held", serde_json::json!({ "failures": failures })))
+                }
+            };
+            // The audit row is written in the background, so a known account gets the same answer
+            // and the same time as an unknown one. A failed write is logged, not returned.
+            if let (Some(u), Some((action, detail))) = (&known, event) {
+                let pool = state.pool.clone();
+                let (org_id, user_id) = (u.org_id, u.id);
+                tokio::spawn(async move {
+                    if let Err(e) = pdm_db::record_audit(&pool, org_id, None, "", action, "user", Some(user_id), Some(detail)).await {
+                        tracing::warn!(error = %e, "sign-in throttle: audit row not written");
+                    }
+                });
+            }
             return Err(bad_credentials);
         }
-    } else if users.len() > 1 {
-        return Err(AppError(PdmError::BadRequest(format!(
-            "email '{}' exists in {} organizations; pass \"org\" to pick one",
-            body.username,
-            users.len()
-        ))));
-    }
-    let user = users.remove(0);
-    if !user.active {
-        return Err(bad_credentials);
-    }
-    let stored_hash = match &user.password_hash {
-        Some(h) if !h.is_empty() => h,
-        _ => return Err(bad_credentials),
     };
-    let verified = pdm_db::verify_password(&body.password, stored_hash)?;
-    if !verified {
-        return Err(bad_credentials);
-    }
+    // Only the key this request used is cleared. The no-organization key may be shared with
+    // another organization's user who has the same email.
+    pdm_db::clear_sign_in_failures(&state.pool, &key).await?;
 
     let token_value = format!("pdm_{}", Uuid::new_v4());
     let token_hash = {
@@ -3789,6 +3873,9 @@ pub async fn create_user_handler(
     let hash = match body.password.as_deref() {
         Some(pw) if pw.len() < 4 => {
             return Err(AppError(PdmError::Validation("password too short".into())));
+        }
+        Some(pw) if pw.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() => {
+            return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
         }
         Some(pw) => Some(pdm_db::hash_password(pw)?),
         None => None,
@@ -3902,8 +3989,13 @@ pub async fn set_user_password_handler(
     if body.password.len() < 4 {
         return Err(AppError(PdmError::Validation("password too short".into())));
     }
+    if body.password.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() {
+        return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
+    }
     let hash = pdm_db::hash_password(&body.password)?;
     pdm_db::set_user_password(&state.pool, user_id, &hash).await?;
+    // A new password ends a sign-in wait or hold on the account.
+    let sign_in_cleared = pdm_db::clear_sign_in_failures_for_user(&state.pool, org, &target.email).await?;
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -3912,10 +4004,34 @@ pub async fn set_user_password_handler(
         "user.password_set",
         "user",
         Some(user_id),
-        None,
+        Some(serde_json::json!({ "sign_in_cleared": sign_in_cleared })),
     )
     .await?;
     Ok(serde_json::json!({ "ok": true }).into())
+}
+
+/// DELETE /users/{user_id}/sign-in-lock: clear a user's failed sign-ins and any wait or hold they
+/// caused (admin). `cleared` is false when there was nothing to clear.
+pub async fn clear_sign_in_lock_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let admin = require_role(&authed, "admin")?;
+    let org = require_org(&authed);
+    let target = pdm_db::get_user_by_id(&state.pool, user_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("user {user_id}"))))?;
+    if target.org_id != org {
+        return Err(AppError(PdmError::Forbidden("user not in this org".into())));
+    }
+    require_may_manage(admin, &target)?;
+    let cleared = pdm_db::clear_sign_in_failures_for_user(&state.pool, org, &target.email).await?;
+    if cleared {
+        pdm_db::record_audit(&state.pool, org, Some(admin.id), "", "user.sign_in_cleared", "user", Some(user_id), None)
+            .await?;
+    }
+    Ok(serde_json::json!({ "cleared": cleared }).into())
 }
 
 #[derive(Deserialize)]
@@ -7131,6 +7247,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/users/invite", post(invite_user_handler))
         .route("/users/{user_id}", put(update_user_handler))
         .route("/users/{user_id}/password", post(set_user_password_handler))
+        .route("/users/{user_id}/sign-in-lock", delete(clear_sign_in_lock_handler))
         .route("/users/{user_id}/tokens", post(create_token_handler))
         .route("/users/{user_id}/host-admin", put(set_host_admin_handler))
         .route("/host-admins", get(list_host_admins_handler))

@@ -48,6 +48,9 @@ pub enum PdmError {
     Storage(String),
     #[error("internal error: {0}")]
     Internal(String),
+    /// Too many failed sign-ins: try again after `retry_after_secs`.
+    #[error("{message}")]
+    TooManyRequests { retry_after_secs: i64, message: String },
 }
 
 impl PdmError {
@@ -65,6 +68,7 @@ impl PdmError {
             Self::Db(_) => 500,
             Self::Storage(_) => 502,
             Self::Internal(_) => 500,
+            Self::TooManyRequests { .. } => 429,
         }
     }
 
@@ -82,6 +86,7 @@ impl PdmError {
             Self::Db(_) => "db_error",
             Self::Storage(_) => "storage_error",
             Self::Internal(_) => "internal",
+            Self::TooManyRequests { .. } => "too_many_requests",
         }
     }
 }

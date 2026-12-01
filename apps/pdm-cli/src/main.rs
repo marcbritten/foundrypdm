@@ -217,6 +217,14 @@ async fn run_db_command(command: &Command, pool: &sqlx::PgPool) -> Result<(), pd
             let org_row = pdm_db::get_org_by_name(pool, org)
                 .await?
                 .ok_or_else(|| pdm_core::PdmError::NotFound(format!("org '{org}'")))?;
+            if password
+                .as_deref()
+                .is_some_and(|pw| pw.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some())
+            {
+                return Err(pdm_core::PdmError::BadRequest(
+                    "a password has at most 1024 characters".into(),
+                ));
+            }
             let hash = match password {
                 Some(pw) => Some(pdm_db::hash_password(pw)?),
                 None => None,
@@ -280,10 +288,21 @@ async fn run_db_command(command: &Command, pool: &sqlx::PgPool) -> Result<(), pd
             let user_row = pdm_db::get_user_by_email(pool, org_row.id, email)
                 .await?
                 .ok_or_else(|| pdm_core::PdmError::NotFound(format!("user '{email}'")))?;
+            if password.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() {
+                return Err(pdm_core::PdmError::BadRequest(
+                    "a password has at most 1024 characters".into(),
+                ));
+            }
             let hash = pdm_db::hash_password(password)?;
             pdm_db::set_user_password(pool, user_row.id, &hash).await?;
+            // The new password ends a sign-in wait or hold, the way the portal's set-password does.
+            let cleared =
+                pdm_db::clear_sign_in_failures_for_user(pool, org_row.id, &user_row.email).await?;
             info!(email = %email, "password updated");
             println!("password set for {email}");
+            if cleared {
+                println!("sign-in unlocked for {email} (failed sign-ins and any hold cleared)");
+            }
         }
 
         Command::CreateToken { org, user, name } => {

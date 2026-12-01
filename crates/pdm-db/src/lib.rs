@@ -8178,3 +8178,220 @@ mod worker_limit_parse {
         assert!(parse_worker_cpu_cores(257).is_err());
     }
 }
+
+// ── Sign-in throttle (migration 36) ─────────────────────────────────────
+
+/// A sign-in throttle row: failures so far, and the wait or hold they caused.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SignInFailures {
+    pub key: String,
+    pub failures: i32,
+    pub first_at: DateTime<Utc>,
+    pub last_at: DateTime<Utc>,
+    pub locked_until: Option<DateTime<Utc>>,
+    pub held: bool,
+}
+
+pub async fn sign_in_failures(pool: &PgPool, key: &str) -> Result<Option<SignInFailures>, PdmError> {
+    sqlx::query_as::<_, SignInFailures>(
+        "SELECT key, failures, first_at, last_at, locked_until, held FROM sign_in_failures WHERE key = $1",
+    )
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Count one more failed attempt on `key` in one statement, so attempts made at the same time are
+/// all counted. The count starts again at 1 when the last failure is older than
+/// `restart_if_last_before`, or when the first failure is older than `restart_if_first_before`.
+/// Returns the count and when it started.
+pub async fn bump_sign_in_failures(
+    pool: &PgPool,
+    key: &str,
+    restart_if_last_before: Option<DateTime<Utc>>,
+    restart_if_first_before: Option<DateTime<Utc>>,
+) -> Result<(i32, DateTime<Utc>), PdmError> {
+    // Rows a day old that hold nothing back are no longer needed.
+    sqlx::query(
+        "DELETE FROM sign_in_failures
+          WHERE last_at < now() - interval '1 day' AND NOT held
+            AND (locked_until IS NULL OR locked_until < now())",
+    )
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    sqlx::query_as::<_, (i32, DateTime<Utc>)>(
+        "INSERT INTO sign_in_failures AS f (key, failures, first_at, last_at)
+         VALUES ($1, 1, now(), now())
+         ON CONFLICT (key) DO UPDATE SET
+             failures = CASE WHEN f.last_at < $2 OR f.first_at < $3 THEN 1
+                             ELSE LEAST(f.failures, 1000000) + 1 END,
+             first_at = CASE WHEN f.last_at < $2 OR f.first_at < $3 THEN now() ELSE f.first_at END,
+             last_at = now()
+         RETURNING failures, first_at",
+    )
+    .bind(key)
+    .bind(restart_if_last_before)
+    .bind(restart_if_first_before)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Make the next attempts on `key` wait until `locked_until`. A longer wait already set is kept.
+/// `held` stops sign-in until an administrator clears it or the password is set again.
+pub async fn set_sign_in_lock(
+    pool: &PgPool,
+    key: &str,
+    locked_until: Option<DateTime<Utc>>,
+    held: bool,
+) -> Result<(), PdmError> {
+    sqlx::query(
+        "UPDATE sign_in_failures
+            SET locked_until = CASE WHEN $2::timestamptz IS NOT NULL
+                                     AND (locked_until IS NULL OR locked_until < $2) THEN $2
+                                    ELSE locked_until END,
+                held = held OR $3
+          WHERE key = $1",
+    )
+    .bind(key)
+    .bind(locked_until)
+    .bind(held)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// Forget a key's failures. True when there was something to forget.
+pub async fn clear_sign_in_failures(pool: &PgPool, key: &str) -> Result<bool, PdmError> {
+    let done = sqlx::query("DELETE FROM sign_in_failures WHERE key = $1")
+        .bind(key)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// The longest password the server takes, in characters. Longer ones are refused, and a sign-in
+/// with one is a wrong password, before any hashing.
+pub const MAX_PASSWORD_CHARS: usize = 1024;
+
+/// The throttle key for an account sign-in. The key uses only what the request states, so the
+/// key never shows whether a row matched. No organization: `account:<email>`. With one:
+/// `account:<organization id>:<email>`.
+pub fn sign_in_key(email: &str, org_id: Option<Uuid>) -> String {
+    match org_id {
+        None => format!("account:{}", email.trim().to_lowercase()),
+        Some(org) => format!("account:{org}:{}", email.trim().to_lowercase()),
+    }
+}
+
+/// The throttle key for a sign-in that names an organization that does not exist:
+/// `account:name:<organization name>:<email>`.
+pub fn sign_in_key_org_name(email: &str, org_name: &str) -> String {
+    format!("account:name:{org_name}:{}", email.trim().to_lowercase())
+}
+
+/// Forget a user's failed sign-ins: always the key for the user's own organization, and the key
+/// with no organization only when no user in another organization has the same email (that key
+/// is shared by every organization's user with the email). True when any row went.
+pub async fn clear_sign_in_failures_for_user(pool: &PgPool, org_id: Uuid, email: &str) -> Result<bool, PdmError> {
+    let done = sqlx::query(
+        "DELETE FROM sign_in_failures
+          WHERE key = $2
+             OR (key = $1 AND NOT EXISTS (
+                   SELECT 1 FROM users
+                    WHERE lower(trim(email)) = lower(trim($3)) AND org_id <> $4))",
+    )
+    .bind(sign_in_key(email, None))
+    .bind(sign_in_key(email, Some(org_id)))
+    .bind(email)
+    .bind(org_id)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// The result of taking an account's sign-in slot before the password is checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInSlot {
+    /// This attempt may be checked. `failures`, `locked_until` and `held` are what the row holds
+    /// now, which is what this attempt sets if it fails.
+    Granted { failures: i32, locked_until: Option<DateTime<Utc>>, held: bool },
+    /// The account waits until `until`. Nothing changed.
+    Waiting { until: DateTime<Utc> },
+    /// The account is held. Nothing changed.
+    Held,
+}
+
+/// Take the account's sign-in slot before the password is checked. The row is locked for the
+/// length of one transaction, so attempts sent at the same time take turns. The count starts
+/// again at 1 when the last failure is older than `restart_if_last_before`. `plan` gets the new
+/// count and returns the wait it sets and whether it holds the account.
+pub async fn take_sign_in_slot(
+    pool: &PgPool,
+    key: &str,
+    restart_if_last_before: DateTime<Utc>,
+    plan: impl Fn(i32) -> (Option<DateTime<Utc>>, bool),
+) -> Result<SignInSlot, PdmError> {
+    // Rows a day old that hold nothing back are no longer needed.
+    sqlx::query(
+        "DELETE FROM sign_in_failures
+          WHERE last_at < now() - interval '1 day' AND NOT held
+            AND (locked_until IS NULL OR locked_until < now())",
+    )
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    // One upsert creates the row if needed and locks it for this transaction. A separate select
+    // could miss a row that another request's stale-row delete removed in between.
+    let (failures, last_at, locked_until, held) = sqlx::query_as::<
+        _,
+        (i32, DateTime<Utc>, Option<DateTime<Utc>>, bool),
+    >(
+        "INSERT INTO sign_in_failures (key, failures, first_at, last_at)
+         VALUES ($1, 0, now(), now())
+         ON CONFLICT (key) DO UPDATE SET key = EXCLUDED.key
+         RETURNING failures, last_at, locked_until, held",
+    )
+    .bind(key)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let now = Utc::now();
+    if held {
+        return Ok(SignInSlot::Held);
+    }
+    if let Some(until) = locked_until.filter(|u| *u > now) {
+        return Ok(SignInSlot::Waiting { until });
+    }
+    let restart = last_at < restart_if_last_before;
+    let count = if restart { 1 } else { failures.min(1_000_000) + 1 };
+    let (until, plan_held) = plan(count);
+    let held_after = held || plan_held;
+    sqlx::query(
+        "UPDATE sign_in_failures
+            SET failures = $2,
+                first_at = CASE WHEN $3 THEN now() ELSE first_at END,
+                last_at = now(),
+                locked_until = CASE WHEN $4::timestamptz IS NOT NULL
+                                     AND (locked_until IS NULL OR locked_until < $4) THEN $4
+                                    ELSE locked_until END,
+                held = $5
+          WHERE key = $1",
+    )
+    .bind(key)
+    .bind(count)
+    .bind(restart)
+    .bind(until)
+    .bind(held_after)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(SignInSlot::Granted { failures: count, locked_until: until, held: held_after })
+}

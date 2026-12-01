@@ -26,6 +26,8 @@ pub struct AppState {
     pub design_links: DesignLinks,
     /// How long a web sign-in lasts.
     pub sessions: SessionLimits,
+    /// The sign-in throttle rules (see `security`).
+    pub auth: Arc<crate::security::AuthPolicy>,
     /// Passes live change hints to `GET /events/stream` (see `events::spawn_listener`).
     pub events: EventHub,
 }

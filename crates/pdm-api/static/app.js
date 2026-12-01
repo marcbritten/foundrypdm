@@ -2124,6 +2124,7 @@ const EVENT_LABELS = {
   "user.created":"added user {t}", "user.invited":"invited {t}", "user.updated":"updated user {t}",
   "user.login":"signed in", "user.password_changed":"changed their password",
   "user.password_set":"set a new password for {t}",
+  "user.sign_in_cleared":"unlocked the sign-in of {t}",
   "user.token_created":"created an access token for {t}",
   "version.convert_solidcraft":"queued a design conversion of {t}",
   "version.regenerate_preview":"queued a new preview of {t}",
@@ -6108,6 +6109,7 @@ function usersTable(list){
        "<td class='muted'>" + String(u.created_at || "").slice(0, 10) + "</td>" +
         "<td style='white-space:nowrap'><button class='small' data-edit='" + u.id + "'" + hostLock(u) + ">edit</button> " +
         "<button class='small' data-pw='" + u.id + "'" + hostLock(u) + ">password</button> " +
+        "<button class='small' data-unlock='" + u.id + "'" + hostLock(u) + " title='Clear failed sign-ins and any wait or hold'>unlock</button> " +
         "<button class='small' data-tok='" + u.id + "'" + hostLock(u) + ">＋ token</button> " +
         "<button class='small' data-active='" + u.id + "'" + hostLock(u) + ">" + (u.active ? "Disable" : "Enable") + "</button>" +
         (isHostAdmin() && u.active && u.role === "admin"
@@ -6268,6 +6270,14 @@ async function toggleHostAdmin(u){
   if (!ok) return;
   if (!grant && self) ME.host_admin = false;
   render(false);
+}
+// Admin: clear a user's failed sign-ins and any wait or hold.
+async function unlockSignIn(u){
+  const who = u.display_name || u.email;
+  try {
+    const r = await api("DELETE", "/users/" + u.id + "/sign-in-lock");
+    toast(r && r.cleared ? "Sign-in unlocked for " + who : "No failed sign-ins for " + who, "ok");
+  } catch(e){ toast("Unlock: " + e.message, "err"); }
 }
 async function toggleUserActive(u){
   const active = !u.active;
@@ -7191,6 +7201,7 @@ async function viewAdmin(v){
   wireThemePicker(v);
   v.querySelectorAll("[data-tok]").forEach(b => b.addEventListener("click", () => giveToken(UMAP[b.dataset.tok])));
   v.querySelectorAll("[data-pw]").forEach(b => b.addEventListener("click", () => resetPassword(UMAP[b.dataset.pw])));
+  v.querySelectorAll("[data-unlock]").forEach(b => b.addEventListener("click", () => unlockSignIn(UMAP[b.dataset.unlock])));
   v.querySelectorAll("[data-edit]").forEach(b => b.addEventListener("click", () => editUser(UMAP[b.dataset.edit])));
   v.querySelectorAll("[data-active]").forEach(b => b.addEventListener("click", () => toggleUserActive(UMAP[b.dataset.active])));
   v.querySelectorAll("[data-hostadm]").forEach(b => b.addEventListener("click", () => toggleHostAdmin(UMAP[b.dataset.hostadm])));
