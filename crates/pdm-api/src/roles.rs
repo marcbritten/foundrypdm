@@ -147,6 +147,11 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/users/{user_id}/password", Admin),
     ("DELETE", "/users/{user_id}/sign-in-lock", Admin),
     ("POST", "/users/{user_id}/tokens", Admin),
+    // Outside accounts and project members. The handlers check the admin role too.
+    ("PUT", "/users/{user_id}/kind", Admin),
+    ("GET", "/projects/{project_id}/members", Admin),
+    ("PUT", "/projects/{project_id}/members/{user_id}", Admin),
+    ("DELETE", "/projects/{project_id}/members/{user_id}", Admin),
     ("PUT", "/users/{user_id}/host-admin", Admin),
     ("PUT", "/settings/gpu-policy", Admin),
     ("PUT", "/settings/worker-limits", Admin),

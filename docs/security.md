@@ -56,6 +56,16 @@
     (which runs the CAD CLI on the host). Everyone else sees the PDM build, the CAD CLI
     version, the GPU policy and their own organization's counts.
 
+- **Outside accounts.** An outside account has `users.kind = 'outside'` and always the viewer role.
+  The database enforces the role (`users_outside_are_viewers`). The API gate
+  (`crates/pdm-api/src/outside.rs`) runs before the role check and before every handler. It
+  refuses every route that is not in its allowlist with `403`. For the listed routes, it checks
+  that the account is a member of the project that holds the id in the path. A project, item or
+  version that the account may not see answers `404`, the same as a missing id. Each file download
+  is recorded in the audit log as `outside.download`. The record is written before the file is
+  sent. Staff accounts are not affected by the gate. The kind is read from the database on every
+  request, so a change applies at once.
+
 Outside systems, such as a CRM or an ERP, authenticate with an API token of a user account made for them. The token takes the place of a password. To create projects and set external IDs, that user needs the editor role. The editor role also allows other edits. A token of a viewer can read data but cannot write. Disabling the user stops its tokens. API tokens do not expire on their own. API tokens store scopes, but the server does not check them yet. A read-only or create-only token needs that check.
 
 ## Data & storage
