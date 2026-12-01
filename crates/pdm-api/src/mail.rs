@@ -11,16 +11,35 @@
 //! Secrets (the SMTP password, the JMAP token, the key's private key and the access tokens from
 //! Google) are never returned and never put in an error message. The HTTP senders use only
 //! `https://` addresses.
+//!
+//! The SMTP password and the JMAP token are stored sealed with the settings key (see `secrets`).
+//! A send opens them through [`MailSettings::for_sending`], and only the caller that sends uses
+//! the result.
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use lettre::message::{Mailbox, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use pdm_core::PdmError;
+use ring::aead::LessSafeKey;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use std::path::PathBuf;
 use std::time::Duration;
+use uuid::Uuid;
+
+use crate::secrets::{self, Purpose, SettingsKey};
+
+/// The refusal for a save that needs a key while the key is not set.
+pub const KEY_NOT_SET_MESSAGE: &str =
+    "No settings key is set. Set PDM_SETTINGS_KEY_FILE, then restart the server.";
+/// The refusal for a save or a send while the key file is broken.
+pub const KEY_BROKEN_MESSAGE: &str =
+    "The settings key file is missing or not valid. Restore it, then restart the server.";
+/// A send whose saved secret does not open with the current key.
+pub const SECRET_UNREADABLE_MESSAGE: &str =
+    "The saved mail secret does not open with this settings key. Enter the password or token again.";
 
 /// The ways to send, as `mode` names them.
 pub const MODES: &[&str] = &["smtp", "gmail_api", "jmap"];
@@ -43,14 +62,19 @@ pub struct MailSettings {
     pub host: String,
     pub port: u16,
     pub username: String,
+    /// The legacy plain SMTP password. Empty once it is sealed. A send may hold the opened value.
     pub password: String,
     pub from: String,
     pub tls: String,
     pub login_url: String,
     /// The JMAP session address, `https://` only.
     pub jmap_session_url: String,
-    /// The JMAP API token. The API never returns it.
+    /// The legacy plain JMAP token. Empty once it is sealed. The API never returns it.
     pub jmap_token: String,
+    /// The SMTP password, sealed with the settings key (`sealed:v1:`). Empty when none is stored.
+    pub password_sealed: String,
+    /// The JMAP token, sealed with the settings key (`sealed:v1:`). Empty when none is stored.
+    pub jmap_token_sealed: String,
 }
 
 /// What the server gives the senders besides the org's settings: the key file of the Gmail API
@@ -93,6 +117,8 @@ impl std::fmt::Debug for MailSettings {
             .field("login_url", &self.login_url)
             .field("jmap_session_url", &self.jmap_session_url)
             .field("jmap_token", &secret(&self.jmap_token))
+            .field("password_sealed", &secret(&self.password_sealed))
+            .field("jmap_token_sealed", &secret(&self.jmap_token_sealed))
             .finish()
     }
 }
@@ -116,38 +142,63 @@ impl MailSettings {
             login_url: str_field(v, "login_url"),
             jmap_session_url: str_field(v, "jmap_session_url"),
             jmap_token: str_field(v, "jmap_token"),
+            password_sealed: str_field(v, "password_sealed"),
+            jmap_token_sealed: str_field(v, "jmap_token_sealed"),
         }
     }
 
-    /// The settings as the database stores them. This holds the secrets, so use it only for the
-    /// database.
+    /// The settings as the database stores them. This holds the sealed secrets, and a legacy
+    /// plain secret only when one is still stored. A secret field is written only when it holds a
+    /// value, so a save with a ready key leaves no plain field behind.
     pub fn to_stored_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "mode": self.mode,
             "host": self.host,
             "port": self.port,
             "username": self.username,
-            "password": self.password,
             "from": self.from,
             "tls": self.tls,
             "login_url": self.login_url,
             "jmap_session_url": self.jmap_session_url,
-            "jmap_token": self.jmap_token,
-        })
+        });
+        let fields = [
+            ("password", &self.password),
+            ("password_sealed", &self.password_sealed),
+            ("jmap_token", &self.jmap_token),
+            ("jmap_token_sealed", &self.jmap_token_sealed),
+        ];
+        for (field, value) in fields {
+            if !value.is_empty() {
+                v[field] = json!(value);
+            }
+        }
+        v
+    }
+
+    /// A JMAP token is stored, plain or sealed.
+    fn has_jmap_token(&self) -> bool {
+        !self.jmap_token.is_empty() || !self.jmap_token_sealed.is_empty()
     }
 
     pub fn configured(&self) -> bool {
         self.configured_with(&MailEnv::from_env())
     }
 
-    /// Whether the mode has what it needs. The Gmail API needs the key file in `env`.
+    /// Whether the mode has what it needs. The Gmail API needs the key file in `env`. This does not
+    /// look at the sealed secrets: see [`MailSettings::configured_for_with`].
     pub fn configured_with(&self, env: &MailEnv) -> bool {
         let from = !self.from.trim().is_empty();
         match self.mode.as_str() {
             "gmail_api" => from && read_service_account(env).is_ok(),
-            "jmap" => from && !self.jmap_session_url.is_empty() && !self.jmap_token.is_empty(),
+            "jmap" => from && !self.jmap_session_url.is_empty() && self.has_jmap_token(),
             _ => from && !self.host.trim().is_empty(),
         }
+    }
+
+    /// Whether the mail can be sent with `key`. The mode must be set up, and each sealed secret the
+    /// mode uses must open. A sealed secret that cannot be opened makes the mail not configured.
+    pub fn configured_for_with(&self, env: &MailEnv, key: &SettingsKey, org_id: Uuid) -> bool {
+        self.configured_with(env) && self.for_sending(key, org_id).is_ok()
     }
 
     /// A link to the portal with `fragment` after the `#`. The base is the portal address in the
@@ -160,14 +211,35 @@ impl MailSettings {
         Some(format!("{base}/#{fragment}"))
     }
 
-    /// The settings for the portal, with no secret: only whether each one is set.
-    pub fn public(&self) -> Value {
-        self.public_with(&MailEnv::from_env())
+    /// The settings a send uses, as a [`SendableMail`]. Each secret the mode needs is opened or taken
+    /// as it is stored (see [`secret_for_send`]). The result holds the secrets in plain text in
+    /// memory only, and it is never stored. This is the only way to build a `SendableMail`. Call it
+    /// before anything is written, so a refused key creates no row.
+    pub fn for_sending(&self, key: &SettingsKey, org_id: Uuid) -> Result<SendableMail, PdmError> {
+        let mut s = self.clone();
+        match self.mode.as_str() {
+            "jmap" => {
+                s.jmap_token = secret_for_send(key, Purpose::MailJmapToken, org_id, &self.jmap_token, &self.jmap_token_sealed)?;
+            }
+            "gmail_api" => {}
+            _ => {
+                if !self.username.is_empty() {
+                    s.password = secret_for_send(key, Purpose::MailPassword, org_id, &self.password, &self.password_sealed)?;
+                }
+            }
+        }
+        Ok(SendableMail(s))
+    }
+
+    /// The settings for the portal, with no secret. Each secret shows only its state (see
+    /// [`secret_state`]), never a value.
+    pub fn public(&self, org_id: Uuid, key: &SettingsKey) -> Value {
+        self.public_with(&MailEnv::from_env(), org_id, key)
     }
 
     /// `public`, with the key file taken from `env`. For the Gmail API the answer holds the
     /// client email and the client ID from the key file, or the reason the file cannot be used.
-    pub fn public_with(&self, env: &MailEnv) -> Value {
+    pub fn public_with(&self, env: &MailEnv, org_id: Uuid, key: &SettingsKey) -> Value {
         let gmail = match read_service_account(env) {
             Ok(k) => json!({
                 "key_file_set": true, "client_email": k.client_email, "client_id": k.client_id,
@@ -178,6 +250,9 @@ impl MailSettings {
                 "client_id": Value::Null, "problem": problem,
             }),
         };
+        let password_state = secret_state(key, Purpose::MailPassword, org_id, &self.password, &self.password_sealed);
+        let jmap_token_state = secret_state(key, Purpose::MailJmapToken, org_id, &self.jmap_token, &self.jmap_token_sealed);
+        let secrets_plain = !self.password.is_empty() || !self.jmap_token.is_empty();
         json!({
             "mode": self.mode,
             "host": self.host,
@@ -186,12 +261,41 @@ impl MailSettings {
             "from": self.from,
             "tls": self.tls,
             "login_url": self.login_url,
-            "password_set": !self.password.is_empty(),
+            "password_set": password_state != "none",
+            "password_state": password_state,
             "jmap_session_url": self.jmap_session_url,
-            "jmap_token_set": !self.jmap_token.is_empty(),
+            "jmap_token_set": jmap_token_state != "none",
+            "jmap_token_state": jmap_token_state,
+            "secrets_key": key.status_label(),
+            "secrets_plain": secrets_plain,
             "gmail": gmail,
-            "configured": self.configured_with(env),
+            "configured": self.configured_for_with(env, key, org_id),
         })
+    }
+}
+
+/// Mail settings with every secret the send needs already opened. Only [`MailSettings::for_sending`]
+/// builds one, so a send never runs on the stored form, where a secret may still be sealed. Debug
+/// prints no field.
+pub struct SendableMail(MailSettings);
+
+impl SendableMail {
+    /// The settings for the portal address and the sender's address. The settings hold the opened
+    /// secrets, so never print or log them.
+    pub fn as_settings(&self) -> &MailSettings {
+        &self.0
+    }
+
+    /// Settings for a unit test, which sends without the stored form or a key.
+    #[cfg(test)]
+    pub fn for_test(settings: MailSettings) -> Self {
+        Self(settings)
+    }
+}
+
+impl std::fmt::Debug for SendableMail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SendableMail(<redacted>)")
     }
 }
 
@@ -203,25 +307,27 @@ fn str_field(v: &Value, key: &str) -> String {
         .to_string()
 }
 
-/// Send one plain-text message with the org's settings. The key file comes from the environment.
+/// Send one plain-text message with the org's opened settings. The key file comes from the
+/// environment.
 pub async fn send_mail(
-    settings: &MailSettings,
+    sendable: &SendableMail,
     to: &str,
     subject: &str,
     body: &str,
 ) -> Result<(), PdmError> {
-    send_mail_with(settings, &MailEnv::from_env(), to, subject, body).await
+    send_mail_with(sendable, &MailEnv::from_env(), to, subject, body).await
 }
 
 /// Send one plain-text message. `env` gives the key file, and in tests the Google and JMAP
 /// addresses.
 pub async fn send_mail_with(
-    settings: &MailSettings,
+    sendable: &SendableMail,
     env: &MailEnv,
     to: &str,
     subject: &str,
     body: &str,
 ) -> Result<(), PdmError> {
+    let settings = &sendable.0;
     if !settings.configured_with(env) {
         return Err(PdmError::BadRequest(
             "mail server is not configured — set it in Settings".into(),
@@ -235,13 +341,13 @@ pub async fn send_mail_with(
         .parse()
         .map_err(|e| PdmError::BadRequest(format!("mail to address: {e}")))?;
     if settings.mode == "jmap" {
-        return jmap_send(settings, env, &from, &to_box, subject, body).await;
+        return jmap_send(sendable, env, &from, &to_box, subject, body).await;
     }
     let email = build_message(&from, &to_box, subject, body)?;
     if settings.mode == "gmail_api" {
-        return gmail_send(env, &from, &email).await;
+        return gmail_send(sendable, env, &from, &email).await;
     }
-    smtp_send(settings, email).await
+    smtp_send(sendable, email).await
 }
 
 // ── SMTP ─────────────────────────────────────────────────────────────────
@@ -258,7 +364,8 @@ fn build_message(from: &Mailbox, to: &Mailbox, subject: &str, body: &str) -> Res
         .map_err(|e| PdmError::Internal(format!("mail message: {e}")))
 }
 
-async fn smtp_send(settings: &MailSettings, email: Message) -> Result<(), PdmError> {
+async fn smtp_send(sendable: &SendableMail, email: Message) -> Result<(), PdmError> {
+    let settings = &sendable.0;
     let mut builder = match settings.tls.as_str() {
         "tls" => AsyncSmtpTransport::<Tokio1Executor>::relay(&settings.host)
             .map_err(|e| PdmError::BadRequest(format!("smtp tls: {e}")))?,
@@ -332,6 +439,165 @@ fn safe_text(text: &str, secrets: &[&str]) -> String {
 
 fn not_sent(what: impl std::fmt::Display) -> PdmError {
     PdmError::BadRequest(format!("mail not sent: {what}"))
+}
+
+// ── Sealed secrets ───────────────────────────────────────────────────────
+
+/// The refusal for a save or a send that needs the key. Call it only when the key is not ready.
+fn key_refusal(key: &SettingsKey) -> PdmError {
+    match key {
+        SettingsKey::Broken(_) => PdmError::conflict_because("settings_key_broken", KEY_BROKEN_MESSAGE),
+        _ => PdmError::conflict_because("settings_key_not_set", KEY_NOT_SET_MESSAGE),
+    }
+}
+
+fn seal_value(key: &LessSafeKey, purpose: Purpose, org_id: Uuid, plain: &str) -> Result<String, PdmError> {
+    secrets::seal(key, purpose, org_id, plain)
+        .map_err(|_| PdmError::Internal("the mail secret could not be sealed".into()))
+}
+
+/// The stored pair `(plain, sealed)` after a save. `typed` is the value from the form, where a
+/// blank value means none. A new value is sealed when the key is ready. With no key set, a new
+/// value is stored in plain text, as before the settings key existed. With a broken key, a new value
+/// is refused, because the operator meant to seal it. Without a new value, a legacy plain value is
+/// sealed when the key is ready. Otherwise both stored values stay as they are.
+pub fn secret_for_save(
+    key: &SettingsKey,
+    purpose: Purpose,
+    org_id: Uuid,
+    typed: Option<&str>,
+    plain: &str,
+    sealed: &str,
+) -> Result<(String, String), PdmError> {
+    let typed = typed.map(str::trim).filter(|t| !t.is_empty());
+    match (typed, key.ready()) {
+        (Some(new), Some(ready)) => Ok((String::new(), seal_value(ready, purpose, org_id, new)?)),
+        (Some(new), None) if matches!(key, SettingsKey::NotSet) => Ok((new.to_string(), String::new())),
+        (Some(_), None) => Err(key_refusal(key)),
+        (None, Some(ready)) if !plain.is_empty() => Ok((String::new(), seal_value(ready, purpose, org_id, plain)?)),
+        (None, _) => Ok((plain.to_string(), sealed.to_string())),
+    }
+}
+
+/// The secret a send uses. A sealed value opens with the ready key. Without one, the legacy plain
+/// value is used whatever the key state.
+fn secret_for_send(
+    key: &SettingsKey,
+    purpose: Purpose,
+    org_id: Uuid,
+    plain: &str,
+    sealed: &str,
+) -> Result<String, PdmError> {
+    if sealed.is_empty() {
+        return Ok(plain.to_string());
+    }
+    let Some(ready) = key.ready() else {
+        return Err(key_refusal(key));
+    };
+    secrets::open(ready, purpose, org_id, sealed)
+        .map_err(|_| PdmError::conflict_because("settings_secret_unreadable", SECRET_UNREADABLE_MESSAGE))
+}
+
+/// The state of one secret for the portal: `none`, `plain` (legacy), `sealed`, or `unreadable`
+/// (a sealed value that does not open with the current key, or no ready key).
+fn secret_state(key: &SettingsKey, purpose: Purpose, org_id: Uuid, plain: &str, sealed: &str) -> &'static str {
+    if !sealed.is_empty() {
+        let opens = key
+            .ready()
+            .is_some_and(|ready| secrets::open(ready, purpose, org_id, sealed).is_ok());
+        return if opens { "sealed" } else { "unreadable" };
+    }
+    if plain.is_empty() { "none" } else { "plain" }
+}
+
+/// Seals the legacy plain mail secrets in one org's stored settings. Returns the new settings and
+/// whether a secret was sealed. It needs no database, so the tests run it alone.
+pub fn seal_legacy_mail_secrets(
+    settings_mail: &Value,
+    key: &LessSafeKey,
+    org_id: Uuid,
+) -> Result<(Value, bool), secrets::SealError> {
+    let mut out = settings_mail.clone();
+    let mut changed = false;
+    let fields = [
+        ("password", "password_sealed", Purpose::MailPassword),
+        ("jmap_token", "jmap_token_sealed", Purpose::MailJmapToken),
+    ];
+    for (plain_field, sealed_field, purpose) in fields {
+        // The legacy key goes whenever it is present, even when its value is empty.
+        if settings_mail.get(plain_field).is_none() {
+            continue;
+        }
+        let plain = settings_mail.get(plain_field).and_then(Value::as_str).unwrap_or("");
+        let sealed = if plain.is_empty() {
+            None
+        } else {
+            Some(secrets::seal(key, purpose, org_id, plain)?)
+        };
+        if let Some(obj) = out.as_object_mut() {
+            if let Some(sealed) = sealed {
+                obj.insert(sealed_field.to_string(), Value::String(sealed));
+            }
+            obj.remove(plain_field);
+        }
+        changed = true;
+    }
+    Ok((out, changed))
+}
+
+/// What the start-up check found in the saved mail secrets. It holds counts only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SecretsAtStart {
+    /// Orgs whose plain mail secret was sealed at this start.
+    pub sealed_orgs: usize,
+    /// Orgs whose mail settings still hold a plain secret.
+    pub plain_orgs: usize,
+    /// Sealed mail secrets stored (the password and the token count apart).
+    pub sealed_values: usize,
+    /// Sealed mail secrets that do not open with the ready key. Zero when the key is not ready.
+    pub unopened_values: usize,
+}
+
+/// Seals the legacy plain mail secrets when the key is ready, in one transaction. Then it counts
+/// the stored secrets and tries to open each sealed one. Without a ready key it changes nothing.
+pub async fn settle_mail_secrets(pool: &PgPool, key: &SettingsKey) -> Result<SecretsAtStart, PdmError> {
+    let mut report = SecretsAtStart::default();
+    if let Some(ready) = key.ready() {
+        let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+        for (org_id, mail) in pdm_db::mail_settings_with_plain_secrets(&mut tx).await? {
+            let (sealed, changed) = seal_legacy_mail_secrets(&mail, ready, org_id)
+                .map_err(|_| PdmError::Internal("a saved mail secret could not be sealed".into()))?;
+            if changed {
+                pdm_db::set_mail_settings_tx(&mut tx, org_id, &sealed).await?;
+                report.sealed_orgs += 1;
+            }
+        }
+        tx.commit().await.map_err(PdmError::Db)?;
+    }
+    for (org_id, mail) in pdm_db::all_mail_settings(pool).await? {
+        let plain_here = ["password", "jmap_token"]
+            .iter()
+            .any(|field| mail.get(*field).and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
+        if plain_here {
+            report.plain_orgs += 1;
+        }
+        for (field, purpose) in [
+            ("password_sealed", Purpose::MailPassword),
+            ("jmap_token_sealed", Purpose::MailJmapToken),
+        ] {
+            let Some(stored) = mail.get(field).and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            report.sealed_values += 1;
+            if key
+                .ready()
+                .is_some_and(|ready| secrets::open(ready, purpose, org_id, stored).is_err())
+            {
+                report.unopened_values += 1;
+            }
+        }
+    }
+    Ok(report)
 }
 
 // ── Gmail API through a service account ──────────────────────────────────
@@ -453,7 +719,14 @@ async fn gmail_access_token(
 }
 
 /// Send the message as the From address's user, through the Gmail API.
-async fn gmail_send(env: &MailEnv, from: &Mailbox, email: &Message) -> Result<(), PdmError> {
+async fn gmail_send(
+    sendable: &SendableMail,
+    env: &MailEnv,
+    from: &Mailbox,
+    email: &Message,
+) -> Result<(), PdmError> {
+    // The Gmail sender holds no secret of its own. It takes the same type as the other senders.
+    let _ = &sendable.0.mode;
     let key = read_service_account(env).map_err(not_sent)?;
     let sub = from.email.to_string();
     let api = env.gmail_api_url.trim_end_matches('/');
@@ -527,13 +800,14 @@ fn pointer_segment(s: &str) -> String {
 /// Create the message in the JMAP account, then submit it from the matching identity. The
 /// message is kept in Sent after it is submitted.
 async fn jmap_send(
-    settings: &MailSettings,
+    sendable: &SendableMail,
     env: &MailEnv,
     from: &Mailbox,
     to: &Mailbox,
     subject: &str,
     body: &str,
 ) -> Result<(), PdmError> {
+    let settings = &sendable.0;
     check_https_url(&settings.jmap_session_url, "the JMAP session address", env.allow_http)?;
     let client = http_client()?;
     let token = settings.jmap_token.as_str();
@@ -773,6 +1047,11 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
         h.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ").map(str::to_string)
     }
 
+    /// The sendable form of settings with no sealed secret, for the send tests.
+    fn sendable(settings: &MailSettings) -> SendableMail {
+        SendableMail::for_test(settings.clone())
+    }
+
     fn mode_settings(mode: &str, from: &str) -> MailSettings {
         MailSettings::from_json(&json!({ "mode": mode, "from": from }))
     }
@@ -895,7 +1174,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
         };
         let s = mode_settings("gmail_api", "Foundry PDM <pdm@example.test>");
         assert!(s.configured_with(&env));
-        send_mail_with(&s, &env, "new.person@example.test", "Invitation", "Choose your password here.")
+        send_mail_with(&sendable(&s), &env, "new.person@example.test", "Invitation", "Choose your password here.")
             .await
             .expect("sent");
         let seen = seen.lock().expect("lock");
@@ -927,7 +1206,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
             gmail_api_url: base,
             allow_http: true,
         };
-        let e = send_mail_with(&mode_settings("gmail_api", "pdm@example.test"), &env, "a@example.test", "s", "b")
+        let e = send_mail_with(&sendable(&mode_settings("gmail_api", "pdm@example.test")), &env, "a@example.test", "s", "b")
             .await
             .err()
             .map(|e| e.to_string())
@@ -950,7 +1229,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
             gmail_api_url: GMAIL_API.into(),
             allow_http: false,
         };
-        let e = send_mail_with(&s, &env, "a@example.test", "s", "b")
+        let e = send_mail_with(&sendable(&s), &env, "a@example.test", "s", "b")
             .await
             .err()
             .map(|e| e.to_string())
@@ -1024,7 +1303,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
         let base = fake_jmap(seen.clone(), false).await;
         let env = no_key_env(true);
         let s = jmap_settings("Foundry PDM <pdm@example.test>", &format!("{base}/session"), "jmap-token");
-        send_mail_with(&s, &env, "new.person@example.test", "Invitation", "Choose your password here.")
+        send_mail_with(&sendable(&s), &env, "new.person@example.test", "Invitation", "Choose your password here.")
             .await
             .expect("sent");
         let calls = seen.lock().expect("lock").jmap_calls.clone();
@@ -1048,7 +1327,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
         let base = fake_jmap(seen.clone(), false).await;
         let env = no_key_env(true);
         let e = send_mail_with(
-            &jmap_settings("other@example.test", &format!("{base}/session"), "jmap-token"),
+            &sendable(&jmap_settings("other@example.test", &format!("{base}/session"), "jmap-token")),
             &env,
             "a@example.test",
             "s",
@@ -1060,7 +1339,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
         .unwrap_or_default();
         assert!(e.contains("no sending identity for other@example.test"), "{e}");
         let e = send_mail_with(
-            &jmap_settings("pdm@example.test", &format!("{base}/session"), "wrong-token"),
+            &sendable(&jmap_settings("pdm@example.test", &format!("{base}/session"), "wrong-token")),
             &env,
             "a@example.test",
             "s",
@@ -1073,7 +1352,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
         assert!(e.contains("refused the session") && !e.contains("wrong-token"), "{e}");
         let strict = no_key_env(false);
         let e = send_mail_with(
-            &jmap_settings("pdm@example.test", &format!("{base}/session"), "jmap-token"),
+            &sendable(&jmap_settings("pdm@example.test", &format!("{base}/session"), "jmap-token")),
             &strict,
             "a@example.test",
             "s",
@@ -1096,7 +1375,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
             gmail_api_url: base,
             allow_http: true,
         };
-        let e = send_mail_with(&mode_settings("gmail_api", "pdm@example.test"), &env, "a@example.test", "s", "b")
+        let e = send_mail_with(&sendable(&mode_settings("gmail_api", "pdm@example.test")), &env, "a@example.test", "s", "b")
             .await
             .err()
             .map(|e| e.to_string())
@@ -1108,7 +1387,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
         let seen: Shared = Arc::default();
         let base = fake_jmap(seen.clone(), true).await;
         let s = jmap_settings("pdm@example.test", &format!("{base}/session"), "jmap-token");
-        let e = send_mail_with(&s, &no_key_env(true), "a@example.test", "s", "b")
+        let e = send_mail_with(&sendable(&s), &no_key_env(true), "a@example.test", "s", "b")
             .await
             .err()
             .map(|e| e.to_string())
@@ -1129,7 +1408,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
             "mode": "gmail_api", "from": "pdm@example.test",
             "password": "smtp-secret", "jmap_token": "jmap-secret",
         }));
-        let shown = s.public_with(&env);
+        let shown = s.public_with(&env, org(), &SettingsKey::NotSet);
         let text = shown.to_string();
         assert_eq!(shown["mode"], "gmail_api");
         assert_eq!(shown["gmail"]["client_email"], "pdm-mail@example-test.iam.gserviceaccount.com");
@@ -1140,7 +1419,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
             !text.contains("smtp-secret") && !text.contains("jmap-secret") && !text.contains("PRIVATE KEY"),
             "{text}"
         );
-        let shown = s.public_with(&no_key_env(false));
+        let shown = s.public_with(&no_key_env(false), org(), &SettingsKey::NotSet);
         assert_eq!(shown["configured"], false);
         assert!(shown["gmail"]["problem"].as_str().is_some_and(|p| p.contains(GMAIL_KEY_ENV)));
         let _ = std::fs::remove_dir_all(dir);
@@ -1187,7 +1466,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
         let s = mode_settings("gmail_api", "pdm@example.test");
         let missing = MailEnv::with_key_var(Some(dir.join("missing.json").into_os_string()));
         assert!(!s.configured_with(&missing), "a missing key file is not configured");
-        let shown = s.public_with(&missing);
+        let shown = s.public_with(&missing, org(), &SettingsKey::NotSet);
         assert_eq!(shown["configured"], false);
         let problem = shown["gmail"]["problem"].as_str().unwrap_or("").to_string();
         assert!(!problem.contains("missing.json"), "the path is not shown: {problem}");
@@ -1195,7 +1474,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
         std::fs::write(dir.join("bad.json"), "{ not json").expect("write");
         let bad = MailEnv::with_key_var(Some(dir.join("bad.json").into_os_string()));
         assert!(!s.configured_with(&bad), "a bad key file is not configured");
-        let problem = s.public_with(&bad)["gmail"]["problem"].as_str().unwrap_or("").to_string();
+        let problem = s.public_with(&bad, org(), &SettingsKey::NotSet)["gmail"]["problem"].as_str().unwrap_or("").to_string();
         assert!(
             problem.contains("not a JSON key file") && !problem.contains("bad.json") && !problem.contains("not json"),
             "{problem}"
@@ -1247,7 +1526,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
         for api in [format!("{other}/api"), format!("{other_host}/api")] {
             let session = fake_jmap_session(api).await;
             let s = jmap_settings("pdm@example.test", &format!("{session}/session"), "jmap-token");
-            let e = send_mail_with(&s, &no_key_env(true), "a@example.test", "s", "b")
+            let e = send_mail_with(&sendable(&s), &no_key_env(true), "a@example.test", "s", "b")
                 .await
                 .err()
                 .map(|e| e.to_string())
@@ -1283,7 +1562,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
             allow_http: true,
         };
         send_mail_with(
-            &mode_settings("gmail_api", "pdm@example.test"),
+            &sendable(&mode_settings("gmail_api", "pdm@example.test")),
             &env,
             "new.person@example.test",
             "Invitation\r\nBcc: evil@example.test",
@@ -1294,6 +1573,320 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
         let raw = seen.lock().expect("lock").raw_message.clone().unwrap_or_default();
         assert!(raw.contains("Subject:") && !raw.lines().any(|l| l.starts_with("Bcc:")), "{raw}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A key from fixed bytes, for these tests only. It seals nothing real.
+    fn test_key(fill: u8) -> LessSafeKey {
+        let unbound = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &[fill; 32]).expect("key");
+        LessSafeKey::new(unbound)
+    }
+
+    fn ready_key() -> SettingsKey {
+        SettingsKey::Ready(Arc::new(test_key(0x42)))
+    }
+
+    fn org() -> Uuid {
+        Uuid::from_u128(0x5e)
+    }
+
+    /// A fake SMTP server that offers AUTH PLAIN and accepts only one user and password. It answers
+    /// 235 for that pair and 535 for any other, and records the lines it reads.
+    async fn fake_smtp_login(user: &'static str, password: &'static str) -> (u16, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+        let l2 = lines.clone();
+        tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else { return };
+            let (r, mut w) = sock.into_split();
+            let mut r = BufReader::new(r);
+            let _ = w.write_all(b"220 fake ESMTP\r\n").await;
+            let mut data = false;
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                l2.lock().expect("lock").push(line.trim_end().to_string());
+                let reply: &[u8] = if data {
+                    if line == ".\r\n" {
+                        data = false;
+                        b"250 queued\r\n"
+                    } else {
+                        continue;
+                    }
+                } else {
+                    let up = line.to_uppercase();
+                    if up.starts_with("EHLO") {
+                        b"250-fake\r\n250-AUTH PLAIN\r\n250 8BITMIME\r\n"
+                    } else if let Some(b64) = line.trim_end().strip_prefix("AUTH PLAIN ") {
+                        let want = format!("\0{user}\0{password}");
+                        let ok = STANDARD.decode(b64.trim()).map(|raw| raw == want.as_bytes()).unwrap_or(false);
+                        if ok { b"235 welcome\r\n" } else { b"535 bad credentials\r\n" }
+                    } else if up.starts_with("DATA") {
+                        data = true;
+                        b"354 go\r\n"
+                    } else if up.starts_with("QUIT") {
+                        let _ = w.write_all(b"221 bye\r\n").await;
+                        break;
+                    } else {
+                        b"250 ok\r\n"
+                    }
+                };
+                let _ = w.write_all(reply).await;
+            }
+        });
+        (port, lines)
+    }
+
+    #[tokio::test]
+    async fn smtp_with_a_sealed_password_and_a_ready_key_logs_in_and_sends() {
+        let (port, lines) = fake_smtp_login("pdm@example.test", "smtp-secret-7731").await;
+        let key = ready_key();
+        let sealed = secrets::seal(key.ready().expect("ready"), Purpose::MailPassword, org(), "smtp-secret-7731")
+            .expect("sealed");
+        let stored = json!({
+            "mode": "smtp", "host": "127.0.0.1", "port": port, "tls": "none", "from": "pdm@example.test",
+            "username": "pdm@example.test", "password_sealed": sealed
+        });
+        let s = MailSettings::from_json(&stored).for_sending(&key, org()).expect("opened");
+        send_mail_with(&s, &no_key_env(false), "new.person@example.test", "Invitation", "Choose your password here.")
+            .await
+            .expect("sent after AUTH PLAIN with the opened password");
+        let lines = lines.lock().expect("lock").clone();
+        assert!(lines.iter().any(|l| l.starts_with("AUTH PLAIN ")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Choose your password here.")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_save_with_a_ready_key_seals_the_secret_and_stores_no_plain_field() {
+        let key = ready_key();
+        let (plain, sealed) =
+            secret_for_save(&key, Purpose::MailPassword, org(), Some(" smtp-typed-9 "), "", "").expect("saved");
+        let s = MailSettings {
+            password: plain,
+            password_sealed: sealed,
+            ..MailSettings::from_json(&json!({ "mode": "smtp", "host": "mail.example.test", "from": "pdm@example.test" }))
+        };
+        let stored = s.to_stored_json().to_string();
+        assert!(!stored.contains("smtp-typed-9"), "{stored}");
+        assert!(stored.contains("\"password_sealed\""), "{stored}");
+        assert!(!stored.contains("\"password\""), "no legacy field: {stored}");
+        assert!(!stored.contains("jmap_token"), "{stored}");
+        let shown = s.public(org(), &key).to_string();
+        assert!(!shown.contains("smtp-typed-9") && !shown.contains("sealed:v1:"), "{shown}");
+        assert_eq!(s.public(org(), &key)["password_state"], "sealed");
+    }
+
+    #[test]
+    fn a_save_with_no_key_stores_the_secret_in_plain_text_as_before() {
+        let (plain, sealed) =
+            secret_for_save(&SettingsKey::NotSet, Purpose::MailPassword, org(), Some("new-pw"), "", "").expect("saved");
+        assert_eq!((plain.as_str(), sealed.as_str()), ("new-pw", ""));
+        // A new plain value replaces a sealed one that the key cannot open.
+        let (plain, sealed) = secret_for_save(
+            &SettingsKey::NotSet,
+            Purpose::MailPassword,
+            org(),
+            Some("new-pw"),
+            "",
+            "sealed:v1:AAAA",
+        )
+        .expect("saved");
+        assert_eq!((plain.as_str(), sealed.as_str()), ("new-pw", ""));
+        // A blank save keeps what is stored.
+        let kept = secret_for_save(&SettingsKey::NotSet, Purpose::MailPassword, org(), None, "", "sealed:v1:AAAA")
+            .expect("kept");
+        assert_eq!(kept, (String::new(), "sealed:v1:AAAA".to_string()));
+    }
+
+    #[test]
+    fn a_save_with_a_broken_key_is_refused_with_its_reason_and_keeps_nothing_new() {
+        let key = SettingsKey::Broken("file missing");
+        let e = secret_for_save(&key, Purpose::MailPassword, org(), Some("new-pw"), "", "").expect_err("refused");
+        assert_eq!(e.reason(), Some("settings_key_broken"));
+        assert!(e.to_string().contains(KEY_BROKEN_MESSAGE), "{e}");
+        assert!(!e.to_string().contains("new-pw"), "{e}");
+    }
+
+    #[test]
+    fn a_send_that_needs_a_sealed_secret_with_no_key_says_no_key_is_set() {
+        let sealed = "sealed:v1:AAAA";
+        let settings = MailSettings::from_json(&json!({
+            "mode": "smtp", "host": "mail.example.test", "username": "pdm", "from": "pdm@example.test",
+            "password_sealed": sealed
+        }));
+        let e = settings.for_sending(&SettingsKey::NotSet, org()).expect_err("refused");
+        assert_eq!(e.reason(), Some("settings_key_not_set"));
+    }
+
+    #[test]
+    fn configured_only_when_each_sealed_secret_opens() {
+        let good = secrets::seal(ready_key().ready().expect("ready"), Purpose::MailJmapToken, org(), "tok-good")
+            .expect("sealed");
+        let s = MailSettings::from_json(&json!({
+            "mode": "jmap", "from": "pdm@example.test", "jmap_session_url": "https://jmap.example.test/session",
+            "jmap_token_sealed": good
+        }));
+        let env = no_key_env(false);
+        assert!(s.configured_for_with(&env, &ready_key(), org()), "a ready key opens it");
+        assert!(!s.configured_for_with(&env, &SettingsKey::NotSet, org()), "no key: not configured");
+        assert!(!s.configured_for_with(&env, &SettingsKey::Broken("file missing"), org()), "broken key: not configured");
+        let other = SettingsKey::Ready(Arc::new(test_key(0x24)));
+        assert!(!s.configured_for_with(&env, &other, org()), "another key: not configured");
+        let shown = s.public_with(&env, org(), &SettingsKey::NotSet);
+        assert_eq!(shown["configured"], false, "the answer never says configured for an unopenable secret");
+        assert_eq!(s.public_with(&env, org(), &ready_key())["configured"], true);
+    }
+
+    #[test]
+    fn a_sendable_mail_debug_prints_no_field() {
+        let sendable = SendableMail::for_test(MailSettings::from_json(&json!({
+            "mode": "smtp", "host": "mail.example.test", "password": "pw-visible-4417"
+        })));
+        let shown = format!("{sendable:?}");
+        assert_eq!(shown, "SendableMail(<redacted>)");
+        assert!(!shown.contains("pw-visible-4417"));
+    }
+
+    #[test]
+    fn a_new_secret_replaces_an_old_sealed_value_that_does_not_open() {
+        let old = secrets::seal(&test_key(0x24), Purpose::MailPassword, org(), "old-pw").expect("sealed");
+        let key = ready_key();
+        let (plain, sealed) =
+            secret_for_save(&key, Purpose::MailPassword, org(), Some("new-pw"), "", &old).expect("saved");
+        assert!(plain.is_empty());
+        let ready = key.ready().expect("ready");
+        assert_eq!(secrets::open(ready, Purpose::MailPassword, org(), &sealed).expect("opens"), "new-pw");
+        let (kept_plain, kept_sealed) =
+            secret_for_save(&key, Purpose::MailPassword, org(), None, "", &sealed).expect("kept");
+        assert_eq!((kept_plain.as_str(), kept_sealed.as_str()), ("", sealed.as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_sealed_jmap_token_sends_with_the_ready_key() {
+        let seen: Shared = Arc::default();
+        let base = fake_jmap(seen.clone(), false).await;
+        let env = no_key_env(true);
+        let key = ready_key();
+        let sealed = secrets::seal(key.ready().expect("ready"), Purpose::MailJmapToken, org(), "jmap-token")
+            .expect("sealed");
+        let stored = json!({
+            "mode": "jmap", "from": "pdm@example.test", "jmap_session_url": format!("{base}/session"),
+            "jmap_token_sealed": sealed
+        });
+        let s = MailSettings::from_json(&stored).for_sending(&key, org()).expect("opened");
+        send_mail_with(&s, &env, "new.person@example.test", "Invitation", "Choose your password here.")
+            .await
+            .expect("sent");
+        assert!(!seen.lock().expect("lock").jmap_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_legacy_plain_token_still_sends_without_a_ready_key() {
+        let seen: Shared = Arc::default();
+        let base = fake_jmap(seen.clone(), false).await;
+        let env = no_key_env(true);
+        let stored = json!({
+            "mode": "jmap", "from": "pdm@example.test", "jmap_session_url": format!("{base}/session"),
+            "jmap_token": "jmap-token"
+        });
+        for key in [SettingsKey::NotSet, SettingsKey::Broken("file missing")] {
+            let s = MailSettings::from_json(&stored).for_sending(&key, org()).expect("plain value used");
+            send_mail_with(&s, &env, "new.person@example.test", "Invitation", "Choose your password here.")
+                .await
+                .expect("sent");
+        }
+    }
+
+    #[test]
+    fn a_sealed_secret_that_does_not_open_fails_the_send_without_the_value() {
+        let sealed = secrets::seal(&test_key(0x24), Purpose::MailPassword, org(), "smtp-secret-7731").expect("sealed");
+        let settings = MailSettings::from_json(&json!({
+            "mode": "smtp", "host": "mail.example.test", "username": "pdm", "from": "pdm@example.test",
+            "password_sealed": sealed
+        }));
+        let e = settings.for_sending(&ready_key(), org()).expect_err("refused");
+        assert_eq!(e.reason(), Some("settings_secret_unreadable"));
+        assert!(e.to_string().contains(SECRET_UNREADABLE_MESSAGE), "{e}");
+        assert!(!e.to_string().contains("smtp-secret-7731") && !e.to_string().contains("sealed:v1:"), "{e}");
+        let e = settings.for_sending(&SettingsKey::NotSet, org()).expect_err("refused");
+        assert_eq!(e.reason(), Some("settings_key_not_set"));
+    }
+
+    #[test]
+    fn the_portal_sees_each_secret_state_and_no_value() {
+        let key = ready_key();
+        let good = secrets::seal(key.ready().expect("ready"), Purpose::MailPassword, org(), "pw-good").expect("sealed");
+        let old = secrets::seal(&test_key(0x24), Purpose::MailJmapToken, org(), "tok-old").expect("sealed");
+        let s = MailSettings::from_json(&json!({ "mode": "smtp", "password_sealed": good, "jmap_token_sealed": old }));
+        let v = s.public(org(), &key);
+        assert_eq!(v["password_state"], "sealed");
+        assert_eq!(v["password_set"], true);
+        assert_eq!(v["jmap_token_state"], "unreadable");
+        assert_eq!(v["jmap_token_set"], true);
+        assert_eq!(v["secrets_key"], "ready");
+        assert_eq!(v["secrets_plain"], false);
+        let text = v.to_string();
+        assert!(!text.contains("pw-good") && !text.contains("tok-old") && !text.contains("sealed:v1:"), "{text}");
+
+        let legacy = MailSettings::from_json(&json!({ "mode": "smtp", "password": "pw-plain" }));
+        let v = legacy.public(org(), &SettingsKey::NotSet);
+        assert_eq!(v["password_state"], "plain");
+        assert_eq!(v["secrets_key"], "not_set");
+        assert_eq!(v["secrets_plain"], true);
+        assert_eq!(v["jmap_token_state"], "none");
+        assert_eq!(v["jmap_token_set"], false);
+
+        let sealed_without_key = MailSettings::from_json(&json!({ "password_sealed": "sealed:v1:AAAA" }));
+        assert_eq!(sealed_without_key.public(org(), &SettingsKey::NotSet)["password_state"], "unreadable");
+        assert_eq!(MailSettings::from_json(&json!({})).public(org(), &key)["password_state"], "none");
+    }
+
+    #[test]
+    fn the_start_up_seal_moves_legacy_plain_secrets_into_sealed_fields() {
+        let key = test_key(0x42);
+        let before = json!({ "mode": "jmap", "from": "pdm@example.test", "password": "pw-legacy", "jmap_token": "tok-legacy" });
+        let (after, changed) = seal_legacy_mail_secrets(&before, &key, org()).expect("sealed");
+        assert!(changed);
+        assert!(after.get("password").is_none() && after.get("jmap_token").is_none(), "{after}");
+        let text = after.to_string();
+        assert!(!text.contains("pw-legacy") && !text.contains("tok-legacy"), "{text}");
+        let pw = after["password_sealed"].as_str().expect("sealed");
+        assert_eq!(secrets::open(&key, Purpose::MailPassword, org(), pw).expect("opens"), "pw-legacy");
+        let tok = after["jmap_token_sealed"].as_str().expect("sealed");
+        assert_eq!(secrets::open(&key, Purpose::MailJmapToken, org(), tok).expect("opens"), "tok-legacy");
+        assert_eq!(after["from"], "pdm@example.test", "other fields stay");
+        assert!(secrets::open(&key, Purpose::MailPassword, Uuid::from_u128(9), pw).is_err(), "another org does not open it");
+    }
+
+    #[test]
+    fn the_start_up_seal_changes_nothing_without_legacy_secrets() {
+        let key = test_key(0x42);
+        let already = json!({ "mode": "smtp", "password_sealed": "sealed:v1:AAAA" });
+        let (after, changed) = seal_legacy_mail_secrets(&already, &key, org()).expect("ok");
+        assert!(!changed);
+        assert_eq!(after, already);
+        // An empty legacy key is removed too, and nothing is sealed for it.
+        let empty = json!({ "mode": "smtp", "jmap_token": "" });
+        let (after, changed) = seal_legacy_mail_secrets(&empty, &key, org()).expect("ok");
+        assert!(changed);
+        assert_eq!(after, json!({ "mode": "smtp" }));
+        let (after, changed) = seal_legacy_mail_secrets(&json!({}), &key, org()).expect("ok");
+        assert!(!changed);
+        assert_eq!(after, json!({}));
+    }
+
+    #[test]
+    fn debug_output_shows_the_sealed_fields_only_as_set() {
+        let s = MailSettings::from_json(&json!({
+            "mode": "smtp", "host": "mail.example.test", "password_sealed": "sealed:v1:AAAA"
+        }));
+        let shown = format!("{s:?}");
+        assert!(!shown.contains("sealed:v1:"), "{shown}");
+        assert!(shown.contains("password_sealed: \"<set>\""), "{shown}");
+        assert!(shown.contains("jmap_token_sealed: \"<empty>\""), "{shown}");
     }
 
     #[test]

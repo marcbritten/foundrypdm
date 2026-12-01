@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use sqlx::postgres::PgPoolOptions;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Foundry PDM server
 #[derive(Parser)]
@@ -39,6 +39,21 @@ async fn main() -> Result<(), MainError> {
         .with_target(false)
         .init();
 
+    // The settings key seals the mail secrets. It is read once here, and the server starts in any
+    // state. The log names the state only, never the key or its path.
+    let settings_key = pdm_api::secrets::from_env();
+    match &settings_key {
+        pdm_api::secrets::SettingsKey::Ready(_) => info!("settings key: ready"),
+        pdm_api::secrets::SettingsKey::NotSet => info!("settings key: not set"),
+        pdm_api::secrets::SettingsKey::Broken(reason) => warn!("settings key: broken ({reason})"),
+    }
+    if let Some(mode) = pdm_api::secrets::loose_key_file_mode() {
+        warn!(
+            mode = format!("{mode:o}"),
+            "settings key file can be read by other users. Set its mode to 0600."
+        );
+    }
+
     let database_url = args
         .database_url
         .clone()
@@ -57,6 +72,36 @@ async fn main() -> Result<(), MainError> {
 
     pdm_db::migrate(&pool).await?;
     info!("migrations applied");
+
+    // Seals the plain mail secrets (key ready) and counts the stored ones. Logs counts only.
+    let secrets = pdm_api::settle_mail_secrets(&pool, &settings_key)
+        .await
+        .map_err(|e| format!("mail secrets check failed: {e}"))?;
+    match &settings_key {
+        pdm_api::secrets::SettingsKey::Ready(_) => {
+            if secrets.sealed_orgs > 0 {
+                info!(orgs = secrets.sealed_orgs, "moved the plain mail secrets of organizations to the sealed form");
+            }
+            if secrets.unopened_values > 0 {
+                warn!(
+                    "settings key: {} saved mail secrets do not open with this key",
+                    secrets.unopened_values
+                );
+            }
+        }
+        _ => {
+            if secrets.plain_orgs > 0 {
+                warn!("mail secrets are stored in plain text, set PDM_SETTINGS_KEY_FILE");
+            }
+            if secrets.sealed_values > 0 {
+                error!(
+                    state = settings_key.status_label(),
+                    count = secrets.sealed_values,
+                    "settings key is not ready, so saved mail secrets cannot be read"
+                );
+            }
+        }
+    }
 
     let backend = pdm_storage::Backend::from_env()
         .map_err(|e| format!("storage backend config failed: {e}"))?;
@@ -100,6 +145,7 @@ async fn main() -> Result<(), MainError> {
         sessions,
         auth: std::sync::Arc::new(pdm_api::AuthPolicy::from_env()),
         events: pdm_api::EventHub::default(),
+        settings_key,
     };
     // Live updates: pass audit hints (also from a separate worker process) to open streams.
     pdm_api::spawn_event_listener(pool.clone(), state.events.clone());

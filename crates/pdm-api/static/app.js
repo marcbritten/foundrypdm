@@ -73,7 +73,7 @@ async function api(method, path, body, rawBody, retried){
   if (!r.ok){
     const info = apiErrorText(r.status, data);
     const e = new Error(info.message);
-    e.status = r.status; e.code = info.code; e.detail = info.detail;
+    e.status = r.status; e.code = info.code; e.detail = info.detail; e.reason = info.reason;
     // A signed-in session ended (it expired, was signed out in another tab, or the account was
     // disabled): keep the page and what was typed on it, ask for the password again, then repeat
     // this request once. The sign-in dialog opens above an open web editor, so its model is kept.
@@ -93,10 +93,10 @@ async function api(method, path, body, rawBody, retried){
   return data;
 }
 function apiErrorText(status, data){
-  let detail = "", code = "";
+  let detail = "", code = "", reason = "";
   if (data && typeof data === "object" && data.error){
     if (typeof data.error === "string") detail = data.error;
-    else { detail = data.error.message || ""; code = data.error.code || ""; }
+    else { detail = data.error.message || ""; code = data.error.code || ""; reason = data.error.reason || ""; }
   } else if (typeof data === "string") detail = data.trim();
   if (/<\s*(!doctype|html|head|body)\b/i.test(detail) || detail.length > 300) detail = "";
   detail = detail
@@ -121,7 +121,7 @@ function apiErrorText(status, data){
   else plain = "the server refused the request";
   const message = status === 401 || (status === 404 && !says) ? plain
     : (!own && detail) || plain + " (HTTP " + status + ")";
-  return { message, detail, code };
+  return { message, detail, code, reason };
 }
 // One sign-in dialog for every request that hit the ended session; resolves true once signed in.
 // Declining keeps the page as it is and offers the dialog again from a message.
@@ -6812,6 +6812,24 @@ function guardUnsavedEdits(){
 }
 // Run one section's save with a busy button; say "Saved" only when nothing was typed
 // while the request ran. Resolves to the server's answer, or null on failure.
+// The refusals about the settings key or a saved secret. They show under the mail form, not as a toast.
+const KEY_REFUSALS = ["settings_key_not_set", "settings_key_broken", "settings_secret_unreadable"];
+const keyRefusal = e => !!e && KEY_REFUSALS.includes(e.reason);
+// The one warning line for the mail card. The settings key comes first, then the saved secrets.
+function mailWarning(mail){
+  const key = mail.secrets_key;
+  if (key === "broken") return "The settings key file is missing or not valid. Restore it, then restart the server.";
+  if (key === "not_set" && (mail.password_state === "unreadable" || mail.jmap_token_state === "unreadable"))
+    return "A saved password or token cannot be opened, because no settings key is set. Set PDM_SETTINGS_KEY_FILE to the key that sealed it, then restart the server.";
+  if (key === "not_set" && mail.secrets_plain) return "Secrets are stored without encryption. Set PDM_SETTINGS_KEY_FILE to seal them.";
+  if (key === "ready" && (mail.password_state === "unreadable" || mail.jmap_token_state === "unreadable"))
+    return "A saved password or token does not open with this settings key. Restore the old key file and restart the server, or enter the password or token again.";
+  return "";
+}
+// The warning banner, or nothing. The save handler redraws it from the saved settings.
+function mailWarnHTML(text){
+  return text ? "<div class='banner' id='mail-warn' role='status'><span style='flex:1 1 16rem'>" + esc(text) + "</span></div>" : "";
+}
 async function saveSection(btn, busyLabel, what, send){
   if (!btn || btn.disabled) return null;
   const sec = btn.closest("[data-section]");
@@ -6822,7 +6840,7 @@ async function saveSection(btn, busyLabel, what, send){
     const d = await send();
     if (sec && sec.dataset.rev === rev) setSectionState(sec, "saved");
     return d;
-  } catch(e){ toast(what + " not saved: " + e.message, "err"); return null; }
+  } catch(e){ if (!(e && e.quiet)) toast(what + " not saved: " + e.message, "err"); return null; }
   finally { btn.disabled = false; btn.textContent = label; }
 }
 function unsavedHTML(){ return "<span class='sec-state dim' role='status'></span>"; }
@@ -6958,6 +6976,7 @@ async function viewSettings(v){
     hostOnlyNote() + "</div>" +
     "<h2 class='sec'>Mail server</h2>" +
     "<div class='card' data-section='mail'><p class='dim'>Mail sent when you invite a user or send a password link.</p>" +
+    "<div id='mail-warn-slot'>" + mailWarnHTML(mailWarning(mail)) + "</div>" +
     "<div class='grid2'>" +
       setSelect("mail-mode", "Mode", [["smtp","SMTP"],["gmail_api","Gmail API (Google Workspace)"],["jmap","JMAP"]],
         mailMode, Object.assign({ hint:"Default: SMTP." }, ro)) +
@@ -6986,7 +7005,7 @@ async function viewSettings(v){
         Object.assign({ wide:true, placeholder:"https://jmap.example.com/.well-known/jmap" }, ro)) +
       setInput("mail-jmap-token", "API token", "", Object.assign({ type:"password", hint: secretHint(mail.jmap_token_set) }, ro)) +
     "</div></div>" +
-    (canEdit ? "<div class='row' style='margin-top:10px'><button id='mail-save'>Save mail</button><button id='mail-test'>Send test</button>" +
+    (canEdit ? "<p class='errtext' id='mail-err' role='alert'></p><div class='row' style='margin-top:10px'><button id='mail-save'>Save mail</button><button id='mail-test'>Send test</button>" +
       "<span class='dim' id='mail-stat'>" + (mail.configured ? "Status: configured" : "Status: not configured") + "</span>" + unsavedHTML() + "</div>" : "") +
     "</div>" +
     "<h2 class='sec'>Onshape</h2>" +
@@ -7097,6 +7116,8 @@ async function viewSettings(v){
     }
     const sentPass = $("mail-pass").value;
     const sentToken = $("mail-jmap-token").value;
+    if ($("mail-err")) $("mail-err").textContent = "";
+    let refused = null;
     const d = await saveSection(mailSave, "Saving…", "Mail settings", () => api("PUT", "/settings/mail", {
       mode: $("mail-mode").value || "smtp",
       host: $("mail-host").value.trim(), port,
@@ -7107,8 +7128,13 @@ async function viewSettings(v){
       login_url: $("mail-url").value.trim(),
       jmap_session_url: $("mail-jmap-url").value.trim(),
       jmap_token: $("mail-jmap-token").value
-    }));
-    if (!d) return;
+    }).catch(e => { refused = e; if (keyRefusal(e)) e.quiet = true; throw e; }));
+    if (!d){
+      if (keyRefusal(refused) && $("mail-err")) $("mail-err").textContent = refused.detail || refused.message;
+      return;
+    }
+    // The saved settings decide the warning again, so a fixed key or secret clears it without a reload.
+    if ($("mail-warn-slot")) $("mail-warn-slot").innerHTML = mailWarnHTML(mailWarning(d));
     GS_ADMIN = null; // the dashboard guide reads mail status again
     if ($("mail-pass").value === sentPass) $("mail-pass").value = "";
     if ($("mail-pass-hint")) $("mail-pass-hint").textContent = secretHint(d.password_set);
@@ -7121,10 +7147,14 @@ async function viewSettings(v){
   if (mailTest) mailTest.onclick = async () => {
     if (mailTest.disabled) return;
     mailTest.disabled = true; mailTest.textContent = "Sending…";
+    if ($("mail-err")) $("mail-err").textContent = "";
     try {
       const d = await api("POST", "/settings/mail/test", {});
       toast("Test message sent to " + (d.to || "you"), "ok");
-    } catch(e){ toast("Test message not sent: " + e.message, "err"); }
+    } catch(e){
+      if (keyRefusal(e) && $("mail-err")) $("mail-err").textContent = e.detail || e.message;
+      else toast("Test message not sent: " + e.message, "err");
+    }
     finally { mailTest.disabled = false; mailTest.textContent = "Send test"; }
   };
   const osSave = $("os-save");

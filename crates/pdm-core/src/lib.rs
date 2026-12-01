@@ -27,6 +27,9 @@ pub enum PdmError {
     NotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    /// A conflict with a machine-readable `reason` (see [`PdmError::reason`]) beside the message.
+    #[error("conflict: {message}")]
+    ConflictBecause { reason: &'static str, message: String },
     #[error("authentication failed")]
     AuthFailed,
     /// A web sign-in that was idle too long or reached its lifetime.
@@ -58,10 +61,26 @@ pub enum PdmError {
 }
 
 impl PdmError {
+    /// A 409 whose kind a client can act on without reading the message. Reasons in use:
+    /// `settings_key_not_set`, `settings_key_broken`, `settings_secret_unreadable`.
+    pub fn conflict_because(reason: &'static str, message: impl Into<String>) -> Self {
+        Self::ConflictBecause { reason, message: message.into() }
+    }
+
+    /// The machine-readable reason, for the errors that carry one. The API sends it as
+    /// `error.reason`.
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::ConflictBecause { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+
     pub fn status_code(&self) -> u16 {
         match self {
             Self::NotFound(_) => 404,
             Self::Conflict(_) => 409,
+            Self::ConflictBecause { .. } => 409,
             Self::AuthFailed => 401,
             Self::SessionExpired => 401,
             Self::BadCredentials => 401,
@@ -80,7 +99,7 @@ impl PdmError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NotFound(_) => "not_found",
-            Self::Conflict(_) => "conflict",
+            Self::Conflict(_) | Self::ConflictBecause { .. } => "conflict",
             Self::AuthFailed => "auth_failed",
             Self::SessionExpired => "session_expired",
             Self::BadCredentials => "bad_credentials",
