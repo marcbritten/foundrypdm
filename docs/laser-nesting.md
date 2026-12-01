@@ -47,9 +47,12 @@ the *original nominal curves* (not the solver's collision polygons).
    `manifest.json`: settings, parts with their item and version, and every
    placement).
 
-Mixed materials or thicknesses within one run are rejected; group them into
-separate runs. A source CAD version being superseded flags the nest **stale**
-without changing its stored outputs.
+Mixed materials or thicknesses within one run are rejected by default; the
+create panel asks whether to nest them in the same run anyway, and a confirmed
+run (or a `mixed_ok: true` create body) nests them together, recording the
+first part's material and thickness on the run. Grouping into separate runs
+is still the recommendation. A source CAD version being superseded flags the
+nest **stale** without changing its stored outputs.
 
 ## API
 
@@ -97,7 +100,8 @@ millimetre values.)
 optional. When the request leaves them out, the org's nest default size
 applies, or the first sheet in `sheets`. With no size from any of these, the
 create fails with HTTP 422. The other values default as described under
-Defaults. Per-part overrides: `file_version_id`, `layer_cut`,
+Defaults. `"mixed_ok": true` admits parts that do not all share the same
+material or thickness into one run. Per-part overrides: `file_version_id`,
 `layers_mark`, `unit`, `mirror`, `allow_mirror`, `grain`, `step_angle`,
 `priority`, `label`, `use_bounding_box`, `common_edge`, `min_qty`,
 `filler_qty`. The same `item_id` may appear on multiple part lines with
