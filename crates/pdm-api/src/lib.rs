@@ -26,6 +26,7 @@ mod events;
 mod mail;
 mod menu;
 mod onshape;
+mod outside;
 mod portal;
 mod reading_font;
 mod release_approval;
@@ -61,9 +62,12 @@ fn portal_dir() -> Option<std::path::PathBuf> {
 pub fn build_router(state: AppState) -> Router {
     // Every API route's least role, checked after routing (see `roles`). The portal page and the
     // static files added below are outside it, and public.
+    // Outside accounts reach only `outside::ALLOWED`, in their own projects. The gate is the outer
+    // layer, so it runs first and sees the matched route and the caller.
     let api = routes::api_router()
         .merge(branding::router())
-        .route_layer(middleware::from_fn(roles::role_middleware));
+        .route_layer(middleware::from_fn(roles::role_middleware))
+        .route_layer(middleware::from_fn_with_state(state.clone(), outside::outside_gate));
 
     let mut router: Router<AppState> = Router::new();
     router = router.merge(api);

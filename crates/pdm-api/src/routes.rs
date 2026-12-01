@@ -528,10 +528,13 @@ pub async fn system_info(
 /// GET /me
 pub async fn me(Extension(authed): Extension<Authed>) -> Result<Json<serde_json::Value>, AppError> {
     let user = authed.user.clone();
+    // "staff" or "outside". Null for a token with no user.
+    let kind = user.as_ref().map(|_| if authed.outside { "outside" } else { "staff" });
     let host_admin = user.as_ref().is_some_and(is_host_admin);
     Ok(serde_json::json!({
         "org_id": authed.org_id,
         "user": user,
+        "kind": kind,
         "host_admin": host_admin,
         "scopes": authed.scopes
     })
@@ -3858,6 +3861,26 @@ pub struct CreateUserReq {
     pub display_name: Option<String>,
     pub role: Option<String>,
     pub password: Option<String>,
+    /// "staff" (the default) or "outside".
+    pub kind: Option<String>,
+}
+
+/// The account kind and role for a new user. Staff get the role asked for, or editor. An outside
+/// account always has the viewer role.
+fn kind_and_role(body: &CreateUserReq) -> Result<(&str, &str), AppError> {
+    let kind = body.kind.as_deref().unwrap_or("staff");
+    match kind {
+        "staff" => Ok((kind, body.role.as_deref().unwrap_or("editor"))),
+        "outside" => match body.role.as_deref().unwrap_or("viewer") {
+            "viewer" => Ok((kind, "viewer")),
+            other => Err(AppError(PdmError::Validation(format!(
+                "outside accounts have the viewer role, not '{other}'"
+            )))),
+        },
+        other => Err(AppError(PdmError::Validation(format!(
+            "invalid account kind '{other}'. Use staff or outside."
+        )))),
+    }
 }
 
 /// POST /users — admin creates a user in the current org (optional password).
@@ -3868,7 +3891,7 @@ pub async fn create_user_handler(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let admin = require_role(&authed, "admin")?;
     let org = require_org(&authed);
-    let role = body.role.as_deref().unwrap_or("editor");
+    let (kind, role) = kind_and_role(&body)?;
     let display = body.display_name.as_deref().unwrap_or("");
     let hash = match body.password.as_deref() {
         Some(pw) if pw.len() < 4 => {
@@ -3880,13 +3903,14 @@ pub async fn create_user_handler(
         Some(pw) => Some(pdm_db::hash_password(pw)?),
         None => None,
     };
-    let user = pdm_db::create_user(
+    let user = pdm_db::create_user_of_kind(
         &state.pool,
         org,
         &body.email,
         display,
         role,
         hash.as_deref(),
+        kind,
     )
     .await?;
     pdm_db::record_audit(
@@ -3897,10 +3921,10 @@ pub async fn create_user_handler(
         "user.created",
         "user",
         Some(user.id),
-        Some(serde_json::json!({ "email": user.email, "role": role })),
+        Some(serde_json::json!({ "email": user.email, "role": role, "kind": kind })),
     )
     .await?;
-    Ok(serde_json::json!({ "user": user }).into())
+    Ok(serde_json::json!({ "user": user, "kind": kind }).into())
 }
 
 /// POST /users/invite — create a user and email them a temporary password.
@@ -3918,12 +3942,20 @@ pub async fn invite_user_handler(
             "mail server is not configured — set it in Settings".into(),
         )));
     }
-    let role = body.role.as_deref().unwrap_or("editor");
+    let (kind, role) = kind_and_role(&body)?;
     let display = body.display_name.as_deref().unwrap_or("");
     let password = crate::mail::random_password();
     let hash = pdm_db::hash_password(&password)?;
-    let user =
-        pdm_db::create_user(&state.pool, org, &body.email, display, role, Some(&hash)).await?;
+    let user = pdm_db::create_user_of_kind(
+        &state.pool,
+        org,
+        &body.email,
+        display,
+        role,
+        Some(&hash),
+        kind,
+    )
+    .await?;
     let org_name = pdm_db::get_org_by_id(&state.pool, org)
         .await?
         .map(|o| o.name)
@@ -3949,10 +3981,10 @@ pub async fn invite_user_handler(
         "user.invited",
         "user",
         Some(user.id),
-        Some(serde_json::json!({ "email": user.email, "role": role })),
+        Some(serde_json::json!({ "email": user.email, "role": role, "kind": kind })),
     )
     .await?;
-    Ok(serde_json::json!({ "user": user, "emailed": true }).into())
+    Ok(serde_json::json!({ "user": user, "kind": kind, "emailed": true }).into())
 }
 
 #[derive(Deserialize)]
@@ -3967,6 +3999,19 @@ pub async fn list_users_handler(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     let users = pdm_db::list_users(&state.pool, org).await?;
+    // Each account with its kind, from one query for the whole list.
+    let kinds = pdm_db::user_kinds(&state.pool, org).await?;
+    let users: Vec<serde_json::Value> = users
+        .iter()
+        .map(|u| {
+            let mut v = serde_json::json!(u);
+            let kind = kinds.iter().find(|(id, _)| *id == u.id).map(|(_, k)| k.as_str());
+            if let Some(o) = v.as_object_mut() {
+                o.insert("kind".into(), serde_json::json!(kind));
+            }
+            v
+        })
+        .collect();
     Ok(serde_json::json!({ "users": users }).into())
 }
 
@@ -4063,6 +4108,12 @@ pub async fn update_user_handler(
             "invalid role '{role}'"
         ))));
     }
+    // An outside account has the viewer role only.
+    if role != "viewer" && pdm_db::user_kind(&state.pool, user_id).await?.as_deref() != Some("staff") {
+        return Err(AppError(PdmError::Validation(
+            "outside accounts have the viewer role. Make the account staff first.".into(),
+        )));
+    }
     let display = body.display_name.as_deref().unwrap_or(&target.display_name);
     let active = body.active.unwrap_or(target.active);
     let user = pdm_db::update_user(&state.pool, org, user_id, display, role, active).await?;
@@ -4081,6 +4132,120 @@ pub async fn update_user_handler(
 }
 
 #[derive(Deserialize)]
+pub struct SetKindReq {
+    pub kind: String,
+}
+
+/// PUT /users/{user_id}/kind: make an account staff or outside (admin). An outside account gets
+/// the viewer role and sees only the projects it is a member of, which is none at first. A staff
+/// account loses its memberships and sees every project. An administrator cannot change the kind
+/// of their own account.
+pub async fn set_user_kind_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_id): Path<Uuid>,
+    Json(body): Json<SetKindReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let admin = require_role(&authed, "admin")?;
+    let org = require_org(&authed);
+    if admin.id == user_id {
+        return Err(AppError(PdmError::Validation(
+            "An administrator cannot change the kind of their own account.".into(),
+        )));
+    }
+    let target = pdm_db::get_user_by_id(&state.pool, user_id)
+        .await?
+        .filter(|u| u.org_id == org)
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("user {user_id}"))))?;
+    require_may_manage(admin, &target)?;
+    // A host admin's account stays staff, because a host admin must be an active administrator.
+    // Revoke host admin first.
+    if target.is_host_admin && body.kind == "outside" {
+        return Err(AppError(PdmError::Validation(
+            "A host admin's account stays staff. Revoke host admin first.".into(),
+        )));
+    }
+    let user = pdm_db::set_user_kind(&state.pool, org, user_id, &body.kind).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(admin.id),
+        "",
+        "user.kind_changed",
+        "user",
+        Some(user_id),
+        Some(serde_json::json!({ "kind": body.kind, "role": user.role })),
+    )
+    .await?;
+    Ok(Json(serde_json::json!({ "user": user, "kind": body.kind })))
+}
+
+/// GET /projects/{project_id}/members: the outside accounts that may see a project (admin).
+pub async fn list_project_members_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(project_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_role(&authed, "admin")?;
+    let org = require_org(&authed);
+    let members = pdm_db::list_project_members(&state.pool, org, project_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("project {project_id}"))))?;
+    Ok(Json(serde_json::json!({ "members": members })))
+}
+
+/// PUT /projects/{project_id}/members/{user_id}: let an outside account see a project (admin).
+pub async fn add_project_member_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((project_id, user_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let admin = require_role(&authed, "admin")?;
+    let org = require_org(&authed);
+    let added = pdm_db::add_project_member(&state.pool, org, project_id, user_id, admin.id).await?;
+    if added {
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(admin.id),
+            "",
+            "project.member_added",
+            "project",
+            Some(project_id),
+            Some(serde_json::json!({ "user_id": user_id })),
+        )
+        .await?;
+    }
+    Ok(Json(serde_json::json!({ "added": added })))
+}
+
+/// DELETE /projects/{project_id}/members/{user_id}: stop an outside account seeing a project
+/// (admin). The change applies to the account's next request.
+pub async fn remove_project_member_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((project_id, user_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let admin = require_role(&authed, "admin")?;
+    let org = require_org(&authed);
+    let removed = pdm_db::remove_project_member(&state.pool, org, project_id, user_id).await?;
+    if removed {
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(admin.id),
+            "",
+            "project.member_removed",
+            "project",
+            Some(project_id),
+            Some(serde_json::json!({ "user_id": user_id })),
+        )
+        .await?;
+    }
+    Ok(Json(serde_json::json!({ "removed": removed })))
+}
+
+#[derive(Deserialize)]
 pub struct HostAdminReq {
     pub host_admin: bool,
 }
@@ -4096,6 +4261,12 @@ pub async fn set_host_admin_handler(
     Json(body): Json<HostAdminReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let host = require_host_admin(&authed)?.clone();
+    // An outside account can't be a host admin. The database refuses it too.
+    if body.host_admin && pdm_db::user_kind(&state.pool, user_id).await?.is_some_and(|k| k != "staff") {
+        return Err(AppError(PdmError::BadRequest(
+            "an outside account can't be a host administrator".into(),
+        )));
+    }
     let (user, changed) = pdm_db::set_host_admin(&state.pool, user_id, body.host_admin).await?;
     if changed {
         let action = if body.host_admin {
@@ -8010,6 +8181,11 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/projects/{project_id}/archive", patch(archive_project))
         .route("/projects/{project_id}/unarchive", patch(unarchive_project))
+        .route("/projects/{project_id}/members", get(list_project_members_handler))
+        .route(
+            "/projects/{project_id}/members/{user_id}",
+            put(add_project_member_handler).delete(remove_project_member_handler),
+        )
         .route(
             "/projects/{project_id}/main-assembly",
             put(set_main_assembly),
@@ -8085,6 +8261,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/users/{user_id}/password", post(set_user_password_handler))
         .route("/users/{user_id}/sign-in-lock", delete(clear_sign_in_lock_handler))
         .route("/users/{user_id}/tokens", post(create_token_handler))
+        .route("/users/{user_id}/kind", put(set_user_kind_handler))
         .route("/users/{user_id}/host-admin", put(set_host_admin_handler))
         .route("/host-admins", get(list_host_admins_handler))
         .route("/jobs", get(list_jobs_handler))

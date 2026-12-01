@@ -22,6 +22,10 @@ pub struct Authed {
     pub user: Option<User>,
     pub token_id: Uuid,
     pub scopes: String,
+    /// An outside account. It reaches only the routes in `outside::ALLOWED`, and only in the
+    /// projects it is a member of. The kind is read from the database on every request, so a
+    /// change applies at once. False for a token with no user behind it.
+    pub outside: bool,
 }
 
 impl Authed {
@@ -115,6 +119,13 @@ pub async fn auth_middleware(
         None => None,
     };
 
+    // The account's kind. Any kind other than "staff" counts as outside. A failed read refuses the
+    // request, so an outside account is never taken for staff.
+    let outside = match &user {
+        Some(u) => pdm_db::user_kind(&state.pool, u.id).await?.is_none_or(|k| k != "staff"),
+        None => false,
+    };
+
     // Fire-and-forget last-used update; do not fail the request on it. Opening the live-updates
     // stream is not use: a page left open must not keep an idle sign-in alive by reconnecting.
     if path != "/events/stream" {
@@ -130,6 +141,7 @@ pub async fn auth_middleware(
         user,
         token_id: tok.id,
         scopes: tok.scopes,
+        outside,
     };
     let mut req = req;
     req.extensions_mut().insert(authed);

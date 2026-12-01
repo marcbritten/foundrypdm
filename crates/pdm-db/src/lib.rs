@@ -1002,6 +1002,20 @@ pub async fn set_host_admin(
             "only an active admin can be made a host admin".into(),
         ));
     }
+    // An outside account is never a host admin. The row is locked above, so the kind cannot change
+    // before the grant is written.
+    if grant {
+        let kind = sqlx::query_scalar::<_, String>("SELECT kind FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+        if kind != "staff" {
+            return Err(PdmError::BadRequest(
+                "an outside account can't be a host administrator".into(),
+            ));
+        }
+    }
     if !grant {
         let others: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM users WHERE is_host_admin AND active AND id <> $1)",
@@ -1906,6 +1920,307 @@ pub async fn folder_in_project(
     .map_err(PdmError::Db)
 }
 
+// ── Outside accounts and project members ────────────────────────────────
+//
+// Staff accounts see every project. An outside account sees only the projects it is a member of,
+// and it may only view and download them. Outside accounts always have the viewer role, which the
+// database enforces with `users_outside_are_viewers`.
+
+/// An account's kind, `"staff"` or `"outside"`. `None` when there is no such user.
+pub async fn user_kind(pool: &PgPool, user_id: Uuid) -> Result<Option<String>, PdmError> {
+    sqlx::query_scalar::<_, String>("SELECT kind FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// The kind of every account in an organization, by user id.
+pub async fn user_kinds(pool: &PgPool, org_id: Uuid) -> Result<Vec<(Uuid, String)>, PdmError> {
+    sqlx::query_as::<_, (Uuid, String)>("SELECT id, kind FROM users WHERE org_id = $1")
+        .bind(org_id)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// [`create_user`] with the account's kind. An outside account must have the viewer role. The
+/// database refuses any other role for it.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_user_of_kind(
+    pool: &PgPool,
+    org_id: Uuid,
+    email: &str,
+    display_name: &str,
+    role: &str,
+    password_hash: Option<&str>,
+    kind: &str,
+) -> Result<User, PdmError> {
+    sqlx::query_as::<_, User>(
+        "INSERT INTO users (org_id, email, display_name, role, password_hash, kind)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash",
+    )
+    .bind(org_id)
+    .bind(email)
+    .bind(display_name)
+    .bind(role)
+    .bind(password_hash)
+    .bind(kind)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Change an account's kind. An account that becomes outside gets the viewer role. The change is
+/// refused while the account holds check-outs, and for the last active administrator. An account
+/// that becomes staff loses its project memberships, because staff see every project.
+pub async fn set_user_kind(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    kind: &str,
+) -> Result<User, PdmError> {
+    if !matches!(kind, "staff" | "outside") {
+        return Err(PdmError::Validation(format!("invalid account kind '{kind}'")));
+    }
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    // The same lock as `update_user`. Account changes in one organization run one at a time.
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM organizations WHERE id = $1 FOR UPDATE")
+        .bind(org_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?
+        .ok_or_else(|| PdmError::NotFound(format!("organization {org_id}")))?;
+    let target = sqlx::query_as::<_, User>(
+        "SELECT id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash
+         FROM users WHERE id = $1 AND org_id = $2 FOR UPDATE",
+    )
+    .bind(user_id)
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?
+    .ok_or_else(|| PdmError::NotFound(format!("user {user_id}")))?;
+    // An outside account can't check in or release. It may not keep check-outs.
+    if kind == "outside" {
+        let held = sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM file_locks WHERE user_id = $1 AND lease_expires_at > now()",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+        if held > 0 {
+            return Err(PdmError::Conflict(format!(
+                "the account holds {held} check-out(s). Release them before making it an outside account."
+            )));
+        }
+    }
+    if kind == "outside" && target.active && target.role == "admin" {
+        let other_admin = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM users
+             WHERE org_id = $1 AND id <> $2 AND active AND role = 'admin' AND kind = 'staff')",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+        if !other_admin {
+            return Err(PdmError::Conflict(
+                "cannot make the last active administrator an outside account".into(),
+            ));
+        }
+    }
+    let user = sqlx::query_as::<_, User>(
+        "UPDATE users SET kind = $2, role = CASE WHEN $2 = 'outside' THEN 'viewer' ELSE role END
+         WHERE id = $1 AND org_id = $3
+         RETURNING id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash",
+    )
+    .bind(user_id)
+    .bind(kind)
+    .bind(org_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if kind == "staff" {
+        sqlx::query("DELETE FROM project_members WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+    }
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(user)
+}
+
+/// Something an outside account asks for by id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutsideTarget {
+    Project(Uuid),
+    Item(Uuid),
+    Version(Uuid),
+}
+
+/// The project of `target`, when the outside account `user_id` may see it. The project must be
+/// in the organization, live (not archived), and the account must be one of its members. The
+/// item and the version must also be live. `None` otherwise, whether the id does not exist or
+/// the account may not see it.
+pub async fn outside_project_of(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    target: OutsideTarget,
+) -> Result<Option<Uuid>, PdmError> {
+    let (sql, id) = match target {
+        OutsideTarget::Project(id) => (
+            "SELECT p.id FROM projects p
+             JOIN project_members m ON m.project_id = p.id AND m.user_id = $3
+             WHERE p.id = $1 AND p.org_id = $2 AND p.archived_at IS NULL",
+            id,
+        ),
+        OutsideTarget::Item(id) => (
+            "SELECT p.id FROM items i
+             JOIN projects p ON p.id = i.project_id
+             JOIN project_members m ON m.project_id = p.id AND m.user_id = $3
+             WHERE i.id = $1 AND i.org_id = $2 AND p.org_id = $2
+               AND i.archived_at IS NULL AND p.archived_at IS NULL",
+            id,
+        ),
+        OutsideTarget::Version(id) => (
+            "SELECT p.id FROM file_versions v
+             JOIN files f ON f.id = v.file_id
+             JOIN items i ON i.id = f.item_id
+             JOIN projects p ON p.id = i.project_id
+             JOIN project_members m ON m.project_id = p.id AND m.user_id = $3
+             WHERE v.id = $1 AND i.org_id = $2 AND p.org_id = $2
+               AND i.archived_at IS NULL AND p.archived_at IS NULL",
+            id,
+        ),
+    };
+    sqlx::query_scalar::<_, Uuid>(sql)
+        .bind(id)
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// The live projects an outside account is a member of, by name.
+pub async fn outside_projects(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Vec<Project>, PdmError> {
+    sqlx::query_as::<_, Project>(
+        "SELECT p.id, p.org_id, p.name, p.description, p.created_at, p.archived_at, p.image_data,
+                p.main_assembly_id
+         FROM projects p
+         JOIN project_members m ON m.project_id = p.id AND m.user_id = $2
+         WHERE p.org_id = $1 AND p.archived_at IS NULL
+         ORDER BY p.name",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The members of a project, which are outside accounts, by email. `None` when the project is not
+/// in the organization.
+pub async fn list_project_members(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+) -> Result<Option<Vec<ProjectMember>>, PdmError> {
+    if get_project(pool, project_id, org_id).await?.is_none() {
+        return Ok(None);
+    }
+    sqlx::query_as::<_, ProjectMember>(
+        "SELECT u.id AS user_id, u.email, u.display_name, u.kind, u.active, m.granted_by,
+                m.granted_at
+         FROM project_members m JOIN users u ON u.id = m.user_id
+         WHERE m.project_id = $1 AND u.org_id = $2
+         ORDER BY u.email",
+    )
+    .bind(project_id)
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map(Some)
+    .map_err(PdmError::Db)
+}
+
+/// Make an outside account a member of a project. Returns `Ok(false)` when it already was one.
+/// Staff accounts are refused, because they see every project.
+pub async fn add_project_member(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+    user_id: Uuid,
+    granted_by: Uuid,
+) -> Result<bool, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM projects WHERE id = $1 AND org_id = $2")
+        .bind(project_id)
+        .bind(org_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?
+        .ok_or_else(|| PdmError::NotFound(format!("project {project_id}")))?;
+    // Locked, so that a change of the account to staff cannot run between this check and the insert.
+    let kind = sqlx::query_scalar::<_, String>(
+        "SELECT kind FROM users WHERE id = $1 AND org_id = $2 FOR UPDATE",
+    )
+    .bind(user_id)
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?
+    .ok_or_else(|| PdmError::NotFound(format!("user {user_id}")))?;
+    if kind != "outside" {
+        return Err(PdmError::Validation(
+            "staff accounts see every project. Project members are outside accounts.".into(),
+        ));
+    }
+    let added = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO project_members (project_id, user_id, granted_by) VALUES ($1, $2, $3)
+         ON CONFLICT (project_id, user_id) DO NOTHING RETURNING user_id",
+    )
+    .bind(project_id)
+    .bind(user_id)
+    .bind(granted_by)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?
+    .is_some();
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(added)
+}
+
+/// Remove an account from the members of a project. Returns `Ok(false)` when it was not one.
+pub async fn remove_project_member(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, PdmError> {
+    let done = sqlx::query(
+        "DELETE FROM project_members m USING projects p
+         WHERE m.project_id = p.id AND p.org_id = $1 AND m.project_id = $2 AND m.user_id = $3",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
 pub async fn list_folders(
     pool: &PgPool,
     org_id: Uuid,
@@ -1935,8 +2250,9 @@ pub struct PaginationParams {
 
 /// Normalize `page`/`limit` into sane defaults (page 1, limit 50, cap 200).
 pub fn pagination(page: Option<u32>, limit: Option<u32>) -> (u32, u32) {
-    let page = page.unwrap_or(1).max(1);
     let limit = limit.unwrap_or(50).clamp(1, 200);
+    // Keeps (page - 1) * limit inside u32, so the offset never overflows.
+    let page = page.unwrap_or(1).clamp(1, u32::MAX / limit);
     (page, limit)
 }
 
@@ -2008,7 +2324,7 @@ pub async fn list_items_paginated(
     page: u32,
     limit: u32,
 ) -> Result<Paginated<ItemSummary>, PdmError> {
-    let offset = (page - 1) * limit;
+    let offset = page.saturating_sub(1).saturating_mul(limit);
 
     let sort_col = match sort.unwrap_or("part_number") {
         "created_at" => "i.created_at",
@@ -4763,7 +5079,7 @@ pub async fn list_approval_requests(
     page: u32,
     limit: u32,
 ) -> Result<Paginated<pdm_core::ApprovalRequestSummary>, PdmError> {
-    let offset = (page - 1) * limit;
+    let offset = page.saturating_sub(1).saturating_mul(limit);
 
     // A request naming another organization's item is left out.
     let mut where_clauses: Vec<String> = vec![format!("ar.org_id = $1 AND {OWN_ITEM_REQUEST}")];
@@ -7116,6 +7432,19 @@ pub async fn server_secret(pool: &PgPool, name: &str, len: usize) -> Result<Vec<
 mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
+
+    #[test]
+    fn pagination_offset_fits_for_the_largest_page() {
+        for limit_in in [None, Some(1), Some(50), Some(200), Some(u32::MAX)] {
+            let (page, limit) = pagination(Some(u32::MAX), limit_in);
+            assert!(page >= 1 && (1..=200).contains(&limit));
+            // The offset the list queries compute must not overflow.
+            assert!(page.checked_sub(1).and_then(|p| p.checked_mul(limit)).is_some(), "limit {limit}");
+        }
+        assert_eq!(pagination(Some(u32::MAX), None), (u32::MAX / 50, 50));
+        assert_eq!(pagination(Some(0), None), (1, 50));
+        assert_eq!(pagination(None, Some(200)), (1, 200));
+    }
 
     #[tokio::test]
     #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]

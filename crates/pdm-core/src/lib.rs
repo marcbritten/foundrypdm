@@ -220,6 +220,19 @@ pub struct Folder {
     pub name: String,
 }
 
+/// A project member: an outside account that may view and download the project.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ProjectMember {
+    pub user_id: Uuid,
+    pub email: String,
+    pub display_name: String,
+    /// "staff" or "outside". Members are outside accounts.
+    pub kind: String,
+    pub active: bool,
+    pub granted_by: Option<Uuid>,
+    pub granted_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Item {
     pub id: Uuid,

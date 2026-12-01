@@ -179,6 +179,32 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   organization's user, a deactivated user and an unknown id. Lists and decisions name only users
   of the caller's organization.
 
+### Outside accounts (`crates/pdm-api/src/outside.rs`)
+An outside account is a designer or customer from outside the company. Its `users.kind` is
+`outside`, and its role is always `viewer`. It sees and downloads only in the projects it is a
+member of. Staff accounts see every project.
+
+- `PUT /users/{id}/kind` `{ kind: "staff" | "outside" }` (admin). An account that becomes outside
+  gets the viewer role. An account that becomes staff loses its project memberships. The change is
+  refused while the account holds check-outs, for the last active administrator, and for a host
+  admin. An administrator cannot change the kind of their own account.
+- `POST /users` and `POST /users/invite` accept `kind` (default `staff`). An outside account has
+  the viewer role. `GET /users` and `GET /me` return `kind`.
+- `GET /projects/{id}/members` lists the members of a project (admin). `PUT
+  /projects/{id}/members/{user_id}` adds an outside account as a member (admin). `DELETE` on the
+  same path removes it (admin). Staff accounts cannot be members.
+- An outside account may call only the routes in `ALLOWED` in `outside.rs`: its own account
+  (`GET /me`, `GET` and `PUT /me/settings`, `POST /me/password`, `POST /auth/logout`), `GET /projects`,
+  `GET /projects/{id}/folders`, `GET /projects/{id}/items`, `GET /items/{id}`,
+  `GET /items/{id}/versions`, `GET /versions/{id}/blob`, `GET /versions/{id}/derived-step`,
+  `GET /versions/{id}/thumbnail` and `GET /items/{id}/thumbnail`. Every other route answers `403`.
+- A project, item or version that the account may not see answers `404`, the same as an id that
+  does not exist. Archived projects and items are not visible.
+- The answers hold named fields only. They have no staff names or emails, check-out holders,
+  commit messages, properties, comments or revisions. The item answer has no `path`.
+- Each file download (the version file or its converted STEP) writes an `outside.download` audit
+  event. If the event cannot be written, the file is not sent. Thumbnails are not audited.
+
 ### Branding (`crates/pdm-api/src/branding.rs`)
 An organization's display name, logo and color overrides, which replace the "Foundry PDM" mark
 and the theme colors. Reads are open to any signed-in caller; writes are admin-only (403
