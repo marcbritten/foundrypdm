@@ -6629,6 +6629,7 @@ pub struct LaserNestParams {
     pub auto_sheet_origins: bool,
     pub fill_all_sheets: bool,
     pub optimized_pairs: bool,
+    pub nest_in_cutouts: bool,
     pub sheet_defs: Vec<pdm_core::SheetDef>,
     pub chord_tol_mm: f64,
     pub join_tol_mm: f64,
@@ -6700,12 +6701,12 @@ pub async fn create_laser_nest_run(
               spacing_x_mm, spacing_y_mm, grain_direction,
               nesting_corner, origin_x_mm, origin_y_mm, sheet_sheet_distance_mm,
               guillotine, add_part_labels, fill_direction, auto_sheet_origins,
-              fill_all_sheets, optimized_pairs, sheet_defs,
+              fill_all_sheets, optimized_pairs, nest_in_cutouts, sheet_defs,
               chord_tol_mm, join_tol_mm, default_part_unit, allowed_rotations,
               time_budget_sec, attempt_limit_sec, max_sheets, seed,
               solver_version, engine_build, created_by, parent_nest_id)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
-                   $18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36)
+                   $18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37)
            RETURNING *"#,
     )
     .bind(org_id)
@@ -6731,6 +6732,7 @@ pub async fn create_laser_nest_run(
     .bind(params.auto_sheet_origins)
     .bind(params.fill_all_sheets)
     .bind(params.optimized_pairs)
+    .bind(params.nest_in_cutouts)
     .bind(serde_json::json!(params.sheet_defs))
     .bind(params.chord_tol_mm)
     .bind(params.join_tol_mm)
@@ -7081,12 +7083,16 @@ pub async fn insert_laser_nest_placement(
     rotation_deg: f64,
     tx: f64,
     ty: f64,
+    host_part_index: Option<i32>,
+    host_copy_index: Option<i32>,
+    host_hole_index: Option<i32>,
 ) -> Result<(), PdmError> {
     sqlx::query(
         r#"INSERT INTO laser_nest_placements
              (sheet_id, nest_id, org_id, part_index, copy_index,
-              item_id, file_version_id, reflected, rotation_deg, tx, ty)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"#,
+              item_id, file_version_id, reflected, rotation_deg, tx, ty,
+              host_part_index, host_copy_index, host_hole_index)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)"#,
     )
     .bind(sheet_id)
     .bind(nest_id)
@@ -7099,6 +7105,9 @@ pub async fn insert_laser_nest_placement(
     .bind(rotation_deg)
     .bind(tx)
     .bind(ty)
+    .bind(host_part_index)
+    .bind(host_copy_index)
+    .bind(host_hole_index)
     .execute(pool)
     .await
     .map_err(PdmError::Db)?;
@@ -8508,7 +8517,7 @@ mod worker_limit_parse {
     }
 }
 
-// ── Sign-in throttle (migration 36) ─────────────────────────────────────
+// ── Sign-in throttle (migration 37) ─────────────────────────────────────
 
 /// A sign-in throttle row: failures so far, and the wait or hold they caused.
 #[derive(Debug, Clone, sqlx::FromRow)]

@@ -1,0 +1,93 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": "200",
+    "width": "150",
+    "height": "19",
+    "corner": [
+     0,
+     0,
+     0
+    ],
+    "operation": "new",
+    "name": "Panel",
+    "body_name": "panel"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": "80",
+    "width": "60",
+    "height": "6.35",
+    "corner": [
+     60,
+     45,
+     12.65
+    ],
+    "operation": "cut",
+    "targets": [
+     "panel"
+    ],
+    "name": "Pocket"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": "30",
+    "width": "20",
+    "height": "6.35",
+    "corner": [
+     85,
+     65,
+     12.65
+    ],
+    "operation": "join",
+    "targets": [
+     "panel"
+    ],
+    "touching": "one_body",
+    "name": "Boss"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": "10",
+    "width": "10",
+    "height": "19",
+    "corner": [
+     20,
+     20,
+     0
+    ],
+    "operation": "cut",
+    "targets": [
+     "panel"
+    ],
+    "name": "Through"
+   }
+  },
+  {
+   "command": "sheet.recognize",
+   "params": {
+    "body": "panel",
+    "face": [
+     10,
+     10,
+     19
+    ],
+    "new_rule": "t19"
+   }
+  },
+  {
+   "command": "sheet.export_dxf",
+   "params": {
+    "path": "solidcraft-flat-panel-island.dxf"
+   }
+  }
+ ]
+}

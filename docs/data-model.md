@@ -10,7 +10,7 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
 - `0003_client_settings.sql` — `client_settings` (per-user jsonb Prefs payload).
 - `0004_comments.sql` — `item_comments` + index.
 - `0027_org_branding.sql` — `org_branding_assets` (an organization's branding images).
-- `0037_outside_accounts.sql`: `users.kind` and the `project_members` table (outside accounts).
+- `0038_outside_accounts.sql`: `users.kind` and the `project_members` table (outside accounts).
 
 ## Tenancy & identity
 - **organizations** — top-level tenant. `settings` (JSONB) holds org-wide settings, one top-level
@@ -25,12 +25,12 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
 - **users** — `org_id`, `email` (unique per org), `display_name`, `password_hash` (Argon2id, optional),
   `role` (`viewer`|`editor`|`admin`), `active`, `is_host_admin` (may change what the whole server
   shares; `0029_host_admin.sql`), `kind` (`staff` or `outside`, default `staff`, from
-  `0037_outside_accounts.sql`).
+  `0038_outside_accounts.sql`).
   An outside account has the role `viewer`. A check constraint (`users_outside_are_viewers`) enforces it.
 - **project_members**: `(project_id, user_id)` primary key, `granted_by`, `granted_at`. It lists
   the outside accounts that may see a project. Staff accounts see every project and have no rows
   here. Rows are removed with the project or the account. The API removes them when an account
-  becomes staff (`0037_outside_accounts.sql`).
+  becomes staff (`0038_outside_accounts.sql`).
 - **host_settings** — server-wide `key` → `value` jsonb: `dutchman_channel`, `gpu_policy`
   (`0029_host_admin.sql`).
 - **api_tokens** — bearer tokens, stored SHA-256; scoped to user/service-account. `kind`: `web` for
