@@ -188,6 +188,16 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   `PUT /settings/release-approval` `{ require_approval_on_release: bool }` (admin) — when `true`,
   `POST /items/{id}/release` opens an approval request and puts the item in review instead of
   releasing at once; the revision is made when the request is approved.
+- `GET /settings/mail` (admin) returns the mail settings: `mode`, `host`, `port`, `username`, `from`,
+  `tls`, `login_url`, `password_set`, `jmap_session_url`, `jmap_token_set`, `configured`, and `gmail`.
+  `gmail` holds `key_file_set`, `client_email`, `client_id` and `problem` (why the key file cannot be
+  used, or `null`). It never holds the key. The answer never holds the SMTP password or the JMAP token.
+  `mode` is `smtp` (the default when nothing is stored), `gmail_api` or `jmap`.
+- `PUT /settings/mail` (admin) saves the same fields. `mode` must be one of those three values.
+  `jmap_token` is write-only. A blank `jmap_token` or `password` keeps the stored value. A
+  `jmap_session_url` that is set must start with `https://`, and `jmap` mode needs one. The answer is
+  the `GET` shape.
+- `POST /settings/mail/test` (admin) sends a test message to the signed-in admin, with the saved mode.
 - Approvals: `GET /approvals?status=&mine=`, `POST /approvals` `{ item_id, assignee_ids?, note? }`
   (editor) and `POST /approvals/{id}/decide` `{ decision: "approve" | "reject", note? }`. Every
   assignee in `assignee_ids` (here and on `POST /items/{id}/release`) must be an active user of

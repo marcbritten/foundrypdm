@@ -78,6 +78,7 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_CLI_UPDATE` | `1` | Auto-update the bundled SolidCraft CLI (boot + every 6 h); `0` opts out |
 | `PDM_CLI_UPDATE_HOURS` | `6` | Hours between SolidCraft CLI release checks |
 | `PDM_WEB_UPDATE` | `1` | Auto-update the bundled SolidCraft web editor (boot + every 6 h); `0` opts out |
+| `PDM_GMAIL_SERVICE_ACCOUNT_FILE` | `/run/secrets/pdm-gmail-sa.json` | Key file (JSON) of the Google service account for the Gmail API mail mode. Read at each send. Set it on the service that sends the mail, and mount the file read-only. |
 | `PDM_WEB_UPDATE_HOURS` | `6` | Hours between SolidCraft web release checks |
 | `PDM_CRAFT_UPDATE` | `1` | Auto-update the bundled ArtCraft editors (PdfCraft / CadCraft, boot + every 6 h); `0` opts out |
 | `PDM_CRAFT_UPDATE_HOURS` | `6` | Hours between ArtCraft editor release checks |
@@ -280,10 +281,17 @@ PDM_BUILD_TAG=V.01-37 docker compose -f solidcraft-pdm/docker/pdm-dev.yml up -d
 
 These are **not** env vars; they live in the org (Admin → Settings), except where marked server-wide:
 
-- **Mail server** — SMTP host, port, user, password, from, STARTTLS/TLS. Required for **Invite user**.
+- **Mail server.** Choose a mode: SMTP (the default), Gmail API or JMAP. Set the From address and the fields of that mode. Required for **Invite user** and password links. See the mail modes below.
 - **Onshape** — API access key + secret, default PDM project. Required for **Send to manufacturing**.
 - **Preview renderer** — server-wide GPU policy for preview snapshots (default Auto); only a host admin changes it.
 - **Part-number prefixes** — auto part numbers.
+
+**Mail modes.** The mode decides how invites and password links are sent:
+- SMTP sends through any SMTP server.
+- Gmail API sends as the From address's Google Workspace user. A service account with domain-wide delegation of `gmail.send` signs the request. The key file stays on the server, at the path in `PDM_GMAIL_SERVICE_ACCOUNT_FILE`. The portal shows only the client email and client ID.
+- JMAP sends through a JMAP server, such as Fastmail or Stalwart. Enter its session address and an API token. The portal never shows the token.
+
+The Gmail API and JMAP modes use `https://` addresses only. A JMAP server's `apiUrl` must have the same scheme, host and port as the session address. Otherwise the message is refused before the token is sent.
 
 Do not put SMTP or Onshape secrets in git.
 
