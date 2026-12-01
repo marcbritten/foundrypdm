@@ -26,7 +26,9 @@
 //! Settings are read from the environment when the server starts:
 //! `PDM_LOGIN_FREE_ATTEMPTS` (5), `PDM_LOGIN_BASE_WAIT_SECS` (30), `PDM_LOGIN_MAX_WAIT_SECS`
 //! (3600), `PDM_LOGIN_MAX_FAILURES` (100), `PDM_LOGIN_IP_FAILURES` (100, 0 off),
-//! `PDM_LOGIN_IP_WINDOW_SECS` (900) and `PDM_TRUST_PROXY` (off).
+//! `PDM_LOGIN_IP_WINDOW_SECS` (900) and `PDM_TRUST_PROXY` (off). Failed password-link tries
+//! count against the address on their own counter, with the same thresholds. The password links (see
+//! `routes`) work for `PDM_INVITE_LINK_HOURS` (72) and `PDM_RESET_LINK_MINUTES` (60).
 
 use crate::error::AppError;
 use crate::state::AppState;
@@ -55,6 +57,11 @@ pub struct AuthPolicy {
     pub ip_failures: i32,
     pub ip_window_secs: i64,
     pub trust_proxy: bool,
+    /// How long an invitation's password link works, in hours (`PDM_INVITE_LINK_HOURS`).
+    pub invite_link_hours: i64,
+    /// How long a new-password link that an administrator sends works, in minutes
+    /// (`PDM_RESET_LINK_MINUTES`).
+    pub reset_link_minutes: i64,
 }
 
 impl Default for AuthPolicy {
@@ -67,6 +74,8 @@ impl Default for AuthPolicy {
             ip_failures: 100,
             ip_window_secs: 900,
             trust_proxy: false,
+            invite_link_hours: 72,
+            reset_link_minutes: 60,
         }
     }
 }
@@ -96,6 +105,9 @@ impl AuthPolicy {
             ip_failures: as_i32(read("PDM_LOGIN_IP_FAILURES", 0, i64::from(d.ip_failures)), d.ip_failures),
             ip_window_secs: read("PDM_LOGIN_IP_WINDOW_SECS", 1, d.ip_window_secs),
             trust_proxy: get("PDM_TRUST_PROXY").is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes")),
+            // The upper bounds keep the link's expiry date inside what chrono can add.
+            invite_link_hours: read("PDM_INVITE_LINK_HOURS", 1, d.invite_link_hours).min(24 * 30),
+            reset_link_minutes: read("PDM_RESET_LINK_MINUTES", 1, d.reset_link_minutes).min(24 * 60),
         }
     }
 
@@ -151,6 +163,13 @@ pub async fn client_ip_layer(State(state): State<AppState>, mut req: Request, ne
 
 pub fn ip_key(ip: &ClientIp) -> Option<String> {
     ip.0.as_ref().map(|a| format!("ip:{a}"))
+}
+
+/// The key for failed password-link tries from an address. It has its own counter, apart from the
+/// sign-in counter ([`ip_key`]), so bad links can't lock sign-in for others behind the address.
+/// The thresholds are the same.
+pub fn link_ip_key(ip: &ClientIp) -> Option<String> {
+    ip.0.as_ref().map(|a| format!("link-ip:{a}"))
 }
 
 /// A hash to check a password against when there is no usable account, so the work and the time
@@ -287,6 +306,31 @@ mod tests {
         assert_eq!(p.ip_failures, 0, "0 turns the address limit off");
         assert_eq!(p.ip_window_secs, 60);
         assert!(p.trust_proxy);
+    }
+
+    #[test]
+    fn link_tries_have_their_own_address_key() {
+        let ip = ClientIp(Some("203.0.113.7".into()));
+        assert_eq!(ip_key(&ip).as_deref(), Some("ip:203.0.113.7"));
+        assert_eq!(link_ip_key(&ip).as_deref(), Some("link-ip:203.0.113.7"));
+        assert_ne!(ip_key(&ip), link_ip_key(&ip));
+        assert_eq!(link_ip_key(&ClientIp(None)), None);
+    }
+
+    #[test]
+    fn the_link_lifetimes_default_and_take_valid_values() {
+        let d = AuthPolicy::default();
+        assert_eq!((d.invite_link_hours, d.reset_link_minutes), (72, 60));
+        let p = policy(&[("PDM_INVITE_LINK_HOURS", " 24 "), ("PDM_RESET_LINK_MINUTES", "15")]);
+        assert_eq!((p.invite_link_hours, p.reset_link_minutes), (24, 15));
+    }
+
+    #[test]
+    fn a_typo_in_a_link_lifetime_keeps_the_default_and_a_huge_one_is_capped() {
+        let p = policy(&[("PDM_INVITE_LINK_HOURS", "soon"), ("PDM_RESET_LINK_MINUTES", "0")]);
+        assert_eq!((p.invite_link_hours, p.reset_link_minutes), (72, 60));
+        let p = policy(&[("PDM_INVITE_LINK_HOURS", "9999999999999999"), ("PDM_RESET_LINK_MINUTES", "99999")]);
+        assert_eq!((p.invite_link_hours, p.reset_link_minutes), (24 * 30, 24 * 60));
     }
 
     #[test]

@@ -604,6 +604,8 @@ pub async fn change_own_password(
     }
     let hash = pdm_db::hash_password(&body.new)?;
     pdm_db::set_user_password(&state.pool, user.id, &hash).await?;
+    // A new password voids the links sent before it.
+    pdm_db::void_password_links(&state.pool, user.id).await?;
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -3927,7 +3929,11 @@ pub async fn create_user_handler(
     Ok(serde_json::json!({ "user": user, "kind": kind }).into())
 }
 
-/// POST /users/invite — create a user and email them a temporary password.
+/// The answer when a password link needs the portal address first.
+const PORTAL_ADDRESS_NEEDED: &str = "set the portal address in Settings > Mail first, because the link points to it";
+
+/// POST /users/invite: create a user and mail them a one-time link to choose a password. The user
+/// is made with no password. The link works for `PDM_INVITE_LINK_HOURS`.
 pub async fn invite_user_handler(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -3942,49 +3948,290 @@ pub async fn invite_user_handler(
             "mail server is not configured — set it in Settings".into(),
         )));
     }
+    // The link needs the portal address. It is checked before the account exists, so a refusal
+    // creates nothing.
+    if mail.portal_link("").is_none() {
+        return Err(AppError(PdmError::BadRequest(PORTAL_ADDRESS_NEEDED.into())));
+    }
     let (kind, role) = kind_and_role(&body)?;
     let display = body.display_name.as_deref().unwrap_or("");
-    let password = crate::mail::random_password();
-    let hash = pdm_db::hash_password(&password)?;
-    let user = pdm_db::create_user_of_kind(
+    let org_name = org_name_of(&state, org).await?;
+    let user = pdm_db::create_user_of_kind(&state.pool, org, &body.email, display, role, None, kind).await?;
+    // Making the link is not a mail step: a failure here keeps its own error.
+    let (expires, link) = match new_password_link(&state, &mail, &user, "invite", Some(admin.id)).await {
+        Ok(made) => made,
+        Err(e) => {
+            record_invite(&state, org, admin.id, &user, role, kind, false).await?;
+            return Err(e);
+        }
+    };
+    let (subject, text) = link_mail(&org_name, &user, "invite", expires, &link);
+    let sent = crate::mail::send_mail(&mail, &user.email, &subject, &text).await;
+    record_invite(&state, org, admin.id, &user, role, kind, sent.is_ok()).await?;
+    match sent {
+        Ok(()) => Ok(serde_json::json!({ "user": user, "kind": kind, "emailed": true, "link_expires_at": expires }).into()),
+        // Only the mail failed. The account exists already, so the answer says so and names the next step.
+        Err(e) => Err(AppError(PdmError::Internal(format!(
+            "user created but the invite email failed: {e}. Fix mail in Settings, then send a new link from Administration."
+        )))),
+    }
+}
+
+/// The audit row of an invitation. `emailed` is false when the link or its mail failed.
+async fn record_invite(
+    state: &AppState,
+    org: Uuid,
+    admin: Uuid,
+    user: &pdm_core::User,
+    role: &str,
+    kind: &str,
+    emailed: bool,
+) -> Result<(), AppError> {
+    pdm_db::record_audit(
         &state.pool,
         org,
-        &body.email,
-        display,
-        role,
-        Some(&hash),
-        kind,
+        Some(admin),
+        "",
+        "user.invited",
+        "user",
+        Some(user.id),
+        Some(serde_json::json!({ "email": user.email, "role": role, "kind": kind, "emailed": emailed })),
     )
     .await?;
-    let org_name = pdm_db::get_org_by_id(&state.pool, org)
+    Ok(())
+}
+
+/// The organization's name for a mail. A missing one gives a generic name.
+async fn org_name_of(state: &AppState, org: Uuid) -> Result<String, AppError> {
+    Ok(pdm_db::get_org_by_id(&state.pool, org)
         .await?
         .map(|o| o.name)
-        .unwrap_or_else(|| "your organization".into());
-    let body_text = crate::mail::invite_body(&mail, &user.email, &password, &org_name);
-    if let Err(e) = crate::mail::send_mail(
-        &mail,
-        &user.email,
-        &format!("Invitation to {org_name} on Foundry PDM"),
-        &body_text,
-    )
-    .await
-    {
-        return Err(AppError(PdmError::Internal(format!(
-            "user created but the invite email failed: {e}"
-        ))));
+        .unwrap_or_else(|| "your organization".into()))
+}
+
+// ── One-time password links ─────────────────────────────────────────────
+
+/// A new link's token: 32 random bytes, hex encoded.
+fn new_link_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// The SHA-256 of a link token, hex encoded. Only this is stored.
+fn link_hash(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+/// A token as this server makes them: 64 hex characters. Anything else is unusable without a lookup.
+fn well_formed_link_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// When a new link of this purpose stops working.
+fn link_expiry(state: &AppState, purpose: &str) -> chrono::DateTime<chrono::Utc> {
+    let now = chrono::Utc::now();
+    if purpose == "invite" {
+        now + chrono::Duration::hours(state.auth.invite_link_hours)
+    } else {
+        now + chrono::Duration::minutes(state.auth.reset_link_minutes)
     }
+}
+
+/// Store a new link for `user` and return when it stops working and the link itself. A new link
+/// replaces the user's unused ones. The portal address must be set (see `PORTAL_ADDRESS_NEEDED`).
+async fn new_password_link(
+    state: &AppState,
+    mail: &crate::mail::MailSettings,
+    user: &pdm_core::User,
+    purpose: &str,
+    by: Option<Uuid>,
+) -> Result<(chrono::DateTime<chrono::Utc>, String), AppError> {
+    let token = new_link_token();
+    let Some(link) = mail.portal_link(&format!("pw={token}")) else {
+        return Err(AppError(PdmError::BadRequest(PORTAL_ADDRESS_NEEDED.into())));
+    };
+    let expires = link_expiry(state, purpose);
+    pdm_db::create_password_link(&state.pool, user.id, user.org_id, purpose, &link_hash(&token), expires, by).await?;
+    Ok((expires, link))
+}
+
+/// Make a one-time password link for `user` and mail it. Returns when it stops working.
+async fn mail_password_link(
+    state: &AppState,
+    mail: &crate::mail::MailSettings,
+    user: &pdm_core::User,
+    purpose: &str,
+    by: Option<Uuid>,
+) -> Result<chrono::DateTime<chrono::Utc>, AppError> {
+    let org_name = org_name_of(state, user.org_id).await?;
+    let (expires, link) = new_password_link(state, mail, user, purpose, by).await?;
+    let (subject, text) = link_mail(&org_name, user, purpose, expires, &link);
+    crate::mail::send_mail(mail, &user.email, &subject, &text).await?;
+    Ok(expires)
+}
+
+/// The subject and text of a mail that carries a link of this purpose.
+fn link_mail(
+    org_name: &str,
+    user: &pdm_core::User,
+    purpose: &str,
+    expires: chrono::DateTime<chrono::Utc>,
+    link: &str,
+) -> (String, String) {
+    let until = expires.format("%Y-%m-%d %H:%M UTC").to_string();
+    if purpose == "invite" {
+        (
+            format!("Invitation to {org_name} on Foundry PDM"),
+            crate::mail::invite_link_body(org_name, &user.email, link, &until),
+        )
+    } else {
+        (
+            format!("Choose a new password for Foundry PDM ({org_name})"),
+            crate::mail::reset_link_body(org_name, &user.email, link, &until),
+        )
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PasswordLinkReq {
+    /// Mail the link (the default). `false` returns it, for the administrator to pass on by hand.
+    pub send: Option<bool>,
+}
+
+/// POST /users/{user_id}/password-link: a one-time link for a user to choose a password (admin).
+/// An invitation again for a user with no password yet, else a new-password link. The link is
+/// mailed, or with `send: false` returned for the administrator to pass on. The link itself is
+/// never logged or audited.
+pub async fn create_password_link_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_id): Path<Uuid>,
+    Json(body): Json<PasswordLinkReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let admin = require_role(&authed, "admin")?;
+    let org = require_org(&authed);
+    let target = pdm_db::get_user_by_id(&state.pool, user_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("user {user_id}"))))?;
+    if target.org_id != org {
+        return Err(AppError(PdmError::Forbidden("user not in this org".into())));
+    }
+    // A password link lets its holder choose the password, so it is a password change.
+    require_may_manage(admin, &target)?;
+    if !target.active {
+        return Err(AppError(PdmError::BadRequest("the account is disabled. Enable it first".into())));
+    }
+    let purpose = if target.password_hash.as_deref().is_some_and(|h| !h.is_empty()) { "reset" } else { "invite" };
+    let mail = crate::mail::MailSettings::from_json(&pdm_db::get_mail_settings(&state.pool, org).await?);
+    let send = body.send.unwrap_or(true);
+    let (expires, link) = if send {
+        if !mail.configured() {
+            return Err(AppError(PdmError::BadRequest("mail is not configured. Set it in Settings".into())));
+        }
+        (mail_password_link(&state, &mail, &target, purpose, Some(admin.id)).await?, None)
+    } else {
+        let (expires, link) = new_password_link(&state, &mail, &target, purpose, Some(admin.id)).await?;
+        (expires, Some(link))
+    };
     pdm_db::record_audit(
         &state.pool,
         org,
         Some(admin.id),
         "",
-        "user.invited",
+        "user.password_link_made",
         "user",
-        Some(user.id),
-        Some(serde_json::json!({ "email": user.email, "role": role, "kind": kind })),
+        Some(user_id),
+        Some(serde_json::json!({ "purpose": purpose, "emailed": send })),
     )
     .await?;
-    Ok(serde_json::json!({ "user": user, "kind": kind, "emailed": true }).into())
+    Ok(serde_json::json!({ "purpose": purpose, "emailed": send, "expires_at": expires, "link": link }).into())
+}
+
+#[derive(Deserialize)]
+pub struct PasswordLinkCheckReq {
+    pub token: String,
+}
+
+#[derive(Deserialize)]
+pub struct PasswordLinkUseReq {
+    pub token: String,
+    pub password: String,
+}
+
+/// The usable link for a token. Each failed try counts against the client's address (and waits
+/// once there are too many). Every other case gets the same `link_unusable` answer: unknown, used,
+/// expired, replaced, or an account that is off.
+async fn usable_link(
+    state: &AppState,
+    ip_key: Option<&str>,
+    token: &str,
+) -> Result<pdm_db::PasswordLinkFound, AppError> {
+    crate::security::check_ip_locked(state, ip_key).await?;
+    let found = if well_formed_link_token(token) {
+        pdm_db::find_password_link(&state.pool, &link_hash(token)).await?
+    } else {
+        None
+    };
+    match found {
+        Some(found) if found.active => Ok(found),
+        _ => {
+            crate::security::note_ip_failure(state, ip_key).await?;
+            Err(AppError(PdmError::LinkUnusable))
+        }
+    }
+}
+
+/// POST /auth/password-link/check: public. Says whose link this is and what it is for, for the
+/// portal's page. Nothing else is said.
+pub async fn password_link_check(
+    State(state): State<AppState>,
+    Extension(ip): Extension<crate::security::ClientIp>,
+    Json(body): Json<PasswordLinkCheckReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let found = usable_link(&state, crate::security::link_ip_key(&ip).as_deref(), &body.token).await?;
+    Ok(serde_json::json!({ "email": found.email, "purpose": found.purpose }).into())
+}
+
+/// POST /auth/password-link: public. Chooses a password with a one-time link. The password is
+/// checked before the link is used, so a refused password leaves the link working. Using the link
+/// sets the password, clears the user's sign-in throttle and ends the user's web sign-ins. It does
+/// not sign in, so the person signs in with the new password.
+pub async fn password_link_use(
+    State(state): State<AppState>,
+    Extension(ip): Extension<crate::security::ClientIp>,
+    Json(body): Json<PasswordLinkUseReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let ip_key = crate::security::link_ip_key(&ip);
+    let found = usable_link(&state, ip_key.as_deref(), &body.token).await?;
+    // The same rule as `set_user_password_handler`.
+    if body.password.len() < 4 {
+        return Err(AppError(PdmError::Validation("password too short".into())));
+    }
+    if body.password.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() {
+        return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
+    }
+    let hash = pdm_db::hash_password(&body.password)?;
+    let Some(link) = pdm_db::use_password_link(&state.pool, &link_hash(&body.token), &hash).await? else {
+        // The link was used or expired between the check and this use.
+        crate::security::note_ip_failure(&state, ip_key.as_deref()).await?;
+        return Err(AppError(PdmError::LinkUnusable));
+    };
+    pdm_db::clear_sign_in_failures_for_user(&state.pool, link.org_id, &found.email).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        link.org_id,
+        Some(link.user_id),
+        "",
+        "user.password_set_by_link",
+        "user",
+        Some(link.user_id),
+        Some(serde_json::json!({ "purpose": link.purpose })),
+    )
+    .await?;
+    Ok(serde_json::json!({ "ok": true, "email": found.email }).into())
 }
 
 #[derive(Deserialize)]
@@ -4039,6 +4286,8 @@ pub async fn set_user_password_handler(
     }
     let hash = pdm_db::hash_password(&body.password)?;
     pdm_db::set_user_password(&state.pool, user_id, &hash).await?;
+    // A new password voids the links sent before it.
+    let links_voided = pdm_db::void_password_links(&state.pool, user_id).await?;
     // A new password ends a sign-in wait or hold on the account.
     let sign_in_cleared = pdm_db::clear_sign_in_failures_for_user(&state.pool, org, &target.email).await?;
     pdm_db::record_audit(
@@ -4049,7 +4298,7 @@ pub async fn set_user_password_handler(
         "user.password_set",
         "user",
         Some(user_id),
-        Some(serde_json::json!({ "sign_in_cleared": sign_in_cleared })),
+        Some(serde_json::json!({ "sign_in_cleared": sign_in_cleared, "links_voided": links_voided })),
     )
     .await?;
     Ok(serde_json::json!({ "ok": true }).into())
@@ -8259,6 +8508,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/users/invite", post(invite_user_handler))
         .route("/users/{user_id}", put(update_user_handler))
         .route("/users/{user_id}/password", post(set_user_password_handler))
+        .route("/users/{user_id}/password-link", post(create_password_link_handler))
         .route("/users/{user_id}/sign-in-lock", delete(clear_sign_in_lock_handler))
         .route("/users/{user_id}/tokens", post(create_token_handler))
         .route("/users/{user_id}/kind", put(set_user_kind_handler))
@@ -8377,6 +8627,34 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
+        .route("/auth/password-link/check", post(password_link_check))
+        .route("/auth/password-link", post(password_link_use))
+}
+
+#[cfg(test)]
+mod password_link_tests {
+    use super::{link_hash, new_link_token, well_formed_link_token};
+
+    #[test]
+    fn a_link_token_is_64_hex_characters_and_only_its_hash_is_kept() {
+        let token = new_link_token();
+        assert!(well_formed_link_token(&token), "{token}");
+        assert_ne!(new_link_token(), token, "each link is new");
+        let hash = link_hash(&token);
+        assert_eq!(hash.len(), 64);
+        assert_ne!(hash, token, "the stored value is not the token");
+        assert_eq!(link_hash(&token), hash, "the same token gives the same hash");
+        assert_ne!(link_hash(&new_link_token()), hash);
+    }
+
+    #[test]
+    fn a_token_that_is_not_64_hex_characters_is_refused_before_any_lookup() {
+        assert!(!well_formed_link_token(""));
+        assert!(!well_formed_link_token(&"a".repeat(63)));
+        assert!(!well_formed_link_token(&"a".repeat(65)));
+        assert!(!well_formed_link_token(&format!("{}g", "a".repeat(63))));
+        assert!(well_formed_link_token(&"0f".repeat(32)));
+    }
 }
 
 #[cfg(test)]

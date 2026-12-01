@@ -874,6 +874,154 @@ pub async fn set_user_password(
     Ok(())
 }
 
+/// Delete a user's unused password links, so an older link can't set the password after a new one
+/// was set. Returns how many were deleted.
+pub async fn void_password_links(pool: &PgPool, user_id: Uuid) -> Result<u64, PdmError> {
+    let done = sqlx::query("DELETE FROM password_links WHERE user_id = $1 AND used_at IS NULL")
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(done.rows_affected())
+}
+
+// ── One-time password links ─────────────────────────────────────────────
+
+/// A password link made for a user. The token itself is never stored.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PasswordLink {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub org_id: Uuid,
+    /// `invite` or `reset`.
+    pub purpose: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// A usable link, with its user's email and whether the account is active.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PasswordLinkFound {
+    pub user_id: Uuid,
+    pub org_id: Uuid,
+    pub purpose: String,
+    pub expires_at: DateTime<Utc>,
+    pub email: String,
+    pub active: bool,
+}
+
+/// Store a new link for a user. The user's unused links are deleted first, so a new link replaces
+/// the old ones.
+pub async fn create_password_link(
+    pool: &PgPool,
+    user_id: Uuid,
+    org_id: Uuid,
+    purpose: &str,
+    token_hash: &str,
+    expires_at: DateTime<Utc>,
+    created_by: Option<Uuid>,
+) -> Result<PasswordLink, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    // Lock the user row first, as `use_password_link` does, so both take the locks in one order.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    sqlx::query("DELETE FROM password_links WHERE user_id = $1 AND used_at IS NULL")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let link = sqlx::query_as::<_, PasswordLink>(
+        "INSERT INTO password_links (user_id, org_id, purpose, token_hash, expires_at, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, user_id, org_id, purpose, expires_at",
+    )
+    .bind(user_id)
+    .bind(org_id)
+    .bind(purpose)
+    .bind(token_hash)
+    .bind(expires_at)
+    .bind(created_by)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(link)
+}
+
+/// The unused, unexpired link with this token hash.
+pub async fn find_password_link(pool: &PgPool, token_hash: &str) -> Result<Option<PasswordLinkFound>, PdmError> {
+    sqlx::query_as::<_, PasswordLinkFound>(
+        "SELECT l.user_id, l.org_id, l.purpose, l.expires_at, u.email, u.active
+           FROM password_links l JOIN users u ON u.id = l.user_id
+          WHERE l.token_hash = $1 AND l.used_at IS NULL AND l.expires_at > now()",
+    )
+    .bind(token_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Use a link. In one transaction: mark it used (only if it is unused, unexpired and its account
+/// is active), set the password, delete the user's other unused links and end the user's web
+/// sign-ins. `None` when the link can't be used, so of two uses at once, one wins.
+pub async fn use_password_link(
+    pool: &PgPool,
+    token_hash: &str,
+    password_hash: &str,
+) -> Result<Option<PasswordLink>, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    // Lock the user row before the link row, so every change to both takes them in one order.
+    let owner = sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM password_links WHERE token_hash = $1")
+        .bind(token_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let Some(owner) = owner else {
+        tx.rollback().await.map_err(PdmError::Db)?;
+        return Ok(None);
+    };
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let link = sqlx::query_as::<_, PasswordLink>(
+        "UPDATE password_links l SET used_at = now()
+           FROM users u
+          WHERE l.token_hash = $1 AND l.used_at IS NULL AND l.expires_at > now()
+            AND u.id = l.user_id AND u.active
+         RETURNING l.id, l.user_id, l.org_id, l.purpose, l.expires_at",
+    )
+    .bind(token_hash)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let Some(link) = link else {
+        tx.rollback().await.map_err(PdmError::Db)?;
+        return Ok(None);
+    };
+    sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+        .bind(link.user_id)
+        .bind(password_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    sqlx::query("DELETE FROM password_links WHERE user_id = $1 AND used_at IS NULL")
+        .bind(link.user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    sqlx::query("DELETE FROM api_tokens WHERE user_id = $1 AND kind = 'web'")
+        .bind(link.user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(Some(link))
+}
+
 pub async fn update_user(
     pool: &PgPool,
     org_id: Uuid,

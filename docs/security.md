@@ -11,6 +11,10 @@
   set. `POST /auth/logout` deletes it at once. Tokens an
   administrator or `pdm-cli create-token` issues (`kind = 'api'`) are for CAD connectors, agents
   and scripts and never expire on their own.
+- **One-time password links.** An invitation or a new-password link works once and until it
+  expires. Setting a password, by a link or otherwise, voids the user's unused links. An invitation lasts 72 hours by default (`PDM_INVITE_LINK_HOURS`), and a new-password
+  link lasts 60 minutes by default (`PDM_RESET_LINK_MINUTES`). Only its SHA-256 is stored. Using
+  it ends the user's web sign-ins.
 - **Passwords:** Argon2id (`m=19MiB, t=2, p=1`). Optional (users can be token-only, e.g. via
   `service_accounts` / `pdm-cli create-token`).
 - **OIDC** is a later hardening item (provider TBD; keep Argon2id as fallback).

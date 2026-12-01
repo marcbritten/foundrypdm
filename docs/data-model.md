@@ -11,6 +11,7 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
 - `0004_comments.sql` — `item_comments` + index.
 - `0027_org_branding.sql` — `org_branding_assets` (an organization's branding images).
 - `0037_outside_accounts.sql`: `users.kind` and the `project_members` table (outside accounts).
+- `0038_password_links.sql`: `password_links`, the one-time password links. Only the token's hash is stored.
 
 ## Tenancy & identity
 - **organizations** — top-level tenant. `settings` (JSONB) holds org-wide settings, one top-level

@@ -93,6 +93,8 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_LOGIN_IP_FAILURES` | `100` | Failed sign-ins from one address within the window before that address waits (`0` = no limit) |
 | `PDM_LOGIN_IP_WINDOW_SECS` | `900` | The window for the address limit |
 | `PDM_TRUST_PROXY` | off | Set to `1` behind your own proxy. The address is then the last `X-Forwarded-For` entry. Without it, every client behind the proxy shares one address |
+| `PDM_INVITE_LINK_HOURS` | `72` | How long an invitation's password link works, in hours (`1` to `720`). The link points to the portal address in Settings > Mail. A value below `1` keeps the default, and a larger one counts as `720` |
+| `PDM_RESET_LINK_MINUTES` | `60` | How long a new-password link that an administrator sends works, in minutes (`1` to `1440`). A value below `1` keeps the default, and a larger one counts as `1440` |
 
 If a held administrator cannot sign in, and no other administrator can clear the hold, run `pdm-cli set-password` on the server. It sets a new password for the user and clears the hold. This is the recovery route for a held sole administrator.
 | `PDM_MAX_UPLOAD_BYTES` | `2147483648` | Upload cap (2 GiB) |

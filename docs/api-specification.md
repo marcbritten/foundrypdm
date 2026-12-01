@@ -17,6 +17,22 @@ Base URL in the dev image: `http://<host>:8080`.
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
   `session_expired` and the token is deleted, so later ones get 401 `auth_failed`. Tokens from
   `POST /users/{id}/tokens` never expire on their own.
+- `POST /auth/password-link/check`: public. Body `{ token }`. For a usable link it returns
+  `{ email, purpose }`, where `purpose` is `invite` or `reset`, and nothing else. Any other case
+  gets 400 with code `link_unusable`: an unknown, used, expired or replaced link, or an account
+  that is off. Failed tries count against the client address on a link counter of their own,
+  apart from the sign-in counter. It uses the same limits (`PDM_LOGIN_IP_FAILURES`).
+- `POST /auth/password-link`: public. Body `{ token, password }`. Sets the password and uses the
+  link, which works once. The password needs at least 4 characters and at most 1024. A refused
+  password leaves the link usable. Using the link clears the account's sign-in wait and hold, and
+  ends its web sign-ins. Returns `{ ok, email }`. It does not sign in. An unusable link gets 400
+  `link_unusable`.
+- `POST /users/{id}/password-link`: admin. Body `{ send? }`, where `send` defaults to `true`.
+  Makes a one-time link for the user to choose a password: an invitation (`purpose` `invite`) for
+  a user with no password, else a new-password link (`reset`). The link is mailed. With
+  `send: false` it is returned as `link`, for the administrator to pass on. A new link replaces
+  the user's unused links. Needs the portal address in the mail settings (`login_url`). Returns
+  `{ purpose, emailed, expires_at, link }`. The link is never logged or audited.
 - `POST /auth/logout` — invalidate the current token.
 - `GET /me` — the signed-in identity; `host_admin: true` for a host admin.
 - `GET /system-info` — the System page. Everyone signed in: `pdm` (build, release check),
@@ -188,6 +204,9 @@ member of. Staff accounts see every project.
   gets the viewer role. An account that becomes staff loses its project memberships. The change is
   refused while the account holds check-outs, for the last active administrator, and for a host
   admin. An administrator cannot change the kind of their own account.
+- `POST /users/invite` makes the user with no password and mails a one-time link to choose one
+  (see the password link routes above). The answer has `emailed: true` and `link_expires_at`. If
+  the mail fails, the user is still made, and the answer is 500 with a message that says so.
 - `POST /users` and `POST /users/invite` accept `kind` (default `staff`). An outside account has
   the viewer role. `GET /users` and `GET /me` return `kind`.
 - `GET /projects/{id}/members` lists the members of a project (admin). `PUT
