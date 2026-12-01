@@ -889,6 +889,7 @@ async fn run_laser_nest(
         attempt_limit_sec: nest.attempt_limit_sec.max(0) as u32,
         max_sheets: nest.max_sheets.max(0) as u32,
         allowed_rotations: nest.allowed_rotations.0.clone(),
+        nest_in_cutouts: nest.nest_in_cutouts,
         ..Default::default()
     };
 
@@ -1031,6 +1032,9 @@ async fn run_laser_nest(
                 pl.transform.rotation_deg,
                 pl.transform.tx,
                 pl.transform.ty,
+                pl.host.as_ref().map(|h| h.part_index as i32),
+                pl.host.as_ref().map(|h| h.copy_index as i32),
+                pl.host.as_ref().map(|h| h.hole as i32),
             )
             .await?;
         }
@@ -1215,6 +1219,7 @@ fn nest_manifest(
             "auto_sheet_origins": nest.auto_sheet_origins,
             "fill_all_sheets": nest.fill_all_sheets,
             "optimized_pairs": nest.optimized_pairs,
+            "nest_in_cutouts": nest.nest_in_cutouts,
             "chord_tol_mm": nest.chord_tol_mm,
             "join_tol_mm": nest.join_tol_mm,
             "default_part_unit": nest.default_part_unit,
@@ -1268,6 +1273,11 @@ fn nest_manifest(
                 "rotation_deg": pl.transform.rotation_deg,
                 "tx": pl.transform.tx,
                 "ty": pl.transform.ty,
+                "nested_in": pl.host.as_ref().map(|h| serde_json::json!({
+                    "part_index": h.part_index,
+                    "copy_index": h.copy_index,
+                    "hole_index": h.hole,
+                })),
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "engine": { "binary": bin }
