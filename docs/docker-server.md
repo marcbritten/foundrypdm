@@ -103,6 +103,7 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_OIDC_CLIENT_SECRET_FILE` | unset | File that holds the client secret of the OIDC client, trimmed. Required when `PDM_OIDC_ISSUER` is set. The server never prints the secret. |
 | `PDM_OIDC_ORG` | unset | The name of the organization that company sign-ins use. Required when `PDM_OIDC_ISSUER` is set. |
 | `PDM_OIDC_BUTTON` | `Sign in with company account` | The text of the company sign-in button. Empty or unset keeps the default. |
+| `PDM_SCIM_TOKEN_FILE` | unset | File that holds the bearer token that the identity provider sends to `/scim/v2`, trimmed, at least 32 characters. Set it to turn leaver sync on. Leaver sync also needs `PDM_OIDC_ISSUER` and `PDM_OIDC_ORG`. Without them it stays off, and the start log names the missing setting. A token that is too short, or a file that cannot be read, stops the start. The server never prints the token. See [Company sign-in](company-sign-in.md), "Leaver sync (SCIM)". |
 | `PDM_OIDC_ALLOW_HTTP` | off | Set to `1` to allow an `http://` issuer. Use it on test stacks only. It is accepted only when `PDM_PUBLIC_URL` is `127.0.0.1`, `::1` or `localhost`, or the server refuses to start. The server logs a warning at start when it is on. |
 
 If a held administrator cannot sign in, and no other administrator can clear the hold, run `pdm-cli set-password` on the server. It sets a new password for the user and clears the hold. This is the recovery route for a held sole administrator.

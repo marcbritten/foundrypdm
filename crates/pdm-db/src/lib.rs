@@ -16,8 +16,10 @@ use uuid::Uuid;
 
 pub mod migrate;
 pub mod password;
+mod scim;
 
 pub use password::{hash_password, verify_password};
+pub use scim::*;
 
 // ── Migrations ───────────────────────────────────────────────────────────
 
@@ -1415,6 +1417,31 @@ pub async fn get_login_candidates(pool: &PgPool, email: &str) -> Result<Vec<Logi
     .map_err(PdmError::Db)
 }
 
+/// True when an admin's change turns a user off (leaver sync): the request asks for `active: false`,
+/// or the user was active and is now off.
+pub fn admin_turns_off(requested_active: Option<bool>, was_active: bool, active: bool) -> bool {
+    requested_active == Some(false) || (was_active && !active)
+}
+
+#[cfg(test)]
+mod admin_off_tests {
+    use super::admin_turns_off;
+
+    #[test]
+    fn an_explicit_off_counts_even_when_the_user_is_already_off() {
+        assert!(admin_turns_off(Some(false), false, false));
+        assert!(admin_turns_off(Some(false), true, false));
+    }
+
+    #[test]
+    fn an_on_or_no_request_does_not_count_as_off() {
+        assert!(!admin_turns_off(Some(true), false, true));
+        assert!(!admin_turns_off(None, false, false));
+        assert!(!admin_turns_off(None, true, true));
+        assert!(admin_turns_off(None, true, false));
+    }
+}
+
 pub async fn update_user(
     pool: &PgPool,
     org_id: Uuid,
@@ -1423,6 +1450,23 @@ pub async fn update_user(
     role: &str,
     active: bool,
     guard_password_admins: bool,
+) -> Result<User, PdmError> {
+    update_user_requested(pool, org_id, user_id, display_name, role, active, guard_password_admins, None).await
+}
+
+/// [`update_user`], with the active flag the request named (`requested_active`, None when it named
+/// none). An admin's turn-off sets `disabled_by = 'admin'` even when SCIM already turned the user
+/// off, so a later SCIM `active: true` cannot undo it. A turn-on clears the flag.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_user_requested(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    display_name: &str,
+    role: &str,
+    active: bool,
+    guard_password_admins: bool,
+    requested_active: Option<bool>,
 ) -> Result<User, PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     // Serialize account changes within an org so concurrent requests cannot
@@ -1483,8 +1527,13 @@ pub async fn update_user(
             return Err(PdmError::Conflict(message.into()));
         }
     }
+    // A turn-off by an admin sets `disabled_by = 'admin'`, and a turn-on clears it. Both happen in
+    // this statement.
+    let turned_off = admin_turns_off(requested_active, target.active, active);
     let user = sqlx::query_as::<_, User>(
-        "UPDATE users SET display_name = $2, role = $3, active = $4 WHERE id = $1 AND org_id = $5
+        "UPDATE users SET display_name = $2, role = $3, active = $4,
+                disabled_by = CASE WHEN $4 THEN NULL WHEN $6 THEN 'admin' ELSE disabled_by END
+          WHERE id = $1 AND org_id = $5
          RETURNING id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash",
     )
     .bind(user_id)
@@ -1492,6 +1541,7 @@ pub async fn update_user(
     .bind(role)
     .bind(active)
     .bind(org_id)
+    .bind(turned_off)
     .fetch_one(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
@@ -2639,6 +2689,11 @@ pub async fn set_user_kind(
             .execute(&mut *tx)
             .await
             .map_err(PdmError::Db)?;
+    }
+    // Leaver sync (SCIM) links only staff. An account that becomes outside loses its link, in this
+    // transaction (see `scim`).
+    if kind == "outside" {
+        crate::scim::clear_links_to_user(&mut tx, user_id).await?;
     }
     tx.commit().await.map_err(PdmError::Db)?;
     Ok(user)
@@ -9648,12 +9703,19 @@ pub async fn set_user_sign_in(
     user_id: Uuid,
     sign_in: &str,
 ) -> Result<bool, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     let done = sqlx::query("UPDATE users SET sign_in = $2 WHERE id = $1")
         .bind(user_id)
         .bind(sign_in)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(PdmError::Db)?;
+    // Leaver sync (SCIM) links only company sign-in staff. A move to another method drops the link,
+    // in the same transaction (see `scim`).
+    if sign_in != "sso" {
+        crate::scim::clear_links_to_user(&mut tx, user_id).await?;
+    }
+    tx.commit().await.map_err(PdmError::Db)?;
     Ok(done.rows_affected() > 0)
 }
 

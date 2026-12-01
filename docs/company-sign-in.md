@@ -236,6 +236,65 @@ This version has no portal route and no `pdm-cli` command that ends another user
 stop a token, remove it in the database. Do this before a move when the account's API tokens must
 stop at the same time.
 
+## Leaver sync (SCIM)
+
+Leaver sync turns off a company sign-in user when the identity provider disables or deletes it.
+The provider pushes its users and groups to `/scim/v2` with SCIM 2.0. The PDM ends the user's web
+sign-ins and API tokens, and it voids the user's unused password links.
+
+Leaver sync is on only when `PDM_SCIM_TOKEN_FILE`, `PDM_OIDC_ISSUER` and `PDM_OIDC_ORG` are all set.
+Without the issuer or the organization, it stays off, and the start log names the missing setting.
+A token file that is too short or cannot be read stops the start. The token must have at least 32
+characters. The server never prints it.
+
+### What it does
+
+- A pushed user links to a PDM user in one of two ways. The first way uses the provider's identity
+  for the user: the issuer and the external ID must match a confirmed company sign-in identity. The
+  second way uses the email. It links only when exactly one staff company sign-in user has that
+  email, that user is not linked to another pushed user, and that user has no confirmed identity
+  under the configured issuer.
+- A pushed user with `active: false` turns the linked user off. A delete does the same. The linked
+  user gets `disabled_by` set to `scim`.
+- A pushed user with `active: true` turns the linked user on again. It does so only when leaver
+  sync turned that user off. An admin's turn-off always stays in force.
+- When a link moves off a user, that user stays off. Only an admin can turn it on again. The audit
+  log records `scim.user_unlinked`.
+- A disable of a user with an admin role goes through. The provider is the source of truth for
+  leavers. Leaver sync changes only company sign-in users, and those users cannot be the password
+  break-glass admins, so the last-admin check does not apply to it.
+- An admin who makes a company sign-in account, or moves an account to the company sign-in, can
+  match an inactive provider user by email. The account is then linked and turned off at once,
+  because the provider says that person is inactive. Reactivate the person in the provider first.
+- Leaver sync never creates an account, renames one, sets a role, or sets a password. Groups never
+  change a role.
+
+### Authentik example
+
+Authentik's SCIM provider works with this endpoint. Add a SCIM provider to the application that
+signs in to the PDM. Set its URL to the PDM public address with `/scim/v2` at the end. Set its token
+to the value in the file that `PDM_SCIM_TOKEN_FILE` names.
+
+These are the request facts that matter for leaver sync:
+
+- A disable is `PUT /Users/{id}` with the full user resource and `active: false`.
+- Removing a user from a group sends a `PUT` on the group only. It sends nothing about the user, so
+  it does not turn the user off.
+- The first sync sends all users. It starts with `GET` requests to ServiceProviderConfig, Users and
+  Groups. Then it sends one `POST /Users` for each user.
+- In Authentik's default mode, the external ID is the user's OIDC subject. The link rule matches it
+  against the confirmed identity under the configured issuer.
+
+### Checks
+
+- `GET /scim/status` (admin) lists the provider users with no PDM user, and the active company
+  sign-in users with no provider user. The admin page shows the same lists in the "Leaver sync
+  (SCIM)" card. The card is hidden when leaver sync is off.
+- At the reverse proxy or the firewall, admit `/scim/v2` only from the provider's address.
+- A request with a wrong or missing token gets 401. The failures count against the address
+  `scim-ip:<address>`. This counter is separate from password sign-in, so a misconfigured provider
+  cannot lock password sign-in for other users at that address.
+
 ## Related
 
 - Settings: `docs/docker-server.md`, "Environment variables".

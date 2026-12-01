@@ -181,6 +181,12 @@ pub fn sso_ip_key(ip: &ClientIp) -> Option<String> {
     ip.0.as_ref().map(|a| format!("sso-ip:{a}"))
 }
 
+/// The key for failed leaver-sync (SCIM) token checks from an address. It has its own counter, so
+/// a misconfigured provider cannot lock password sign-in for others behind the address.
+pub fn scim_ip_key(ip: &ClientIp) -> Option<String> {
+    ip.0.as_ref().map(|a| format!("scim-ip:{a}"))
+}
+
 /// A hash to check a password against when there is no usable account, so the work and the time
 /// are the same as for a real account.
 pub fn dummy_hash() -> &'static str {
@@ -324,6 +330,15 @@ mod tests {
         assert_eq!(link_ip_key(&ip).as_deref(), Some("link-ip:203.0.113.7"));
         assert_ne!(ip_key(&ip), link_ip_key(&ip));
         assert_eq!(link_ip_key(&ClientIp(None)), None);
+    }
+
+    #[test]
+    fn leaver_sync_tries_have_their_own_address_key() {
+        let ip = ClientIp(Some("203.0.113.7".into()));
+        assert_eq!(scim_ip_key(&ip).as_deref(), Some("scim-ip:203.0.113.7"));
+        assert_ne!(ip_key(&ip), scim_ip_key(&ip));
+        assert_ne!(sso_ip_key(&ip), scim_ip_key(&ip));
+        assert_eq!(scim_ip_key(&ClientIp(None)), None);
     }
 
     #[test]

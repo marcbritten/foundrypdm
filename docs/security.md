@@ -81,6 +81,7 @@ Outside systems, such as a CRM or an ERP, authenticate with an API token of a us
   object-storage credentials to the browser" is met by the current design).
 
 - **Company sign-in checks the provider's token.** The server accepts only RS256 and ES256 ID tokens from the configured issuer, and it checks the audience, expiry, issue time and nonce. The callback address carries the provider's code and state, so the request log records the method and path only. A company sign-in never links an outside account, and a linked account must belong to the organization that `PDM_OIDC_ORG` names. See `docs/company-sign-in.md`.
+- **Leaver sync has its own token.** The identity provider calls `/scim/v2` with a bearer token from `PDM_SCIM_TOKEN_FILE`. A wrong token counts only against its own address throttle, so it cannot lock password sign-in. A disabled user loses its web sign-ins, API tokens and unused password links at once. Leaver sync never creates an account, sets a role or sets a password. See `docs/company-sign-in.md`.
 - **Mail secrets can be sealed.** With a settings key set, the SMTP password and the JMAP token are stored with AES-256-GCM. The key is read from a file outside the database (`PDM_SETTINGS_KEY_FILE`), and it stays out of database backups. Without a key, they are stored in plain text, and the portal warns about it. Secrets stored before the key was set remain in old backups, so change them at the provider. See `docs/docker-server.md`, "Settings key".
 
 ## Transport

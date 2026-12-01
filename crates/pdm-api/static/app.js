@@ -7495,6 +7495,31 @@ function wireGettingStarted(v){
   };
 }
 
+// Leaver sync: the status of the SCIM link. The request fails quietly, and the card then stays hidden.
+async function scimLoadStatus(){
+  try {
+    const d = await api("GET", "/scim/status");
+    return d && d.enabled ? d : null;
+  } catch(_){ return null; }
+}
+// The "Leaver sync (SCIM)" card. It shows only when the server reports SCIM on. Server text goes through esc().
+function scimCardHTML(st){
+  if (!st) return "";
+  const unlinked = st.unlinked || [], uncovered = st.uncovered || [];
+  const none = "<p class='dim'>None</p>";
+  const unRows = unlinked.map(r => "<tr><td>" + esc(r.user_name) + "</td><td>" + esc(r.email) +
+    "</td><td>" + (r.active ? "Active" : "Inactive") + "</td></tr>").join("");
+  const covRows = uncovered.map(r => "<tr><td>" + esc(r.display_name) + "</td><td>" + esc(r.email) + "</td></tr>").join("");
+  return "<h2 class='sec'>Leaver sync (SCIM)</h2>" +
+    "<div class='card'>" +
+    "<p><b>Unlinked accounts (" + unlinked.length + ")</b></p>" +
+    "<p class='dim'>Unlinked accounts come from the identity provider but match no company sign-in user here.</p>" +
+    (unlinked.length ? "<table><thead><tr><th>User name</th><th>Email</th><th>Status</th></tr></thead><tbody>" + unRows + "</tbody></table>" : none) +
+    "<p style='margin-top:14px'><b>Company sign-in users not covered (" + uncovered.length + ")</b></p>" +
+    "<p class='dim'>These company sign-in users get no leaver sync. Check their email at the identity provider.</p>" +
+    (uncovered.length ? "<table><thead><tr><th>Name</th><th>Email</th></tr></thead><tbody>" + covRows + "</tbody></table>" : none) +
+    "</div>";
+}
 async function viewAdmin(v){
   if (!isRole("admin")){
     v.innerHTML = "<div class='card' style='max-width:560px'><h2>Administration</h2>" +
@@ -7502,12 +7527,13 @@ async function viewAdmin(v){
       "<b>" + esc(myName()) + "</b> with role <b>" + esc(ME && ME.user ? ME.user.role : "?") + "</b>.</p></div>";
     return;
   }
-  const [us, aud, vs, mail] = await Promise.all([
+  const [us, aud, vs, mail, , scim] = await Promise.all([
     api("GET", "/users"),
     api("GET", "/audit?limit=100").catch(() => ({ events: [] })),
     api("GET", "/version").catch(() => ({})),
     api("GET", "/settings/mail").catch(() => null),
-    ssoLoadConfig()
+    ssoLoadConfig(),
+    scimLoadStatus()
   ]);
   USERS = us.users || [];
   UMAP = {};
@@ -7524,6 +7550,7 @@ async function viewAdmin(v){
     "<div class='card'><p class='dim'>Colour theme for the web workspace. Stored in this browser.</p>" +
     themePickerHTML() + "</div>" +
     "<h2 class='sec'>Users</h2>" + usersTable(us.users || [], SSO_ON) +
+    scimCardHTML(scim) +
     "<h2 class='sec'>Audit log</h2>" +
     "<div style='max-height:420px;overflow:auto'>" + auditTable(aud.events || []) + "</div>" +
     "<h2 class='sec'>My client settings (JSON)</h2>" +
