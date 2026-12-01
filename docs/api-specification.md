@@ -260,6 +260,25 @@ member of. Staff accounts see every project.
 - Each file download (the version file or its converted STEP) writes an `outside.download` audit
   event. If the event cannot be written, the file is not sent. Thumbnails are not audited.
 
+### Leaver sync (SCIM) (`crates/pdm-api/src/scim.rs`)
+- `GET /scim/status`: admin. When leaver sync is off, returns `{ enabled: false }`. When it is on,
+  returns `{ enabled: true, unlinked, uncovered }`. `unlinked` lists the provider users with no PDM
+  user (`user_name`, `email`, `active`). `uncovered` lists the active company sign-in users with no
+  provider user (`id`, `email`, `display_name`).
+- `/scim/v2`: the SCIM 2.0 endpoint for the identity provider. It needs no user sign-in. It checks
+  its own bearer token from `PDM_SCIM_TOKEN_FILE`. It answers 404 when leaver sync is off, and
+  401 for a missing or wrong token. Routes:
+  - `GET /scim/v2/ServiceProviderConfig`.
+  - `GET` and `POST /scim/v2/Users`. `GET` accepts `filter` as `userName eq "<value>"` only.
+  - `GET`, `PUT`, `PATCH` (answers 501) and `DELETE /scim/v2/Users/{id}`. `PUT` with `active: false`
+    turns the linked user off. `DELETE` does the same and removes the provider user.
+  - `GET` and `POST /scim/v2/Groups`. `GET` accepts `filter` as `displayName eq "<value>"` only.
+  - `GET`, `PUT`, `PATCH` and `DELETE /scim/v2/Groups/{id}`. Groups never change a role.
+  - List requests take `startIndex` and `count` (at most 200). Bodies are read up to 2 MiB.
+  - Errors use the SCIM error schema. The response for a user has no PDM user id and no role.
+  - The write routes are listed in the role policy as public, because they check the SCIM token
+    themselves. See `docs/company-sign-in.md`, "Leaver sync (SCIM)".
+
 ### Branding (`crates/pdm-api/src/branding.rs`)
 An organization's display name, logo and color overrides, which replace the "Foundry PDM" mark
 and the theme colors. Reads are open to any signed-in caller; writes are admin-only (403

@@ -37,4 +37,7 @@ pub struct AppState {
     /// Company sign-in (OpenID Connect): the settings and the provider, when `PDM_OIDC_ISSUER` is
     /// set (see `oidc_routes`).
     pub oidc: Option<Arc<crate::oidc_routes::OidcSetup>>,
+    /// Leaver sync (SCIM): the settings, when `PDM_SCIM_TOKEN_FILE`, `PDM_OIDC_ORG` and
+    /// `PDM_OIDC_ISSUER` are set (see `scim`).
+    pub scim: Option<Arc<crate::scim::ScimConfig>>,
 }

@@ -37,6 +37,7 @@ mod reading_font;
 mod release_approval;
 mod roles;
 mod routes;
+pub mod scim;
 pub mod secrets;
 mod security;
 mod session;
@@ -78,6 +79,13 @@ pub fn build_router(state: AppState) -> Router {
 
     let mut router: Router<AppState> = Router::new();
     router = router.merge(api);
+    // Leaver sync (SCIM) has its own token. The role and outside layers above do not apply to it.
+    // The gate checks the token before any handler or body read. The log layer is outermost, so
+    // refused requests are logged too.
+    let scim_routes = scim::scim_router()
+        .route_layer(middleware::from_fn_with_state(state.clone(), scim::gate))
+        .layer(middleware::from_fn(scim::log_request));
+    router = router.merge(scim_routes);
 
     if let Some(dir) = portal_dir() {
         // `no-cache` makes browsers revalidate on every load so a redeployed

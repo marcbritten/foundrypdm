@@ -43,6 +43,13 @@ fn refuse_oidc(message: &str) -> ! {
     std::process::exit(1);
 }
 
+/// Stops the start: the leaver sync (SCIM) settings are not valid. The message names the variable
+/// and never holds the token.
+fn refuse_scim(message: &str) -> ! {
+    eprintln!("leaver sync (SCIM) cannot start: {message}");
+    std::process::exit(1);
+}
+
 #[tokio::main]
 async fn main() -> Result<(), MainError> {
     let args = Args::parse();
@@ -102,6 +109,25 @@ async fn main() -> Result<(), MainError> {
                 }
                 Err(err) => refuse_oidc(&err.to_string()),
             }
+        }
+    };
+
+    // Leaver sync (SCIM). Off unless PDM_SCIM_TOKEN_FILE is set. A setting that is not valid stops the
+    // start. Missing company sign-in settings keep it off, and the log says which ones. The messages
+    // never hold the token.
+    let scim = match pdm_api::scim::from_env() {
+        Err(message) => refuse_scim(&message),
+        Ok(pdm_api::scim::Setup::Off) => {
+            info!("leaver sync (SCIM): off");
+            None
+        }
+        Ok(pdm_api::scim::Setup::Disabled(reason)) => {
+            warn!("leaver sync (SCIM): off. {reason}");
+            None
+        }
+        Ok(pdm_api::scim::Setup::On(config)) => {
+            info!("leaver sync (SCIM): on");
+            Some(Arc::new(config))
         }
     };
 
@@ -199,6 +225,7 @@ async fn main() -> Result<(), MainError> {
         settings_key,
         public_url,
         oidc,
+        scim,
     };
     // Live updates: pass audit hints (also from a separate worker process) to open streams.
     pdm_api::spawn_event_listener(pool.clone(), state.events.clone());

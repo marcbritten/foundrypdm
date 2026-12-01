@@ -63,6 +63,10 @@ fn is_public(path: &str) -> bool {
         || path == "/public/branding"
         || path == "/public/branding.css"
         || path == "/public/branding/logo"
+        // Leaver sync: the identity provider's SCIM calls carry the SCIM token, not a user token.
+        // The scim module checks that token on every route.
+        || path == "/scim/v2"
+        || path.starts_with("/scim/v2/")
 }
 
 /// Axum middleware: validate the Bearer token, inject `Authed`.
@@ -184,6 +188,9 @@ mod tests {
             "/public/branding",
             "/public/branding.css",
             "/public/branding/logo",
+            "/scim/v2",
+            "/scim/v2/Users",
+            "/scim/v2/Users/1b4e28ba-2fa1-11d2-883f-0016d3cca427",
         ] {
             assert!(is_public(path), "{path} should be public");
         }
@@ -200,6 +207,9 @@ mod tests {
             "/auth/password-link/checkx",
             "/auth/password-linkx",
             "/users/u1/password-link",
+            "/scim/v2x",
+            "/scim/v20/Users",
+            "/scim/status",
         ] {
             assert!(!is_public(path), "{path} should need a token");
         }

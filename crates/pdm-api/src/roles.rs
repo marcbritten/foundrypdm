@@ -69,6 +69,16 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/auth/oidc/start", Public),
     ("GET", "/auth/oidc/callback", Public),
     ("POST", "/auth/oidc/collect", Public),
+    // Leaver sync: the identity provider's SCIM writes. The routes sit outside the layers of this
+    // table and check the SCIM token themselves, so no user role applies (like /auth/oidc/start).
+    ("POST", "/scim/v2/Users", Public),
+    ("PUT", "/scim/v2/Users/{id}", Public),
+    ("PATCH", "/scim/v2/Users/{id}", Public),
+    ("DELETE", "/scim/v2/Users/{id}", Public),
+    ("POST", "/scim/v2/Groups", Public),
+    ("PUT", "/scim/v2/Groups/{id}", Public),
+    ("PATCH", "/scim/v2/Groups/{id}", Public),
+    ("DELETE", "/scim/v2/Groups/{id}", Public),
     // One-time password links, used before any sign-in. The routes check the link itself.
     ("POST", "/auth/password-link/check", Public),
     ("POST", "/auth/password-link", Public),
@@ -163,6 +173,8 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/users/{user_id}/sso-link/confirm", Admin),
     ("DELETE", "/users/{user_id}/sso-link", Admin),
     ("GET", "/projects/{project_id}/members", Admin),
+    // Leaver sync: the admin's view of the SCIM link (the card on the admin page).
+    ("GET", "/scim/status", Admin),
     ("PUT", "/projects/{project_id}/members/{user_id}", Admin),
     ("DELETE", "/projects/{project_id}/members/{user_id}", Admin),
     ("PUT", "/users/{user_id}/host-admin", Admin),
@@ -253,6 +265,7 @@ pub async fn role_middleware(req: Request, next: Next) -> Result<Response, AppEr
 pub(crate) fn registered_routes() -> Vec<(String, String)> {
     let mut out = routes_in(include_str!("routes.rs"), "pub fn api_router()");
     out.extend(routes_in(include_str!("branding.rs"), "pub fn router()"));
+    out.extend(routes_in(include_str!("scim.rs"), "pub fn scim_router()"));
     out
 }
 

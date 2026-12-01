@@ -407,6 +407,7 @@ async fn callback_steps(
                 None,
             )
             .await?;
+            crate::routes::scim_relink_after_change(state, org_id).await;
             user_id
         }
         LinkDecision::LinkPending(user_id) => {

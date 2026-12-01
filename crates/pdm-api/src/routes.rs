@@ -3971,6 +3971,7 @@ pub async fn create_user_handler(
         sign_in,
     )
     .await?;
+    scim_relink_after_change(&state, org).await;
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -4018,6 +4019,7 @@ pub async fn invite_user_handler(
     // not a password link.
     let sign_in = new_account_sign_in(kind, state.oidc.is_some(), false).map_err(|_| sso_no_password_refusal())?;
     let user = pdm_db::create_user_of_kind(&state.pool, org, &body.email, display, role, None, kind, sign_in).await?;
+    scim_relink_after_change(&state, org).await;
     if sign_in == "sso" {
         let sent = mail_sso_notice(&state, &mail, &sendable, &user).await;
         record_invite(&state, org, admin.id, &user, role, kind, sent.is_ok()).await?;
@@ -4109,6 +4111,110 @@ pub(crate) fn new_account_sign_in(
         return Err(SSO_NO_PASSWORD_REASON);
     }
     Ok("sso")
+}
+
+// ── Leaver sync (SCIM) ───────────────────────────────────────────────────
+
+/// Runs the SCIM link rule for the organization after a change that can link a user: a user made
+/// or invited, a user moved to the company sign-in, a confirmed company link. Does nothing when SCIM
+/// is off or the organization is not the one `PDM_OIDC_ORG` names. A failure logs at warn and never
+/// fails the request that made the change.
+pub(crate) async fn scim_relink_after_change(state: &AppState, org: Uuid) {
+    let Some(config) = state.scim.as_ref() else {
+        return;
+    };
+    match pdm_db::find_org_id_by_name(&state.pool, &config.org_name).await {
+        Ok(Some(scim_org)) if scim_org == org => {}
+        Ok(_) => return,
+        Err(_) => {
+            tracing::warn!("SCIM link check skipped: the organization lookup failed");
+            return;
+        }
+    }
+    let issuer = config.issuer.clone();
+    if crate::scim::scim_relink(&state.pool, org, Some(issuer.as_str())).await.is_err() {
+        tracing::warn!("SCIM link check failed after a user change");
+    }
+}
+
+/// GET /scim/status (admin): whether leaver sync is on, the mirror rows with no PDM user, and the
+/// active company sign-in users that no mirror row covers.
+pub async fn scim_status_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_role(&authed, "admin")?;
+    let org = require_org(&authed);
+    // Off unless SCIM is on and the caller's org is the SCIM org (PDM_OIDC_ORG), so another org's
+    // admin never sees this org's rows as uncovered.
+    let Some(config) = state.scim.as_ref() else {
+        return Ok(Json(serde_json::json!({ "enabled": false })));
+    };
+    match pdm_db::find_org_id_by_name(&state.pool, &config.org_name).await? {
+        Some(scim_org) if scim_org == org => {}
+        _ => return Ok(Json(serde_json::json!({ "enabled": false }))),
+    }
+    // The provider sends a change only when its own diff finds one, so the card links the rows first.
+    scim_relink_after_change(&state, org).await;
+    let unlinked = pdm_db::list_unlinked_scim_users(&state.pool, org).await?;
+    let uncovered = pdm_db::list_uncovered_sso_users(&state.pool, org).await?;
+    Ok(Json(scim_status_json(&unlinked, &uncovered)))
+}
+
+/// The answer of `GET /scim/status` when SCIM is on. No ids of mirror rows, only the fields the
+/// admin page shows (uncovered users carry their PDM id).
+fn scim_status_json(unlinked: &[pdm_db::ScimUser], uncovered: &[pdm_db::ScimUncoveredUser]) -> serde_json::Value {
+    let unlinked: Vec<serde_json::Value> = unlinked
+        .iter()
+        .map(|row| serde_json::json!({ "user_name": row.user_name, "email": row.email, "active": row.active }))
+        .collect();
+    let uncovered: Vec<serde_json::Value> = uncovered
+        .iter()
+        .map(|user| serde_json::json!({ "id": user.id, "email": user.email, "display_name": user.display_name }))
+        .collect();
+    serde_json::json!({ "enabled": true, "unlinked": unlinked, "uncovered": uncovered })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod scim_status_tests {
+    use super::*;
+    use chrono::Utc;
+
+    #[test]
+    fn status_lists_unlinked_rows_and_uncovered_users() {
+        let now = Utc::now();
+        let row = pdm_db::ScimUser {
+            id: Uuid::new_v4(),
+            org_id: Uuid::new_v4(),
+            external_id: None,
+            user_name: "jdoe".into(),
+            email: Some("jdoe@example.test".into()),
+            active: false,
+            linked_user_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let uncovered = pdm_db::ScimUncoveredUser {
+            id: Uuid::new_v4(),
+            email: "kim@example.test".into(),
+            display_name: "Kim".into(),
+        };
+        let out = scim_status_json(&[row], &[uncovered]);
+        assert_eq!(out["enabled"], true);
+        assert_eq!(out["unlinked"][0]["user_name"], "jdoe");
+        assert_eq!(out["unlinked"][0]["active"], false);
+        assert!(out["unlinked"][0].get("id").is_none());
+        assert_eq!(out["uncovered"][0]["display_name"], "Kim");
+        assert!(out["uncovered"][0].get("id").is_some());
+    }
+
+    #[test]
+    fn status_with_no_rows_has_empty_lists() {
+        let out = scim_status_json(&[], &[]);
+        assert_eq!(out["unlinked"].as_array().map(Vec::len), Some(0));
+        assert_eq!(out["uncovered"].as_array().map(Vec::len), Some(0));
+    }
 }
 
 /// The audit row of an invitation. `emailed` is false when the link or its mail failed.
@@ -4535,7 +4641,17 @@ pub async fn update_user_handler(
     }
     let display = body.display_name.as_deref().unwrap_or(&target.display_name);
     let active = body.active.unwrap_or(target.active);
-    let user = pdm_db::update_user(&state.pool, org, user_id, display, role, active, state.oidc.is_some()).await?;
+    let user = pdm_db::update_user_requested(
+        &state.pool,
+        org,
+        user_id,
+        display,
+        role,
+        active,
+        state.oidc.is_some(),
+        body.active,
+    )
+    .await?;
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -4752,6 +4868,7 @@ pub async fn set_sign_in_handler(
     // Runs also when the account is already on the company sign-in, so a stale hash, an open link
     // or a web token is always cleaned. It refuses a move that would leave no admin on a password.
     let cleared = pdm_db::move_user_to_sso_guarded(&state.pool, user_id).await?;
+    scim_relink_after_change(&state, org).await;
     if moved || cleared.changed {
         pdm_db::record_audit(
             &state.pool,
@@ -4797,6 +4914,7 @@ pub async fn confirm_sso_link_handler(
             "the company sign-in link is no longer pending: reload the user list".into(),
         )));
     }
+    scim_relink_after_change(&state, org).await;
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -8917,6 +9035,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/events/stream", get(crate::events::stream))
         .route("/home", get(home))
         .route("/users", get(list_users_handler).post(create_user_handler))
+        .route("/scim/status", get(scim_status_handler))
         .route("/users/invite", post(invite_user_handler))
         .route("/users/{user_id}", put(update_user_handler))
         .route("/users/{user_id}/password", post(set_user_password_handler))
