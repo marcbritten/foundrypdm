@@ -578,6 +578,8 @@ pub struct NestDefaults {
     pub add_part_labels: Option<bool>,
     #[serde(default)]
     pub part_unit: Option<String>,
+    #[serde(default)]
+    pub nest_in_cutouts: Option<bool>,
 }
 
 impl DutchmanSettings {
@@ -1049,6 +1051,8 @@ pub struct LaserNest {
     pub auto_sheet_origins: bool,
     pub fill_all_sheets: bool,
     pub optimized_pairs: bool,
+    /// Pull remaining copies into the cut-outs of already-placed parts.
+    pub nest_in_cutouts: bool,
     /// Sheet-size definitions in order; empty = single legacy stock size.
     pub sheet_defs: sqlx::types::Json<Vec<SheetDef>>,
     pub chord_tol_mm: f64,
@@ -1145,6 +1149,10 @@ pub struct LaserNestPlacement {
     pub rotation_deg: f64,
     pub tx: f64,
     pub ty: f64,
+    /// The part/copy/hole this seats in, when placed inside a cut-out.
+    pub host_part_index: Option<i32>,
+    pub host_copy_index: Option<i32>,
+    pub host_hole_index: Option<i32>,
 }
 
 /// A nest with its parts, sheets and placements (the detail endpoint).
