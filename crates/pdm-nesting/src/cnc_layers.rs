@@ -58,14 +58,19 @@ impl fmt::Display for RelayerError {
 
 impl std::error::Error for RelayerError {}
 
-/// Whether `layer` is a blind feature's layer (`DEPTH_<mm>`).
-pub fn is_blind_layer(layer: &str) -> bool {
+/// The depth in mm a blind feature's layer name (`DEPTH_<mm>`) encodes.
+pub fn blind_depth(layer: &str) -> Option<f64> {
     layer
         .trim()
         .to_ascii_uppercase()
         .strip_prefix(DEPTH_PREFIX)
         .and_then(|d| d.parse::<f64>().ok())
-        .is_some_and(|d| d.is_finite() && d > 0.0)
+        .filter(|d| d.is_finite() && *d > 0.0)
+}
+
+/// Whether `layer` is a blind feature's layer (`DEPTH_<mm>`).
+pub fn is_blind_layer(layer: &str) -> bool {
+    blind_depth(layer).is_some()
 }
 
 /// A depth in mm as a layer name: at most three decimals, trailing zeros dropped

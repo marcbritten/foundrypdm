@@ -761,7 +761,7 @@ async fn run_laser_nest(
     let mut geom_parts: Vec<pdm_nesting::part::Part> = Vec::new();
     let mut lines: Vec<pdm_nesting::batch::NestLine> = Vec::new();
     let mut item_by_index: Vec<(Uuid, Uuid)> = Vec::new();
-    let mut resolved_layers: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+    let mut resolved_layers: Vec<(String, Vec<String>, Vec<String>, Vec<String>)> = Vec::new();
     for row in &part_rows {
         let blob = pdm_db::get_blob_by_sha(pool, org, &row.dxf_sha)
             .await?
@@ -781,33 +781,103 @@ async fn run_laser_nest(
         let dxf = pdm_nesting::dxf::parse(&text)
             .map_err(|e| PdmError::Validation(format!("{}: {e}", row.part_number)))?;
         let prims = pdm_nesting::dxf::to_mm(&dxf, &row.unit, &nest.default_part_unit);
-        // Resolve layers: "auto" follows flat-pattern conventions (CUT/OUTLINE
-        // -> cut, BEND_*/mark/etch -> marking); otherwise the explicit layer.
-        let (cut_layers, mark_layers) = if row
-            .layer_cut
-            .eq_ignore_ascii_case(pdm_nesting::part::LAYER_CUT_AUTO)
-        {
-            pdm_nesting::part::auto_layers(&dxf, &row.layers_mark.0)
-        } else {
-            (vec![row.layer_cut.clone()], row.layers_mark.0.clone())
+        // Resolve what each layer of this flat pattern does on this nest.
+        // The part line's layer-roles plan is authoritative for the layers it
+        // names — a blind layer's depth comes from the plan, not its name, and
+        // a named DEPTH_ layer the plan calls "cut" is cut. Layers the plan
+        // does not name fall back to the name-based detection. Without a plan:
+        // "auto" follows flat-pattern conventions, or the single explicit cut
+        // layer and its name-based blinds.
+        let plan = row
+            .layer_roles
+            .as_ref()
+            .map(|j| j.0.as_slice())
+            .filter(|p| !p.is_empty());
+        let (cut_layers, mark_layers, blind_layers) = match plan {
+            Some(roles) => {
+                let mut cut: Vec<String> = Vec::new();
+                let mut mark: Vec<String> = Vec::new();
+                let mut blind: Vec<String> = Vec::new();
+                for r in roles {
+                    match r.role.as_str() {
+                        pdm_core::NestLayerRole::ROLE_CUT => cut.push(r.layer.clone()),
+                        // A blind contour is still a cut contour (its edges
+                        // shape the part); the blindness only keeps material
+                        // under it and bars a mirrored placement.
+                        pdm_core::NestLayerRole::ROLE_BLIND => {
+                            cut.push(r.layer.clone());
+                            blind.push(r.layer.clone());
+                        }
+                        pdm_core::NestLayerRole::ROLE_MARK => mark.push(r.layer.clone()),
+                        // "ignore" (and anything odd): not nested.
+                        _ => {}
+                    }
+                }
+                // Layers the plan does not name fall back to the detection.
+                let named: std::collections::HashSet<String> = roles
+                    .iter()
+                    .map(|r| r.layer.to_ascii_lowercase())
+                    .collect();
+                let (auto_cut, auto_mark) = pdm_nesting::part::auto_layers(&dxf, &[]);
+                cut.extend(
+                    auto_cut
+                        .into_iter()
+                        .filter(|l| !named.contains(&l.to_ascii_lowercase())),
+                );
+                mark.extend(
+                    auto_mark
+                        .into_iter()
+                        .filter(|l| !named.contains(&l.to_ascii_lowercase())),
+                );
+                (cut, mark, blind)
+            }
+            None if row
+                .layer_cut
+                .eq_ignore_ascii_case(pdm_nesting::part::LAYER_CUT_AUTO) =>
+            {
+                let (c, m) = pdm_nesting::part::auto_layers(&dxf, &row.layers_mark.0);
+                (c, m, Vec::new())
+            }
+            None => (
+                vec![row.layer_cut.clone()],
+                row.layers_mark.0.clone(),
+                Vec::new(),
+            ),
         };
+        let has_plan = plan.is_some();
         resolved_layers.push((
             row.part_number.clone(),
             cut_layers.clone(),
             mark_layers.clone(),
+            blind_layers.clone(),
         ));
-        let assemble = if cfg.router_layers {
-            pdm_nesting::part::assemble_keeping_layers
+        let mut assembled = if has_plan {
+            pdm_nesting::part::assemble_with_blind(
+                &prims,
+                &cut_layers,
+                &mark_layers,
+                &blind_layers,
+                nest.chord_tol_mm,
+                nest.join_tol_mm,
+                cfg.router_layers,
+            )
+        } else if cfg.router_layers {
+            pdm_nesting::part::assemble_keeping_layers(
+                &prims,
+                &cut_layers,
+                &mark_layers,
+                nest.chord_tol_mm,
+                nest.join_tol_mm,
+            )
         } else {
-            pdm_nesting::part::assemble
-        };
-        let mut assembled = assemble(
-            &prims,
-            &cut_layers,
-            &mark_layers,
-            nest.chord_tol_mm,
-            nest.join_tol_mm,
-        )
+            pdm_nesting::part::assemble(
+                &prims,
+                &cut_layers,
+                &mark_layers,
+                nest.chord_tol_mm,
+                nest.join_tol_mm,
+            )
+        }
         .map_err(|e| PdmError::Validation(format!("{}: {:?}", row.part_number, e)))?;
         if assembled.parts.len() != 1 {
             return Err(PdmError::Validation(format!(
@@ -816,9 +886,16 @@ async fn run_laser_nest(
                 assembled.parts.len()
             )));
         }
-        // With router layers, a part with blind features (DEPTH_<mm>) is machined
-        // from its top face: a mirrored copy would put its pockets in the bottom face.
-        let blind = cfg.router_layers && assembled.parts[0].has_blind_features();
+        // With router layers, a part with blind features (pockets) is machined
+        // from its top face: a mirrored copy would put its pockets in the bottom
+        // face. The part line's plan, when it has one, decides which layers are
+        // blind; otherwise the DEPTH_<mm> names do.
+        let blind = cfg.router_layers
+            && if has_plan {
+                assembled.parts[0].has_blind_features_in(&blind_layers)
+            } else {
+                assembled.parts[0].has_blind_features()
+            };
         if blind && row.mirror {
             return Err(PdmError::Validation(format!(
                 "{}: has blind features (pockets) machined from the top face, so it cannot be \
@@ -1187,7 +1264,7 @@ async fn stale_versions(
 fn nest_manifest(
     nest: &pdm_core::LaserNest,
     part_rows: &[pdm_core::LaserNestPart],
-    resolved_layers: &[(String, Vec<String>, Vec<String>)],
+    resolved_layers: &[(String, Vec<String>, Vec<String>, Vec<String>)],
     sheet_rows: &[pdm_core::LaserNestSheet],
     solve: &[(pdm_nesting::batch::BatchSheet, (f64, f64))],
     seed: Option<i64>,
@@ -1229,10 +1306,10 @@ fn nest_manifest(
             "engine_build": nest.engine_build,
         },
         "parts": part_rows.iter().enumerate().map(|(i, p)| {
-            let (rl_cut, rl_mark) = resolved_layers
+            let (rl_cut, rl_mark, rl_blind) = resolved_layers
                 .get(i)
-                .map(|(_, c, m)| (c.clone(), m.clone()))
-                .unwrap_or_else(|| (vec![p.layer_cut.clone()], p.layers_mark.0.clone()));
+                .map(|(_, c, m, b)| (c.clone(), m.clone(), b.clone()))
+                .unwrap_or_else(|| (vec![p.layer_cut.clone()], p.layers_mark.0.clone(), Vec::new()));
             serde_json::json!({
                 "item_id": p.item_id,
                 "file_version_id": p.file_version_id,
@@ -1242,8 +1319,10 @@ fn nest_manifest(
                 "quantity": p.quantity,
                 "layer_cut": p.layer_cut,
                 "layers_mark": p.layers_mark,
+                "layer_roles": p.layer_roles,
                 "resolved_cut_layers": rl_cut,
                 "resolved_mark_layers": rl_mark,
+                "resolved_blind_layers": rl_blind,
                 "unit": p.unit,
                 "mirror": p.mirror,
                 "allow_mirror": p.allow_mirror,

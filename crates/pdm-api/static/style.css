@@ -952,6 +952,18 @@ table.dense th, table.dense td, html.dense table th, html.dense table td { paddi
 /* Field messages, and options the engine records but does not apply */
 .nc-err { color:var(--err); }
 .nc-err:empty { display:none; }
+/* Layer roles: what each layer of the part's flat pattern does on the nest */
+.nc-layers { border-top:1px solid var(--line); margin-top:4px; padding-top:8px; }
+.nc-layers .nc-grouptitle { margin-bottom:6px; }
+.nc-layrow { display:flex; gap:10px; margin-bottom:6px; align-items:flex-end; }
+.nc-layrow > label { display:flex; flex-direction:column; gap:3px;
+  font-size:var(--fs-sm); color:var(--dim); flex:0 1 auto; min-width:0; }
+.nc-layrow > label .layname { font-size:var(--fs-base); color:var(--fg, inherit);
+  font-family:var(--font-mono); overflow-wrap:anywhere; }
+.nc-layrow select { font-size:var(--fs-sm); flex:0 0 auto; }
+.nc-laydepth { padding-left:12px; }
+.nc-laydepth > label { flex:0 0 auto; width:130px; }
+.nc-laydepth input { width:90px; font-size:var(--fs-sm); }
 .nc input[aria-invalid="true"] { border-color:var(--err); }
 .nc-advisory { border-top:1px solid var(--line); margin-top:4px; padding-top:8px; }
 .nc-advhead { font-weight:600; color:var(--dim); }

@@ -3076,6 +3076,9 @@ function ncDefaultState(){
     // leaving the view and coming back keeps the user's edits.
     name: "", defaultsApplied: false, defaultsNote: "", unitNote: "", touched: {},
     preflight: {}, preflightMsg: "", busy: false,
+    // Per-item flat-pattern layer lists, fetched on demand for the line's
+    // "what each layer is" controls: item_id → {status, layers?} | {status, err?}.
+    layerInfo: {},
   };
 }
 let NC = ncDefaultState();
@@ -3104,6 +3107,128 @@ function ncDefaultLine(itemId){
   return { item_id: itemId, quantity:1, mirror_mode:"original",
     grain:"any", step_angle:90, priority:1, label:"", use_bounding_box:false,
     common_edge:false, min_qty:0, filler_qty:0 };
+}
+
+// ── What each layer is on the nest ──────────────────────────────────────
+// A part line can pin the role of the layers of its flat pattern: cut
+// (through), blind (to a depth, for a router), mark (bend/etch lines that
+// follow the part) or ignore. "Auto" (the default) leaves it to the names.
+// The roles live on the line (`l.layers`: layer → role, `l.layerDepths`:
+// layer → mm); only non-auto roles are sent to the API.
+const NC_LAYER_ROLES = [
+  ["cut", "Cut (through)"],
+  ["blind", "Blind (depth)"],
+  ["mark", "Mark"],
+  ["ignore", "Ignore"],
+];
+// The line's layer roles ready for the API: an array of {layer, role,
+// depth_mm?}, or undefined when every layer stays on auto, or {error: layer}
+// when a blind layer has no usable depth.
+function ncLineRoles(l){
+  if (!l.layers || !Object.keys(l.layers).length) return undefined;
+  let bad = null;
+  const roles = Object.keys(l.layers).map(k => {
+    const role = l.layers[k];
+    if (role === "auto" || !role) return null;
+    const r = { layer: k, role };
+    if (role === "blind"){
+      const d = l.layerDepths ? l.layerDepths[k] : null;
+      if (d == null || isNaN(d) || d <= 0){ bad = k; return null; }
+      r.depth_mm = d;
+    }
+    return r;
+  }).filter(Boolean);
+  if (bad) return { error: bad };
+  return roles.length ? roles : undefined;
+}
+// The "what each layer is" block of the selected line: the flat pattern's
+// layers with a role pick each. Replaces only this block (outerHTML), so the
+// line's other controls keep their state and bindings.
+function ncLayerBoxHtml(l){
+  const info = NC.layerInfo[l.item_id];
+  let body;
+  if (!info || info.status === "loading")
+    body = "<div class='dim'>Loading the layers…</div>";
+  else if (info.status === "err")
+    body = "<div class='dim'>The flat pattern's layers could not be listed" +
+      (info.err ? " (" + esc(info.err) + ")" : "") +
+      ". The nest uses the layers as drawn.</div>" +
+      "<div class='nc-row'><button class='small' id='ncLayerRetry'>Retry</button></div>";
+  else if (!info.layers.length)
+    body = "<div class='dim'>No layers with geometry.</div>";
+  else
+    body = info.layers.map((x, k) => {
+      const role = (l.layers && l.layers[x.layer]) || "auto";
+      const opt = "<option value='auto' " + (role === "auto" ? "selected" : "") + ">" +
+        "Auto (guesses " + x.auto + ")" + "</option>" +
+        NC_LAYER_ROLES.map(r =>
+          "<option value='" + r[0] + "'" + (role === r[0] ? " selected" : "") + ">" + r[1] + "</option>"
+        ).join("");
+      let html = "<div class='nc-layrow'><label><span class='layname'>" + esc(x.layer) + "</span>" +
+        "<select id='nc_layer_" + k + "' data-layer='" + esc(x.layer) + "'>" + opt + "</select></label></div>";
+      if (role === "blind"){
+        const d = l.layerDepths && l.layerDepths[x.layer] != null ? l.layerDepths[x.layer]
+          : (x.depth_mm != null ? x.depth_mm : "");
+        html += "<div class='nc-layrow nc-laydepth'><label>Blind depth, mm" +
+          "<input id='nc_layerdepth_" + k + "' type='number' min='0.001' step='0.001' value='" + d + "'></label></div>";
+      }
+      return html;
+    }).join("");
+  return "<div class='nc-layers' id='ncLayerBox'>" +
+    "<div class='nc-grouptitle'>Layers — what each is on this nest</div>" +
+    body +
+    "</div>";
+}
+function ncRefreshLayerBox(){
+  const l = NC.lines[NC.selPart];
+  const box = $("ncLayerBox");
+  if (!l || !box) return;
+  box.outerHTML = ncLayerBoxHtml(l);
+  ncBindLayers(l);
+}
+async function ncLoadLayers(l){
+  if (!l) return;
+  const id = l.item_id;
+  if (NC.layerInfo[id]) return;   // already loading or loaded
+  NC.layerInfo[id] = { status: "loading" };
+  let ok = true;
+  try {
+    const d = await api("GET", "/items/" + id + "/flat-pattern/layers");
+    ok = !!(NC.layerInfo[id] && NC.layerInfo[id].status === "loading");
+    if (ok) NC.layerInfo[id] = { status: "ok", layers: d.layers || [] };
+  } catch(e){
+    ok = !!(NC.layerInfo[id] && NC.layerInfo[id].status === "loading");
+    if (ok) NC.layerInfo[id] = { status: "err", err: e.message };
+  }
+  if (!ok) return;   // a newer fetch replaced this one; it will render
+  if (NC.lines[NC.selPart] === l) ncRefreshLayerBox();
+}
+function ncBindLayers(l){
+  const box = $("ncLayerBox");
+  if (!box) return;
+  box.querySelectorAll("select[data-layer]").forEach(sel => {
+    sel.onchange = () => {
+      if (!l.layers) l.layers = {};
+      if (sel.value === "auto") delete l.layers[sel.dataset.layer];
+      else l.layers[sel.dataset.layer] = sel.value;
+      ncRefreshLayerBox();   // shows/hides the blind depth input
+      ncFieldCheck();
+    };
+  });
+  box.querySelectorAll("input[type=number]").forEach(inp => {
+    inp.oninput = () => {
+      const k = inp.id.slice("nc_layerdepth_".length);
+      const sel = $("nc_layer_" + k);
+      if (!sel) return;
+      if (!l.layerDepths) l.layerDepths = {};
+      l.layerDepths[sel.dataset.layer] = ncParse(inp.value);
+    };
+  });
+  const retry = $("ncLayerRetry");
+  if (retry) retry.onclick = () => {
+    delete NC.layerInfo[l.item_id];
+    ncLoadLayers(l);
+  };
 }
 
 // True when a checked-in file name ends in ".dxf" (any case), the same test the
@@ -3559,6 +3684,7 @@ function ncPartParamsHtml(){
       "</div>" +
       "<div class='nc-row'><label>Grain direction<select id='nc_pgrain'>" + ncOpt(NC_PART_GRAIN, l.grain) + "</select></label></div>" +
       "<div class='nc-row'><label>Mirror<select id='nc_mirror'>" + ncOpt(NC_MIRROR, l.mirror_mode) + "</select></label></div>" +
+      ncLayerBoxHtml(l) +
       "<div class='nc-row'><label class='nc-check'><input id='nc_usebb' type='checkbox'" + (l.use_bounding_box?" checked":"") + "> Use bounding box (nest by the outer rectangle)</label></div>" +
       ncAdvisory("ncAdvPart",
         "<div class='nc-row2'>" +
@@ -3649,6 +3775,8 @@ function ncRebindParts(){
     });
   });
   ncBindParams();
+  // The selected line's layer list, if not fetched yet.
+  ncLoadLayers(NC.lines[NC.selPart]);
 }
 // The right-hand column: the selected line's options + the all-parts options.
 function ncBindParams(){
@@ -3740,9 +3868,16 @@ async function queueLaserNest(){
       !isFinite(num(sh.length)) || num(sh.length) <= 0))
     return toast("Sheet width and length must be positive numbers", "err");
   const mirrorMap = { original: [false, false], both: [false, true], mirror: [true, false] };
+  // A blind layer needs its depth: check every line before the request goes out.
+  for (const l of NC.lines){
+    const roles = ncLineRoles(l);
+    if (roles && roles.error)
+      return toast("Set a blind depth (mm) for layer " + roles.error + " on " + ncPartName(l.item_id), "err");
+  }
   const lines = NC.lines.map(l => {
     const mm = mirrorMap[l.mirror_mode] || [false, false];
-    return {
+    const roles = ncLineRoles(l);
+    const row = {
       item_id: l.item_id,
       quantity: Math.max(1, l.quantity | 0),
       mirror: mm[0], allow_mirror: mm[1],
@@ -3755,6 +3890,10 @@ async function queueLaserNest(){
       min_qty: l.min_qty | 0,
       filler_qty: l.filler_qty | 0,
     };
+    // Only when the line pins at least one layer's role; all-auto sends
+    // nothing and the nest keeps the name-based detection.
+    if (Array.isArray(roles)) row.layer_roles = roles;
+    return row;
   });
   // Lengths go in the panel's unit (`units`); a blank field goes as null and
   // the server uses its default (the field's placeholder).
@@ -3871,12 +4010,20 @@ function editNestAsNew(n, parts){
   NC.nestInCutouts = !!n.nest_in_cutouts;
   // Stored as a concrete unit; "mm" behaves like Auto (a file's own units win).
   NC.partUnit = n.default_part_unit === "in" ? "in" : "auto";
-  NC.lines = [...parts].sort((a, b) => (a.ordinal || 0) - (b.ordinal || 0)).map(p => ({
-    item_id: p.item_id, quantity: p.quantity,
-    mirror_mode: p.mirror ? "mirror" : (p.allow_mirror ? "both" : "original"),
-    grain: p.part_grain || "any", step_angle: p.step_angle || 90, priority: p.priority || 1,
-    label: p.label || "", use_bounding_box: !!p.use_bounding_box, common_edge: !!p.common_edge,
-    min_qty: p.min_qty || 0, filler_qty: p.filler_qty || 0, pn: p.part_number }));
+  NC.lines = [...parts].sort((a, b) => (a.ordinal || 0) - (b.ordinal || 0)).map(p => {
+    const l = {
+      item_id: p.item_id, quantity: p.quantity,
+      mirror_mode: p.mirror ? "mirror" : (p.allow_mirror ? "both" : "original"),
+      grain: p.part_grain || "any", step_angle: p.step_angle || 90, priority: p.priority || 1,
+      label: p.label || "", use_bounding_box: !!p.use_bounding_box, common_edge: !!p.common_edge,
+      min_qty: p.min_qty || 0, filler_qty: p.filler_qty || 0, pn: p.part_number,
+      layers: {}, layerDepths: {} };
+    (p.layer_roles || []).forEach(r => {
+      l.layers[r.layer] = r.role;
+      if (r.depth_mm != null) l.layerDepths[r.layer] = r.depth_mm;
+    });
+    return l;
+  });
   if (smDisp() === "in") ncConvertUnits("in");
   NC.active = true; NC.tab = "sheets"; NC.selPart = 0;
   go("laser-nests");

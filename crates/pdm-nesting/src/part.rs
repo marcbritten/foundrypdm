@@ -256,6 +256,17 @@ impl Part {
             .any(|c| crate::cnc_layers::is_blind_layer(&c.layer))
     }
 
+    /// Like [`has_blind_features`], but with an authoritative blind-layer set: a
+    /// contour is blind only when its layer is in `blind` (case-insensitive),
+    /// whatever its name. Used when the nest's part line configures the layer
+    /// roles itself ([`assemble_with_blind`]).
+    pub fn has_blind_features_in(&self, blind: &[String]) -> bool {
+        self.holes
+            .iter()
+            .chain(&self.marks)
+            .any(|c| blind.iter().any(|b| b.eq_ignore_ascii_case(&c.layer)))
+    }
+
     pub fn bbox(&self) -> &BBox {
         &self.outer.bbox
     }
@@ -333,7 +344,7 @@ pub fn assemble(
     chord_tol: f64,
     join_tol: f64,
 ) -> Result<Assembled, NestingError> {
-    assemble_layers(prims, cut_layers, mark_layers, chord_tol, join_tol, false)
+    assemble_layers(prims, cut_layers, mark_layers, &[], false, chord_tol, join_tol, false)
 }
 
 /// As [`assemble`], but every contour keeps the layer it was drawn on, and loose
@@ -349,13 +360,43 @@ pub fn assemble_keeping_layers(
     chord_tol: f64,
     join_tol: f64,
 ) -> Result<Assembled, NestingError> {
-    assemble_layers(prims, cut_layers, mark_layers, chord_tol, join_tol, true)
+    assemble_layers(prims, cut_layers, mark_layers, &[], false, chord_tol, join_tol, true)
+}
+
+/// As [`assemble`]/[`assemble_keeping_layers`], but with the part line's
+/// authoritative blind layers: a contour on one of `blind_layers` (matched
+/// case-insensitively) is blind — material under it, kept out of the area —
+/// whether or not its name is `DEPTH_<mm>`; a contour on any other layer is not
+/// blind, even if it is named `DEPTH_<mm>`. The blind layers' contours are
+/// still *cut* contours: they belong in `cut_layers`. `keep_layers` decides,
+/// as in the other two, whether contours keep their own layer name.
+pub fn assemble_with_blind(
+    prims: &[Primitive],
+    cut_layers: &[String],
+    mark_layers: &[String],
+    blind_layers: &[String],
+    chord_tol: f64,
+    join_tol: f64,
+    keep_layers: bool,
+) -> Result<Assembled, NestingError> {
+    assemble_layers(
+        prims,
+        cut_layers,
+        mark_layers,
+        blind_layers,
+        true,
+        chord_tol,
+        join_tol,
+        keep_layers,
+    )
 }
 
 fn assemble_layers(
     prims: &[Primitive],
     cut_layers: &[String],
     mark_layers: &[String],
+    blind_layers: &[String],
+    blind_authoritative: bool,
     chord_tol: f64,
     join_tol: f64,
     keep_layers: bool,
@@ -363,6 +404,15 @@ fn assemble_layers(
     let cut_set: Vec<String> = cut_layers.iter().map(|s| s.to_ascii_lowercase()).collect();
     let mark_set: Vec<String> = mark_layers.iter().map(|s| s.to_ascii_lowercase()).collect();
     let cut_attr = cut_layers.first().cloned().unwrap_or_default();
+    // A contour's blindness: the part line's own plan when it has one, else the
+    // layer-name convention (`DEPTH_<mm>`).
+    let is_blind = |name: &str| -> bool {
+        if blind_authoritative {
+            blind_layers.iter().any(|b| b.eq_ignore_ascii_case(name))
+        } else {
+            crate::cnc_layers::is_blind_layer(name)
+        }
+    };
 
     // 1. Build closed contours from closed primitives on the cut layers; loose
     //    edges are collected per layer name. Without `keep_layers` every cut
@@ -467,12 +517,13 @@ fn assemble_layers(
         }
         // Ensure hole winding is opposite to the outer (CW). We store tessellated
         // points; the solver only needs the outer, so winding is advisory.
-        // With kept layers, a blind feature (`DEPTH_<mm>`) leaves material under
-        // it: not a hole in the area.
+        // With kept layers, a blind feature leaves material under it: not a hole
+        // in the area. Blindness is the part line's plan when it has one, else
+        // the layer-name convention.
         let area = outer.abs_area()
             - holes
                 .iter()
-                .filter(|h| !(keep_layers && crate::cnc_layers::is_blind_layer(&h.layer)))
+                .filter(|h| !(keep_layers && is_blind(&h.layer)))
                 .map(|h| h.abs_area())
                 .sum::<f64>();
         parts.push(Part {
@@ -1300,5 +1351,66 @@ mod tests {
         let want = p.outer.abs_area() - p.holes.iter().map(|h| h.abs_area()).sum::<f64>();
         assert_eq!(p.holes.len(), 2);
         assert!((p.area - want).abs() < 1e-6, "{} vs {want}", p.area);
+    }
+
+    /// A 100 x 60 panel whose layers say nothing about depth: the outline on
+    /// `OUTLINE`, a through hole on `HOLES`, a pocket on `P1`, and a circle on
+    /// `DEPTH_9`. The plan decides which is blind.
+    fn named_panel() -> Vec<Primitive> {
+        let mut e = String::from("0\nSECTION\n2\nENTITIES\n");
+        for (a, b) in [
+            ((0, 0), (100, 0)),
+            ((100, 0), (100, 60)),
+            ((100, 60), (0, 60)),
+            ((0, 60), (0, 0)),
+        ] {
+            e.push_str(&format!(
+                "0\nLINE\n8\nOUTLINE\n10\n{}\n20\n{}\n11\n{}\n21\n{}\n",
+                a.0, a.1, b.0, b.1
+            ));
+        }
+        e.push_str("0\nCIRCLE\n8\nHOLES\n10\n20\n20\n20\n30\n0\n40\n5\n");
+        e.push_str("0\nCIRCLE\n8\nP1\n10\n60\n20\n20\n30\n0\n40\n15\n");
+        e.push_str("0\nCIRCLE\n8\nDEPTH_9\n10\n80\n20\n40\n30\n0\n40\n5\n");
+        e.push_str("0\nENDSEC\n0\nEOF\n");
+        let d = crate::dxf::parse(&e).unwrap();
+        crate::dxf::to_mm(&d, "mm", "mm")
+    }
+
+    #[test]
+    fn the_role_plan_makes_a_plain_named_layer_blind_and_demotes_a_depth_named_one() {
+        let prims = named_panel();
+        let cut = vec!["OUTLINE".into(), "HOLES".into(), "P1".into(), "DEPTH_9".into()];
+        // Plan: P1 is the blind one; DEPTH_9, despite its name, is cut.
+        let a =
+            assemble_with_blind(&prims, &cut, &[], &["P1".into()], 0.05, 0.01, true).unwrap();
+        let p = &a.parts[0];
+        assert!(p.has_blind_features_in(&["P1".into()]));
+        // Only P1 leaves material: the area drops the two r=5 circles.
+        let hole_areas: f64 = p
+            .holes
+            .iter()
+            .filter(|h| !h.layer.eq_ignore_ascii_case("P1"))
+            .map(|h| h.abs_area())
+            .sum();
+        let want = p.outer.abs_area() - hole_areas;
+        assert!((p.area - want).abs() < 1e-6, "{} vs {want}", p.area);
+        assert_eq!(p.holes.len(), 3);
+
+        // No plan on the same geometry: DEPTH_9 is blind by name, P1 is not.
+        let a2 = assemble_keeping_layers(&prims, &cut, &[], 0.05, 0.01).unwrap();
+        let p2 = &a2.parts[0];
+        assert!(p2.has_blind_features(), "DEPTH_9 is blind by name without a plan");
+        assert!(p2.has_blind_features_in(&["DEPTH_9".into()]));
+        assert!(!p2.has_blind_features_in(&[]), "an authoritative empty plan has no blinds");
+        // P1 and the HOLES circle come off the area; DEPTH_9 stays material.
+        let hole_areas: f64 = p2
+            .holes
+            .iter()
+            .filter(|h| h.layer != "DEPTH_9")
+            .map(|h| h.abs_area())
+            .sum();
+        let want2 = p2.outer.abs_area() - hole_areas;
+        assert!((p2.area - want2).abs() < 1e-6, "{} vs {want2}", p2.area);
     }
 }

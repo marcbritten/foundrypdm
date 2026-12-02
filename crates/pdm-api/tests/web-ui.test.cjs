@@ -461,7 +461,7 @@ test("a part line flips only when its mirror mode asks for it", async () => {
         || input("");
     },
   };
-  const context = loadFunctions(["queueLaserNest", "num"], {
+  const context = loadFunctions(["queueLaserNest", "num", "ncLineRoles", "ncPartName"], {
     NC: {
       cands: [],
       lines: [
@@ -504,7 +504,7 @@ test("nest create panel carries per-line + sheet options into the body", async (
         || input("");
     },
   };
-  const context = loadFunctions(["queueLaserNest", "num"], {
+  const context = loadFunctions(["queueLaserNest", "num", "ncLineRoles", "ncPartName"], {
     // Panel state: two lines (same item twice is allowed) + multi-sheet defs
     // + sheet/part options in the flat NC shape.
     NC: {
