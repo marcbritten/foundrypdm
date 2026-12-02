@@ -7302,6 +7302,7 @@ pub struct LaserNestPartInput {
     pub quantity: i32,
     pub layer_cut: String,
     pub layers_mark: Vec<String>,
+    pub layer_roles: Option<Vec<pdm_core::NestLayerRole>>,
     pub unit: String,
     pub mirror: bool,
     pub allow_mirror: bool,
@@ -7399,10 +7400,11 @@ pub async fn create_laser_nest_run(
             r#"INSERT INTO laser_nest_parts (
                  nest_id, org_id, item_id, file_version_id, artifact_id,
                  dxf_sha, dxf_size, part_number, revision_label, quantity,
-                 layer_cut, layers_mark, unit, mirror, allow_mirror, part_grain, ordinal,
+                 layer_cut, layers_mark, layer_roles, unit, mirror, allow_mirror,
+                 part_grain, ordinal,
                  step_angle, priority, label, use_bounding_box, common_edge, min_qty, filler_qty)
               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
-                      $18,$19,$20,$21,$22,$23,$24)"#,
+                      $18,$19,$20,$21,$22,$23,$24,$25)"#,
         )
         .bind(nest.id)
         .bind(org_id)
@@ -7416,6 +7418,7 @@ pub async fn create_laser_nest_run(
         .bind(p.quantity)
         .bind(&p.layer_cut)
         .bind(serde_json::json!(p.layers_mark))
+        .bind(p.layer_roles.as_ref().map(|r| serde_json::json!(r)))
         .bind(&p.unit)
         .bind(p.mirror)
         .bind(p.allow_mirror)

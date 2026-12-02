@@ -1022,6 +1022,39 @@ pub struct SheetMetalSpec {
 
 // ── Laser nesting (Sparrow integration) ──────────────────────────────────
 
+/// One layer of a nest part's flat pattern and the role the part line gives it
+/// on the nest. A part line's `layer_roles` is a plan over the file's layers:
+/// every layer named there has exactly one role; layers it does not name fall
+/// back to the name-based detection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NestLayerRole {
+    /// The layer name exactly as it appears in the DXF (case is kept).
+    pub layer: String,
+    /// "cut" | "blind" | "mark" | "ignore" ([`Self::ROLE_*`]).
+    pub role: String,
+    /// The blind depth in mm, present for `role == "blind"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_mm: Option<f64>,
+}
+
+impl NestLayerRole {
+    pub const ROLE_CUT: &'static str = "cut";
+    pub const ROLE_BLIND: &'static str = "blind";
+    pub const ROLE_MARK: &'static str = "mark";
+    pub const ROLE_IGNORE: &'static str = "ignore";
+
+    /// Well-formed: a known role, and a blind role with a positive finite depth.
+    pub fn is_valid(&self) -> bool {
+        match self.role.as_str() {
+            Self::ROLE_CUT | Self::ROLE_MARK | Self::ROLE_IGNORE => true,
+            Self::ROLE_BLIND => self
+                .depth_mm
+                .is_some_and(|d| d.is_finite() && d > 0.0),
+            _ => false,
+        }
+    }
+}
+
 /// An immutable, revision-bound flat-pattern DXF: the exact CAD version,
 /// generator and units a DXF was produced from.
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -1132,6 +1165,9 @@ pub struct LaserNestPart {
     pub quantity: i32,
     pub layer_cut: String,
     pub layers_mark: sqlx::types::Json<Vec<String>>,
+    /// The part line's layer-role plan; `None` for runs created without one
+    /// (auto detection or the legacy `layer_cut` / `layers_mark`).
+    pub layer_roles: Option<sqlx::types::Json<Vec<NestLayerRole>>>,
     pub unit: String,
     /// This line uses a mirror of the original geometry.
     pub mirror: bool,

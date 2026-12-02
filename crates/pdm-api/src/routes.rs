@@ -6747,6 +6747,7 @@ async fn flat_pattern_text(state: &AppState, org: Uuid, item_id: Uuid) -> Result
         file_version_id: None,
         layer_cut: None,
         layers_mark: None,
+        layer_roles: None,
         unit: None,
         quantity: 1,
         mirror: false,
@@ -6804,6 +6805,46 @@ pub async fn flat_pattern_preview(
         .header("content-type", "image/svg+xml")
         .body(axum::body::Body::from(svg))
         .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))
+}
+
+/// GET /items/{item_id}/flat-pattern/layers — the layers of the item's
+/// nestable flat pattern, each with the role the nest would guess for it:
+/// "cut", "blind" (with the depth a `DEPTH_<mm>` name carries) or "mark".
+/// The nest panel lists these as the part line's layer-role options, so a
+/// line can pin what each layer is instead of leaving it to the names.
+pub async fn flat_pattern_layers(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    owned_item(&state, org, item_id).await?;
+    let text = flat_pattern_text(&state, org, item_id).await?;
+    let dxf = pdm_nesting::dxf::parse(&text)
+        .map_err(|e| AppError(PdmError::Validation(e.to_string())))?;
+    let (_cuts, marks) = pdm_nesting::part::auto_layers(&dxf, &[]);
+    let mut layers: Vec<String> = Vec::new();
+    for p in &dxf.primitives {
+        let l = p.layer();
+        if !layers.iter().any(|x| x.eq_ignore_ascii_case(&l)) {
+            layers.push(l);
+        }
+    }
+    let rows = layers
+        .into_iter()
+        .map(|l| {
+            let depth = pdm_nesting::cnc_layers::blind_depth(&l);
+            let auto = if marks.iter().any(|m| m.eq_ignore_ascii_case(&l)) {
+                "mark"
+            } else if depth.is_some() {
+                "blind"
+            } else {
+                "cut"
+            };
+            serde_json::json!({ "layer": l, "auto": auto, "depth_mm": depth })
+        })
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({ "item_id": item_id, "layers": rows }).into())
 }
 
 /// GET /sheet-metal/flat-patterns?items=id1,id2,… — export the flat patterns
@@ -7079,6 +7120,14 @@ pub struct NestPartReq {
     /// marking. A specific layer name restricts cutting to that layer.
     pub layer_cut: Option<String>,
     pub layers_mark: Option<Vec<String>>,
+    /// A plan of what each layer of the part's flat pattern does on this nest:
+    /// "cut" (through), "blind" (needs `depth_mm`, a router cut that leaves
+    /// material under it), "mark" (follows the part, not nested) or "ignore".
+    /// Layer names are the file's own, case-sensitive. Layers the plan does
+    /// not name fall back to the name-based detection; when the plan is
+    /// absent, `layer_cut` / `layers_mark` apply instead.
+    #[serde(default)]
+    pub layer_roles: Option<Vec<pdm_core::NestLayerRole>>,
     /// Source unit override: "mm" | "in" | "unknown" (defer to the file).
     pub unit: Option<String>,
     /// Use a mirror of the original geometry for this line (default false).
@@ -7258,6 +7307,9 @@ struct PartSource {
     revision_label: String,
     layer_cut: String,
     layers_mark: Vec<String>,
+    /// The part line's layer-role plan; empty when the line relies on the
+    /// name-based detection or the legacy `layer_cut` / `layers_mark`.
+    layer_roles: Vec<pdm_core::NestLayerRole>,
     unit: String,
     mirror: bool,
     allow_mirror: bool,
@@ -8223,6 +8275,7 @@ async fn resolve_part_source(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| pdm_nesting::part::LAYER_CUT_AUTO.to_string()),
         layers_mark: req.layers_mark.clone().unwrap_or_default(),
+        layer_roles: validate_layer_roles(&req.layer_roles)?,
         unit: req.unit.clone().unwrap_or(unit),
         mirror: req.mirror,
         allow_mirror: req.allow_mirror,
@@ -8237,6 +8290,46 @@ async fn resolve_part_source(
         material: spec.as_ref().and_then(|s| s.material.clone()),
         thickness_mm: spec.as_ref().and_then(|s| s.thickness_mm),
     })
+}
+
+/// Normalise a part line's layer-role plan: reject unknown roles, blind
+/// entries without a positive depth (mm), and layers named more than once.
+/// An absent plan comes back empty (the worker keeps the legacy behaviour).
+fn validate_layer_roles(
+    roles: &Option<Vec<pdm_core::NestLayerRole>>,
+) -> Result<Vec<pdm_core::NestLayerRole>, AppError> {
+    let Some(roles) = roles else {
+        return Ok(Vec::new());
+    };
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for r in roles {
+        if r.layer.trim().is_empty() {
+            return Err(AppError(PdmError::Validation(
+                "a layer role needs a layer name".into(),
+            )));
+        }
+        let key = r.layer.trim().to_ascii_lowercase();
+        if !seen.insert(key.clone()) {
+            return Err(AppError(PdmError::Validation(format!(
+                "layer {} appears more than once in the layer roles",
+                key
+            ))));
+        }
+        if !r.is_valid() {
+            return Err(AppError(PdmError::Validation(format!(
+                "layer {}: the role must be cut, blind, mark or ignore, and a blind layer \
+                 needs a positive depth in mm",
+                r.layer
+            ))));
+        }
+    }
+    Ok(roles
+        .iter()
+        .map(|r| pdm_core::NestLayerRole {
+            layer: r.layer.trim().to_string(),
+            ..r.clone()
+        })
+        .collect())
 }
 
 /// Normalise a part grain direction to the stored canonical form (default
@@ -8499,6 +8592,11 @@ pub async fn create_laser_nest(
             quantity: req.quantity.max(1),
             layer_cut: src.layer_cut.clone(),
             layers_mark: src.layers_mark.clone(),
+            layer_roles: if src.layer_roles.is_empty() {
+                None
+            } else {
+                Some(src.layer_roles.clone())
+            },
             unit: src.unit.clone(),
             mirror: src.mirror,
             allow_mirror: src.allow_mirror,
@@ -8658,6 +8756,7 @@ pub async fn rerun_laser_nest(
             quantity: p.quantity,
             layer_cut: p.layer_cut.clone(),
             layers_mark: p.layers_mark.0.clone(),
+            layer_roles: p.layer_roles.as_ref().map(|j| j.0.clone()),
             unit: p.unit.clone(),
             mirror: p.mirror,
             allow_mirror: p.allow_mirror,
@@ -9166,6 +9265,10 @@ pub fn api_router() -> Router<AppState> {
         .route(
             "/items/{item_id}/flat-pattern/preview",
             get(flat_pattern_preview),
+        )
+        .route(
+            "/items/{item_id}/flat-pattern/layers",
+            get(flat_pattern_layers),
         )
         .route(
             "/sheet-materials",

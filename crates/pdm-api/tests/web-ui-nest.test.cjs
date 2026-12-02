@@ -385,6 +385,7 @@ test("mixed material/thickness only asks to nest anyway and creates when confirm
 test("declining the 'nest anyway' prompt keeps the panel open and does not create", async () => {
   const created = [];
   const ctx = loadNest({ confirm: () => false, api: async (m, url, body) => {
+    if (url.endsWith("/flat-pattern/layers")) return { layers: [] };
     if (url === "/laser-nests/validate") return { ok: false, problems: [], mixed_thickness: true };
     created.push(body); return { nest: { status: "queued" } };
   } });
@@ -416,4 +417,82 @@ test("downloads are named after the nest", async () => {
   await ctx.downloadNestPackage("n", "Brackets 3/4\" run");
   await ctx.downloadNestPackage("n", "  ");
   assert.deepEqual(saved, ["Brackets 3-4- run - sheet 2.dxf", "Brackets 3-4- run.zip", "nest.zip"]);
+});
+
+test("a part line pins what each of its layers is on the nest", () => {
+  const ctx = loadNest();
+  const NC = ctx.nc();
+  NC.cands = cands;
+  const l = ctx.ncDefaultLine("a");
+  NC.lines = [l];
+  // All layers on auto: the line sends no roles, the names decide.
+  assert.equal(ctx.ncLineRoles(l), undefined);
+  // One layer re-cast as cut.
+  l.layers = { BEND_UP: "cut" };
+  assert.deepEqual(plain(ctx.ncLineRoles(l)), [{ layer: "BEND_UP", role: "cut" }]);
+  // A blind layer carries its depth.
+  l.layers = { P1: "blind" };
+  l.layerDepths = { P1: 6.35 };
+  assert.deepEqual(plain(ctx.ncLineRoles(l)), [{ layer: "P1", role: "blind", depth_mm: 6.35 }]);
+  // A blind layer without a usable depth is a problem, not a role.
+  l.layerDepths = { P1: null };
+  assert.deepEqual(plain(ctx.ncLineRoles(l)), { error: "P1" });
+  l.layerDepths = { P1: 0 };
+  assert.deepEqual(plain(ctx.ncLineRoles(l)), { error: "P1" });
+  // Ignore keeps a layer out of the nest.
+  l.layers = { REF: "ignore" };
+  assert.deepEqual(plain(ctx.ncLineRoles(l)), [{ layer: "REF", role: "ignore" }]);
+});
+
+test("the layers block lists the part's layers with a role pick each", () => {
+  const ctx = loadNest();
+  const NC = ctx.nc();
+  NC.cands = cands;
+  NC.lines = [ctx.ncDefaultLine("a")];
+  const l = NC.lines[0];
+  NC.layerInfo["a"] = { status: "ok", layers: [
+    { layer: "OUTLINE", auto: "cut", depth_mm: null },
+    { layer: "BEND_UP", auto: "mark", depth_mm: null } ] };
+  const html = ctx.ncLayerBoxHtml(l);
+  assert.match(html, /id='ncLayerBox'/);
+  assert.match(html, /data-layer='OUTLINE'/);
+  assert.match(html, /data-layer='BEND_UP'/);
+  assert.match(html, /guesses mark/);
+  // Choosing blind on a layer opens its depth input.
+  l.layers = { BEND_UP: "blind" };
+  assert.match(ctx.ncLayerBoxHtml(l), /Blind depth, mm/);
+  // No layer list yet: the box is loading, not an error.
+  assert.match(ctx.ncLayerBoxHtml(ctx.ncDefaultLine("b")), /Loading the layers/);
+  // A failed list: the box says the layers stay as drawn, and offers a retry.
+  NC.layerInfo["b"] = { status: "err", err: "no flat pattern" };
+  assert.match(ctx.ncLayerBoxHtml(ctx.ncDefaultLine("b")), /as drawn/);
+  assert.match(ctx.ncLayerBoxHtml(ctx.ncDefaultLine("b")), /ncLayerRetry/);
+});
+
+test("queueing sends only the pinned layer roles, and edit-as-new restores them", async () => {
+  const bodies = [];
+  const ctx = loadNest({ api: async (m, url, body) => {
+    if (url.endsWith("/flat-pattern/layers")) return { layers: [] };
+    if (url === "/laser-nests/validate" || url === "/laser-nests") bodies.push(body);
+    if (url === "/laser-nests/validate") return { ok: true };
+    if (url === "/laser-nests") return { nest: { status: "queued" }, job: { id: "j" } };
+    return {};
+  } });
+  const NC = ctx.nc();
+  NC.cands = cands;
+  NC.lines = [ctx.ncDefaultLine("a"), ctx.ncDefaultLine("b")];
+  NC.lines[0].layers = { BEND_UP: "mark", P1: "blind" };
+  NC.lines[0].layerDepths = { P1: 4 };
+  ctx.dom.$("nc_name").value = "Roles";
+  await ctx.queueLaserNest();
+  assert.equal(bodies.length, 2, "validate + create");
+  assert.deepEqual(plain(bodies[0].parts[0].layer_roles), [
+    { layer: "BEND_UP", role: "mark" }, { layer: "P1", role: "blind", depth_mm: 4 } ]);
+  assert.equal(bodies[0].parts[1].layer_roles, undefined, "an all-auto line sends nothing");
+  // A run's part lines come back with their roles; the panel keeps them.
+  const parts = [{ item_id: "a", quantity: 2, ordinal: 1, mirror: false, allow_mirror: false,
+    layer_roles: [{ layer: "P1", role: "blind", depth_mm: 4 }] }];
+  ctx.editNestAsNew({ name: "Old" }, parts);
+  assert.deepEqual(plain(ctx.nc().lines[0].layerDepths), { P1: 4 });
+  assert.equal(ctx.nc().lines[0].layers["P1"], "blind");
 });
