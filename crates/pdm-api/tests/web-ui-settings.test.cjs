@@ -62,10 +62,11 @@ test("nest defaults are sent with the server's camelCase keys, Part source unit 
   const c = loadFunctions(["nestDefaultsBody"], { NEST_LEN_FIELDS: constValue("NEST_LEN_FIELDS") });
   const { body, bad } = c.nestDefaultsBody({ units:"mm", partUnit:"mm", width:"1200", length:"",
     margin:" 10 ", spacingX:"5", spacingY:"5", grainDirection:"along_length", nestingCorner:"lower_left",
-    guillotine:false, addPartLabels:true });
+    guillotine:false, addPartLabels:true, nestInCutouts:true });
   assert.deepEqual([...bad], []);
   for (const k of Object.keys(body)) assert(keys.includes(k), "the server would drop key " + k);
   assert.equal(body.partUnit, "mm");
+  assert.equal(body.nestInCutouts, true, "the cut-out default saves under its camelCase key");
   assert.equal(body.width, 1200);
   assert.equal(body.length, null);
   assert.equal(body.margin, 10);
