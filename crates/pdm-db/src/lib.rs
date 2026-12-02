@@ -9161,7 +9161,7 @@ mod worker_limit_parse {
     }
 }
 
-// ── Sign-in throttle (migration 36) ─────────────────────────────────────
+// ── Sign-in throttle (migration 37) ─────────────────────────────────────
 
 /// A sign-in throttle row: failures so far, and the wait or hold they caused.
 #[derive(Debug, Clone, sqlx::FromRow)]
