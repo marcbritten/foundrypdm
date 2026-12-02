@@ -18,6 +18,19 @@ Foundry PDM server. Dates are UTC.
 - `GET` and `PUT /settings/mail` accept `mode`, `jmap_session_url` and `jmap_token`. The answer reports
   `jmap_token_set` and, for the Gmail API, the client email and client ID. It never returns a token or
   the key.
+- **Laser nesting: *what each layer is*** (create panel › Parts › per-line
+  *Layers*; `layer_roles` on nest create/re-run; migration 0043 adds
+  `laser_nest_parts.layer_roles`). A part line can pin the role of each layer
+  of its flat pattern — `cut` (through), `blind` (to a `depth_mm`, a router
+  cut that leaves material under it), `mark` (bend/etch that follows the part)
+  or `ignore` (left out of the nest). Left on *Auto* (the default, or a line
+  with no plan) the layer's name decides, exactly as before; the legacy
+  `layer_cut` / `layers_mark` fields keep working. A named layer is
+  authoritative (its role and a blind depth come from the plan, not the name).
+  `GET /items/{id}/flat-pattern/layers` lists a part's flat-pattern layers with
+  the role the nest would guess, and the panel's picks are prefilled from it.
+  The plan is recorded on the part line and written to the manifest
+  (`layer_roles` + `resolved_blind_layers`).
 
 ## V.01-83 — nest in cut-outs
 
