@@ -19,6 +19,25 @@ Foundry PDM server. Dates are UTC.
   `jmap_token_set` and, for the Gmail API, the client email and client ID. It never returns a token or
   the key.
 
+## V.01-83 — nest in cut-outs
+
+### Added
+- **Laser nesting: *Nest in cut-outs*** (create panel › common parameters,
+  and org defaults in Settings › Laser nesting; `nest_in_cutouts` on nest
+  create/re-run, default off). When on, the engine seats remaining part
+  copies inside the open cut-outs of already-placed parts after each sheet
+  solves, so a run finishes on fewer sheets — material saved, not a cosmetic
+  rearrangement. Only through cut-outs seat (blind `DEPTH_*` router pockets
+  leave material underneath); the line's allowed rotations, mirror, and
+  bounding-box options are honoured; a seated copy keeps the full part
+  spacing from the hole wall and from every other part on the sheet. Seats
+  are smallest-hole-first, newest sheet first; what does not fit stays in
+  the queue for the next sheet. Seated placements are recorded with their
+  host (`laser_nest_placements.host_part_index/host_copy_index/
+  host_hole_index`, migration 0036; the run flag is
+  `laser_nests.nest_in_cutouts`) and appear as `nested_in` on each placement
+  plus `nest_in_cutouts` on the run in the manifest.
+
 ## V.01-82 — auto-update control and ArtCraft editor tracking
 
 ### Added

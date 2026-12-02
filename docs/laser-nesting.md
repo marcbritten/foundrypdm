@@ -47,9 +47,12 @@ the *original nominal curves* (not the solver's collision polygons).
    `manifest.json`: settings, parts with their item and version, and every
    placement).
 
-Mixed materials or thicknesses within one run are rejected; group them into
-separate runs. A source CAD version being superseded flags the nest **stale**
-without changing its stored outputs.
+Mixed materials or thicknesses within one run are rejected by default; the
+create panel asks whether to nest them in the same run anyway, and a confirmed
+run (or a `mixed_ok: true` create body) nests them together, recording the
+first part's material and thickness on the run. Grouping into separate runs
+is still the recommendation. A source CAD version being superseded flags the
+nest **stale** without changing its stored outputs.
 
 ## API
 
@@ -93,8 +96,12 @@ Creation body:
 values are inches and are converted. For a metric shop use `"units": "mm"` and
 millimetre values.)
 
-`stock_width_mm`, `stock_height_mm`, and `parts[].quantity` are required; the
-rest default sensibly. Per-part overrides: `file_version_id`, `layer_cut`,
+`parts[].quantity` is required. `stock_width_mm` and `stock_height_mm` are
+optional. When the request leaves them out, the org's nest default size
+applies, or the first sheet in `sheets`. With no size from any of these, the
+create fails with HTTP 422. The other values default as described under
+Defaults. `"mixed_ok": true` admits parts that do not all share the same
+material or thickness into one run. Per-part overrides: `file_version_id`,
 `layers_mark`, `unit`, `mirror`, `allow_mirror`, `grain`, `step_angle`,
 `priority`, `label`, `use_bounding_box`, `common_edge`, `min_qty`,
 `filler_qty`. The same `item_id` may appear on multiple part lines with
@@ -105,15 +112,62 @@ sheet-size definitions the worker works through *in order*: it fills each size
 up to its `quantity` (`null` = as many as needed) and moves on to the next
 until every part line is placed. A part that does not fit one size is carried
 to the later, larger sizes. `stock_width_mm`/`stock_height_mm` record the
-primary (first) sheet and are still required; omitting `sheets` keeps the
-legacy single-size run.
+primary (first) sheet. When the request leaves them out, the first sheet fills
+them. Omitting `sheets` keeps the legacy single-size run.
 
 **Defaults.** `GET /settings/nest-defaults` returns the org's saved
 create-panel defaults (sheet size, units, margins, spacing, grain, corner,
-guillotine, labels, part source unit) and `PUT` (admin) saves them; a blank
+guillotine, labels, nest-in-cut-outs, part source unit) and `PUT` (admin)
+saves them; a blank
 field keeps the panel's built-in default. `GET
 /items/{id}/flat-pattern/preview` returns an SVG of a part's flat pattern for
 the picker thumbnails.
+
+`POST /laser-nests` uses the org's saved default for every choice that the
+request leaves out. Each choice takes the first value that is set, in this
+order:
+
+1. Sheet size: the request's `stock_width_mm` or `stock_height_mm`, then the
+   first entry of `sheets`, then the org's `width` and `length`.
+2. Grain: the request's `grain_direction`, then the org's `grainDirection`,
+   then `along_length`.
+3. Nesting corner: the request's `nesting_corner`, then the org's
+   `nestingCorner`, then `lower_left`.
+4. Guillotine: the request's `guillotine`, then the org's `guillotine`, then
+   false.
+5. Part labels: the request's `add_part_labels`, then the org's
+   `addPartLabels`, then false.
+6. Part unit: the request's `default_part_unit`, then the org's `partUnit`,
+   then mm.
+7. Margin and spacing: the request's `edge_margin_mm`, `spacing_x_mm`,
+   `spacing_y_mm` or `part_gap_mm`, then the org's `margin`, `spacingX` and
+   `spacingY`, then 10 mm and 5 mm.
+
+A blank text value counts as not set. An org sheet size, margin or spacing
+below 0 makes the create fail when the create uses that value. An org sheet
+size must be above 0. The error message names the setting.
+
+The create answer has one `sources` object. It has ten keys: `margin`,
+`spacing_x`, `spacing_y`, `sheet_width`, `sheet_height`, `grain`, `corner`,
+`guillotine`, `labels` and `part_unit`. Each value is `request`,
+`org nest defaults` or `server default`. With `sheets` sent, `sheet_width` and
+`sheet_height` say `request`. Example, when the request sends the sheet width
+and the guillotine choice:
+
+```json
+"sources": {
+  "margin": "org nest defaults",
+  "spacing_x": "org nest defaults",
+  "spacing_y": "org nest defaults",
+  "sheet_width": "request",
+  "sheet_height": "org nest defaults",
+  "grain": "org nest defaults",
+  "corner": "server default",
+  "guillotine": "request",
+  "labels": "server default",
+  "part_unit": "server default"
+}
+```
 
 ### Spacing, grain, and mirrors
 
@@ -121,8 +175,10 @@ the picker thumbnails.
   (vertical). The solver enforces them exactly by dilating each part's outline
   by the spacing box before packing, so parts sit at least `spacing_x` apart in
   x when their y-ranges overlap, and at least `spacing_y` apart in y when their
-  x-ranges overlap. Omitting both falls back to `part_gap_mm` (legacy uniform),
-  then to a 5 mm default.
+  x-ranges overlap. An axis the request leaves out falls back to `part_gap_mm`
+  (legacy uniform), then to the org's nest default for that axis (`spacingX` or
+  `spacingY`), then to 5 mm. If both chosen spacings are 0 and the request has
+  no `part_gap_mm`, the run stores `part_gap_mm` 0, so the worker uses 0 too.
 - **Grain.** `grain_direction` sets the sheet's grain (along the stock *length*
   — the vertical axis — or the *width*). Each part's `grain` says whether that
   part's grain should run along or across its own long axis. When both are set,
@@ -157,11 +213,11 @@ Beyond stock, spacing, grain, and mirrors:
   *add part labels* is on), *use bounding box* (nest by the part's bounding box
   instead of its outline), *common edge*, *minimum qty*, and *filler qty*.
 - **All parts**: *add part labels* (draw P# / the part label on the sheet DXF +
-  preview), *optimized pairs*, and *fill all sheets*.
+  preview), *optimized pairs*, *fill all sheets*, and *nest in cut-outs*.
 
-Grain, spacing, mirrors, step angle, priority, bounding-box, origin, and
-nesting corner are enforced by the engine. Guillotine, common edge, fill
-direction, fill-all-sheets, optimized pairs, minimum/filler qty,
+Grain, spacing, mirrors, step angle, priority, bounding-box, origin, nesting
+corner, and nest-in-cut-outs are enforced by the engine. Guillotine, common
+edge, fill direction, fill-all-sheets, optimized pairs, minimum/filler qty,
 sheet-sheet distance, and automatic sheet origins are stored on the run and
 surfaced in the manifest and preview (the layout preferences are recorded even
 where the engine treats them as advisory).
@@ -188,6 +244,25 @@ chosen corner (`batch::snap_down`). The move is the same for every part, so
 the spacing between them is unchanged. The sheet is validated afterwards; if
 the moved layout failed, the solver's own would be kept.
 
+**Nest in cut-outs (optional, off by default).** When *nest in cut-outs* is
+on, after the solver places each sheet the engine seats remaining demand
+copies inside the open cut-outs of parts already placed on that sheet, so the
+run can finish on fewer sheets. This saves material; it is not a cosmetic
+re-arrangement — a seated copy counts as placed demand and is not placed
+again elsewhere. Only through cut-outs are seats: a blind router pocket
+(`DEPTH_*` layer) leaves material beneath it, so a copy cannot sit in it.
+Seating respects the line's own options: the copy is tried at the line's
+allowed rotations (and mirrored, if the line allows), and a line that nests by
+bounding box is seated by its outer box. A seated copy keeps the full part
+spacing from the cut-out wall and from every other part on the sheet; the
+host's outer outline does not have to keep that spacing, because the host's
+flange can legitimately overhang into its own cut-out. Seats are chosen
+smallest-hole-first (best fit), newest sheet first, and a copy that does not
+fit any hole stays in the queue for the next sheet. Seated placements are
+recorded with their host — the host part, copy, and hole index — in the
+database and in the manifest (`nested_in` on the placement,
+`nest_in_cutouts` on the run).
+
 ### Units (inches → millimetres)
 
 Everything is stored and nested internally in millimetres; the exported sheet
@@ -198,8 +273,11 @@ Two independent unit concerns are handled:
   default) and the `stock_width_mm`, `stock_height_mm`, `edge_margin_mm`, and
   `part_gap_mm` values are interpreted in that unit and converted to mm.
   Example: `"units": "in", "stock_width_mm": 48, "stock_height_mm": 96` nests
-  on a 48×96 in (1219×2438 mm) sheet. Omitted margin/gap fall back to physical
-  10 mm / 5 mm defaults.
+  on a 48×96 in (1219×2438 mm) sheet. A sheet size, margin or spacing that the
+  request leaves out comes from the org's nest defaults (see Defaults), in the
+  org's `units`. The org's `units` never change how the request's own lengths
+  are read. If the org has no margin or spacing, the margin is 10 mm and the
+  spacing is 5 mm.
 - **Part source unit.** Each part's DXF is converted to mm using this
   precedence: a per-part `unit` override → the file's `$INSUNITS` → the nest's
   `default_part_unit` → millimetres. So an inch drawing that declares

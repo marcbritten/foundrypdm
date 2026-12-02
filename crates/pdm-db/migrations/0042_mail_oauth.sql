@@ -1,4 +1,4 @@
--- Migration 0041: mail through a connected mailbox.
+-- Migration 0042: mail through a connected mailbox.
 -- A mailbox connected by a browser sign-in: Google (Gmail API) or any OpenID Connect provider
 -- (JMAP). The server keeps the refresh token sealed with the settings key and renews access tokens.
 
