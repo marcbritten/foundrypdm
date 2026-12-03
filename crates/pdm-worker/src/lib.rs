@@ -1659,7 +1659,7 @@ async fn cli_snapshot(
     .await
     {
         Err(CliFailure::Fatal(message))
-            if style != "viewport"
+            if style == "transparent"
                 && message.contains(
                     "product image exceeds its triangle/appearance/polyline admission cap",
                 ) =>
@@ -1694,10 +1694,14 @@ async fn cli_snapshot_attempt(
     let mut command = tokio::process::Command::new(cli);
     apply_cpu_limit(&mut command, cpu_cores);
     command.kill_on_drop(true).env("SOLIDCRAFT_GPU", gpu_policy);
-    if style == "viewport" {
+    let transparent_snapshot = style == "transparent-snapshot";
+    if style == "viewport" || transparent_snapshot {
         command.arg("snapshot").arg(in_path).args(["--view", "iso"]);
-        if coarse {
+        if coarse || transparent_snapshot {
             command.args(["--quality", "coarse", "--no-grid", "--no-axes"]);
+        }
+        if transparent_snapshot {
+            command.arg("--transparent");
         }
     } else {
         // The product renderer writes real straight-alpha PNG pixels. No color
@@ -1709,12 +1713,13 @@ async fn cli_snapshot_attempt(
             "60",
         ]);
     }
+    let timeout = if transparent_snapshot { 300 } else { 90 };
     let res = match run_process(
         command
             .arg("--out")
             .arg(out_png)
             .args(["--width", "512", "--height", "512"]),
-        Some(Duration::from_secs(90)),
+        Some(Duration::from_secs(timeout)),
         cancel,
     )
     .await
@@ -1866,16 +1871,15 @@ async fn render_preview(
 
     let gpu_policy = gpu_policy_for(pool, job.org_id).await;
     let style = pdm_db::get_preview_style(pool, job.org_id).await?;
-    let png = match cli_snapshot(
-        cli,
-        &tmp_in,
-        &out_png,
-        &gpu_policy,
-        &style,
-        cfg.cpu_cores,
-        cancel,
-    )
-    .await
+    let style = if style == "transparent"
+        && std::env::var("PDM_GPU_TRANSPARENT_PREVIEWS").as_deref() == Ok("1")
+    {
+        "transparent-snapshot"
+    } else {
+        &style
+    };
+    let png = match cli_snapshot(cli, &tmp_in, &out_png, &gpu_policy, style, cfg.cpu_cores, cancel)
+        .await
     {
         Ok(png) => png,
         Err(CliFailure::Fatal(direct_err)) => {
@@ -1897,7 +1901,7 @@ async fn render_preview(
                         &tmp_step,
                         &out_png,
                         &gpu_policy,
-                        &style,
+                        style,
                         cfg.cpu_cores,
                         cancel,
                     )
@@ -2541,7 +2545,7 @@ exit 4
             &dir.path().join("model.step"),
             &dir.path().join("preview.png"),
             "auto",
-            "product",
+            "transparent",
             0,
             &mut cancel,
         )

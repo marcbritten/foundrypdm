@@ -1,0 +1,23 @@
+# Enable on Orion hosts with the CIX Mali userspace driver installed.
+# Link this as pdm-dev.local.yml to include it in build-dev.sh deployments.
+# Transparent GPU snapshots require a CLI that supports snapshot --transparent.
+x-mali-device: &mali-device
+  devices:
+    - /dev/mali0
+  volumes:
+    - /etc/vulkan/icd.d/mali.json:/etc/vulkan/icd.d/mali.json:ro
+    - /opt/cixgpu-pro/lib/aarch64-linux-gnu:/opt/cixgpu-pro/lib/aarch64-linux-gnu:ro
+    - /usr/lib/aarch64-linux-gnu/libwayland-server.so.0:/usr/lib/aarch64-linux-gnu/libwayland-server.so.0:ro
+
+x-mali-environment: &mali-environment
+  LD_LIBRARY_PATH: /opt/cixgpu-pro/lib/aarch64-linux-gnu
+  XDG_RUNTIME_DIR: /tmp
+  PDM_GPU_TRANSPARENT_PREVIEWS: "1"
+
+services:
+  pdm:
+    <<: *mali-device
+    environment: *mali-environment
+  pdm-worker:
+    <<: *mali-device
+    environment: *mali-environment
