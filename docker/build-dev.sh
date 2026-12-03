@@ -31,6 +31,10 @@ elif [[ -f docker/.build-tag ]]; then
   last_tag="$(cat docker/.build-tag)"
 fi
 PDM_BUILD_TAG="${PDM_BUILD_TAG:-$(bump_tag "$last_tag")}"
+compose_files=(-f docker/pdm-dev.yml)
+if [[ -f docker/pdm-dev.local.yml ]]; then
+  compose_files+=(-f docker/pdm-dev.local.yml)
+fi
 
 # BuildKit reads .dockerignore only from the context root (the parent dir
 # that holds the CAD checkout and this repo). Skip silently where the context
@@ -42,7 +46,7 @@ fi
 
 echo "[build-dev] baking commit ${PDM_GIT_COMMIT}, build tag ${PDM_BUILD_TAG} into the image…"
 PDM_GIT_COMMIT="$PDM_GIT_COMMIT" PDM_BUILD_TAG="$PDM_BUILD_TAG" \
-  docker compose -f docker/pdm-dev.yml up -d --build pdm pdm-worker
+  docker compose "${compose_files[@]}" up -d --build pdm pdm-worker
 echo "$PDM_BUILD_TAG" > docker/.build-tag
 
 # ── verify ────────────────────────────────────────────────────────────────
