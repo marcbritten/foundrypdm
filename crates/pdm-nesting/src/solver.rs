@@ -16,6 +16,10 @@ pub enum SolverError {
     UnknownItemId(u64),
     #[error("solver placed item {id} {got} times, expected {want}")]
     BadCount { id: u64, got: usize, want: u64 },
+    /// The nest was ended while the solver ran; its process was killed. Not a
+    /// solve failure — the caller checks the end request before retrying.
+    #[error("solver ended before it finished")]
+    Ended,
 }
 
 /// One item to send to the solver (a single part shape with a demand).

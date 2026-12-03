@@ -174,7 +174,7 @@ test("projectSettingsTab writes only the placeholder and calls no new function",
   for (const name of ["renderExternalIds", "externalIdsHtml", "checkExternalSystem", "checkExternalId", "knownExternalSystems", "external-ids"]) {
     assert.ok(!body.includes(name), "projectSettingsTab must not use " + name);
   }
-  assert.equal((body.match(/renderProjectTab\(\)/g) || []).length, 4, "the four self re-renders go through renderProjectTab");
+  assert.equal((body.match(/renderProjectTab\(\)/g) || []).length, 5, "the five self re-renders go through renderProjectTab");
   assert.equal((body.match(/projectSettingsTab\(box\)/g) || []).length, 1, "only the declaration names projectSettingsTab(box)");
 });
 

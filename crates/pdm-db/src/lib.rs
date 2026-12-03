@@ -4907,7 +4907,7 @@ pub async fn home_dashboard(
 
 // ── Jobs ─────────────────────────────────────────────────────────────────
 
-const JOB_COLS: &str = "id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at, progress, progress_note";
+const JOB_COLS: &str = "id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at, progress, progress_note, cancel_requested";
 
 pub async fn enqueue_job(
     pool: &PgPool,
@@ -5028,6 +5028,60 @@ pub async fn get_job(pool: &PgPool, id: Uuid, org_id: Uuid) -> Result<Option<Job
     .fetch_optional(pool)
     .await
     .map_err(PdmError::Db)
+}
+
+/// End a job the org can still end. A `queued` job is settled to `cancelled` at
+/// once; a `running` job keeps its status and gets `cancel_requested`, which
+/// the worker's watchdog honours by killing its work and settling it via
+/// `finalize_cancelled_job`. Terminal jobs match nothing, so the caller gets
+/// `None` for both a foreign/missing job and one that just finished.
+pub async fn cancel_job(pool: &PgPool, id: Uuid, org_id: Uuid) -> Result<Option<Job>, PdmError> {
+    sqlx::query_as::<_, Job>(&format!(
+        "UPDATE jobs SET
+           status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE status END,
+           cancel_requested = CASE WHEN status = 'running' THEN true ELSE cancel_requested END,
+           progress = CASE WHEN status = 'queued' THEN NULL ELSE progress END,
+           progress_note = CASE
+                WHEN status = 'queued' THEN 'Ended'
+                WHEN status = 'running' THEN 'Ending…'
+                ELSE progress_note END,
+           updated_at = now()
+         WHERE id = $1 AND org_id = $2 AND status IN ('queued', 'running')
+         RETURNING {JOB_COLS}"
+    ))
+    .bind(id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Settle a running job the org asked to end. Fails (`false`) when the job left
+/// `running` first or was not asked to be ended — its real outcome stands.
+pub async fn finalize_cancelled_job(pool: &PgPool, job_id: Uuid) -> Result<bool, PdmError> {
+    let n = sqlx::query(
+        "UPDATE jobs SET status = 'cancelled', cancel_requested = false, last_error = '',
+                 progress = NULL, progress_note = 'Ended', updated_at = now()
+          WHERE id = $1 AND status = 'running' AND cancel_requested",
+    )
+    .bind(job_id)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(n.rows_affected() > 0)
+}
+
+/// Whether an end request is pending on a job row (set only while a running
+/// job waits for the worker to kill its work).
+pub async fn job_cancel_requested(pool: &PgPool, job_id: Uuid) -> Result<bool, PdmError> {
+    Ok(
+        sqlx::query_scalar("SELECT cancel_requested FROM jobs WHERE id = $1")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?
+            .unwrap_or(false),
+    )
 }
 
 /// Recent jobs for an organization (dashboard "processing jobs" widget).

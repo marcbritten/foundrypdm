@@ -14,6 +14,7 @@ function load(names, extra){
     document: { hidden: false, querySelector: () => null },
     ROUTE: { name: "dashboard" },
     ME: null, TOKEN: "",
+    isRole: () => true,
   }, extra));
   for (const name of names){
     const start = app.indexOf("function " + name + "(");

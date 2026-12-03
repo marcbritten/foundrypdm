@@ -68,7 +68,9 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
 - **Approvals:** `approval_requests`, `approval_decisions`.
 - **Materials:** `materials`.
 - **Audit:** `audit_events` (immutable; `action`, `object_type`, `object_id`, `actor_id`, `detail`).
-- **Jobs:** `jobs` + `job_attempts` (the worker queue: `type`, `payload`, state, attempts).
+- **Jobs:** `jobs` + `job_attempts` (the worker queue: `kind`, `payload`, state, attempts). A job
+  the organization ends settles to `cancelled`; `jobs.cancel_requested` carries the pending end on a
+  running job until the worker kills its process.
 - **Integration:** `integration_outbox` (event outbox for fan-out / webhooks).
 
 ## Invariants

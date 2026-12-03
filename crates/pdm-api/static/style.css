@@ -416,6 +416,7 @@ button.tab:focus-visible { outline-offset:-2px; }
 .jobstat.done { color:var(--ok); }
 .jobstat.failed { color:var(--err); }
 .jobstat.active { color:var(--acc); }
+.jobstat.cancelled { color:var(--dim); }
 .taskmenu { position:relative; flex:0 0 auto; }
 #taskbtn { display:inline-flex; align-items:center; gap:8px; }
 #tasklabel { max-width:14em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

@@ -2325,6 +2325,8 @@ const EVENT_LABELS = {
   "version.regenerate_preview":"queued a new preview of {t}",
   "laser_nest.create":"queued a nest", "laser_nest.rerun":"re-ran a nest",
   "laser_nest.cancel":"cancelled a nest",
+  "job.cancel_requested":"asked to end a background task",
+  "job.cancelled":"ended a background task",
   "org.branding_updated":"changed the branding colors", "org.branding_reset":"reset the branding",
   "org.branding_logo_set":"uploaded a new logo", "org.branding_logo_cleared":"removed the logo",
   "org.reading_font_updated":"changed the organization's default font",
@@ -2796,6 +2798,11 @@ function wireKebabs(container){
 }
 document.addEventListener("click", e => {
   if (!e.target.closest("#kebabmenu") && !e.target.closest("button.kebab-btn")) hideKebab();
+});
+// "End" buttons on queued or running tasks: task menu, dashboard Active jobs, Jobs page.
+document.addEventListener("click", e => {
+  const b = e.target.closest("button[data-jend]");
+  if (b) endJob(b.dataset.jend, b);
 });
 document.addEventListener("keydown", e => { if (e.key === "Escape"){ hideKebab(); hideCtx(); } });
 document.addEventListener("scroll", hideKebab, true);
@@ -4747,8 +4754,9 @@ function apprMiniTable(list){
 const JOB_KINDS = { "preview.render":"Preview", "cad.convert":"CAD conversion", "cad.solidcraft":"SolidCraft import",
   "design.analyze":"Design analysis", "sheet.flat-pattern":"Flat pattern", "laser.nest":"Nest",
   "onshape.import":"Onshape import" };
-// Job states in words. "dead" is a job that failed on its last attempt.
-const JOB_STATES = { dead:"Failed, no retries left" };
+// Job states in words. "dead" is a job that failed on its last attempt;
+// "cancelled" is one the org ended (queued or running).
+const JOB_STATES = { dead:"Failed, no retries left", cancelled:"Ended" };
 function jobStateLabel(s){ return ownEntry(JOB_STATES, String(s || "")) || humanize(s); }
 function jobKindLabel(kind){ const k = ownEntry(JOB_KINDS, String(kind || "")); return k || humanize(kind); }
 const JOB_NAMES = {
@@ -4812,10 +4820,14 @@ function taskDropHtml(jobs){
     return "<p class='dim taskempty'>Nothing is running or waiting.</p>" + foot;
   const row = j => {
     const known = typeof j.progress === "number";
-    return "<div class='taskrow'><div class='taskhd'><span>" + esc(jobName(j)) + "</span>" +
-      "<span class='dim'>" + (j.status === "queued" ? "Queued" : (known ? j.progress + "%" : "Running")) + "</span></div>" +
+    const ending = j.status === "running" && j.cancel_requested;
+    const state = j.status === "queued" ? "Queued" : (ending ? "Ending…" : (known ? j.progress + "%" : "Running"));
+    const endBtn = isRole("editor")
+      ? "<button class='small taskend' data-jend='" + esc(j.id) + "' title='End this task'>End</button>" : "";
+    return "<div class='taskrow'><div class='taskhd'><span><span>" + esc(jobName(j)) + "</span>" +
+      " <span class='dim'>" + state + "</span></span>" + endBtn + "</div>" +
       (jobDetail(j) ? "<div class='dim tasksub'>" + esc(jobDetail(j)) + "</div>" : "") +
-      (j.status === "running" ? progressBarHtml(known ? j.progress : 0, !known, true) : "") +
+      (j.status === "running" && !ending ? progressBarHtml(known ? j.progress : 0, !known, true) : "") +
       "</div>";
   };
   let html = "";
@@ -4827,6 +4839,7 @@ function jobProgressHtml(j){
   if (!j) return "";
   if (j.status === "queued") return "<span class='dim'>Queued</span>";
   if (j.status === "failed" || j.status === "dead") return "<span class='dim'>Stopped</span>";
+  if (j.status === "cancelled") return "<span class='dim'>Ended</span>";
   if (j.status === "done") return progressBarHtml(100, false, false);
   const known = typeof j.progress === "number";
   return progressBarHtml(known ? j.progress : 0, !known, false) +
@@ -4835,16 +4848,39 @@ function jobProgressHtml(j){
 function jobsTable(list){
   if (!list.length) return "<div class='empty'>No background jobs.</div>";
   const stat = s => s === "done" ? "done" : (s === "failed" || s === "dead" ? "failed" :
-    (s === "queued" || s === "pending" ? "pending" : "active"));
-  return "<table><thead><tr><th>Job</th><th>Status</th><th>Progress</th><th>Attempts</th><th>Since</th><th>Error</th></tr></thead><tbody>" +
+    (s === "cancelled" ? "cancelled" :
+    (s === "queued" || s === "pending" ? "pending" : "active")));
+  const endBtn = j => (j.status === "queued" || j.status === "running") && isRole("editor")
+    ? "<button class='small' data-jend='" + esc(j.id) + "' title='End this task'>End</button>" : "";
+  return "<table><thead><tr><th>Job</th><th>Status</th><th>Progress</th><th>Attempts</th><th>Since</th><th>Error</th><th></th></tr></thead><tbody>" +
     list.map(j => "<tr data-jid='" + esc(j.id) + "'><td title='" + esc(j.kind) + "'>" + esc(jobKindLabel(j.kind)) + "</td>" +
       "<td><span class='jobstat " + stat(j.status) + "'>" + esc(jobStateLabel(j.status)) + "</span></td>" +
       "<td>" + jobProgressHtml(j) + "</td>" +
       "<td class='muted'>" + j.attempts + "/" + j.max_attempts + "</td>" +
       "<td class='muted'>" + fmtTime(j.created_at) + "</td>" +
       "<td class='dim mono' style='max-width:170px;overflow:hidden;text-overflow:ellipsis' title='" + esc(j.last_error || "") + "'>" +
-      esc(j.last_error || "") + "</td></tr>").join("") +
+      esc(j.last_error || "") + "</td>" +
+      "<td style='white-space:nowrap'>" + endBtn(j) + "</td></tr>").join("") +
     "</tbody></table>";
+}
+// End a queued or running task: queued tasks settle at once, and the worker
+// kills a running task's process within a second of the request.
+async function endJob(id, btn){
+  if (!ME || !TOKEN || !id) return;
+  if (btn) btn.disabled = true;
+  if (!confirm("End this task? Running work is stopped where it is; queued work does not start.")) {
+    if (btn) btn.disabled = false;
+    return;
+  }
+  try {
+    await api("POST", "/jobs/" + id + "/cancel");
+    toast("Task ended.", "ok", 4000);
+  } catch(e){
+    toast("Could not end the task: " + e.message, "err", 6000);
+    if (btn) btn.disabled = false;
+    return;
+  }
+  refreshTasks();
 }
 // Header task menu. Polled with fetch so a stale sign-in does not open the
 // sign-in dialog on its own; live job events refresh it as well.
@@ -8354,8 +8390,9 @@ async function projectSettingsTab(box){
     section.innerHTML = "<h2 class='sec'>Onshape folder sync</h2>" +
       "<p class='dim'>Imports STEP files for parts and assemblies in the selected folder's direct documents, using each document's default workspace. Existing items in other projects are reported as conflicts.</p>" +
       "<div class='modal-field'><label>Onshape folder ID</label><input id='os-folder-id' value='" + esc(link ? link.folder_id : "") + "' placeholder='Onshape folder ID'></div>" +
-      "<div class='row'><button id='os-folder-save'>Link folder</button> " + (link ? "<button id='os-folder-run' class='primary'" + (link.status === "running" ? " disabled" : "") + ">" + (link.status === "running" ? "Syncing…" : "Sync now") + "</button>" : "") + "</div>" +
-      (link ? "<p class='dim'>Linked: " + esc(link.folder_name) + " · " + esc(link.status) + "</p>" : "") +
+      "<div class='row'><button id='os-folder-save'>Link folder</button> " + (link ? "<button id='os-folder-run' class='primary'" + (link.status === "running" ? " disabled" : "") + ">" + (link.status === "running" ? (link.cancel_requested ? "Ending…" : "Syncing…") : "Sync now") + "</button>" +
+        (link.status === "running" && !link.cancel_requested && isRole("editor") ? "<button id='os-folder-end' title='Stop the sync between documents; what is imported so far stands'>End sync</button>" : "") : "") + "</div>" +
+      (link ? "<p class='dim'>Linked: " + esc(link.folder_name) + " · " + esc(link.status === "cancelled" ? "ended" : link.status) + "</p>" : "") +
       (result.imported != null ? "<p>Imported or updated " + esc(result.imported) + " item(s) from " + esc(result.documents) + " document(s).</p>" : "") +
       (result.error ? "<p class='err'>" + esc(result.error) + "</p>" : "") +
       ((result.conflicts || []).length ? "<p>Conflicts:</p><ul>" + result.conflicts.map(x => "<li>" + esc(x) + "</li>").join("") + "</ul>" : "") +
@@ -8367,6 +8404,12 @@ async function projectSettingsTab(box){
     const run = $("os-folder-run");
     if (run) run.onclick = async () => {
       try { await api("POST", "/projects/" + pid + "/onshape-folder/sync", {}); await renderProjectTab(); }
+      catch(e){ toast("Onshape sync: " + e.message, "err"); }
+    };
+    const endSync = $("os-folder-end");
+    if (endSync) endSync.onclick = async () => {
+      if (!confirm("End the sync now? It stops between documents; what is imported so far stands.")) return;
+      try { await api("POST", "/projects/" + pid + "/onshape-folder/sync/end", {}); await renderProjectTab(); }
       catch(e){ toast("Onshape sync: " + e.message, "err"); }
     };
     if (link && link.status === "running") setTimeout(() => { if (section.isConnected && ROUTE.pid === pid && ROUTE._ptab === "settings") renderProjectTab(); }, 5000);
@@ -8788,6 +8831,7 @@ async function waitForVersionJob(id,button){
     const {job} = await api("GET","/jobs/"+id);
     if (job.status === "done") return true;
     if (["dead","failed"].includes(job.status)) throw new Error(job.last_error || "Processing failed");
+    if (job.status === "cancelled") throw new Error("The task was ended while it was running.");
     await new Promise(resolve=>setTimeout(resolve,1000));
   }
   throw new Error("Still processing. The Dashboard shows the progress under Active jobs. Choose the action again later to get the result.");
@@ -10043,6 +10087,7 @@ function liveWho(h){
   }
   if (h.object_type === "job")
     return h.action === "job.failed" ? "A background job failed" :
+      h.action === "job.cancelled" ? "A background job ended" :
       h.action === "job.started" ? "A background job started" : "A background job finished";
   return "Updated";
 }

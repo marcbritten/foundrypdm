@@ -348,6 +348,29 @@ writes are admin-only (403 otherwise) and are audited (`org.reading_font_updated
   required; any other face or field returns **400** and nothing is saved. The role is checked before
   the body is read (a non-admin always gets 403); bodies over 4 KiB get **413**.
 
+### Background jobs
+Background work (CAD conversion, SolidCraft import, previews, design analysis, flat patterns, laser
+nests, Onshape import) runs as a row in the `jobs` table, driven by the worker. The worker kills a
+job's process when the job is ended.
+- `GET /jobs?limit=&active=` → `{ jobs: [Job] }`. `limit` defaults to 20, at most 100. `active=1`
+  (or `true`/`yes`/`on`) returns only the queued and running jobs, in queue order.
+  **Job** includes `id`, `kind`, `status`, `payload`, `attempts`, `max_attempts`, `last_error`,
+  `created_at`, `progress` (0–100 or `null`), `progress_note` and `cancel_requested`.
+- `GET /jobs/{id}` → `{ job: Job }`. `404` for an unknown job or one of another organization.
+- `POST /jobs/{id}/cancel` (editor) → `{ job: Job }`. Ends a queued or running task. A queued task
+  settles to `cancelled` at once; a running task keeps its `running` status and gets
+  `cancel_requested: true` — the worker's watchdog kills the task's process within a second and
+  settles it to `cancelled`. An ended laser nest settles its nest row to `cancelled` too (a nest
+  that had not started is settled by this call instead). `404` for an unknown job of another
+  organization; **409** when the task is already finished (`done`, `failed`, `dead` or `cancelled`).
+  Audited as `job.cancel_requested` (object type `job`); the worker records `job.cancelled` when the
+  running task settles. Job statuses: `queued`, `running`, `done`, `failed`, `dead` and `cancelled`
+  (a task the organization ended; the portal shows it as **Ended**).
+- `POST /projects/{id}/onshape-folder/sync/end` (editor) → `{ status: "ending" }`. Ends a running
+  Onshape folder sync (`POST /projects/{id}/onshape-folder/sync`); the sync stops between documents
+  and what is imported so far stands. The link's status settles to `cancelled`. **404** when no
+  folder is linked; **409** when no sync is running.
+
 ## Gaps (roadmap)
 - **Pagination** on list endpoints (currently unbounded).
 - **Comments** (`GET/POST /items/{id}/comments`) — schema exists (0004), API not exposed.
