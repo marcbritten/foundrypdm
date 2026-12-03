@@ -5,6 +5,22 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Added
+- **Ending background tasks** (migration 0044 adds `jobs.cancel_requested`; `onshape_folder_sync`
+  gains the same flag). A queued task ends at once and settles to the new `cancelled` status (shown
+  as *Ended* in the portal); a running task gets `cancel_requested`, and the worker's watchdog kills
+  its process within a second — every task's process runs race against the end request. A task the
+  organization ended settles to `cancelled`, not `failed` (an ended laser nest settles its nest row
+  to `cancelled` too).
+  - `POST /jobs/{id}/cancel` (editor): `200` with the job; `409` when the task already finished;
+    `404` for an unknown job of the organization. Audited as `job.cancel_requested`; the worker
+    records `job.cancelled` when a running task settles.
+  - `POST /projects/{id}/onshape-folder/sync/end` (editor): ends a running Onshape folder sync; it
+    stops between documents, and what is imported so far stands. The link's status settles to
+    `cancelled`; `409` when no sync is running.
+  - `POST /laser-nests/{id}/cancel` now ends the nest's job as well: a queued run settles at once,
+    a running run is killed by the worker instead of running to the end.
+  - The task menu, the dashboard's Active jobs and the Jobs page offer an **End** button on queued
+    and running tasks; a running task shows *Ending…* until the worker settles it.
 - **Mail modes** (Settings, Mail server). Invites and password links can go through the Gmail API
   or a JMAP server, as well as SMTP. The Gmail API mode uses a Google Workspace service account with
   domain-wide delegation of `gmail.send`. Its key file is named by `PDM_GMAIL_SERVICE_ACCOUNT_FILE`.

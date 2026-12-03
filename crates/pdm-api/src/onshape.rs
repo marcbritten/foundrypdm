@@ -589,7 +589,14 @@ pub async fn sync_folder(
     let mut imported = 0usize;
     let mut errors = Vec::new();
     let mut conflicts = Vec::new();
+    let mut ended = false;
     for doc in &documents {
+        // An end request stops the sync between documents: whatever has been
+        // imported so far stands, the rest is not touched.
+        if folder_sync_end_requested(state, org, project).await? {
+            ended = true;
+            break;
+        }
         let Some(did) = doc.get("id").and_then(Value::as_str) else {
             continue;
         };
@@ -698,9 +705,28 @@ pub async fn sync_folder(
             }
         }
     }
-    Ok(
-        json!({"documents": documents.len(), "imported": imported, "conflicts": conflicts, "errors": errors}),
+    Ok(json!({
+        "documents": documents.len(), "imported": imported,
+        "conflicts": conflicts, "errors": errors, "ended": ended,
+    }))
+}
+
+/// Whether the org asked to end the project's running folder sync (checked
+/// between documents by [`sync_folder`]).
+async fn folder_sync_end_requested(
+    state: &AppState,
+    org: Uuid,
+    project: Uuid,
+) -> Result<bool, PdmError> {
+    Ok(sqlx::query_scalar(
+        "SELECT cancel_requested FROM onshape_folder_sync WHERE project_id=$1 AND org_id=$2",
     )
+    .bind(project)
+    .bind(org)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(PdmError::Db)?
+    .unwrap_or(false))
 }
 
 /// Export the Onshape element and check it in as a PDM version.

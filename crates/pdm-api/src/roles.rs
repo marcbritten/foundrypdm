@@ -114,6 +114,7 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("PUT", "/projects/{project_id}/main-assembly", Editor),
     ("PUT", "/projects/{project_id}/onshape-folder", Editor),
     ("POST", "/projects/{project_id}/onshape-folder/sync", Editor),
+    ("POST", "/projects/{project_id}/onshape-folder/sync/end", Editor),
     ("POST", "/projects/{project_id}/onshape-import", Editor),
     ("POST", "/projects/{project_id}/items", Editor),
     ("POST", "/projects/{project_id}/folders", Editor),
@@ -159,6 +160,8 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/laser-nests", Editor),
     ("POST", "/laser-nests/{id}/cancel", Editor),
     ("POST", "/laser-nests/{id}/rerun", Editor),
+    // Ending a background job: queued ones settle at once, running ones are killed by the worker.
+    ("POST", "/jobs/{id}/cancel", Editor),
     // Users, tokens and settings. Host-wide settings need a host admin, as the handler checks.
     ("POST", "/users", Admin),
     ("POST", "/users/invite", Admin),

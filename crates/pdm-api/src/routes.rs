@@ -2015,9 +2015,9 @@ pub async fn get_folder_sync(
     let settings = crate::onshape::OnshapeSettings::from_json(
         &pdm_db::get_onshape_settings(&state.pool, org).await?,
     );
-    let row: Option<(String, String, String, serde_json::Value)> = sqlx::query_as("SELECT folder_id, folder_name, status, result FROM onshape_folder_sync WHERE project_id=$1 AND org_id=$2")
+    let row: Option<(String, String, String, bool, serde_json::Value)> = sqlx::query_as("SELECT folder_id, folder_name, status, cancel_requested, result FROM onshape_folder_sync WHERE project_id=$1 AND org_id=$2")
         .bind(project).bind(org).fetch_optional(&state.pool).await.map_err(PdmError::Db)?;
-    Ok(serde_json::json!({"enabled": settings.folder_sync_enabled, "link": row.map(|(folder_id,folder_name,status,result)| serde_json::json!({"folder_id":folder_id,"folder_name":folder_name,"status":status,"result":result}))}).into())
+    Ok(serde_json::json!({"enabled": settings.folder_sync_enabled, "link": row.map(|(folder_id,folder_name,status,cancel_requested,result)| serde_json::json!({"folder_id":folder_id,"folder_name":folder_name,"status":status,"cancel_requested":cancel_requested,"result":result}))}).into())
 }
 
 pub async fn put_folder_sync(
@@ -2041,7 +2041,7 @@ pub async fn put_folder_sync(
     }
     let folder = body.folder_id.trim();
     let name = crate::onshape::folder_name(&settings, folder).await?;
-    let changed = sqlx::query("INSERT INTO onshape_folder_sync(project_id,org_id,folder_id,folder_name) VALUES($1,$2,$3,$4) ON CONFLICT(project_id) DO UPDATE SET folder_id=EXCLUDED.folder_id, folder_name=EXCLUDED.folder_name,status='idle',result='{}'::jsonb,updated_at=now() WHERE onshape_folder_sync.status <> 'running'")
+    let changed = sqlx::query("INSERT INTO onshape_folder_sync(project_id,org_id,folder_id,folder_name) VALUES($1,$2,$3,$4) ON CONFLICT(project_id) DO UPDATE SET folder_id=EXCLUDED.folder_id, folder_name=EXCLUDED.folder_name,status='idle',cancel_requested=false,result='{}'::jsonb,updated_at=now() WHERE onshape_folder_sync.status <> 'running'")
         .bind(project).bind(org).bind(folder).bind(&name).execute(&state.pool).await.map_err(PdmError::Db)?;
     if changed.rows_affected() == 0 {
         return Err(PdmError::BadRequest("Wait for the current sync to finish".into()).into());
@@ -2062,7 +2062,7 @@ pub async fn start_folder_sync(
     if !settings.folder_sync_enabled {
         return Err(PdmError::BadRequest("Onshape folder sync is disabled".into()).into());
     }
-    let folder: Option<String> = sqlx::query_scalar("UPDATE onshape_folder_sync SET status='running',result='{}'::jsonb,updated_at=now() WHERE project_id=$1 AND org_id=$2 AND status <> 'running' RETURNING folder_id")
+    let folder: Option<String> = sqlx::query_scalar("UPDATE onshape_folder_sync SET status='running',cancel_requested=false,result='{}'::jsonb,updated_at=now() WHERE project_id=$1 AND org_id=$2 AND status <> 'running' RETURNING folder_id")
         .bind(project).bind(org).fetch_optional(&state.pool).await.map_err(PdmError::Db)?;
     let folder = folder.ok_or_else(|| {
         PdmError::BadRequest("Link a folder first, or wait for the current sync".into())
@@ -2070,13 +2070,41 @@ pub async fn start_folder_sync(
     tokio::spawn(async move {
         let outcome = crate::onshape::sync_folder(&state, org, user, project, &folder).await;
         let (status, result) = match outcome {
-            Ok(v) => ("completed", v),
+            Ok(v) => {
+                // An ended sync stops between documents; what was imported stands.
+                let ended = v.get("ended").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                let status: &str = if ended { "cancelled" } else { "completed" };
+                (status, v)
+            }
             Err(e) => ("failed", serde_json::json!({"error":e.to_string()})),
         };
-        if let Err(e) = sqlx::query("UPDATE onshape_folder_sync SET status=$1,result=$2,updated_at=now() WHERE project_id=$3 AND org_id=$4")
+        if let Err(e) = sqlx::query("UPDATE onshape_folder_sync SET status=$1,cancel_requested=false,result=$2,updated_at=now() WHERE project_id=$3 AND org_id=$4")
             .bind(status).bind(result).bind(project).bind(org).execute(&state.pool).await { tracing::error!("Onshape sync status: {e}"); }
     });
     Ok(serde_json::json!({"status":"running"}).into())
+}
+
+/// POST /projects/{project_id}/onshape-folder/sync/end — end a running folder
+/// sync. The sync stops between documents; what is imported so far stands.
+pub async fn end_folder_sync(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(project): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    let n = sqlx::query("UPDATE onshape_folder_sync SET cancel_requested=true,updated_at=now() WHERE project_id=$1 AND org_id=$2 AND status='running' AND cancel_requested=false")
+        .bind(project).bind(org).execute(&state.pool).await.map_err(PdmError::Db)?
+        .rows_affected();
+    if n == 0 {
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM onshape_folder_sync WHERE project_id=$1 AND org_id=$2")
+            .bind(project).bind(org).fetch_optional(&state.pool).await.map_err(PdmError::Db)?;
+        return Err(match status {
+            None => PdmError::NotFound("No Onshape folder is linked".into()).into(),
+            Some(s) => PdmError::Conflict(format!("the sync is {s} — only a running sync can be ended")).into(),
+        });
+    }
+    Ok(serde_json::json!({"status":"ending"}).into())
 }
 
 /// DELETE /projects/{project_id} — hard-delete a project (cascades to items).
@@ -3214,6 +3242,51 @@ pub async fn get_job_handler(
     let job = pdm_db::get_job(&state.pool, id, authed.org_id)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound("job".into())))?;
+    Ok(Json(serde_json::json!({"job":job})))
+}
+
+/// POST /jobs/{id}/cancel — end a queued or running task. A queued task settles
+/// to `cancelled` at once; a running task gets `cancel_requested`, and the
+/// worker kills its process and settles it. Already-finished tasks answer 409.
+pub async fn cancel_job_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    let Some(job) = pdm_db::cancel_job(&state.pool, id, org).await? else {
+        let status = pdm_db::get_job(&state.pool, id, org)
+            .await?
+            .map(|j| j.status)
+            .ok_or_else(|| AppError(PdmError::NotFound("job".into())))?;
+        return Err(AppError(PdmError::Conflict(format!(
+            "the task is {status} — only queued or running tasks can be ended"
+        ))));
+    };
+    // A nest that never started settles with its job; a running one is settled
+    // by the worker when it kills the solve.
+    if job.kind == "laser.nest"
+        && job.status == "cancelled"
+        && let Some(nest_id) = job
+            .payload
+            .get("nest_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+    {
+        let _ = pdm_db::set_laser_nest_status(&state.pool, org, nest_id, "cancelled", None).await;
+    }
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "job.cancel_requested",
+        "job",
+        Some(id),
+        Some(serde_json::json!({ "kind": job.kind, "status": job.status })),
+    )
+    .await?;
     Ok(Json(serde_json::json!({"job":job})))
 }
 
@@ -8679,6 +8752,29 @@ pub async fn cancel_laser_nest(
     let nest = pdm_db::set_laser_nest_status(&state.pool, org, id, "cancelled", None)
         .await?
         .ok_or_else(|| AppError(PdmError::Conflict("nest already terminal".into())))?;
+    // Its queued run settles at once; its running run is ended by the worker's
+    // watchdog, which kills the solver and settles the job (the nest row is
+    // already cancelled, so the settle is a no-op for it).
+    let nest_id = id.to_string();
+    let _ = sqlx::query(
+        "UPDATE jobs SET status = 'cancelled', cancel_requested = false, last_error = '',
+                 progress = NULL, progress_note = 'Ended', updated_at = now()
+          WHERE org_id = $1 AND kind = 'laser.nest' AND status = 'queued'
+            AND payload->>'nest_id' = $2",
+    )
+    .bind(org)
+    .bind(&nest_id)
+    .execute(&state.pool)
+    .await;
+    let _ = sqlx::query(
+        "UPDATE jobs SET cancel_requested = true, progress_note = 'Ending…', updated_at = now()
+          WHERE org_id = $1 AND kind = 'laser.nest' AND status = 'running'
+            AND payload->>'nest_id' = $2",
+    )
+    .bind(org)
+    .bind(&nest_id)
+    .execute(&state.pool)
+    .await;
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -9073,6 +9169,10 @@ pub fn api_router() -> Router<AppState> {
             post(start_folder_sync),
         )
         .route(
+            "/projects/{project_id}/onshape-folder/sync/end",
+            post(end_folder_sync),
+        )
+        .route(
             "/projects/{project_id}",
             get(get_project_handler)
                 .patch(update_project)
@@ -9162,6 +9262,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/versions/{version_id}/preview", post(regenerate_preview))
         .route("/jobs/{id}", get(get_job_handler))
+        .route("/jobs/{id}/cancel", post(cancel_job_handler))
         .route("/search", get(search))
         .route("/audit", get(audit))
         .route("/events/stream", get(crate::events::stream))

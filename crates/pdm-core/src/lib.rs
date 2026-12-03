@@ -45,6 +45,9 @@ pub enum PdmError {
     IntegrityMismatch { expected: String, actual: String },
     #[error("validation error: {0}")]
     Validation(String),
+    /// The org ended the task before it finished. Not a failure: no retry.
+    #[error("task ended")]
+    Cancelled,
     #[error("database error: {0}")]
     Db(#[source] sqlx::Error),
     #[error("storage error: {0}")]
@@ -88,6 +91,7 @@ impl PdmError {
             Self::BadRequest(_) => 400,
             Self::IntegrityMismatch { .. } => 422,
             Self::Validation(_) => 422,
+            Self::Cancelled => 409,
             Self::Db(_) => 500,
             Self::Storage(_) => 502,
             Self::Internal(_) => 500,
@@ -107,6 +111,7 @@ impl PdmError {
             Self::BadRequest(_) => "bad_request",
             Self::IntegrityMismatch { .. } => "integrity_mismatch",
             Self::Validation(_) => "validation",
+            Self::Cancelled => "cancelled",
             Self::Db(_) => "db_error",
             Self::Storage(_) => "storage_error",
             Self::Internal(_) => "internal",
@@ -1254,6 +1259,9 @@ pub struct Job {
     pub progress: Option<i16>,
     /// Short stage shown beside the progress bar ("Solving layout").
     pub progress_note: String,
+    /// Set while a running job's end request waits for the worker to kill its
+    /// work; cleared when the job settles to `cancelled`.
+    pub cancel_requested: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
