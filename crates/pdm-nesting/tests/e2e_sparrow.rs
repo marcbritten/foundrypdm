@@ -368,6 +368,72 @@ fn polyline_part(points: Vec<Point>, holes: Vec<Primitive>) -> Part {
         .unwrap()
 }
 
+#[test]
+fn e2e_sparrow_seats_a_part_in_a_through_cutout() {
+    let Some(bin) = sparrow_bin() else {
+        eprintln!("SPARROW_BIN not found; skipping e2e sparrow test");
+        return;
+    };
+    let square = |side| {
+        vec![
+            Point::new(0.0, 0.0),
+            Point::new(side, 0.0),
+            Point::new(side, side),
+            Point::new(0.0, side),
+        ]
+    };
+    let parts = [
+        polyline_part(
+            square(100.0),
+            vec![Primitive::Circle {
+                layer: "cut".into(),
+                center: Point::new(50.0, 50.0),
+                radius: 30.0,
+            }],
+        ),
+        polyline_part(square(20.0), vec![]),
+    ];
+    let lines = [0, 1].map(|part| batch::NestLine {
+        part,
+        quantity: 1,
+        allow_mirror: false,
+        grain: pdm_nesting::GrainDir::Any,
+        step_angle: 90.0,
+        priority: 1,
+        use_bounding_box: false,
+        label: String::new(),
+    });
+    let cfg = NestConfig {
+        stock_width: 220.0,
+        stock_height: 150.0,
+        edge_margin: 5.0,
+        gap_x: 5.0,
+        gap_y: 5.0,
+        nest_in_cutouts: true,
+        time_budget_sec: 60,
+        max_sheets: 1,
+        ..Default::default()
+    };
+    let sheets = batch::run_batch(&lines, &parts, &cfg, |inst| run_sparrow(&bin, inst))
+        .expect("both parts on one sheet");
+    let placements = &sheets[0].layout.placements;
+    assert_eq!(placements.len(), 2);
+    let host = placements.iter().find(|p| p.part_index == 0).unwrap();
+    let child = placements.iter().find(|p| p.part_index == 1).unwrap();
+    assert_eq!(
+        child.host,
+        Some(sheet::HostRef {
+            part_index: 0,
+            copy_index: 0,
+            hole: 0,
+        })
+    );
+    let center = host.transform.apply(Point::new(50.0, 50.0));
+    for &point in &parts[1].outer.points {
+        assert!(child.transform.apply(point).minus(center).len() <= 25.001);
+    }
+}
+
 fn seg_dist(p1: Point, p2: Point, q: Point) -> f64 {
     let (dx, dy) = (p2.x - p1.x, p2.y - p1.y);
     let l2 = dx * dx + dy * dy;

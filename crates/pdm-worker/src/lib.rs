@@ -1222,6 +1222,8 @@ async fn run_laser_nest(
                 .map(|q| q.max(0) as u32)
                 .unwrap_or(base_cfg.max_sheets);
             def_cfg.max_sheets = cap.max(1).min(base_cfg.max_sheets.max(1));
+            // Keep fulfilled lines at zero quantity so placement and host indices
+            // still match the geometry, demand counters, and export metadata.
             let def_lines: Vec<pdm_nesting::batch::NestLine> = solve_lines0
                 .iter()
                 .enumerate()
@@ -1230,11 +1232,7 @@ async fn run_laser_nest(
                     l.quantity = remaining[i];
                     l
                 })
-                .filter(|l| l.quantity > 0)
                 .collect();
-            if def_lines.is_empty() {
-                continue;
-            }
             let oracle = |inst: &pdm_nesting::solver::SolverInstance| {
                 run_sparrow_blocking(
                     &solve_bin,

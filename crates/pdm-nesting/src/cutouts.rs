@@ -1,21 +1,21 @@
-//! Nest remaining copies into the cut-outs (holes) of already placed copies.
+//! Seat copies inside through cut-outs in a solved sheet layout.
 //!
 //! The solver treats each part as its opaque dilated outline, so it never seats
-//! one part inside another's fully enclosed hole. When a run's demand exceeds
-//! what the sheets' open space holds, this pass pulls copies out of the demand
-//! queue and seats them into the cut-outs of copies on the placed sheets, so
-//! the run uses fewer sheets. A nested copy keeps its line's allowed rotations
-//! and mirror setting, and sits the full part spacing from the cut-out wall.
+//! one part inside another's fully enclosed hole. This pass gives queued copies
+//! first access to the cut-outs, then moves eligible copies already on the new
+//! sheet. A nested copy keeps its line's allowed rotations and mirror setting,
+//! and sits the full part spacing from the cut-out wall.
 //!
 //! The pass is opportunistic: a copy that fits no cut-out stays in the queue
 //! for a later sheet. It is deterministic (demand order, smallest containing
 //! hole first, first position found).
 
+use crate::NestConfig;
 use crate::batch::{self, BatchSheet, NestLine};
 use crate::geom::{BBox, Point, Transform};
 use crate::part::Part;
 use crate::sheet::{self, CopyRef, HostRef, SheetLayout, StockMapping};
-use crate::NestConfig;
+use std::borrow::Cow;
 use std::time::Instant;
 
 /// A cut-out that can seat a copy: the host placement, the host part's hole
@@ -32,7 +32,7 @@ struct HoleSlot {
 /// The sheets are updated in place (their layouts gain placements with
 /// `host` set, and `copies` gains the pulled refs). `deadline` caps the wall
 /// clock the pass may take; the caller's overall budget still applies.
-/// Returns how many copies were nested.
+/// Returns how many queued copies were nested.
 pub fn pull_into_cutouts(
     remaining: &mut Vec<CopyRef>,
     sheets: &mut [BatchSheet],
@@ -54,12 +54,25 @@ pub fn pull_into_cutouts(
         let c = remaining[i];
         let line = &lines[c.part];
         let part = &parts[line.part];
-        let placed = (0..sheets.len())
-            .rev()
-            .find(|&s| try_sheet(c, line, part, &mut sheets[s], parts, cfg, required));
+        let placed = sheets.iter_mut().rev().find_map(|sheet| {
+            let placement = find_seat(
+                c,
+                line,
+                part,
+                &sheet.layout,
+                lines,
+                parts,
+                cfg,
+                required,
+                deadline,
+            )?;
+            sheet.layout.placements.push(placement);
+            sheet.layout.utilization += part.area / (cfg.stock_width * cfg.stock_height);
+            Some(sheet)
+        });
         match placed {
-            Some(s) => {
-                sheets[s].copies.push(c);
+            Some(sheet) => {
+                sheet.copies.push(c);
                 remaining.remove(i);
                 nested += 1;
             }
@@ -69,25 +82,80 @@ pub fn pull_into_cutouts(
     nested
 }
 
-/// Whether copy `c` can be seated in one of `sheet`'s cut-outs. On success the
-/// placement is appended to the sheet's layout (with its `host` set) and true
-/// is returned.
-fn try_sheet(
+/// Free open stock by moving already placed copies into through cut-outs.
+pub(crate) fn seat_placed_copies(
+    sheet: &mut BatchSheet,
+    lines: &[NestLine],
+    parts: &[Part],
+    cfg: &NestConfig,
+    mapping: &StockMapping,
+    deadline: Instant,
+) {
+    if !sheet.layout.placements.iter().any(|p| {
+        parts[lines[p.part_index].part]
+            .holes
+            .iter()
+            .any(|h| !h.blind)
+    }) {
+        return;
+    }
+    for &c in &sheet.copies {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let placements = &sheet.layout.placements;
+        let Some(index) = placements
+            .iter()
+            .position(|p| p.part_index == c.part && p.copy_index == c.copy && p.host.is_none())
+        else {
+            continue;
+        };
+        // A relocated host would leave its seated copies behind.
+        if placements.iter().any(|p| {
+            p.host
+                .is_some_and(|h| h.part_index == c.part && h.copy_index == c.copy)
+        }) {
+            continue;
+        }
+        let line = &lines[c.part];
+        if let Some(placement) = find_seat(
+            c,
+            line,
+            &parts[line.part],
+            &sheet.layout,
+            lines,
+            parts,
+            cfg,
+            mapping.spacing(),
+            deadline,
+        ) {
+            sheet.layout.placements[index] = placement;
+        }
+    }
+}
+
+fn find_seat(
     c: CopyRef,
     line: &NestLine,
     part: &Part,
-    sheet: &mut BatchSheet,
+    layout: &SheetLayout,
+    lines: &[NestLine],
     parts: &[Part],
     cfg: &NestConfig,
     required: f64,
-) -> bool {
-    for slot in hole_slots(&sheet.layout, parts) {
+    deadline: Instant,
+) -> Option<sheet::SheetPlacement> {
+    for slot in hole_slots(layout, lines, parts) {
+        if Instant::now() >= deadline {
+            break;
+        }
         if slot.host == c {
             continue;
         }
-        if let Some(t) = try_slot(line, part, &slot, &sheet.layout, parts, cfg, required)
-        {
-            sheet.layout.placements.push(sheet::SheetPlacement {
+        if let Some(t) = try_slot(
+            c, line, part, &slot, layout, lines, parts, cfg, required, deadline,
+        ) {
+            return Some(sheet::SheetPlacement {
                 part_index: c.part,
                 copy_index: c.copy,
                 item_id: ((c.part as u64) << 32) | (c.copy as u64),
@@ -98,21 +166,20 @@ fn try_sheet(
                     hole: slot.hole,
                 }),
             });
-            return true;
         }
     }
-    false
+    None
 }
 
 /// The sheet's nestable cut-outs, in stock space, smallest first (best fit).
-fn hole_slots(layout: &SheetLayout, parts: &[Part]) -> Vec<HoleSlot> {
+fn hole_slots(layout: &SheetLayout, lines: &[NestLine], parts: &[Part]) -> Vec<HoleSlot> {
     let mut v = Vec::new();
     for pl in &layout.placements {
-        let part = &parts[pl.part_index];
+        let part = &parts[lines[pl.part_index].part];
         for (hi, h) in part.holes.iter().enumerate() {
             // A blind feature (a router `DEPTH_<mm>` pocket) leaves material
             // under it: not a cut-out a part can sit in.
-            if crate::cnc_layers::is_blind_layer(&h.layer) {
+            if h.blind {
                 continue;
             }
             let points: Vec<Point> = h.points.iter().map(|p| pl.transform.apply(*p)).collect();
@@ -134,57 +201,79 @@ fn hole_slots(layout: &SheetLayout, parts: &[Part]) -> Vec<HoleSlot> {
     v
 }
 
-/// A stock-space transform seating the copy in `slot`, or None.
-fn try_slot(
-    line: &NestLine,
-    part: &Part,
-    slot: &HoleSlot,
-    layout: &SheetLayout,
-    parts: &[Part],
-    cfg: &NestConfig,
-    required: f64,
-) -> Option<Transform> {
-    // The nominal shape to seat: the outline, or the outer bounding box when
-    // the line nests by box (the solver's collision choice for that line).
-    let box_ring: Vec<Point> = {
-        let bb = &part.outer.bbox;
-        vec![
+fn collision_ring<'a>(part: &'a Part, line: &NestLine) -> Cow<'a, [Point]> {
+    if line.use_bounding_box {
+        let bb = part.outer.bbox;
+        Cow::Owned(vec![
             Point::new(bb.min_x, bb.min_y),
             Point::new(bb.max_x, bb.min_y),
             Point::new(bb.max_x, bb.max_y),
             Point::new(bb.min_x, bb.max_y),
-        ]
-    };
-    let local: &[Point] = if line.use_bounding_box { &box_ring } else { &part.outer.points };
+        ])
+    } else {
+        Cow::Borrowed(&part.outer.points)
+    }
+}
 
-    // Every other placed copy's stock-space outer outline, for the collision
-    // check. The host's own outer ring is skipped: the shape is inside the
-    // host's cut-out, and the wall that must keep the spacing is the cut-out's
-    // (measured above), not the host's outer boundary, which the shape's
-    // nearest approach can legitimately undercut by the host's flange.
-    let others: Vec<(usize, Vec<Point>, BBox)> = layout
+/// A stock-space transform seating the copy in `slot`, or None.
+fn try_slot(
+    c: CopyRef,
+    line: &NestLine,
+    part: &Part,
+    slot: &HoleSlot,
+    layout: &SheetLayout,
+    lines: &[NestLine],
+    parts: &[Part],
+    cfg: &NestConfig,
+    required: f64,
+    deadline: Instant,
+) -> Option<Transform> {
+    // The nominal shape to seat: the outline, or the outer bounding box when
+    // the line nests by box (the solver's collision choice for that line).
+    let local = collision_ring(part, line);
+
+    // The host's cut-out wall provides clearance for the seat. If the host
+    // itself sits in a cut-out, its placement also clears the ancestor walls.
+    let mut excluded = vec![c, slot.host];
+    let mut host = slot.host;
+    while let Some(parent) = layout.placements.iter().find_map(|p| {
+        (p.part_index == host.part && p.copy_index == host.copy)
+            .then_some(p.host)
+            .flatten()
+    }) {
+        host = CopyRef {
+            part: parent.part_index,
+            copy: parent.copy_index,
+        };
+        excluded.push(host);
+    }
+    let others: Vec<(Vec<Point>, BBox)> = layout
         .placements
         .iter()
-        .enumerate()
-        .filter_map(|(i, pl)| {
-            if pl.part_index == slot.host.part && pl.copy_index == slot.host.copy {
+        .filter_map(|pl| {
+            if excluded.contains(&CopyRef {
+                part: pl.part_index,
+                copy: pl.copy_index,
+            }) {
                 return None;
             }
-            let points = parts[pl.part_index]
-                .outer
-                .points
+            let other_line = &lines[pl.part_index];
+            let points = collision_ring(&parts[other_line.part], other_line)
                 .iter()
                 .map(|p| pl.transform.apply(*p))
                 .collect::<Vec<_>>();
             let bbox = BBox::from_points(points.iter().copied())?;
-            Some((i, points, bbox))
+            Some((points, bbox))
         })
         .collect();
     let (w, h) = (cfg.stock_width, cfg.stock_height);
     let m = cfg.edge_margin;
 
     for rot in batch::line_rotations(cfg, part, line) {
-        for refl in [false, true].into_iter().filter(|f| !f || line.allow_mirror) {
+        for refl in [false, true]
+            .into_iter()
+            .filter(|f| !f || line.allow_mirror)
+        {
             // Reflect across the local x axis, then rotate CCW: the
             // `Transform::apply` order, with no translation yet.
             let oriented: Vec<Point> = local
@@ -195,11 +284,13 @@ fn try_slot(
                     Point::new(p.x * r.cos() - p.y * r.sin(), p.x * r.sin() + p.y * r.cos())
                 })
                 .collect();
-            let Some(ob) = BBox::from_points(oriented.iter().copied()) else { continue };
+            let Some(ob) = BBox::from_points(oriented.iter().copied()) else {
+                continue;
+            };
             // The wall clearance must hold on both sides of the shape's
             // extent: its bounding box needs the spacing inside the hole's.
-            if ob.width() + required > slot.bbox.width() + 1e-9
-                || ob.height() + required > slot.bbox.height() + 1e-9
+            if ob.width() + 2.0 * required > slot.bbox.width() + 1e-9
+                || ob.height() + 2.0 * required > slot.bbox.height() + 1e-9
             {
                 continue;
             }
@@ -242,6 +333,9 @@ fn try_slot(
             };
             for ty in ys.iter() {
                 'pos: for tx in xs.iter() {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
                     let t = Transform {
                         reflected: refl,
                         rotation_deg: rot,
@@ -256,13 +350,17 @@ fn try_slot(
                     }
                     // Containment: with the rings that far apart, every vertex
                     // inside the hole ring means the whole shape inside it.
-                    if !stock.iter().all(|p| crate::geom::point_in_ring(*p, &slot.points)) {
+                    if !stock
+                        .iter()
+                        .all(|p| crate::geom::point_in_ring(*p, &slot.points))
+                    {
                         continue;
                     }
                     // The stock margins: the shape sits in a hole that sits in a
                     // placed part that sits in the margins — checked anyway.
-                    if stock.iter().any(|p| p.x < m - 1e-3 || p.y < m - 1e-3 || p.x > w - m + 1e-3 || p.y > h - m + 1e-3)
-                    {
+                    if stock.iter().any(|p| {
+                        p.x < m - 1e-3 || p.y < m - 1e-3 || p.x > w - m + 1e-3 || p.y > h - m + 1e-3
+                    }) {
                         continue;
                     }
                     // Every other copy's outline keeps the requested spacing
@@ -270,13 +368,16 @@ fn try_slot(
                     // candidate's bounding box in stock space, for the prefilter.
                     let (cmin_x, cmax_x) = (ob.min_x + tx, ob.max_x + tx);
                     let (cmin_y, cmax_y) = (ob.min_y + ty, ob.max_y + ty);
-                    for (_i, opp, obb) in &others {
+                    for (opp, obb) in &others {
                         let x_gap = cmin_x.max(obb.min_x) - cmax_x.min(obb.max_x);
                         let y_gap = cmin_y.max(obb.min_y) - cmax_y.min(obb.max_y);
                         if x_gap > required || y_gap > required {
                             continue;
                         }
-                        if sheet::min_ring_distance(&stock, opp) + sheet::SPACING_TOL < required {
+                        if sheet::min_ring_distance(&stock, opp) + sheet::SPACING_TOL < required
+                            || crate::geom::point_in_ring(stock[0], opp)
+                            || crate::geom::point_in_ring(opp[0], &stock)
+                        {
                             continue 'pos;
                         }
                     }
@@ -360,7 +461,10 @@ mod tests {
         }];
         placements.extend(layout_extra);
         BatchSheet {
-            copies: vec![CopyRef { part: host.0, copy: host.1 }],
+            copies: vec![CopyRef {
+                part: host.0,
+                copy: host.1,
+            }],
             layout: SheetLayout {
                 placements,
                 strip_width: 100.0,
@@ -369,6 +473,63 @@ mod tests {
             },
             strip_width: 100.0,
         }
+    }
+
+    #[test]
+    fn batch_uses_the_cutout_even_when_every_copy_fits_in_open_stock() {
+        let parts = [
+            plate_with_cutout(300.0, 300.0, None),
+            plate_with_cutout(100.0, 100.0, Some(60.0)),
+            plate_with_cutout(20.0, 20.0, None),
+        ];
+        // A fulfilled line keeps its index when the worker advances to a
+        // smaller stock size, even if its part could not fit the new stock.
+        let lines = [line(0, 0), line(1, 1), line(2, 1)];
+        let mut cfg = NestConfig {
+            stock_width: 200.0,
+            stock_height: 130.0,
+            edge_margin: 5.0,
+            gap_x: 5.0,
+            gap_y: 5.0,
+            max_sheets: 1,
+            ..Default::default()
+        };
+        let oracle = |instance: &crate::solver::SolverInstance| {
+            Ok(crate::solver::SolverSolution {
+                strip_width: 135.0,
+                placed: instance
+                    .items
+                    .iter()
+                    .map(|item| crate::solver::Placed {
+                        item_id: item.id,
+                        reflected: false,
+                        rotation_deg: 0.0,
+                        translation: [5.0 + 110.0 * (item.part_index - 1) as f64, 5.0],
+                    })
+                    .collect(),
+            })
+        };
+        let ordinary = batch::run_batch(&lines, &parts, &cfg, oracle).unwrap();
+        assert!(
+            ordinary[0]
+                .layout
+                .placements
+                .iter()
+                .all(|p| p.host.is_none())
+        );
+
+        cfg.nest_in_cutouts = true;
+        let nested = batch::run_batch(&lines, &parts, &cfg, oracle).unwrap();
+        assert_eq!(nested[0].copies, ordinary[0].copies);
+        assert_eq!(nested[0].layout.utilization, ordinary[0].layout.utilization);
+        assert_eq!(
+            nested[0].layout.placements[1].host,
+            Some(HostRef {
+                part_index: 1,
+                copy_index: 0,
+                hole: 0,
+            })
+        );
     }
 
     #[test]
@@ -412,12 +573,14 @@ mod tests {
             &mapping,
             Instant::now() + std::time::Duration::from_secs(10),
         );
-        assert_eq!(nested, 4, "the 60 mm hole seats four 20 mm copies (a 2x2 with 5 mm gaps), not five");
+        assert_eq!(
+            nested, 4,
+            "the 60 mm hole seats four 20 mm copies (a 2x2 with 5 mm gaps), not five"
+        );
         assert_eq!(remaining.len(), 1, "the fifth copy waits for a later sheet");
         let pl = &sheets[0].layout.placements;
         assert_eq!(pl.len(), 5);
-        let host_pts: Vec<Point> = parts[0]
-            .holes[0]
+        let host_pts: Vec<Point> = parts[0].holes[0]
             .points
             .iter()
             .map(|p| pl[0].transform.apply(*p))
@@ -597,7 +760,7 @@ mod tests {
                 closed: true,
             },
         ];
-        let host = crate::part::assemble_keeping_layers(
+        let legacy_host = crate::part::assemble_keeping_layers(
             &prims,
             &["OUTLINE".to_string(), "DEPTH_5".to_string()],
             &[],
@@ -608,9 +771,22 @@ mod tests {
         .parts
         .pop()
         .unwrap();
-        assert_eq!(host.holes.len(), 1, "the pocket is a hole contour");
-        let small = plate_with_cutout(20.0, 20.0, None);
-        let parts = vec![host, small];
+        let cut_layers = ["OUTLINE".to_string(), "DEPTH_5".to_string()];
+        let role_host = |blind_layers: &[String]| {
+            crate::part::assemble_with_blind(
+                &prims,
+                &cut_layers,
+                &[],
+                blind_layers,
+                0.05,
+                0.01,
+                true,
+            )
+            .unwrap()
+            .parts
+            .pop()
+            .unwrap()
+        };
         let lines = vec![line(0, 1), line(1, 1)];
         let cfg = NestConfig {
             stock_width: 400.0,
@@ -624,27 +800,35 @@ mod tests {
             ..Default::default()
         };
         let mapping = StockMapping::from_config(&cfg).unwrap();
-        let mut sheets = vec![sheet_with(
-            (0, 0),
-            Transform {
-                reflected: false,
-                rotation_deg: 0.0,
-                tx: 100.0,
-                ty: 100.0,
-            },
-            vec![],
-        )];
-        let mut remaining = vec![CopyRef { part: 1, copy: 0 }];
-        let nested = pull_into_cutouts(
-            &mut remaining,
-            &mut sheets,
-            &lines,
-            &parts,
-            &cfg,
-            &mapping,
-            Instant::now() + std::time::Duration::from_secs(10),
-        );
-        assert_eq!(nested, 0, "no through cut-out, so nothing is pulled in");
+        for (host, expected) in [
+            (legacy_host, 0),
+            (role_host(&["depth_5".into()]), 0),
+            (role_host(&[]), 1),
+        ] {
+            assert_eq!(host.holes.len(), 1);
+            let parts = [host, plate_with_cutout(20.0, 20.0, None)];
+            let mut sheets = vec![sheet_with(
+                (0, 0),
+                Transform {
+                    reflected: false,
+                    rotation_deg: 0.0,
+                    tx: 100.0,
+                    ty: 100.0,
+                },
+                vec![],
+            )];
+            let mut remaining = vec![CopyRef { part: 1, copy: 0 }];
+            let nested = pull_into_cutouts(
+                &mut remaining,
+                &mut sheets,
+                &lines,
+                &parts,
+                &cfg,
+                &mapping,
+                Instant::now() + std::time::Duration::from_secs(10),
+            );
+            assert_eq!(nested, expected);
+        }
     }
 
     #[test]
@@ -728,7 +912,10 @@ mod tests {
             &mapping,
             Instant::now() + std::time::Duration::from_secs(10),
         );
-        assert_eq!(nested, 1, "the 60 mm hole with 5 mm walls holds one 40 mm copy");
+        assert_eq!(
+            nested, 1,
+            "the 60 mm hole with 5 mm walls holds one 40 mm copy"
+        );
         assert_eq!(sheets[0].layout.placements.len(), 2);
     }
 }

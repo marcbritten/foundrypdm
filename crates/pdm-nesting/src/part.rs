@@ -173,6 +173,8 @@ fn arc_segments(radius: f64, total_deg: f64, chord_tol: f64) -> usize {
 pub struct Contour {
     pub edges: Vec<Edge>,
     pub layer: String,
+    /// The layer's resolved role leaves material beneath this contour.
+    pub(crate) blind: bool,
     /// Tessellated polygon (CCW for the outer, CW for holes) — `points`.
     pub points: Vec<Point>,
     pub bbox: BBox,
@@ -229,6 +231,7 @@ fn build_contour_min(
     Some(Contour {
         edges: edges.to_vec(),
         layer: layer.to_string(),
+        blind: false,
         points: pts,
         bbox,
         area,
@@ -462,7 +465,8 @@ fn assemble_layers(
     // 3. Materialize contours.
     let mut contours: Vec<Contour> = Vec::new();
     for (c, layer) in closed.iter().chain(&open_chains) {
-        if let Some(cont) = build_contour(c, layer, chord_tol) {
+        if let Some(mut cont) = build_contour(c, layer, chord_tol) {
+            cont.blind = keep_layers && is_blind(layer);
             contours.push(cont);
         }
     }
@@ -523,7 +527,7 @@ fn assemble_layers(
         let area = outer.abs_area()
             - holes
                 .iter()
-                .filter(|h| !(keep_layers && is_blind(&h.layer)))
+                .filter(|h| !h.blind)
                 .map(|h| h.abs_area())
                 .sum::<f64>();
         parts.push(Part {
@@ -736,6 +740,7 @@ fn translate_contour(c: &Contour, dx: f64, dy: f64) -> Contour {
             })
             .collect(),
         layer: c.layer.clone(),
+        blind: c.blind,
         points: c.points.iter().map(|p| tr(*p)).collect(),
         bbox: crate::geom::BBox {
             min_x: c.bbox.min_x + dx,
@@ -802,6 +807,7 @@ pub fn mirror_part(part: &Part) -> Part {
         outer: Contour {
             edges: part.outer.edges.iter().map(mirror_edge).collect(),
             layer: part.outer.layer.clone(),
+            blind: part.outer.blind,
             points: part
                 .outer
                 .points
@@ -825,6 +831,7 @@ pub fn mirror_part(part: &Part) -> Part {
             .map(|h| Contour {
                 edges: h.edges.iter().map(mirror_edge).collect(),
                 layer: h.layer.clone(),
+                blind: h.blind,
                 points: h.points.iter().map(|p| Point::new(p.x, -p.y)).collect(),
                 bbox: crate::geom::BBox {
                     min_x: h.bbox.min_x,
@@ -841,6 +848,7 @@ pub fn mirror_part(part: &Part) -> Part {
             .map(|m| Contour {
                 edges: m.edges.iter().map(mirror_edge).collect(),
                 layer: m.layer.clone(),
+                blind: m.blind,
                 points: m.points.iter().map(|p| Point::new(p.x, -p.y)).collect(),
                 bbox: crate::geom::BBox {
                     min_x: m.bbox.min_x,
