@@ -253,10 +253,10 @@ the moved layout failed, the solver's own would be kept.
 
 **Nest in cut-outs (optional, off by default).** When *nest in cut-outs* is
 on, after the solver places each sheet the engine seats remaining demand
-copies inside the open cut-outs of parts already placed on that sheet, so the
-run can finish on fewer sheets. This saves material; it is not a cosmetic
-re-arrangement — a seated copy counts as placed demand and is not placed
-again elsewhere. Only through cut-outs are seats: a blind router pocket
+copies inside open cut-outs so the run can finish on fewer sheets. It also
+moves copies already on the new sheet into available cut-outs to free open
+stock. Each seated copy counts once toward demand. Only through cut-outs are
+seats. A blind router pocket
 (`DEPTH_*` layer) leaves material beneath it, so a copy cannot sit in it.
 Seating respects the line's own options: the copy is tried at the line's
 allowed rotations (and mirrored, if the line allows), and a line that nests by

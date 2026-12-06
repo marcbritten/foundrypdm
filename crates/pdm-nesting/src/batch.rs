@@ -72,7 +72,7 @@ pub struct BatchSheet {
 pub fn precheck(lines: &[NestLine], parts: &[Part], cfg: &NestConfig) -> Result<(), BatchError> {
     let usable_w = cfg.stock_width - 2.0 * cfg.edge_margin;
     let usable_h = cfg.stock_height - 2.0 * cfg.edge_margin;
-    for line in lines {
+    for line in lines.iter().filter(|line| line.quantity > 0) {
         let p = &parts[line.part];
         let bb = p.outer.bbox;
         let rots = line_rotations(cfg, p, line);
@@ -354,6 +354,14 @@ pub fn run_batch<F: Fn(&SolverInstance) -> Result<SolverSolution, solver::Solver
             crate::cutouts::pull_into_cutouts(
                 &mut remaining,
                 &mut sheets,
+                lines,
+                parts,
+                cfg,
+                &mapping,
+                start + budget,
+            );
+            crate::cutouts::seat_placed_copies(
+                sheets.last_mut().unwrap(),
                 lines,
                 parts,
                 cfg,
