@@ -207,12 +207,12 @@
     dialog.setAttribute("aria-label", "SolidCraft web editor");
     dialog.innerHTML = "<div class='web-editor-layout'><div class='web-editor-bar'>" +
       "<strong></strong><button data-original>Download original</button>" +
-      "<button data-edited disabled>Download edited file</button>" +
+      "<button data-edited disabled>Save local copy</button>" +
       "<button data-checkin disabled>Check in</button>" +
       "<button data-close>Close editor</button></div>" +
       "<div class='banner' data-ask role='alertdialog' aria-label='Close SolidCraft?' style='display:none'>" +
-      "<span style='flex:1 1 16rem'><b>Close SolidCraft?</b> Changes that are not checked in will be lost.</span>" +
-      "<button data-ask-save>Check in</button><button data-ask-download>Download design</button>" +
+      "<span style='flex:1 1 16rem'><b>Close SolidCraft?</b> Check in your changes or save a local copy before closing.</span>" +
+      "<button data-ask-save>Check in</button><button data-ask-download>Save local copy</button>" +
       "<button class='danger' data-ask-discard>Discard changes</button><button data-ask-keep>Keep editing</button></div>" +
       "<div class='web-editor-status' role='status'></div><iframe></iframe></div>";
     const find = s => dialog.querySelector(s);
@@ -298,7 +298,7 @@
       try {
         const snapshot = await scEditedBytes(frame, "pdm-checkin-" + Date.now() + ".sc");
         download(snapshot, downloadName);
-        status.textContent = "Edited file downloaded." + (checkin ? " Use Check in to check in the current design." : "");
+        status.textContent = "Local copy downloaded." + (checkin ? " Use Check in to check in the current design." : "");
         return true;
       } catch(e){
         if (pending){
@@ -332,7 +332,7 @@
           const result = await createNew(snapshot, dialog);
           if (result === null){
             busy = false; update();
-            status.textContent = "Check-in cancelled. Use Download edited file to keep a copy, or choose Check in again.";
+            status.textContent = "Check-in cancelled. Use Save local copy to keep a copy, or choose Check in again.";
             return unsaved();
           }
           if (pending === snapshot) pending = null;

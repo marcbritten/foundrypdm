@@ -92,6 +92,10 @@ Base URL in the dev image: `http://<host>:8080`.
   older server or by `POST /approvals`) releases the newest version with the next label and the
   approver's note. The decision and the release are one step: if the release fails, the
   request stays pending and the item does not change.
+- `GET /items/{id}/revisions/{label}/blob` streams the original bytes of the version pinned to
+  the released label, with the same digest header as the version download. Encode the label as
+  one path segment. The route requires access to the item and returns `404` for unreleased labels,
+  including pending approvals.
 
 ### External IDs (outside systems)
 
