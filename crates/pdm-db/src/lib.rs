@@ -6954,6 +6954,357 @@ pub async fn list_nc_program_pulls(
     .map_err(PdmError::Db)
 }
 
+/// The most changed lines in one floor edit.
+pub const NC_FLOOR_EDIT_MAX_LINES: usize = 2000;
+
+/// The longest changed line, in characters.
+pub const NC_FLOOR_EDIT_LINE_MAX_CHARS: usize = 2000;
+
+/// The earliest `noticed_at`, Unix seconds (2020-01-01 UTC).
+const NC_FLOOR_EDIT_EARLIEST: i64 = 1_577_836_800;
+
+/// One changed line of a floor edit. `op` is `-` for a line of the pulled copy or `+` for a line
+/// of the edited copy. `at` is the line number in that copy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NcFloorEditLine {
+    pub at: i64,
+    pub op: String,
+    pub text: String,
+}
+
+/// A floor edit as the client sends it (`POST /nc-programs/{id}/floor-edits`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct NcFloorEditIn {
+    /// Made by the client: sending it again is the same record.
+    pub id: Uuid,
+    pub sha256_before: String,
+    pub sha256_after: String,
+    pub size_after: i64,
+    #[serde(default)]
+    pub lines: Option<Vec<NcFloorEditLine>>,
+    #[serde(default)]
+    pub lines_added: Option<i32>,
+    #[serde(default)]
+    pub lines_removed: Option<i32>,
+    #[serde(default)]
+    pub note: String,
+    /// When the client noticed the change, Unix seconds.
+    pub noticed_at: i64,
+}
+
+/// A floor edit as stored. `recorded_by_name` is NULL when the user no longer exists.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct NcProgramFloorEdit {
+    pub id: Uuid,
+    pub nc_program_id: Uuid,
+    pub sha256_before: String,
+    pub sha256_after: String,
+    pub size_after: i64,
+    pub lines: Option<serde_json::Value>,
+    pub lines_added: Option<i32>,
+    pub lines_removed: Option<i32>,
+    pub note: String,
+    pub noticed_at: DateTime<Utc>,
+    pub recorded_by: Option<Uuid>,
+    pub recorded_by_name: Option<String>,
+    pub received_at: DateTime<Utc>,
+}
+
+/// Check a floor edit that needs no database. Returns the trimmed note. `now` is the server time.
+pub fn check_nc_floor_edit(input: &NcFloorEditIn, now: DateTime<Utc>) -> Result<String, PdmError> {
+    let hex = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !hex(&input.sha256_before) || !hex(&input.sha256_after) {
+        return Err(PdmError::Validation(
+            "both digests must be 64 hexadecimal characters".into(),
+        ));
+    }
+    if input.size_after < 0 {
+        return Err(PdmError::Validation("the size after the edit can't be negative".into()));
+    }
+    if input.lines_added.is_some_and(|n| n < 0) || input.lines_removed.is_some_and(|n| n < 0) {
+        return Err(PdmError::Validation("line counts can't be negative".into()));
+    }
+    if let Some(lines) = &input.lines {
+        if lines.len() > NC_FLOOR_EDIT_MAX_LINES {
+            return Err(PdmError::Validation(format!(
+                "a floor edit lists at most {NC_FLOOR_EDIT_MAX_LINES} changed lines"
+            )));
+        }
+        for line in lines {
+            if line.at < 1 {
+                return Err(PdmError::Validation("a changed line's line number starts at 1".into()));
+            }
+            if line.op != "-" && line.op != "+" {
+                return Err(PdmError::Validation("a changed line's op is - or +".into()));
+            }
+            if line.text.chars().count() > NC_FLOOR_EDIT_LINE_MAX_CHARS
+                || line.text.chars().any(|c| c.is_control() && c != '\t')
+            {
+                return Err(PdmError::Validation(format!(
+                    "a changed line holds at most {NC_FLOOR_EDIT_LINE_MAX_CHARS} characters and no control character except tab"
+                )));
+            }
+        }
+    }
+    if input.noticed_at < NC_FLOOR_EDIT_EARLIEST
+        || input.noticed_at > now.timestamp() + Duration::days(1).num_seconds()
+    {
+        return Err(PdmError::Validation("noticed_at is outside the expected range".into()));
+    }
+    clean_nc_release_note(&input.note)
+}
+
+const NC_FLOOR_EDIT_SELECT: &str = "SELECT f.id, f.nc_program_id, f.sha256_before, f.sha256_after,
+        f.size_after, f.lines, f.lines_added, f.lines_removed, f.note, f.noticed_at, f.recorded_by,
+        u.display_name AS recorded_by_name, f.received_at
+   FROM nc_program_floor_edits f
+   LEFT JOIN users u ON u.id = f.recorded_by AND u.org_id = f.org_id";
+
+/// One floor edit of the organization, or None.
+pub async fn get_nc_program_floor_edit(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<NcProgramFloorEdit>, PdmError> {
+    sqlx::query_as::<_, NcProgramFloorEdit>(&format!(
+        "{NC_FLOOR_EDIT_SELECT} WHERE f.org_id = $1 AND f.id = $2"
+    ))
+    .bind(org_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Record a floor edit of a pulled NC program. The bool is true when this id was recorded before,
+/// and then nothing changes. `sha256_before` must be a digest that the program had when a client
+/// pulled it. NotFound when the program is not in the organization.
+pub async fn record_nc_program_floor_edit(
+    pool: &PgPool,
+    org_id: Uuid,
+    program_id: Uuid,
+    by_user: Uuid,
+    input: &NcFloorEditIn,
+) -> Result<(NcProgramFloorEdit, bool), PdmError> {
+    let note = check_nc_floor_edit(input, Utc::now())?;
+    let noticed_at = DateTime::<Utc>::from_timestamp(input.noticed_at, 0)
+        .ok_or_else(|| PdmError::Validation("noticed_at isn't a time".into()))?;
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM nc_programs WHERE org_id = $1 AND id = $2")
+            .bind(org_id)
+            .bind(program_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    if exists.is_none() {
+        return Err(PdmError::NotFound(format!("NC program {program_id}")));
+    }
+    if let Some(existing) = get_nc_program_floor_edit(pool, org_id, input.id).await? {
+        return if existing.nc_program_id == program_id {
+            Ok((existing, true))
+        } else {
+            Err(floor_edit_id_taken())
+        };
+    }
+    let sha_before = input.sha256_before.to_ascii_lowercase();
+    let pulled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM nc_program_pulls
+          WHERE org_id = $1 AND nc_program_id = $2 AND sha256 = $3)",
+    )
+    .bind(org_id)
+    .bind(program_id)
+    .bind(&sha_before)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    if !pulled {
+        return Err(PdmError::Validation(
+            "sha256_before is not a digest that was pulled for this program".into(),
+        ));
+    }
+    let lines = match &input.lines {
+        Some(l) => Some(serde_json::to_value(l).map_err(|e| PdmError::Internal(e.to_string()))?),
+        None => None,
+    };
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO nc_program_floor_edits (id, org_id, nc_program_id, sha256_before, sha256_after,
+            size_after, lines, lines_added, lines_removed, note, noticed_at, recorded_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+         ON CONFLICT (id) DO NOTHING RETURNING id",
+    )
+    .bind(input.id)
+    .bind(org_id)
+    .bind(program_id)
+    .bind(&sha_before)
+    .bind(input.sha256_after.to_ascii_lowercase())
+    .bind(input.size_after)
+    .bind(lines)
+    .bind(input.lines_added)
+    .bind(input.lines_removed)
+    .bind(&note)
+    .bind(noticed_at)
+    .bind(by_user)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    match (inserted, get_nc_program_floor_edit(pool, org_id, input.id).await?) {
+        (Some(_), Some(row)) => Ok((row, false)),
+        (None, Some(row)) if row.nc_program_id == program_id => Ok((row, true)),
+        // Another program of this organization holds the id, or another organization does. The
+        // other organization's row is never read here.
+        _ => Err(floor_edit_id_taken()),
+    }
+}
+
+/// The 409 for a floor-edit id that another program or organization holds.
+fn floor_edit_id_taken() -> PdmError {
+    PdmError::conflict_because("id_taken", "this floor edit id is taken. Make a new one")
+}
+
+/// The floor-edit log of one NC program, newest `noticed_at` first. NotFound when the program is
+/// not in the organization.
+pub async fn list_nc_program_floor_edits(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Vec<NcProgramFloorEdit>, PdmError> {
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM nc_programs WHERE org_id = $1 AND id = $2")
+            .bind(org_id)
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    if exists.is_none() {
+        return Err(PdmError::NotFound(format!("NC program {id}")));
+    }
+    sqlx::query_as::<_, NcProgramFloorEdit>(&format!(
+        "{NC_FLOOR_EDIT_SELECT} WHERE f.org_id = $1 AND f.nc_program_id = $2
+         ORDER BY f.noticed_at DESC, f.received_at DESC"
+    ))
+    .bind(org_id)
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+#[cfg(test)]
+mod nc_floor_edit_tests {
+    use super::*;
+
+    fn valid() -> NcFloorEditIn {
+        NcFloorEditIn {
+            id: Uuid::nil(),
+            sha256_before: "a".repeat(64),
+            sha256_after: "b".repeat(64),
+            size_after: 10,
+            lines: Some(vec![
+                NcFloorEditLine { at: 2, op: "-".into(), text: "G0 X1".into() },
+                NcFloorEditLine { at: 2, op: "+".into(), text: "G0 X2\tok".into() },
+            ]),
+            lines_added: Some(1),
+            lines_removed: Some(1),
+            note: "  fixed the lead-in\n".into(),
+            noticed_at: Utc::now().timestamp(),
+        }
+    }
+
+    fn one_line(at: i64, op: &str, text: &str) -> Option<Vec<NcFloorEditLine>> {
+        Some(vec![NcFloorEditLine { at, op: op.into(), text: text.into() }])
+    }
+
+    fn refused(input: &NcFloorEditIn) -> bool {
+        matches!(check_nc_floor_edit(input, Utc::now()), Err(PdmError::Validation(_)))
+    }
+
+    #[test]
+    fn a_valid_floor_edit_passes_and_keeps_the_trimmed_note() {
+        assert_eq!(check_nc_floor_edit(&valid(), Utc::now()).ok().as_deref(), Some("fixed the lead-in"));
+    }
+
+    #[test]
+    fn a_digest_must_be_64_hex_characters() {
+        let mut short = valid();
+        short.sha256_before = "a".repeat(63);
+        assert!(refused(&short));
+        let mut not_hex = valid();
+        not_hex.sha256_after = "g".repeat(64);
+        assert!(refused(&not_hex));
+    }
+
+    #[test]
+    fn a_line_op_is_minus_or_plus() {
+        let mut input = valid();
+        input.lines = one_line(2, "~", "G0 X1");
+        assert!(refused(&input));
+    }
+
+    #[test]
+    fn a_line_number_starts_at_one() {
+        let mut input = valid();
+        input.lines = one_line(0, "-", "G0 X1");
+        assert!(refused(&input));
+    }
+
+    #[test]
+    fn a_line_holds_no_control_character_except_tab() {
+        let mut input = valid();
+        input.lines = one_line(2, "-", "G0\u{7}");
+        assert!(refused(&input));
+        let mut tab = valid();
+        tab.lines = one_line(2, "-", "G0\tX1");
+        assert!(!refused(&tab));
+    }
+
+    #[test]
+    fn a_floor_edit_lists_at_most_2000_lines() {
+        let mut input = valid();
+        input.lines = Some(
+            (0..NC_FLOOR_EDIT_MAX_LINES)
+                .map(|_| NcFloorEditLine { at: 1, op: "+".into(), text: String::new() })
+                .collect(),
+        );
+        assert!(!refused(&input));
+        input.lines = Some(
+            (0..=NC_FLOOR_EDIT_MAX_LINES)
+                .map(|_| NcFloorEditLine { at: 1, op: "+".into(), text: String::new() })
+                .collect(),
+        );
+        assert!(refused(&input));
+    }
+
+    #[test]
+    fn noticed_at_is_from_2020_and_at_most_a_day_ahead() {
+        let mut early = valid();
+        early.noticed_at = 1_577_836_799;
+        assert!(refused(&early));
+        let mut two_days = valid();
+        two_days.noticed_at = Utc::now().timestamp() + 2 * 86_400;
+        assert!(refused(&two_days));
+        let mut ahead = valid();
+        ahead.noticed_at = Utc::now().timestamp() + 3_600;
+        assert!(!refused(&ahead));
+    }
+
+    #[test]
+    fn a_note_holds_no_control_character_except_line_breaks() {
+        let mut input = valid();
+        input.note = "a\u{7}b".into();
+        assert!(refused(&input));
+    }
+
+    #[test]
+    fn counts_and_size_are_not_negative() {
+        let mut size = valid();
+        size.size_after = -1;
+        assert!(refused(&size));
+        let mut count = valid();
+        count.lines_removed = Some(-1);
+        assert!(refused(&count));
+    }
+}
+
 #[cfg(test)]
 mod nc_file_name_tests {
     use super::*;

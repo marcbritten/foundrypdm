@@ -2273,7 +2273,7 @@ function feedIcon(action){
     "item.release_requested":"ic-approval", "item.lifecycle_transitioned":"ic-revision",
     "approval.requested":"ic-approval", "approval.decided":"ic-approval",
     "approval.approve":"ic-approval", "approval.reject":"ic-approval",
-    "nc_program.released":"ic-revision", "nc_program.withdrawn":"ic-revision",
+    "nc_program.released":"ic-revision", "nc_program.withdrawn":"ic-revision", "nc_program.floor_edit":"ic-warning",
     "item.comment":"ic-comment", "folder.created":"ic-folder", "project.created":"ic-project",
     "project.archived":"ic-project", "project.unarchived":"ic-project", "project.deleted":"ic-project",
     "project.external_id_set":"ic-project", "project.external_id_removed":"ic-project",
@@ -2305,6 +2305,7 @@ const EVENT_LABELS = {
   "approval.approve":"approved the release of {t}",
   "approval.reject":"rejected the release of {t}",
   "nc_program.released":"released an NC program for {t}", "nc_program.withdrawn":"withdrew an NC program for {t}",
+  "nc_program.floor_edit":"recorded a shop-floor edit of {t}",
   "folder.created":"created folder {t}",
   "project.created":"created project {t}", "project.updated":"updated project {t}",
   "project.archived":"archived project {t}", "project.unarchived":"unarchived project {t}",
@@ -5901,7 +5902,23 @@ function ncReleaseHistoryHTML(releases){
 // Pulls needs the editor role.
 function ncFileButtons(p, canEdit){
   return (p.released && p.gcode_sha256 ? "<button class='small' data-ncd='" + esc(p.id) + "'>Download</button> " : "") +
-    (canEdit ? "<button class='small' data-ncl='" + esc(p.id) + "'>Pulls</button> " : "");
+    (canEdit ? "<button class='small' data-ncl='" + esc(p.id) + "'>Pulls</button> " : "") +
+    (canEdit ? "<button class='small' data-nfe='" + esc(p.id) + "'>Floor edits</button> " : "");
+}
+// The floor-edit log of an NC program: when noticed, who, the digest after the edit, the counts,
+// the note and the changed lines with their marks. Every server text is escaped.
+function ncFloorEditsHTML(edits){
+  if (!edits.length) return "<p class='muted'>No floor edits yet.</p>";
+  return "<ol>" + edits.map(e =>
+    "<li><strong>" + esc(fmtTime(e.noticed_at)) + "</strong> · " + esc(e.recorded_by_name || "Removed user") +
+    " · <span class='mono'>" + esc(String(e.sha256_after || "").slice(0, 12)) + "</span>" +
+    " · " + esc(String(e.lines_added ?? "?")) + " added, " + esc(String(e.lines_removed ?? "?")) + " removed" +
+    (e.note ? "<div class='dim' style='white-space:pre-line'>" + esc(e.note) + "</div>" : "") +
+    (Array.isArray(e.lines) && e.lines.length
+      ? "<pre class='mono' style='white-space:pre-wrap'>" +
+        e.lines.map(l => esc(String(l.op)) + " " + esc(String(l.at)) + " " + esc(String(l.text))).join("\n") + "</pre>"
+      : "<div class='dim'>The changed lines were not listed.</div>") +
+    "</li>").join("") + "</ol>";
 }
 // The pull log of an NC program: who, when, and the first 12 characters of the digest.
 function ncPullsHTML(pulls){
@@ -6065,6 +6082,12 @@ async function viewMfg(v){
     } catch(e){ toast("Could not load the history: " + e.message, "err"); }
   }));
   v.querySelectorAll("[data-ncd]").forEach(b => b.addEventListener("click", () => downloadNcProgramFile(b.dataset.ncd)));
+  v.querySelectorAll("[data-nfe]").forEach(b => b.addEventListener("click", async () => {
+    try {
+      const d = await api("GET", "/nc-programs/" + b.dataset.nfe + "/floor-edits");
+      await openModal("Floor edits", [], { label:"Close" }, ncFloorEditsHTML(d.floor_edits || []));
+    } catch(e){ toast("Could not load the floor edits: " + e.message, "err"); }
+  }));
   v.querySelectorAll("[data-ncl]").forEach(b => b.addEventListener("click", async () => {
     try {
       const d = await api("GET", "/nc-programs/" + b.dataset.ncl + "/pulls");
