@@ -357,6 +357,32 @@ pub async fn version(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(info)
 }
 
+/// The API version that `GET /capabilities` reports. Raise it only for a change that breaks
+/// existing clients. A new feature does not raise it. It adds a name to `features` instead.
+pub const API_VERSION: u32 = 1;
+
+/// The optional features this server has now, sorted and without duplicates. `company_sign_in`
+/// is listed only when company sign-in (OIDC) is configured.
+pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
+    let mut features = vec!["events_stream", "laser_nests", "nc_programs"];
+    if company_sign_in {
+        features.push("company_sign_in");
+    }
+    features.sort_unstable();
+    features
+}
+
+/// GET /capabilities: the API version and the optional features of this server (public, no
+/// auth). A client reads `features` to find out which features are there now, and keeps its old
+/// behavior for a feature that is missing.
+pub async fn capabilities(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "api": API_VERSION,
+        "version": env!("CARGO_PKG_VERSION"),
+        "features": capability_features(state.oidc.is_some()),
+    }))
+}
+
 /// GET /system-info — what the web UI "System" panel shows. Every signed-in user gets the
 /// PDM build, whether the SolidCraft CAD CLI is there and its version, the GPU policy and their
 /// own organization's counts. Host admins also get what describes the whole server: the
@@ -9079,6 +9105,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/version", get(version))
+        .route("/capabilities", get(capabilities))
         .route("/system-info", get(system_info))
         .route(
             "/public/design/{version_id}/{filename}",
@@ -9467,6 +9494,23 @@ mod tests {
             "not a url",
         ] {
             assert!(parse_onshape_part_studio_url(url).is_err(), "{url}");
+        }
+    }
+
+    /// Company sign-in is listed only when it is configured. Both lists are sorted, have no
+    /// duplicates and always name `events_stream`.
+    #[test]
+    fn capability_features_lists_sign_in_only_when_configured() {
+        let without = super::capability_features(false);
+        let with = super::capability_features(true);
+        assert!(!without.contains(&"company_sign_in"));
+        assert!(with.contains(&"company_sign_in"));
+        for list in [&without, &with] {
+            assert!(list.contains(&"events_stream"));
+            let mut sorted = list.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(&sorted, list, "sorted and unique");
         }
     }
 

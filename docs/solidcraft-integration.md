@@ -44,7 +44,7 @@ SolidCraft design; see who else has it open; save a new version; get notified of
 inspect history; resolve a concurrent-save conflict without losing work. (Simultaneous editing of the
 *same feature* is a later milestone.) Deliver automated tests + a manual two-client procedure.
 
-## API compatibility negotiation (needed)
-Add a `GET /capabilities` (or extend `/version`) that reports the PDM API version + feature flags so the
-CAD can adapt (graceful degradation, like today's 404-tolerant `/me/settings`). The CAD already degrades
-gracefully on missing endpoints.
+## API compatibility negotiation (available)
+`GET /capabilities` is public. It reports `api` (the PDM API version), `version` and `features` (the optional
+features the server has now, such as `events_stream`). The CAD reads `features` and keeps its old behavior for a
+missing feature. The CAD already degrades gracefully on missing endpoints.

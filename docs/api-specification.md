@@ -1,6 +1,6 @@
 # API Specification
 
-HTTP/JSON, bearer-token auth (except `/version`, `/healthz`, `/readyz`, `/auth/login` and the
+HTTP/JSON, bearer-token auth (except `/version`, `/capabilities`, `/healthz`, `/readyz`, `/auth/login` and the
 sign-in page's `/public/branding`, `/public/branding.css` and `/public/branding/logo`). All
 tenant-scoped routes operate in the caller's `org_id`. Errors: `4xx/5xx` with body
 `{ "error": { "code", "reason", "message" } }` (some include structured detail, e.g. check-in conflict).
@@ -14,6 +14,10 @@ Base URL in the dev image: `http://<host>:8080`.
 - `GET /healthz`, `GET /readyz` — probes.
 - `GET /version` — public. `{ name, version, build, commit, built_at }`. `build` = test-build tag
   (`PDM_BUILD_TAG`, e.g. `V.01-03`), `commit` baked at build (`PDM_GIT_COMMIT`).
+- `GET /capabilities`: public. `{ api, version, features }`. `api` is the API version, an integer (now `1`).
+  It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
+  that the server has now: `company_sign_in` (only when company sign-in is set up), `events_stream`,
+  `laser_nests` and `nc_programs`. A client keeps its old behavior for a feature that is not in the list.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
