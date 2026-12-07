@@ -393,6 +393,8 @@ mod tests {
             ("GET", "/nc-programs/{id}/pulls"),
             ("POST", "/nc-programs/{id}/floor-edits"),
             ("GET", "/nc-programs/{id}/floor-edits"),
+            ("POST", "/cam-projects/{id}/events"),
+            ("GET", "/cam-projects/{id}/events"),
             ("GET", "/events/stream"),
             ("GET", "/me/menu"),
             ("PUT", "/me/menu"),

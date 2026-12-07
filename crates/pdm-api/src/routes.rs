@@ -6044,6 +6044,11 @@ pub struct CreateCamProjectReq {
     pub name: String,
     pub source: Option<String>,
     pub tool_ids: Option<Vec<Uuid>>,
+    /// The CAM client that makes the project's programs, and its version.
+    #[serde(default)]
+    pub generator: Option<String>,
+    #[serde(default)]
+    pub generator_version: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -6158,9 +6163,66 @@ pub async fn create_cam_project(
         &body.name,
         body.source.as_deref(),
         &tools,
+        body.generator.as_deref(),
+        body.generator_version.as_deref(),
     )
     .await?;
     Ok(serde_json::json!({ "cam_project": c }).into())
+}
+
+/// GET /cam-projects/{id}/events: the build and refresh events of a CAM project, newest first.
+/// Any signed-in user may read them.
+pub async fn list_cam_project_events(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let events = pdm_db::list_cam_project_events(&state.pool, org, id).await?;
+    Ok(serde_json::json!({ "events": events }).into())
+}
+
+/// POST /cam-projects/{id}/events: record a build or refresh of a CAM project. A report with an
+/// id already recorded for this project answers with that row and `duplicate: true`, and adds no
+/// audit event. A refresh moves the setup to the event's version.
+pub async fn create_cam_project_event(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<pdm_db::CamProjectEventIn>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "editor")?.clone();
+    let org = require_org(&authed);
+    let (event, duplicate) = pdm_db::record_cam_project_event(
+        &state.pool,
+        org,
+        id,
+        user.id,
+        &body,
+        chrono::Utc::now(),
+    )
+    .await?;
+    if !duplicate {
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(user.id),
+            "",
+            if event.event == "built" {
+                "cam_project.built"
+            } else {
+                "cam_project.refreshed"
+            },
+            "cam_project",
+            Some(id),
+            Some(serde_json::json!({
+                "file_version_id": event.file_version_id,
+                "warnings": event.warnings.len(),
+            })),
+        )
+        .await?;
+    }
+    Ok(serde_json::json!({ "event": event, "duplicate": duplicate }).into())
 }
 
 /// Whether the caller sees unreleased NC programs. Editors and admins do. Viewers, operators and
@@ -9620,6 +9682,10 @@ pub fn api_router() -> Router<AppState> {
         .route(
             "/cam-projects",
             get(list_cam_projects).post(create_cam_project),
+        )
+        .route(
+            "/cam-projects/{id}/events",
+            get(list_cam_project_events).post(create_cam_project_event),
         )
         .route(
             "/nc-programs",

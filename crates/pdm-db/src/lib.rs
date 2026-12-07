@@ -6653,6 +6653,9 @@ pub async fn list_cam_projects(pool: &PgPool, org_id: Uuid) -> Result<Vec<CamPro
     .map_err(PdmError::Db)
 }
 
+/// Create a CAM project under a setup. `generator` and `generator_version` name the CAM client
+/// that makes its programs. Both are optional, and each is checked like an NC program's.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_cam_project(
     pool: &PgPool,
     org_id: Uuid,
@@ -6660,21 +6663,274 @@ pub async fn create_cam_project(
     name: &str,
     source: Option<&str>,
     tool_ids: &[Uuid],
+    generator: Option<&str>,
+    generator_version: Option<&str>,
 ) -> Result<CamProject, PdmError> {
+    let prov = check_nc_provenance(&NcProgramProvenance {
+        generator: generator.map(str::to_string),
+        generator_version: generator_version.map(str::to_string),
+        ..Default::default()
+    })?;
     let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
     let mut refs = vec![OrgRef::MfgSetup(mfg_setup_id)];
     refs.extend(tool_ids.iter().copied().map(OrgRef::Tool));
     require_org_refs(&mut conn, org_id, &refs).await?;
     sqlx::query_as::<_, CamProject>(
-        "INSERT INTO cam_projects (org_id, mfg_setup_id, name, source, tool_ids)
-         VALUES ($1,$2,$3,$4,$5) RETURNING *",
+        "INSERT INTO cam_projects (org_id, mfg_setup_id, name, source, tool_ids,
+            generator, generator_version)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *",
     )
     .bind(org_id)
     .bind(mfg_setup_id)
     .bind(name)
     .bind(source)
     .bind(tool_ids)
+    .bind(&prov.generator)
+    .bind(&prov.generator_version)
     .fetch_one(&mut *conn)
+    .await
+    .map_err(PdmError::Db)
+}
+
+// ── CAM project events ──────────────────────────────────────────────────
+
+/// The event names a CAM project event may hold.
+pub const CAM_EVENTS: [&str; 2] = ["built", "refreshed"];
+
+/// The earliest `happened_at`, Unix seconds (2020-01-01 UTC).
+const CAM_EVENT_EARLIEST: i64 = 1_577_836_800;
+
+/// A build or refresh of a CAM project as the client sends it (`POST /cam-projects/{id}/events`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct CamProjectEventIn {
+    /// Made by the client: sending it again is the same record.
+    pub id: Uuid,
+    /// `built` or `refreshed`.
+    pub event: String,
+    pub item_id: Uuid,
+    pub file_version_id: Uuid,
+    pub sha256: String,
+    /// The input versions the project used. The same shape and checks as an NC program's.
+    #[serde(default)]
+    pub inputs: Vec<NcProgramInputIn>,
+    /// Messages the client raised while it built the project.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// When the client made the event, Unix seconds.
+    pub happened_at: i64,
+}
+
+/// A CAM project event as stored. `outdated` is true when the item has a newer version than the
+/// event's version, or an input has a newer version than its pinned one.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct CamProjectEvent {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub cam_project_id: Uuid,
+    pub event: String,
+    pub item_id: Uuid,
+    pub file_version_id: Uuid,
+    pub sha256: String,
+    pub inputs: serde_json::Value,
+    pub warnings: Vec<String>,
+    pub by_user: Option<Uuid>,
+    pub happened_at: DateTime<Utc>,
+    pub received_at: DateTime<Utc>,
+    pub outdated: bool,
+}
+
+/// The stored event with its `outdated` flag. Each version is compared with the newer versions of
+/// its own file, by `seq`.
+const CAM_EVENT_SELECT: &str = "SELECT e.id, e.org_id, e.cam_project_id, e.event, e.item_id,
+    e.file_version_id, e.sha256, e.inputs, e.warnings, e.by_user, e.happened_at, e.received_at,
+    (EXISTS (SELECT 1 FROM file_versions v WHERE v.file_id = fv.file_id AND v.seq > fv.seq)
+     OR EXISTS (SELECT 1 FROM jsonb_array_elements(e.inputs) AS j
+                  JOIN file_versions pv ON pv.id = (j->>'file_version_id')::uuid
+                 WHERE EXISTS (SELECT 1 FROM file_versions v
+                                WHERE v.file_id = pv.file_id AND v.seq > pv.seq))) AS outdated
+  FROM cam_project_events e
+  JOIN file_versions fv ON fv.id = e.file_version_id";
+
+/// The 409 for a CAM project event id that another project or organization holds.
+fn cam_event_id_taken() -> PdmError {
+    PdmError::conflict_because("id_taken", "this CAM project event id is taken. Make a new one")
+}
+
+/// Check a CAM project event that needs no database. Returns the cleaned warnings and inputs, in
+/// the same shape an NC program uses. `now` is the server time.
+pub fn check_cam_project_event(
+    input: &CamProjectEventIn,
+    now: DateTime<Utc>,
+) -> Result<NcProgramProvenance, PdmError> {
+    if !CAM_EVENTS.contains(&input.event.as_str()) {
+        return Err(PdmError::Validation("the event must be built or refreshed".into()));
+    }
+    let sha = input.sha256.to_ascii_lowercase();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PdmError::Validation(
+            "the sha256 must be 64 hexadecimal characters".into(),
+        ));
+    }
+    if input.happened_at < CAM_EVENT_EARLIEST
+        || input.happened_at > now.timestamp() + Duration::days(1).num_seconds()
+    {
+        return Err(PdmError::Validation("happened_at is outside the expected range".into()));
+    }
+    check_nc_provenance(&NcProgramProvenance {
+        id: None,
+        generator: None,
+        generator_version: None,
+        warnings: input.warnings.clone(),
+        inputs: input.inputs.clone(),
+    })
+}
+
+/// One stored event by id, in this organization.
+async fn fetch_cam_project_event(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<CamProjectEvent>, PdmError> {
+    sqlx::query_as::<_, CamProjectEvent>(&format!("{CAM_EVENT_SELECT} WHERE e.org_id = $1 AND e.id = $2"))
+        .bind(org_id)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Record a build or refresh of a CAM project. The bool is true when this id was recorded before
+/// for the same project, and then nothing changes. The version must be a version of the setup's
+/// item, and its digest must be `sha256`. A refresh moves the setup to the new version. The event
+/// and the setup move happen in one transaction. NotFound when the project is not in the
+/// organization.
+pub async fn record_cam_project_event(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+    by_user: Uuid,
+    input: &CamProjectEventIn,
+    now: DateTime<Utc>,
+) -> Result<(CamProjectEvent, bool), PdmError> {
+    let prov = check_cam_project_event(input, now)?;
+    let sha = input.sha256.to_ascii_lowercase();
+    let happened_at = DateTime::<Utc>::from_timestamp(input.happened_at, 0)
+        .ok_or_else(|| PdmError::Validation("happened_at isn't a time".into()))?;
+    if let Some(existing) = fetch_cam_project_event(pool, org_id, input.id).await? {
+        return if existing.cam_project_id == project_id {
+            Ok((existing, true))
+        } else {
+            Err(cam_event_id_taken())
+        };
+    }
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let setup: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT p.mfg_setup_id, s.item_id FROM cam_projects p
+           JOIN mfg_setups s ON s.id = p.mfg_setup_id
+          WHERE p.org_id = $1 AND p.id = $2",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let Some((setup_id, setup_item)) = setup else {
+        return Err(PdmError::NotFound(format!("CAM project {project_id}")));
+    };
+    if setup_item != input.item_id {
+        return Err(PdmError::Validation("the version is not of the setup's item".into()));
+    }
+    if let Some(reason) =
+        pinned_version_problem(&mut tx, org_id, input.item_id, input.file_version_id, &sha).await?
+    {
+        return Err(PdmError::Validation(reason.into()));
+    }
+    for (n, pinned) in prov.inputs.iter().enumerate() {
+        check_nc_program_input(&mut tx, org_id, n + 1, pinned).await?;
+    }
+    let inputs: Vec<serde_json::Value> = prov
+        .inputs
+        .iter()
+        .map(|i| {
+            serde_json::json!({
+                "role": i.role,
+                "item_id": i.item_id,
+                "file_version_id": i.file_version_id,
+                "sha256": i.sha256,
+            })
+        })
+        .collect();
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO cam_project_events (id, org_id, cam_project_id, event, item_id, file_version_id,
+            sha256, inputs, warnings, by_user, happened_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+         ON CONFLICT (id) DO NOTHING RETURNING id",
+    )
+    .bind(input.id)
+    .bind(org_id)
+    .bind(project_id)
+    .bind(&input.event)
+    .bind(input.item_id)
+    .bind(input.file_version_id)
+    .bind(&sha)
+    .bind(serde_json::Value::Array(inputs))
+    .bind(&prov.warnings)
+    .bind(by_user)
+    .bind(happened_at)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if inserted.is_none() {
+        // The id is stored already. Its row is read from the pool after this transaction ends.
+        drop(tx);
+        return match fetch_cam_project_event(pool, org_id, input.id).await? {
+            Some(row) if row.cam_project_id == project_id => Ok((row, true)),
+            _ => Err(cam_event_id_taken()),
+        };
+    }
+    if input.event == "refreshed" {
+        sqlx::query(
+            "UPDATE mfg_setups SET file_version_id = $1, updated_at = now()
+              WHERE id = $2 AND org_id = $3",
+        )
+        .bind(input.file_version_id)
+        .bind(setup_id)
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    }
+    tx.commit().await.map_err(PdmError::Db)?;
+    let row = fetch_cam_project_event(pool, org_id, input.id)
+        .await?
+        .ok_or_else(|| PdmError::Internal("the CAM project event was not stored".into()))?;
+    Ok((row, false))
+}
+
+/// The events of one CAM project, newest `happened_at` first. NotFound when the project is not in
+/// the organization.
+pub async fn list_cam_project_events(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+) -> Result<Vec<CamProjectEvent>, PdmError> {
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM cam_projects WHERE org_id = $1 AND id = $2")
+            .bind(org_id)
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    if exists.is_none() {
+        return Err(PdmError::NotFound(format!("CAM project {project_id}")));
+    }
+    sqlx::query_as::<_, CamProjectEvent>(&format!(
+        "{CAM_EVENT_SELECT} WHERE e.org_id = $1 AND e.cam_project_id = $2
+         ORDER BY e.happened_at DESC, e.received_at DESC"
+    ))
+    .bind(org_id)
+    .bind(project_id)
+    .fetch_all(pool)
     .await
     .map_err(PdmError::Db)
 }
@@ -7057,29 +7313,40 @@ async fn check_nc_program_input(
             input.role
         )));
     }
+    match pinned_version_problem(conn, org_id, input.item_id, input.file_version_id, &input.sha256)
+        .await?
+    {
+        Some(reason) => Err(PdmError::Validation(format!("input {no} ({}): {reason}", input.role))),
+        None => Ok(()),
+    }
+}
+
+/// Why a pinned version is not right, or None when it is a version of the item in this
+/// organization and its blob digest is `sha256`. The text names the problem, not the input.
+async fn pinned_version_problem(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    item_id: Uuid,
+    version_id: Uuid,
+    sha256: &str,
+) -> Result<Option<&'static str>, PdmError> {
     let digest: Option<String> = sqlx::query_scalar(
         "SELECT b.sha256 FROM file_versions fv
            JOIN files f ON f.id = fv.file_id
            JOIN file_blobs b ON b.id = fv.blob_id
           WHERE fv.id = $1 AND f.item_id = $2 AND b.org_id = $3",
     )
-    .bind(input.file_version_id)
-    .bind(input.item_id)
+    .bind(version_id)
+    .bind(item_id)
     .bind(org_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(PdmError::Db)?;
-    match digest {
-        None => Err(PdmError::Validation(format!(
-            "input {no} ({}): the version is not a version of the item",
-            input.role
-        ))),
-        Some(d) if d.to_ascii_lowercase() != input.sha256 => Err(PdmError::Validation(format!(
-            "input {no} ({}): the sha256 is not the digest of the version",
-            input.role
-        ))),
-        Some(_) => Ok(()),
-    }
+    Ok(match digest {
+        None => Some("the version is not a version of the item"),
+        Some(d) if d.to_ascii_lowercase() != sha256 => Some("the sha256 is not the digest of the version"),
+        Some(_) => None,
+    })
 }
 
 /// One input of an NC program, with whether its item has a newer version than the pinned one.
@@ -11313,5 +11580,55 @@ mod nc_release_note_tests {
             ..Default::default()
         };
         assert!(check_nc_provenance(&two_roles).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod cam_project_event_tests {
+    use super::*;
+
+    fn valid() -> CamProjectEventIn {
+        CamProjectEventIn {
+            id: Uuid::nil(),
+            event: "built".into(),
+            item_id: Uuid::nil(),
+            file_version_id: Uuid::nil(),
+            sha256: "a".repeat(64),
+            inputs: vec![],
+            warnings: vec![],
+            happened_at: Utc::now().timestamp(),
+        }
+    }
+
+    fn refused(input: &CamProjectEventIn) -> bool {
+        check_cam_project_event(input, Utc::now()).is_err()
+    }
+
+    #[test]
+    fn a_valid_event_passes() {
+        assert!(!refused(&valid()));
+    }
+
+    #[test]
+    fn the_event_is_built_or_refreshed() {
+        let mut other = valid();
+        other.event = "released".into();
+        assert!(refused(&other));
+        let mut refreshed = valid();
+        refreshed.event = "refreshed".into();
+        assert!(!refused(&refreshed));
+    }
+
+    #[test]
+    fn happened_at_is_from_2020_and_at_most_a_day_ahead() {
+        let mut early = valid();
+        early.happened_at = 1_577_836_799;
+        assert!(refused(&early));
+        let mut two_days = valid();
+        two_days.happened_at = Utc::now().timestamp() + 2 * 86_400;
+        assert!(refused(&two_days));
+        let mut ahead = valid();
+        ahead.happened_at = Utc::now().timestamp() + 3_600;
+        assert!(!refused(&ahead));
     }
 }

@@ -937,6 +937,9 @@ pub struct CamProject {
     pub toolpaths: Option<serde_json::Value>,
     pub feeds_speeds: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
+    /// The CAM client that made the project's programs, and its version.
+    pub generator: Option<String>,
+    pub generator_version: Option<String>,
 }
 
 /// An NC program (G-code). Pins the exact source CAD revision, setup, machine and
