@@ -3526,7 +3526,10 @@ pub async fn item_where_used(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     owned_item(&state, org, item_id).await?;
-    let used = pdm_db::where_used(&state.pool, org, item_id).await?;
+    let mut used = pdm_db::where_used(&state.pool, org, item_id).await?;
+    if !sees_unreleased(&authed) {
+        used.nc_programs.retain(|p| p.released);
+    }
     Ok(serde_json::json!({ "where_used": used, "limit": pdm_db::WHERE_USED_LIMIT }).into())
 }
 
@@ -6053,6 +6056,8 @@ pub struct CreateNcProgramReq {
     pub post_processor_id: Option<Uuid>,
     pub post_processor_version: Option<String>,
     pub gcode_sha256: Option<String>,
+    /// The file name for the G-code download. The server sends `<id>.nc` when it is not given.
+    pub file_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -6143,16 +6148,33 @@ pub async fn create_cam_project(
     Ok(serde_json::json!({ "cam_project": c }).into())
 }
 
+/// Whether the caller sees unreleased NC programs. Editors and admins do. Viewers, operators and
+/// a service token see released programs only, in every list and in the file download.
+fn sees_unreleased(authed: &Authed) -> bool {
+    authed
+        .user
+        .as_ref()
+        .is_some_and(|u| role_level(&u.role) >= role_level("editor"))
+}
+
+/// The optional query of `GET /nc-programs`. `released=true` gives released programs only.
+#[derive(Deserialize, Default)]
+pub struct NcListQuery {
+    pub released: Option<bool>,
+}
+
 /// GET /nc-programs
 pub async fn list_nc_programs(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
+    Query(query): Query<NcListQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
-    Ok(
-        serde_json::json!({ "nc_programs": pdm_db::list_nc_programs(&state.pool, org).await? })
-            .into(),
-    )
+    let mut programs = pdm_db::list_nc_programs(&state.pool, org).await?;
+    if query.released == Some(true) || !sees_unreleased(&authed) {
+        programs.retain(|p| p.released);
+    }
+    Ok(serde_json::json!({ "nc_programs": programs }).into())
 }
 
 /// POST /nc-programs
@@ -6174,6 +6196,7 @@ pub async fn create_nc_program(
         body.post_processor_id,
         body.post_processor_version.as_deref(),
         body.gcode_sha256.as_deref(),
+        body.file_name.as_deref(),
     )
     .await?;
     Ok(serde_json::json!({ "nc_program": n }).into())
@@ -6280,6 +6303,98 @@ pub async fn list_nc_program_releases(
     let org = require_org(&authed);
     let releases = pdm_db::list_nc_program_releases(&state.pool, org, id).await?;
     Ok(serde_json::json!({ "releases": releases }).into())
+}
+
+/// The name in `content-disposition`. Quotes are removed. A non-ASCII character becomes `_`,
+/// because a header value holds ASCII only. An NC program with no name gets `<id>.nc`.
+fn nc_download_name(program: &pdm_core::NcProgram) -> String {
+    let name: String = program
+        .file_name
+        .as_deref()
+        .unwrap_or_default()
+        .replace('"', "")
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { '_' })
+        .collect();
+    if name.trim().is_empty() {
+        format!("{}.nc", program.id)
+    } else {
+        name
+    }
+}
+
+/// GET and HEAD /nc-programs/{id}/file: the G-code file of an NC program. Below the editor role
+/// only a released program is served. A GET adds one pull row. A HEAD adds none and sends no
+/// body.
+pub async fn download_nc_program_file(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    method: axum::http::Method,
+    Path(id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    let org = require_org(&authed);
+    let program = pdm_db::get_nc_program(&state.pool, org, id)
+        .await?
+        .filter(|p| p.released || sees_unreleased(&authed))
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("NC program {id}"))))?;
+    let sha = program.gcode_sha256.clone().ok_or_else(|| {
+        AppError(PdmError::conflict_because(
+            "no_program_file",
+            "this program has no G-code file",
+        ))
+    })?;
+    // A digest with no upload in the organization has no file either.
+    let blob = pdm_db::get_blob_by_sha(&state.pool, org, &sha)
+        .await?
+        .ok_or_else(|| {
+            AppError(PdmError::conflict_because(
+                "no_program_file",
+                "this program has no G-code file",
+            ))
+        })?;
+
+    let (length, body) = if method == axum::http::Method::GET {
+        let data = state
+            .store
+            .get_by_sha(&blob.sha256)
+            .await
+            .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+        pdm_db::record_nc_program_pull(
+            &state.pool,
+            org,
+            id,
+            &blob.sha256,
+            authed.user.as_ref().map(|u| u.id),
+        )
+        .await?;
+        (data.len().to_string(), axum::body::Body::from(data))
+    } else {
+        (blob.size_bytes.to_string(), axum::body::Body::empty())
+    };
+    let response = axum::http::Response::builder()
+        .status(200)
+        .header("content-type", "application/octet-stream")
+        .header("content-length", length)
+        .header("content-digest", format!("sha-256={}", blob.sha256))
+        .header(
+            "content-disposition",
+            format!("attachment; filename=\"{}\"", nc_download_name(&program)),
+        )
+        .body(body)
+        .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))?;
+    Ok(response)
+}
+
+/// GET /nc-programs/{id}/pulls: who downloaded the G-code file, newest first. Editors only.
+pub async fn list_nc_program_pulls(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    let pulls = pdm_db::list_nc_program_pulls(&state.pool, org, id).await?;
+    Ok(serde_json::json!({ "pulls": pulls }).into())
 }
 
 /// GET /production-jobs
@@ -6405,6 +6520,9 @@ pub async fn item_manufacturing(
         .into_iter()
         .filter(|n| n.item_id == item_id)
         .collect();
+    let sees = sees_unreleased(&authed);
+    // The jobs and the status use every program. Only the list shown below hides unreleased ones.
+    let shown_nc: Vec<_> = item_nc.iter().filter(|n| sees || n.released).collect();
     let item_nc_ids: std::collections::HashSet<Uuid> = item_nc.iter().map(|n| n.id).collect();
     let item_jobs: Vec<_> = jobs
         .into_iter()
@@ -6446,7 +6564,7 @@ pub async fn item_manufacturing(
         "status": status,
         "mfg_setups": item_setups,
         "cam_projects": item_cam,
-        "nc_programs": item_nc,
+        "nc_programs": shown_nc,
         "production_jobs": item_jobs,
         "inspections": item_inspections,
     })
@@ -6474,6 +6592,7 @@ pub async fn manufacturing_dashboard(
         item_ids.insert(n.item_id);
     }
 
+    let sees = sees_unreleased(&authed);
     let mut items: Vec<serde_json::Value> = Vec::new();
     for item_id in &item_ids {
         let i_setups: Vec<_> = setups.iter().filter(|s| &s.item_id == item_id).collect();
@@ -6518,7 +6637,7 @@ pub async fn manufacturing_dashboard(
         items.push(serde_json::json!({
             "item_id": item_id,
             "status": status,
-            "nc_programs": i_nc.len(),
+            "nc_programs": i_nc.iter().filter(|n| sees || n.released).count(),
             "production_jobs": i_jobs.len(),
         }));
     }
@@ -9423,6 +9542,8 @@ pub fn api_router() -> Router<AppState> {
         .route("/nc-programs/{id}/release", post(release_nc_program))
         .route("/nc-programs/{id}/withdraw", post(withdraw_nc_program))
         .route("/nc-programs/{id}/releases", get(list_nc_program_releases))
+        .route("/nc-programs/{id}/file", get(download_nc_program_file))
+        .route("/nc-programs/{id}/pulls", get(list_nc_program_pulls))
         .route(
             "/production-jobs",
             get(list_production_jobs).post(create_production_job),

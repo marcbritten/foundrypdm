@@ -5897,6 +5897,34 @@ function ncReleaseHistoryHTML(releases){
     " · " + esc(fmtTime(r.at)) +
     (r.note ? "<div class='dim' style='white-space:pre-line'>" + esc(r.note) + "</div>" : "") + "</li>").join("") + "</ol>";
 }
+// The shop-floor buttons on an NC program row. Download needs a released program with a file.
+// Pulls needs the editor role.
+function ncFileButtons(p, canEdit){
+  return (p.released && p.gcode_sha256 ? "<button class='small' data-ncd='" + esc(p.id) + "'>Download</button> " : "") +
+    (canEdit ? "<button class='small' data-ncl='" + esc(p.id) + "'>Pulls</button> " : "");
+}
+// The pull log of an NC program: who, when, and the first 12 characters of the digest.
+function ncPullsHTML(pulls){
+  if (!pulls.length) return "<p class='muted'>No downloads yet.</p>";
+  return "<ol>" + pulls.map(p =>
+    "<li><strong>" + esc(p.by_name || "Removed user") + "</strong> · " + esc(fmtTime(p.at)) +
+    " · <span class='mono'>" + esc(String(p.sha256 || "").slice(0, 12)) + "</span></li>").join("") + "</ol>";
+}
+// Save the G-code file of an NC program under the name the server sends in content-disposition.
+async function downloadNcProgramFile(id){
+  try {
+    const r = await fetch("/nc-programs/" + encodeURIComponent(id) + "/file",
+      { headers: { "Authorization": "Bearer " + TOKEN } });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const m = /filename="([^"]*)"/.exec(r.headers.get("content-disposition") || "");
+    const name = m ? m[1] : id + ".nc";
+    const u = URL.createObjectURL(await r.blob());
+    const a = document.createElement("a");
+    a.href = u; a.download = name; document.body.appendChild(a);
+    a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(u), 10000);
+  } catch(e){ toast("Download: " + e.message, "err"); }
+}
 async function viewMfg(v){
   if (!PROJECTS.length) await loadCommon();
   const [dash, ncd, jbd, prd, ind, md] = await Promise.all([
@@ -5955,7 +5983,7 @@ async function viewMfg(v){
         "<td style='white-space:nowrap'>" +
           (!p.released ? "<button class='small' data-ncr='" + p.id + "'>Release</button> " : "") +
           (p.released && canEditMfg ? "<button class='small' data-ncw='" + p.id + "'>Withdraw</button> " : "") +
-          "<button class='small' data-nch='" + p.id + "'>History</button>" +
+          ncFileButtons(p, canEditMfg) + "<button class='small' data-nch='" + p.id + "'>History</button>" +
         "</td>" +
         "</tr>").join("") + "</tbody></table>" :
       "<div class='empty'>No NC programs yet.</div>") +
@@ -6035,6 +6063,13 @@ async function viewMfg(v){
       const d = await api("GET", "/nc-programs/" + b.dataset.nch + "/releases");
       await openModal("Release history", [], { label:"Close" }, ncReleaseHistoryHTML(d.releases || []));
     } catch(e){ toast("Could not load the history: " + e.message, "err"); }
+  }));
+  v.querySelectorAll("[data-ncd]").forEach(b => b.addEventListener("click", () => downloadNcProgramFile(b.dataset.ncd)));
+  v.querySelectorAll("[data-ncl]").forEach(b => b.addEventListener("click", async () => {
+    try {
+      const d = await api("GET", "/nc-programs/" + b.dataset.ncl + "/pulls");
+      await openModal("Pulls", [], { label:"Close" }, ncPullsHTML(d.pulls || []));
+    } catch(e){ toast("Could not load the pulls: " + e.message, "err"); }
   }));
   v.querySelectorAll("[data-ps]").forEach(b => act(b, step(b.dataset.to)[0],
     () => api("POST", "/production-jobs/" + b.dataset.ps + "/status", { status: b.dataset.to }), step(b.dataset.to)[1]));
