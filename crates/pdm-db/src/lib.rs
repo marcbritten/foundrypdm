@@ -6808,6 +6808,141 @@ pub async fn where_used(pool: &PgPool, org_id: Uuid, item_id: Uuid) -> Result<Wh
     })
 }
 
+/// The CAM client that made an NC program, the messages it raised, and the input versions it
+/// used. A route fills it from the request. `Default` is a program with none of these.
+#[derive(Debug, Clone, Default)]
+pub struct NcProgramProvenance {
+    /// Made by the client: sending it again returns the stored program. None lets the server
+    /// make one.
+    pub id: Option<Uuid>,
+    pub generator: Option<String>,
+    pub generator_version: Option<String>,
+    pub warnings: Vec<String>,
+    pub inputs: Vec<NcProgramInputIn>,
+}
+
+/// One input version that a program was made from, as the client sends it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NcProgramInputIn {
+    pub role: String,
+    pub item_id: Uuid,
+    pub file_version_id: Uuid,
+    pub sha256: String,
+}
+
+/// The roles an input can have.
+pub const NC_INPUT_ROLES: [&str; 5] = ["post", "machine", "tool_library", "template", "setup"];
+/// The longest generator name or version, in characters.
+pub const NC_GENERATOR_MAX_CHARS: usize = 100;
+/// The most warnings one program holds.
+pub const NC_WARNINGS_MAX: usize = 64;
+/// The longest warning, in characters.
+pub const NC_WARNING_MAX_CHARS: usize = 2000;
+/// The most inputs one program holds.
+pub const NC_INPUTS_MAX: usize = 32;
+
+/// Check the provenance fields that need no database. Returns the cleaned copy: trimmed text,
+/// empty text as None, and lower-case digests.
+pub fn check_nc_provenance(prov: &NcProgramProvenance) -> Result<NcProgramProvenance, PdmError> {
+    let generator = clean_nc_text("the generator", prov.generator.as_deref(), NC_GENERATOR_MAX_CHARS)?;
+    let generator_version = clean_nc_text(
+        "the generator version",
+        prov.generator_version.as_deref(),
+        NC_GENERATOR_MAX_CHARS,
+    )?;
+    if prov.warnings.len() > NC_WARNINGS_MAX {
+        return Err(PdmError::Validation(format!(
+            "a program holds at most {NC_WARNINGS_MAX} warnings"
+        )));
+    }
+    let mut warnings = Vec::with_capacity(prov.warnings.len());
+    for warning in &prov.warnings {
+        let trimmed = warning.trim();
+        if trimmed.is_empty() {
+            return Err(PdmError::Validation("a warning may not be empty".into()));
+        }
+        if trimmed.chars().count() > NC_WARNING_MAX_CHARS {
+            return Err(PdmError::Validation(format!(
+                "a warning holds at most {NC_WARNING_MAX_CHARS} characters"
+            )));
+        }
+        if trimmed.chars().any(|c| c.is_control() && c != '\n' && c != '\r') {
+            return Err(PdmError::Validation(
+                "a warning may not hold control characters except line breaks".into(),
+            ));
+        }
+        warnings.push(trimmed.to_string());
+    }
+    if prov.inputs.len() > NC_INPUTS_MAX {
+        return Err(PdmError::Validation(format!(
+            "a program holds at most {NC_INPUTS_MAX} inputs"
+        )));
+    }
+    let mut inputs: Vec<NcProgramInputIn> = Vec::with_capacity(prov.inputs.len());
+    for (n, input) in prov.inputs.iter().enumerate() {
+        let no = n + 1;
+        if !NC_INPUT_ROLES.contains(&input.role.as_str()) {
+            return Err(PdmError::Validation(format!(
+                "input {no}: the role must be post, machine, tool_library, template or setup"
+            )));
+        }
+        let sha = input.sha256.to_ascii_lowercase();
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(PdmError::Validation(format!(
+                "input {no} ({}): the sha256 must be 64 hexadecimal characters",
+                input.role
+            )));
+        }
+        if inputs
+            .iter()
+            .any(|other| other.role == input.role && other.item_id == input.item_id)
+        {
+            return Err(PdmError::Validation(format!(
+                "input {no} ({}): the item is already an input in this role",
+                input.role
+            )));
+        }
+        inputs.push(NcProgramInputIn {
+            role: input.role.clone(),
+            item_id: input.item_id,
+            file_version_id: input.file_version_id,
+            sha256: sha,
+        });
+    }
+    Ok(NcProgramProvenance {
+        id: prov.id,
+        generator,
+        generator_version,
+        warnings,
+        inputs,
+    })
+}
+
+/// Trim an optional text field and check its length and control characters. Empty text is None.
+fn clean_nc_text(field: &str, value: Option<&str>, max_chars: usize) -> Result<Option<String>, PdmError> {
+    let trimmed = value.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(PdmError::Validation(format!(
+            "{field} may hold at most {max_chars} characters"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(PdmError::Validation(format!("{field} may not hold control characters")));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// The 409 for an NC program id that another item or organization holds.
+fn nc_program_id_taken() -> PdmError {
+    PdmError::conflict_because("id_taken", "this NC program id is taken. Make a new one")
+}
+
+/// Record an NC program with its provenance and inputs, in one transaction. The bool is true
+/// when the program id was stored before for the same item, and then nothing changes. `by_user`
+/// is the user who records the program.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_nc_program(
     pool: &PgPool,
@@ -6821,10 +6956,13 @@ pub async fn create_nc_program(
     post_processor_version: Option<&str>,
     gcode_sha256: Option<&str>,
     file_name: Option<&str>,
-) -> Result<NcProgram, PdmError> {
+    prov: &NcProgramProvenance,
+    by_user: Uuid,
+) -> Result<(NcProgram, bool), PdmError> {
     let file_name = file_name.map(clean_nc_file_name).transpose()?;
     let gcode_sha256 = gcode_sha256.map(str::to_ascii_lowercase);
-    let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
+    let prov = check_nc_provenance(prov)?;
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     let mut refs = vec![OrgRef::Item(item_id)];
     refs.extend(file_version_id.map(|version_id| OrgRef::ItemVersion {
         item_id,
@@ -6834,12 +6972,15 @@ pub async fn create_nc_program(
     refs.extend(cam_project_id.map(OrgRef::CamProject));
     refs.extend(machine_id.map(OrgRef::Machine));
     refs.extend(post_processor_id.map(OrgRef::PostProcessor));
-    require_org_refs(&mut conn, org_id, &refs).await?;
-    sqlx::query_as::<_, NcProgram>(
-        "INSERT INTO nc_programs (org_id, item_id, file_version_id, mfg_setup_id, cam_project_id,
-            machine_id, post_processor_id, post_processor_version, gcode_sha256, file_name)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *",
+    require_org_refs(&mut tx, org_id, &refs).await?;
+    let inserted = sqlx::query_as::<_, NcProgram>(
+        "INSERT INTO nc_programs (id, org_id, item_id, file_version_id, mfg_setup_id, cam_project_id,
+            machine_id, post_processor_id, post_processor_version, gcode_sha256, file_name,
+            generator, generator_version, warnings, created_by)
+         VALUES (COALESCE($1::uuid, gen_random_uuid()), $2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+         ON CONFLICT (id) DO NOTHING RETURNING *",
     )
+    .bind(prov.id)
     .bind(org_id)
     .bind(item_id)
     .bind(file_version_id)
@@ -6850,7 +6991,142 @@ pub async fn create_nc_program(
     .bind(post_processor_version)
     .bind(gcode_sha256)
     .bind(file_name)
-    .fetch_one(&mut *conn)
+    .bind(&prov.generator)
+    .bind(&prov.generator_version)
+    .bind(&prov.warnings)
+    .bind(by_user)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let Some(program) = inserted else {
+        // The id is stored already. It is a duplicate only for the same item in this organization.
+        // Another organization's row is never read here.
+        let stored = match prov.id {
+            Some(id) => sqlx::query_as::<_, NcProgram>(
+                "SELECT * FROM nc_programs WHERE org_id = $1 AND id = $2",
+            )
+            .bind(org_id)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?,
+            None => None,
+        };
+        return match stored {
+            Some(row) if row.item_id == item_id => Ok((row, true)),
+            _ => Err(nc_program_id_taken()),
+        };
+    };
+    for (n, input) in prov.inputs.iter().enumerate() {
+        check_nc_program_input(&mut tx, org_id, n + 1, input).await?;
+        sqlx::query(
+            "INSERT INTO nc_program_inputs (nc_program_id, role, item_id, file_version_id, sha256)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(program.id)
+        .bind(&input.role)
+        .bind(input.item_id)
+        .bind(input.file_version_id)
+        .bind(&input.sha256)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    }
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok((program, false))
+}
+
+/// Check one input against the database: its item is in the organization, the version belongs
+/// to the item, and the version's blob digest is `sha256`. Each message names the input.
+async fn check_nc_program_input(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    no: usize,
+    input: &NcProgramInputIn,
+) -> Result<(), PdmError> {
+    let item_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM items WHERE org_id = $1 AND id = $2)")
+            .bind(org_id)
+            .bind(input.item_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(PdmError::Db)?;
+    if !item_exists {
+        return Err(PdmError::Validation(format!(
+            "input {no} ({}): the item is not in this organization",
+            input.role
+        )));
+    }
+    let digest: Option<String> = sqlx::query_scalar(
+        "SELECT b.sha256 FROM file_versions fv
+           JOIN files f ON f.id = fv.file_id
+           JOIN file_blobs b ON b.id = fv.blob_id
+          WHERE fv.id = $1 AND f.item_id = $2 AND b.org_id = $3",
+    )
+    .bind(input.file_version_id)
+    .bind(input.item_id)
+    .bind(org_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(PdmError::Db)?;
+    match digest {
+        None => Err(PdmError::Validation(format!(
+            "input {no} ({}): the version is not a version of the item",
+            input.role
+        ))),
+        Some(d) if d.to_ascii_lowercase() != input.sha256 => Err(PdmError::Validation(format!(
+            "input {no} ({}): the sha256 is not the digest of the version",
+            input.role
+        ))),
+        Some(_) => Ok(()),
+    }
+}
+
+/// One input of an NC program, with whether its item has a newer version than the pinned one.
+/// `current_version_id` is the item's newest version, NULL when the item has no file.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct NcProgramInput {
+    pub role: String,
+    pub item_id: Uuid,
+    pub file_version_id: Uuid,
+    pub sha256: String,
+    pub version_seq: Option<i32>,
+    pub current_version_id: Option<Uuid>,
+    pub outdated: bool,
+}
+
+/// The inputs of one NC program, by role, then item. NotFound when the program is not in the
+/// organization.
+pub async fn list_nc_program_inputs(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Vec<NcProgramInput>, PdmError> {
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM nc_programs WHERE org_id = $1 AND id = $2")
+            .bind(org_id)
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    if exists.is_none() {
+        return Err(PdmError::NotFound(format!("NC program {id}")));
+    }
+    sqlx::query_as::<_, NcProgramInput>(
+        "SELECT i.role, i.item_id, i.file_version_id, i.sha256, fv.seq AS version_seq,
+                cur.id AS current_version_id, COALESCE(cur.seq > fv.seq, FALSE) AS outdated
+           FROM nc_program_inputs i
+           LEFT JOIN file_versions fv ON fv.id = i.file_version_id
+           LEFT JOIN files f ON f.item_id = i.item_id
+           LEFT JOIN LATERAL (
+               SELECT v.id, v.seq FROM file_versions v
+                WHERE v.file_id = f.id ORDER BY v.seq DESC LIMIT 1
+           ) cur ON TRUE
+          WHERE i.nc_program_id = $1
+          ORDER BY i.role, i.item_id",
+    )
+    .bind(id)
+    .fetch_all(pool)
     .await
     .map_err(PdmError::Db)
 }
@@ -7386,7 +7662,7 @@ async fn lock_nc_program(
     .ok_or_else(|| PdmError::NotFound(format!("NC program {id}")))
 }
 
-/// Release an NC program. An outdated program needs `acknowledge`. The release and its log row
+/// Release an NC program. An outdated program or one with warnings needs `acknowledge`. The release and its log row
 /// are one transaction.
 pub async fn release_nc_program(
     pool: &PgPool,
@@ -7405,10 +7681,19 @@ pub async fn release_nc_program(
             "this program is released already",
         ));
     }
-    if current.outdated && !acknowledge {
+    if (current.outdated || !current.warnings.is_empty()) && !acknowledge {
+        let mut causes = Vec::new();
+        if current.outdated {
+            causes.push("the source or an input has a newer version".to_string());
+        }
+        let warnings = current.warnings.len();
+        if warnings > 0 {
+            let noun = if warnings == 1 { "warning" } else { "warnings" };
+            causes.push(format!("the program has {warnings} {noun}"));
+        }
         return Err(PdmError::conflict_because(
             "needs_acknowledge",
-            "the source has a newer version. Send acknowledge to release it anyway",
+            format!("{}. Send acknowledge to release it anyway", causes.join(", and ")),
         ));
     }
     let program = sqlx::query_as::<_, NcProgram>(
@@ -7504,16 +7789,20 @@ pub async fn list_nc_program_releases(
 }
 
 /// Mark this item's NC programs that are **not** based on `new_version_id` as potentially
-/// outdated — the source design just changed. Best-effort (returns the number flagged).
+/// outdated — the source design just changed. The programs that pin an older version of this
+/// item as an input are marked too. Best-effort (returns the number flagged).
 pub async fn flag_outdated_nc_programs(
     pool: &PgPool,
     org_id: Uuid,
     item_id: Uuid,
     new_version_id: Uuid,
 ) -> Result<u64, PdmError> {
+    // A program is outdated when its source or one of its inputs pins an older version.
     let res = sqlx::query(
-        "UPDATE nc_programs SET outdated = TRUE WHERE org_id = $1 AND item_id = $2
-         AND (file_version_id IS NULL OR file_version_id <> $3)",
+        "UPDATE nc_programs p SET outdated = TRUE WHERE p.org_id = $1 AND (
+           (p.item_id = $2 AND (p.file_version_id IS NULL OR p.file_version_id <> $3))
+           OR p.id IN (SELECT i.nc_program_id FROM nc_program_inputs i
+                        WHERE i.item_id = $2 AND i.file_version_id <> $3))",
     )
     .bind(org_id)
     .bind(item_id)
@@ -10915,5 +11204,114 @@ mod nc_release_note_tests {
         assert!(matches!(clean_nc_release_note("a\tb"), Err(PdmError::Validation(_))));
         assert!(matches!(clean_nc_release_note("a\u{7}b"), Err(PdmError::Validation(_))));
         assert!(matches!(clean_nc_release_note("a\u{0}b"), Err(PdmError::Validation(_))));
+    }
+
+    fn prov_input(role: &str, item: u128, sha: &str) -> NcProgramInputIn {
+        NcProgramInputIn {
+            role: role.to_string(),
+            item_id: Uuid::from_u128(item),
+            file_version_id: Uuid::from_u128(item + 1000),
+            sha256: sha.to_string(),
+        }
+    }
+
+    #[test]
+    fn provenance_text_is_trimmed_and_empty_is_none() {
+        let prov = NcProgramProvenance {
+            generator: Some("  CamCraft  ".into()),
+            generator_version: Some("   ".into()),
+            ..Default::default()
+        };
+        let clean = check_nc_provenance(&prov).ok().unwrap_or_default();
+        assert_eq!(clean.generator.as_deref(), Some("CamCraft"));
+        assert_eq!(clean.generator_version, None);
+    }
+
+    #[test]
+    fn provenance_generator_has_a_length_and_no_control_characters() {
+        let long = NcProgramProvenance { generator: Some("g".repeat(101)), ..Default::default() };
+        assert!(matches!(check_nc_provenance(&long), Err(PdmError::Validation(_))));
+        let exact = NcProgramProvenance { generator: Some("g".repeat(100)), ..Default::default() };
+        assert!(check_nc_provenance(&exact).is_ok());
+        let tab = NcProgramProvenance { generator_version: Some("1\t2".into()), ..Default::default() };
+        assert!(matches!(check_nc_provenance(&tab), Err(PdmError::Validation(_))));
+        let nul = NcProgramProvenance { generator: Some("a\u{0}b".into()), ..Default::default() };
+        assert!(matches!(check_nc_provenance(&nul), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn provenance_warnings_count_length_and_text() {
+        let many = NcProgramProvenance {
+            warnings: vec!["w".into(); NC_WARNINGS_MAX + 1],
+            ..Default::default()
+        };
+        assert!(matches!(check_nc_provenance(&many), Err(PdmError::Validation(_))));
+        let max = NcProgramProvenance {
+            warnings: vec!["w".into(); NC_WARNINGS_MAX],
+            ..Default::default()
+        };
+        assert!(check_nc_provenance(&max).is_ok());
+        let long = NcProgramProvenance {
+            warnings: vec!["w".repeat(NC_WARNING_MAX_CHARS + 1)],
+            ..Default::default()
+        };
+        assert!(matches!(check_nc_provenance(&long), Err(PdmError::Validation(_))));
+        let control = NcProgramProvenance { warnings: vec!["a\u{7}b".into()], ..Default::default() };
+        assert!(matches!(check_nc_provenance(&control), Err(PdmError::Validation(_))));
+        let empty = NcProgramProvenance { warnings: vec!["  ".into()], ..Default::default() };
+        assert!(matches!(check_nc_provenance(&empty), Err(PdmError::Validation(_))));
+        let lines = NcProgramProvenance { warnings: vec!["one\ntwo".into()], ..Default::default() };
+        let clean = check_nc_provenance(&lines).ok().unwrap_or_default();
+        assert_eq!(clean.warnings, vec!["one\ntwo".to_string()]);
+    }
+
+    #[test]
+    fn provenance_inputs_count_role_and_digest() {
+        let sha = "A".repeat(64);
+        let many = NcProgramProvenance {
+            inputs: (0..(NC_INPUTS_MAX as u128 + 1))
+                .map(|n| prov_input("setup", n + 1, &"a".repeat(64)))
+                .collect(),
+            ..Default::default()
+        };
+        assert!(matches!(check_nc_provenance(&many), Err(PdmError::Validation(_))));
+        let bad_role = NcProgramProvenance {
+            inputs: vec![prov_input("driver", 1, &"a".repeat(64))],
+            ..Default::default()
+        };
+        assert!(matches!(check_nc_provenance(&bad_role), Err(PdmError::Validation(_))));
+        let bad_sha = NcProgramProvenance {
+            inputs: vec![prov_input("post", 1, "abc")],
+            ..Default::default()
+        };
+        assert!(matches!(check_nc_provenance(&bad_sha), Err(PdmError::Validation(_))));
+        let upper = NcProgramProvenance {
+            inputs: vec![prov_input("post", 1, &sha)],
+            ..Default::default()
+        };
+        let clean = check_nc_provenance(&upper).ok().unwrap_or_default();
+        assert_eq!(clean.inputs[0].sha256, "a".repeat(64));
+    }
+
+    #[test]
+    fn provenance_repeated_item_in_one_role_is_refused() {
+        let repeat = NcProgramProvenance {
+            inputs: vec![
+                prov_input("post", 1, &"a".repeat(64)),
+                prov_input("post", 1, &"b".repeat(64)),
+            ],
+            ..Default::default()
+        };
+        let err = check_nc_provenance(&repeat).err();
+        assert!(matches!(&err, Some(PdmError::Validation(m)) if m.contains("input 2")), "{err:?}");
+        // The same item in another role is fine.
+        let two_roles = NcProgramProvenance {
+            inputs: vec![
+                prov_input("post", 1, &"a".repeat(64)),
+                prov_input("template", 1, &"a".repeat(64)),
+            ],
+            ..Default::default()
+        };
+        assert!(check_nc_provenance(&two_roles).is_ok());
     }
 }

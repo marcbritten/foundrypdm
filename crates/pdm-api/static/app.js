@@ -5899,11 +5899,33 @@ function ncReleaseHistoryHTML(releases){
     (r.note ? "<div class='dim' style='white-space:pre-line'>" + esc(r.note) + "</div>" : "") + "</li>").join("") + "</ol>";
 }
 // The shop-floor buttons on an NC program row. Download needs a released program with a file.
-// Pulls needs the editor role.
+// Pulls needs the editor role. Inputs is for every signed-in user.
 function ncFileButtons(p, canEdit){
   return (p.released && p.gcode_sha256 ? "<button class='small' data-ncd='" + esc(p.id) + "'>Download</button> " : "") +
+    "<button class='small' data-nci='" + esc(p.id) + "'>Inputs</button> " +
     (canEdit ? "<button class='small' data-ncl='" + esc(p.id) + "'>Pulls</button> " : "") +
     (canEdit ? "<button class='small' data-nfe='" + esc(p.id) + "'>Floor edits</button> " : "");
+}
+// The generator, its version and the warning count of an NC program row. Empty when none is set.
+function ncProvenanceHTML(p){
+  const parts = [];
+  if (p.generator) parts.push(esc(p.generator) + (p.generator_version ? " " + esc(p.generator_version) : ""));
+  const n = (p.warnings || []).length;
+  if (n) parts.push("<span class='state outdated'>" + n + (n === 1 ? " warning" : " warnings") + "</span>");
+  return parts.length ? "<div class='dim'>" + parts.join(" · ") + "</div>" : "";
+}
+// The inputs of an NC program: role, item, version number, short digest, and a mark for a newer
+// version. nameOf gives the item's name for an item id. Every server text is escaped.
+function ncInputsHTML(inputs, nameOf){
+  if (!inputs.length) return "<p class='muted'>No inputs recorded.</p>";
+  return "<table><thead><tr><th>Role</th><th>Item</th><th>Version</th><th>Digest</th><th></th></tr></thead><tbody>" +
+    inputs.map(i => "<tr>" +
+      "<td>" + esc(i.role) + "</td>" +
+      "<td>" + esc(nameOf(i.item_id)) + "</td>" +
+      "<td class='muted'>" + (i.version_seq == null ? "—" : "v" + esc(String(i.version_seq))) + "</td>" +
+      "<td class='mono muted'>" + esc(String(i.sha256 || "").slice(0, 12)) + "</td>" +
+      "<td>" + (i.outdated ? "<span class='state outdated'>Newer version</span>" : "") + "</td>" +
+      "</tr>").join("") + "</tbody></table>";
 }
 // The floor-edit log of an NC program: when noticed, who, the digest after the edit, the counts,
 // the note and the changed lines with their marks. Every server text is escaped.
@@ -5995,7 +6017,7 @@ async function viewMfg(v){
           "<span class='dim'>Not released</span>") +
           (p.outdated ? " <span class='state outdated' title='Someone checked in a design change after this NC program'>Outdated</span>" : "") +
         "</td>" +
-        "<td class='mono muted'>" + (p.gcode_sha256 ? shaShort(p.gcode_sha256) : "—") + "</td>" +
+        "<td class='mono muted'>" + (p.gcode_sha256 ? shaShort(p.gcode_sha256) : "—") + ncProvenanceHTML(p) + "</td>" +
         "<td class='muted'>" + fmtTime(p.created_at) + "</td>" +
         "<td style='white-space:nowrap'>" +
           (!p.released ? "<button class='small' data-ncr='" + p.id + "'>Release</button> " : "") +
@@ -6087,6 +6109,14 @@ async function viewMfg(v){
       const d = await api("GET", "/nc-programs/" + b.dataset.nfe + "/floor-edits");
       await openModal("Floor edits", [], { label:"Close" }, ncFloorEditsHTML(d.floor_edits || []));
     } catch(e){ toast("Could not load the floor edits: " + e.message, "err"); }
+  }));
+  v.querySelectorAll("[data-nci]").forEach(b => b.addEventListener("click", async () => {
+    try {
+      const d = await api("GET", "/nc-programs/" + b.dataset.nci + "/inputs");
+      const names = await itemsById((d.inputs || []).map(i => i.item_id));
+      const nameOf = id => names[id] ? itemName(names[id]) : "item " + String(id || "").slice(0, 8);
+      await openModal("Inputs", [], { label:"Close" }, ncInputsHTML(d.inputs || [], nameOf));
+    } catch(e){ toast("Could not load the inputs: " + e.message, "err"); }
   }));
   v.querySelectorAll("[data-ncl]").forEach(b => b.addEventListener("click", async () => {
     try {

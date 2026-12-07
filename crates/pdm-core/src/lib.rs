@@ -961,6 +961,14 @@ pub struct NcProgram {
     /// TRUE when the source design changed after this NC program was created.
     pub outdated: bool,
     pub created_at: DateTime<Utc>,
+    /// The CAM client that wrote the program. NULL when none was given.
+    pub generator: Option<String>,
+    /// The version of the generator. NULL when none was given.
+    pub generator_version: Option<String>,
+    /// Messages the generator raised for this program. Empty when none.
+    pub warnings: Vec<String>,
+    /// The user who recorded the program. NULL when none or the user was removed.
+    pub created_by: Option<Uuid>,
 }
 
 /// A production job: machining a released NC program on a machine.
