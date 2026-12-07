@@ -1,5 +1,14 @@
 # SolidCraft CLI bundled with PDM
 
+## Which CLI the image has
+
+`docker/Dockerfile` builds `solidcraft-cli` from the SolidCraft checkout in the
+build context (`solidcraft/`), so the image has the CLI of that checkout.
+SolidCraft has no `solvecraft-cli` package. The image then gets a copy of
+`solidcraft-cli` under that name too. The build was checked with SolidCraft
+0.57.0 on 2026-12-07. The V.01-31 notes below record an older build of a
+SolidCraft fork (0.27.1).
+
 ## Native CAD → SolidCraft now runs through Dutchman
 
 Since V.01-40, `Convert to SolidCraft` (`cad.solidcraft` worker job) routes by
