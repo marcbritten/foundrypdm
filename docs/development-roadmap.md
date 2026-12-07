@@ -51,6 +51,18 @@ Legend: **[PDM]** = this repo; **[CAD]** = outer SolidCraft monorepo; deps in `(
 9. T4 — `/events` WebSocket + a CAD subscriber for live "someone saved" notifications.
 10. T11 — the two-client E2E test.
 
+## Wishlist — features we want (not yet scheduled)
+
+Tracked here so desired features are not lost. None of these are in the prioritized backlog above yet.
+
+- **Interactive 3D web viewer for models** — rotate the stored model (orbit/pan/zoom/fit) in the
+  portal and get dimensions off it: bounding box (width × height × depth) and, later, point-to-point
+  / edge measurements. Today's item *Preview* tab only shows a rendered PNG (2D pan/zoom).
+  A spec already exists — the `preview.model` worker job (OBJ mesh export via solvecraft-cli
+  `file.export`, new `file_versions.model_*` columns) and the WebGL viewer surfacing in
+  `docs/worker-jobs-spec.md` §2.2; bbox/mass data is already produced by `design.analyze`
+  (`file_versions.measurements`). Tracked as issue #88.
+
 ## Build & test commands
 ```bash
 # PDM (this repo) — run from the PDM root:
