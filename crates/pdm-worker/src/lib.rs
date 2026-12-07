@@ -777,6 +777,12 @@ async fn analyze_design(
 /// `sheet.flat-pattern`: generate the flat-pattern DXF for a version's design
 /// via `solidcraft-cli run <script> --in <design>` (`sheet.export_dxf`) and
 /// store the result on the item's sheet-metal spec.
+/// Whether router layers apply to one job: on when the process sets
+/// `PDM_ROUTER_LAYERS`, or when the job's org turned them on in its nest defaults.
+fn router_layers_on(env: bool, org: Option<&pdm_core::NestDefaults>) -> bool {
+    env || org.and_then(|d| d.router_layers) == Some(true)
+}
+
 async fn generate_flat_pattern(
     pool: &PgPool,
     store: &Arc<BlobStore>,
@@ -796,6 +802,8 @@ async fn generate_flat_pattern(
     let source = pdm_db::version_source(pool, job.org_id, version_id)
         .await?
         .ok_or_else(|| PdmError::NotFound("source version".into()))?;
+    let org_defaults = pdm_db::get_org_nest_defaults(pool, job.org_id).await?;
+    let router_layers = router_layers_on(cfg.router_layers, org_defaults.as_ref());
     let file = committed_file(pool, job).await?;
     let version = pdm_db::get_version(pool, version_id)
         .await?
@@ -876,7 +884,7 @@ async fn generate_flat_pattern(
     }
     // Router layers from the model: OUTLINE, THROUGH (cut-outs) and DEPTH_<mm>
     // (pockets open on the top face, as deep as the model has them).
-    let dxf = if cfg.router_layers {
+    let dxf = if router_layers {
         let text = String::from_utf8(dxf)
             .map_err(|e| PdmError::Internal(format!("flat pattern DXF is not UTF-8: {e}")))?;
         pdm_nesting::cnc_layers::relayer_solidcraft_flat(&text)
@@ -902,7 +910,7 @@ async fn generate_flat_pattern(
         &sha,
         size_i64,
         "generated",
-        if cfg.router_layers {
+        if router_layers {
             "solidcraft-cli sheet.export_dxf, router layers"
         } else {
             "solidcraft-cli sheet.export_dxf"
@@ -935,6 +943,8 @@ async fn run_laser_nest(
     let nest = pdm_db::get_laser_nest(pool, nest_id, org)
         .await?
         .ok_or_else(|| PdmError::NotFound("laser nest".into()))?;
+    let org_defaults = pdm_db::get_org_nest_defaults(pool, org).await?;
+    let router_layers = router_layers_on(cfg.router_layers, org_defaults.as_ref());
     if matches!(nest.status.as_str(), "completed" | "cancelled") {
         debug!(nest = %nest_id, "laser.nest skipped: already {}", nest.status);
         return Ok(());
@@ -1048,9 +1058,9 @@ async fn run_laser_nest(
                 &blind_layers,
                 nest.chord_tol_mm,
                 nest.join_tol_mm,
-                cfg.router_layers,
+                router_layers,
             )
-        } else if cfg.router_layers {
+        } else if router_layers {
             pdm_nesting::part::assemble_keeping_layers(
                 &prims,
                 &cut_layers,
@@ -1079,7 +1089,7 @@ async fn run_laser_nest(
         // from its top face: a mirrored copy would put its pockets in the bottom
         // face. The part line's plan, when it has one, decides which layers are
         // blind; otherwise the DEPTH_<mm> names do.
-        let blind = cfg.router_layers
+        let blind = router_layers
             && if has_plan {
                 assembled.parts[0].has_blind_features_in(&blind_layers)
             } else {
@@ -2507,6 +2517,25 @@ async fn run_solidcraft_cli(
 mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
+
+    #[test]
+    fn router_layers_on_follows_env_or_org_setting() {
+        let on = pdm_core::NestDefaults {
+            router_layers: Some(true),
+            ..Default::default()
+        };
+        let off = pdm_core::NestDefaults {
+            router_layers: Some(false),
+            ..Default::default()
+        };
+        let unset = pdm_core::NestDefaults::default();
+        assert!(router_layers_on(true, None));
+        assert!(router_layers_on(true, Some(&off)));
+        assert!(router_layers_on(false, Some(&on)));
+        assert!(!router_layers_on(false, None));
+        assert!(!router_layers_on(false, Some(&unset)));
+        assert!(!router_layers_on(false, Some(&off)));
+    }
 
     #[cfg(unix)]
     #[tokio::test]

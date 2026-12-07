@@ -623,6 +623,9 @@ pub struct NestDefaults {
     pub part_unit: Option<String>,
     #[serde(default)]
     pub nest_in_cutouts: Option<bool>,
+    /// Keep router layers (OUTLINE, THROUGH, DEPTH_<mm>) for this org's flat patterns and nests.
+    #[serde(default)]
+    pub router_layers: Option<bool>,
 }
 
 impl DutchmanSettings {
