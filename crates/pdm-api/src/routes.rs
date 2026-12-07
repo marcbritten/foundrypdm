@@ -6179,16 +6179,107 @@ pub async fn create_nc_program(
     Ok(serde_json::json!({ "nc_program": n }).into())
 }
 
+/// The optional body of `POST /nc-programs/{id}/release`. An empty body means no note and no
+/// acknowledge.
+#[derive(Deserialize, Default)]
+pub struct NcReleaseReq {
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub acknowledge: bool,
+}
+
+/// The optional body of `POST /nc-programs/{id}/withdraw`.
+#[derive(Deserialize, Default)]
+pub struct NcNoteReq {
+    #[serde(default)]
+    pub note: String,
+}
+
+/// Read an optional JSON body. An empty body gives the default value.
+fn optional_json_body<T: serde::de::DeserializeOwned + Default>(
+    bytes: &[u8],
+) -> Result<T, AppError> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|e| AppError(PdmError::BadRequest(format!("the body is not valid JSON: {e}"))))
+}
+
 /// POST /nc-programs/{id}/release
 pub async fn release_nc_program(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
     Path(id): Path<Uuid>,
+    body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_role(&authed, "editor")?;
+    let user = require_role(&authed, "editor")?.clone();
     let org = require_org(&authed);
-    let n = pdm_db::release_nc_program(&state.pool, org, id).await?;
+    let req: NcReleaseReq = optional_json_body(&body)?;
+    let note = req.note.trim().to_string();
+    let n = pdm_db::release_nc_program(
+        &state.pool,
+        org,
+        id,
+        user.id,
+        &note,
+        req.acknowledge,
+    )
+    .await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "nc_program.released",
+        "nc_program",
+        Some(id),
+        Some(serde_json::json!({
+            "note": note,
+            "acknowledged": req.acknowledge && n.outdated,
+        })),
+    )
+    .await?;
     Ok(serde_json::json!({ "nc_program": n }).into())
+}
+
+/// POST /nc-programs/{id}/withdraw
+pub async fn withdraw_nc_program(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "editor")?.clone();
+    let org = require_org(&authed);
+    let req: NcNoteReq = optional_json_body(&body)?;
+    let note = req.note.trim().to_string();
+    let n = pdm_db::withdraw_nc_program(&state.pool, org, id, user.id, &note).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "nc_program.withdrawn",
+        "nc_program",
+        Some(id),
+        Some(serde_json::json!({ "note": note })),
+    )
+    .await?;
+    Ok(serde_json::json!({ "nc_program": n }).into())
+}
+
+/// GET /nc-programs/{id}/releases: the release log, oldest first.
+pub async fn list_nc_program_releases(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_user(&authed)?;
+    let org = require_org(&authed);
+    let releases = pdm_db::list_nc_program_releases(&state.pool, org, id).await?;
+    Ok(serde_json::json!({ "releases": releases }).into())
 }
 
 /// GET /production-jobs
@@ -9330,6 +9421,8 @@ pub fn api_router() -> Router<AppState> {
             get(list_nc_programs).post(create_nc_program),
         )
         .route("/nc-programs/{id}/release", post(release_nc_program))
+        .route("/nc-programs/{id}/withdraw", post(withdraw_nc_program))
+        .route("/nc-programs/{id}/releases", get(list_nc_program_releases))
         .route(
             "/production-jobs",
             get(list_production_jobs).post(create_production_job),

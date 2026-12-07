@@ -6851,17 +6851,169 @@ pub async fn create_nc_program(
     .map_err(PdmError::Db)
 }
 
-pub async fn release_nc_program(
-    pool: &PgPool,
+/// The longest release or withdrawal note, in characters.
+pub const NC_RELEASE_NOTE_MAX_CHARS: usize = 2000;
+
+/// One event in the release log of an NC program: a release or a withdrawal.
+/// `by_name` is the user's display name, or NULL when the user no longer exists.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct NcProgramRelease {
+    pub id: i64,
+    pub nc_program_id: Uuid,
+    pub action: String,
+    pub note: String,
+    pub by_user: Option<Uuid>,
+    pub by_name: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// Trim a release or withdrawal note and check it. The note holds at most
+/// `NC_RELEASE_NOTE_MAX_CHARS` characters and no control characters except line breaks.
+pub fn clean_nc_release_note(note: &str) -> Result<String, PdmError> {
+    let trimmed = note.trim();
+    if trimmed.chars().count() > NC_RELEASE_NOTE_MAX_CHARS {
+        return Err(PdmError::Validation(format!(
+            "the note may hold at most {NC_RELEASE_NOTE_MAX_CHARS} characters"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control() && c != '\n' && c != '\r') {
+        return Err(PdmError::Validation(
+            "the note may not hold control characters except line breaks".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Lock one NC program of the organization for the rest of the transaction.
+async fn lock_nc_program(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: Uuid,
     id: Uuid,
 ) -> Result<NcProgram, PdmError> {
     sqlx::query_as::<_, NcProgram>(
-        "UPDATE nc_programs SET released = TRUE, released_at = now() WHERE org_id = $1 AND id = $2 RETURNING *",
+        "SELECT * FROM nc_programs WHERE org_id = $1 AND id = $2 FOR UPDATE",
     )
     .bind(org_id)
     .bind(id)
-    .fetch_one(pool)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(PdmError::Db)?
+    .ok_or_else(|| PdmError::NotFound(format!("NC program {id}")))
+}
+
+/// Release an NC program. An outdated program needs `acknowledge`. The release and its log row
+/// are one transaction.
+pub async fn release_nc_program(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+    by_user: Uuid,
+    note: &str,
+    acknowledge: bool,
+) -> Result<NcProgram, PdmError> {
+    let note = clean_nc_release_note(note)?;
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let current = lock_nc_program(&mut tx, org_id, id).await?;
+    if current.released {
+        return Err(PdmError::conflict_because(
+            "already_released",
+            "this program is released already",
+        ));
+    }
+    if current.outdated && !acknowledge {
+        return Err(PdmError::conflict_because(
+            "needs_acknowledge",
+            "the source has a newer version. Send acknowledge to release it anyway",
+        ));
+    }
+    let program = sqlx::query_as::<_, NcProgram>(
+        "UPDATE nc_programs SET released = TRUE, released_at = now()
+         WHERE org_id = $1 AND id = $2 RETURNING *",
+    )
+    .bind(org_id)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    sqlx::query(
+        "INSERT INTO nc_program_releases (org_id, nc_program_id, action, note, by_user)
+         VALUES ($1, $2, 'released', $3, $4)",
+    )
+    .bind(org_id)
+    .bind(id)
+    .bind(&note)
+    .bind(by_user)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(program)
+}
+
+/// Withdraw a released NC program. `released_at` keeps the time of the last release.
+pub async fn withdraw_nc_program(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+    by_user: Uuid,
+    note: &str,
+) -> Result<NcProgram, PdmError> {
+    let note = clean_nc_release_note(note)?;
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let current = lock_nc_program(&mut tx, org_id, id).await?;
+    if !current.released {
+        return Err(PdmError::conflict_because("not_released", "this program is not released"));
+    }
+    let program = sqlx::query_as::<_, NcProgram>(
+        "UPDATE nc_programs SET released = FALSE WHERE org_id = $1 AND id = $2 RETURNING *",
+    )
+    .bind(org_id)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    sqlx::query(
+        "INSERT INTO nc_program_releases (org_id, nc_program_id, action, note, by_user)
+         VALUES ($1, $2, 'withdrawn', $3, $4)",
+    )
+    .bind(org_id)
+    .bind(id)
+    .bind(&note)
+    .bind(by_user)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(program)
+}
+
+/// The release log of one NC program, oldest first. NotFound when the program is not in the
+/// organization.
+pub async fn list_nc_program_releases(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Vec<NcProgramRelease>, PdmError> {
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM nc_programs WHERE org_id = $1 AND id = $2")
+            .bind(org_id)
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    if exists.is_none() {
+        return Err(PdmError::NotFound(format!("NC program {id}")));
+    }
+    sqlx::query_as::<_, NcProgramRelease>(
+        "SELECT r.id, r.nc_program_id, r.action, r.note, r.by_user, u.display_name AS by_name, r.at
+         FROM nc_program_releases r
+         LEFT JOIN users u ON u.id = r.by_user AND u.org_id = r.org_id
+         WHERE r.org_id = $1 AND r.nc_program_id = $2
+         ORDER BY r.id",
+    )
+    .bind(org_id)
+    .bind(id)
+    .fetch_all(pool)
     .await
     .map_err(PdmError::Db)
 }
@@ -10244,4 +10396,39 @@ pub async fn take_mail_oauth_flow_by_handoff(
     .fetch_optional(pool)
     .await
     .map_err(PdmError::Db)
+}
+
+#[cfg(test)]
+mod nc_release_note_tests {
+    use super::*;
+
+    fn accepted(note: &str) -> String {
+        let result = clean_nc_release_note(note);
+        assert!(result.is_ok(), "the note was refused: {:?}", result.as_ref().err().map(ToString::to_string));
+        result.unwrap_or_default()
+    }
+
+    #[test]
+    fn release_note_is_trimmed_and_keeps_line_breaks() {
+        assert_eq!(accepted("  first\nsecond\r\n "), "first\nsecond");
+        assert_eq!(accepted(""), "");
+    }
+
+    #[test]
+    fn release_note_holds_at_most_2000_characters() {
+        let max = "a".repeat(NC_RELEASE_NOTE_MAX_CHARS);
+        assert_eq!(accepted(&max).chars().count(), 2000);
+        let too_long = "a".repeat(NC_RELEASE_NOTE_MAX_CHARS + 1);
+        assert!(matches!(clean_nc_release_note(&too_long), Err(PdmError::Validation(_))));
+        // The limit counts characters, not bytes.
+        let wide = "é".repeat(NC_RELEASE_NOTE_MAX_CHARS);
+        assert_eq!(accepted(&wide).chars().count(), NC_RELEASE_NOTE_MAX_CHARS);
+    }
+
+    #[test]
+    fn release_note_refuses_control_characters_except_line_breaks() {
+        assert!(matches!(clean_nc_release_note("a\tb"), Err(PdmError::Validation(_))));
+        assert!(matches!(clean_nc_release_note("a\u{7}b"), Err(PdmError::Validation(_))));
+        assert!(matches!(clean_nc_release_note("a\u{0}b"), Err(PdmError::Validation(_))));
+    }
 }

@@ -48,6 +48,10 @@ linkage to machines (which machines hold which tools).
 - **Post-processors:** machine- or controller-specific; a setup declares which post-processors apply.
 - **Manufacturing setup:** the bridge between a CAD model and CAM (stock, work coordinate, fixture).
 
+### Release log
+
+Each release and each withdrawal of an NC program adds one row to its release log. The row names the user, the time and an optional note. The log keeps its rows when the user is removed. A program with a newer source version needs acknowledge before it is released. The Manufacturing page shows the log behind the History button.
+
 ## Production & Inspection
 - **Production job:** a run of a part revision on a machine with a tool list + program + operator.
 - **Inspection:** plan + results (against the part's `properties`/measurements), traceable to a job.
