@@ -6084,6 +6084,21 @@ pub struct CreateNcProgramReq {
     pub gcode_sha256: Option<String>,
     /// The file name for the G-code download. The server sends `<id>.nc` when it is not given.
     pub file_name: Option<String>,
+    /// Made by the client. A request with an id that is stored already for this item returns
+    /// the stored program with `duplicate: true`.
+    #[serde(default)]
+    pub id: Option<Uuid>,
+    /// The CAM client that made the program, and its version.
+    #[serde(default)]
+    pub generator: Option<String>,
+    #[serde(default)]
+    pub generator_version: Option<String>,
+    /// Messages the client raised while it made the program.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// The input versions the program was made from.
+    #[serde(default)]
+    pub inputs: Vec<pdm_db::NcProgramInputIn>,
 }
 
 #[derive(Deserialize)]
@@ -6209,9 +6224,16 @@ pub async fn create_nc_program(
     Extension(authed): Extension<Authed>,
     Json(body): Json<CreateNcProgramReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    require_role(&authed, "editor")?;
+    let user = require_role(&authed, "editor")?.clone();
     let org = require_org(&authed);
-    let n = pdm_db::create_nc_program(
+    let prov = pdm_db::NcProgramProvenance {
+        id: body.id,
+        generator: body.generator,
+        generator_version: body.generator_version,
+        warnings: body.warnings,
+        inputs: body.inputs,
+    };
+    let (n, duplicate) = pdm_db::create_nc_program(
         &state.pool,
         org,
         body.item_id,
@@ -6223,9 +6245,11 @@ pub async fn create_nc_program(
         body.post_processor_version.as_deref(),
         body.gcode_sha256.as_deref(),
         body.file_name.as_deref(),
+        &prov,
+        user.id,
     )
     .await?;
-    Ok(serde_json::json!({ "nc_program": n }).into())
+    Ok(serde_json::json!({ "nc_program": n, "duplicate": duplicate }).into())
 }
 
 /// The optional body of `POST /nc-programs/{id}/release`. An empty body means no note and no
@@ -6287,6 +6311,7 @@ pub async fn release_nc_program(
         Some(serde_json::json!({
             "note": note,
             "acknowledged": req.acknowledge && n.outdated,
+            "warnings": n.warnings.len(),
         })),
     )
     .await?;
@@ -6347,6 +6372,22 @@ fn nc_download_name(program: &pdm_core::NcProgram) -> String {
     } else {
         name
     }
+}
+
+/// GET /nc-programs/{id}/inputs: the input versions of an NC program, by role. Below the editor
+/// role only a released program is shown. An unreleased one gets the 404 of an unknown id.
+pub async fn list_nc_program_inputs(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    pdm_db::get_nc_program(&state.pool, org, id)
+        .await?
+        .filter(|p| p.released || sees_unreleased(&authed))
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("NC program {id}"))))?;
+    let inputs = pdm_db::list_nc_program_inputs(&state.pool, org, id).await?;
+    Ok(serde_json::json!({ "inputs": inputs }).into())
 }
 
 /// GET and HEAD /nc-programs/{id}/file: the G-code file of an NC program. Below the editor role
@@ -9614,6 +9655,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/nc-programs/{id}/release", post(release_nc_program))
         .route("/nc-programs/{id}/withdraw", post(withdraw_nc_program))
         .route("/nc-programs/{id}/releases", get(list_nc_program_releases))
+        .route("/nc-programs/{id}/inputs", get(list_nc_program_inputs))
         .route("/nc-programs/{id}/file", get(download_nc_program_file))
         .route("/nc-programs/{id}/pulls", get(list_nc_program_pulls))
         .route(

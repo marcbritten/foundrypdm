@@ -50,7 +50,7 @@ linkage to machines (which machines hold which tools).
 
 ### Release log
 
-Each release and each withdrawal of an NC program adds one row to its release log. The row names the user, the time and an optional note. The log keeps its rows when the user is removed. A program with a newer source version needs acknowledge before it is released. The Manufacturing page shows the log behind the History button.
+Each release and each withdrawal of an NC program adds one row to its release log. The row names the user, the time and an optional note. The log keeps its rows when the user is removed. A program with a newer source or input version, or with warnings, needs acknowledge before it is released. The Manufacturing page shows the log behind the History button.
 
 ### Shop-floor pull
 
@@ -59,6 +59,18 @@ A released NC program with a G-code file has a Download button. Each download ad
 ### Floor-edit log
 
 A shop-floor client reports a change to its pulled copy of an NC program. The report names the digest the program had when it was pulled, the digest after the change, the size, the changed lines and an optional note. Any signed-in user may send a report. Editors read the log with the Floor edits button on the program row. The log is append-only. A client sends an id with each report, so a resent report is the same row. The server answers the resent report with `duplicate: true` and records nothing new. A digest that the program never had in a pull answers 422. Changed lines are listed with `-` for a line of the pulled copy and `+` for a line of the edited copy. A report can list at most 2000 changed lines.
+
+### Program provenance
+
+A CAM client records what made each NC program. The record names the generator (`generator`) and its version (`generator_version`). It lists the warnings that the client raised (`warnings`, at most 64). It also lists the input versions that the program was made from (`inputs`, at most 32). Each input has a role: `post`, `machine`, `tool_library`, `template` or `setup`. The server checks that each input version belongs to its item, and that its digest is the `sha256` that the client sent. An item appears at most once in each role.
+
+The client makes the program id. A resent request with an id that is stored already for the same item returns the stored program with `duplicate: true`. The server records nothing new in that case.
+
+An input is outdated when its item has a newer version than the pinned one. A check-in of a new major version marks each program as outdated that pins an older version of the item. The mark applies to a program that pins the item as its source, and to a program that pins it as an input. The Inputs button on the program row lists the inputs and marks the outdated ones with "Newer version".
+
+A release needs acknowledge when the program is outdated or has warnings. The refusal names each cause.
+
+The inputs record could also serve generated outputs, such as nests or job files. See issue #86.
 
 ## Production & Inspection
 - **Production job:** a run of a part revision on a machine with a tool list + program + operator.

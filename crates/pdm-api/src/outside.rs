@@ -387,6 +387,7 @@ mod tests {
             ("POST", "/nc-programs/{id}/release"),
             ("POST", "/nc-programs/{id}/withdraw"),
             ("GET", "/nc-programs/{id}/releases"),
+            ("GET", "/nc-programs/{id}/inputs"),
             ("GET", "/nc-programs/{id}/file"),
             ("HEAD", "/nc-programs/{id}/file"),
             ("GET", "/nc-programs/{id}/pulls"),
