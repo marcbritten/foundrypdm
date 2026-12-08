@@ -72,6 +72,10 @@ A release needs acknowledge when the program is outdated or has warnings. The re
 
 The inputs record could also serve generated outputs, such as nests or job files. See issue #86.
 
+### CAM project events
+
+A CAM client records each build and each refresh of a CAM project. The client sends the event with the item version it made, its digest and the input versions it pinned. A build adds a `built` event. A refresh adds a `refreshed` event and moves the setup to the new version. The event list is newest first. An event is outdated when its item has a newer version, or when one of its inputs has a newer version. The portal has no CAM project view yet, so the events are read through the API.
+
 ## Production & Inspection
 - **Production job:** a run of a part revision on a machine with a tool list + program + operator.
 - **Inspection:** plan + results (against the part's `properties`/measurements), traceable to a job.
