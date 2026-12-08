@@ -2273,6 +2273,7 @@ function feedIcon(action){
     "item.release_requested":"ic-approval", "item.lifecycle_transitioned":"ic-revision",
     "approval.requested":"ic-approval", "approval.decided":"ic-approval",
     "approval.approve":"ic-approval", "approval.reject":"ic-approval",
+    "nc_program.released":"ic-revision", "nc_program.withdrawn":"ic-revision",
     "item.comment":"ic-comment", "folder.created":"ic-folder", "project.created":"ic-project",
     "project.archived":"ic-project", "project.unarchived":"ic-project", "project.deleted":"ic-project",
     "project.external_id_set":"ic-project", "project.external_id_removed":"ic-project",
@@ -2303,6 +2304,7 @@ const EVENT_LABELS = {
   "approval.decided":"decided on the release of {t}",
   "approval.approve":"approved the release of {t}",
   "approval.reject":"rejected the release of {t}",
+  "nc_program.released":"released an NC program for {t}", "nc_program.withdrawn":"withdrew an NC program for {t}",
   "folder.created":"created folder {t}",
   "project.created":"created project {t}", "project.updated":"updated project {t}",
   "project.archived":"archived project {t}", "project.unarchived":"unarchived project {t}",
@@ -5862,6 +5864,39 @@ function mfgStepper(status){
      i === idx ? "<span class='s active' aria-current='step'>" : "<span class='s queued'>") +
     MFG_STEP_LABEL[s] + "</span>").join("<span class='dim'>›</span>") + "</div>";
 }
+// The note field of the NC program release and withdrawal dialogs. The note is optional.
+function ncNoteField(value){
+  return { id:"note", label:"Note", type:"textarea", placeholder:"Optional", value: value || "" };
+}
+// The release dialog asks for an optional note and sends { note }. When the server answers 409
+// with reason needs_acknowledge (the source has a newer version), the dialog shows the server's
+// message and a second dialog offers "Release anyway", which sends acknowledge. Cancel sends
+// nothing. Resolves true when the program was released, false when the user cancelled.
+async function releaseNcProgramFlow(send){
+  let note = "";
+  const first = await openModal("Release NC program", [ncNoteField("")], { label:"Release", busyLabel:"Releasing…",
+    onSubmit: async v => {
+      note = v.note || "";
+      try { await send({ note }); return { released:true }; }
+      catch(e){ if (e.reason === "needs_acknowledge") return { message: e.message }; throw e; }
+    } });
+  if (first === null) return false;
+  if (first.released) return true;
+  const again = await openModal("Release anyway?", [ncNoteField(note)],
+    { label:"Release anyway", busyLabel:"Releasing…",
+      onSubmit: async v => { await send({ note: v.note || "", acknowledge: true }); return true; } },
+    "<p>" + esc(first.message) + "</p>");
+  return again !== null;
+}
+// The release log of one NC program. Each event shows the action, the user, the time and the note.
+function ncReleaseHistoryHTML(releases){
+  if (!releases.length) return "<p class='muted'>No release events yet.</p>";
+  const action = { released:"Released", withdrawn:"Withdrawn" };
+  return "<ol>" + releases.map(r =>
+    "<li><strong>" + esc(action[r.action] || r.action) + "</strong> · " + esc(r.by_name || "Removed user") +
+    " · " + esc(fmtTime(r.at)) +
+    (r.note ? "<div class='dim' style='white-space:pre-line'>" + esc(r.note) + "</div>" : "") + "</li>").join("") + "</ol>";
+}
 async function viewMfg(v){
   if (!PROJECTS.length) await loadCommon();
   const [dash, ncd, jbd, prd, ind, md] = await Promise.all([
@@ -5888,6 +5923,7 @@ async function viewMfg(v){
   const ncItem = {}, jobItem = {};
   for (const p of ncs) ncItem[p.id] = p.item_id;
   for (const j of jobs) jobItem[j.id] = j.item_id || ncItem[j.nc_program_id];
+  const canEditMfg = isRole("editor");
   v.innerHTML =
     "<div class='head'><h2>Manufacturing</h2>" +
     "<span class='dim muted'>" + (dash.items || []).length + " item(s) in the manufacturing pipeline · " +
@@ -5916,7 +5952,11 @@ async function viewMfg(v){
         "</td>" +
         "<td class='mono muted'>" + (p.gcode_sha256 ? shaShort(p.gcode_sha256) : "—") + "</td>" +
         "<td class='muted'>" + fmtTime(p.created_at) + "</td>" +
-        "<td>" + (!p.released ? "<button class='small' data-ncr='" + p.id + "'>Release</button>" : "") + "</td>" +
+        "<td style='white-space:nowrap'>" +
+          (!p.released ? "<button class='small' data-ncr='" + p.id + "'>Release</button> " : "") +
+          (p.released && canEditMfg ? "<button class='small' data-ncw='" + p.id + "'>Withdraw</button> " : "") +
+          "<button class='small' data-nch='" + p.id + "'>History</button>" +
+        "</td>" +
         "</tr>").join("") + "</tbody></table>" :
       "<div class='empty'>No NC programs yet.</div>") +
     "</div>" +
@@ -5979,8 +6019,23 @@ async function viewMfg(v){
   const STEP = { in_progress:["Starting…", "Could not start the job"], printing:["Starting…", "Could not start the print"],
     done:["Saving…", "Could not mark it done"], rework:["Saving…", "Could not send it for rework"] };
   const step = to => STEP[to] || ["Saving…", "Could not change the status"];
-  v.querySelectorAll("[data-ncr]").forEach(b => act(b, "Releasing…",
-    () => api("POST", "/nc-programs/" + b.dataset.ncr + "/release"), "Could not release the NC program"));
+  v.querySelectorAll("[data-ncr]").forEach(b => b.addEventListener("click", async () => {
+    if (b.disabled) return;
+    try { if (await releaseNcProgramFlow(body => api("POST", "/nc-programs/" + b.dataset.ncr + "/release", body))) render(false); }
+    catch(e){ toast("Could not release the NC program: " + e.message, "err"); }
+  }));
+  v.querySelectorAll("[data-ncw]").forEach(b => b.addEventListener("click", async () => {
+    if (b.disabled) return;
+    const done = await openModal("Withdraw NC program", [ncNoteField("")], { label:"Withdraw", busyLabel:"Withdrawing…",
+      onSubmit: v => api("POST", "/nc-programs/" + b.dataset.ncw + "/withdraw", { note: v.note || "" }) });
+    if (done !== null) render(false);
+  }));
+  v.querySelectorAll("[data-nch]").forEach(b => b.addEventListener("click", async () => {
+    try {
+      const d = await api("GET", "/nc-programs/" + b.dataset.nch + "/releases");
+      await openModal("Release history", [], { label:"Close" }, ncReleaseHistoryHTML(d.releases || []));
+    } catch(e){ toast("Could not load the history: " + e.message, "err"); }
+  }));
   v.querySelectorAll("[data-ps]").forEach(b => act(b, step(b.dataset.to)[0],
     () => api("POST", "/production-jobs/" + b.dataset.ps + "/status", { status: b.dataset.to }), step(b.dataset.to)[1]));
   v.querySelectorAll("[data-pjs]").forEach(b => act(b, step(b.dataset.to)[0],

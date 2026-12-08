@@ -79,6 +79,10 @@ Base URL in the dev image: `http://<host>:8080`.
   manufacturing records that pin a version of the item, newest first, at most `limit` rows in each list.
   Each row carries the pinned version (`version_seq`, `version`, `revision`). Nests come one row per nest
   and version, with the summed `quantity`. A production job uses the version of its NC program.
+- `POST /nc-programs/{id}/release` `{ note?, acknowledge? }` (editor, body optional) → `{ nc_program }`. Releases the program and adds a `released` row to its release log. A second release of a released program answers `409` with reason `already_released`. Before this change a second release reset `released_at`. An outdated program answers `409` with reason `needs_acknowledge` unless `acknowledge` is `true`.
+- `POST /nc-programs/{id}/withdraw` `{ note? }` (editor, body optional) → `{ nc_program }`. Sets `released` to `false` and adds a `withdrawn` row. A program that is not released answers `409` with reason `not_released`. `released_at` keeps the time of the last release.
+- `GET /nc-programs/{id}/releases` → `{ releases }` (any signed-in user). The release log, oldest first. Each row has `id`, `nc_program_id`, `action` (`released` or `withdrawn`), `note`, `by_user`, `by_name` (null when the user no longer exists) and `at`. `404` for an unknown program or one of another organization.
+  A note has at most 2000 characters. Line breaks are the only control characters it may hold. Any other note answers `422`.
 - `GET /items/{id}/properties`, `PUT /items/{id}/properties/{key}`.
 - `POST /items/{id}/release` `{ version_id?, label?, note?, assignee_ids? }` → `{ revision }`. No label (or a blank one)
   takes the next label. A version gets one revision label: releasing or asking to release a version that has one
