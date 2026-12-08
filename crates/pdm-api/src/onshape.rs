@@ -851,6 +851,7 @@ pub async fn send_to_pdm(
         .await?
         .ok_or_else(|| PdmError::NotFound(format!("item {item_id}")))?;
     let filename = format!("{}.{}", item.part_number, ext);
+    pdm_core::check_name("File", &filename)?;
     let mime = match ext.as_str() {
         "stl" => "model/stl",
         "pdf" => "application/pdf",

@@ -152,7 +152,7 @@ async fn e2e_item_events_name_the_part() {
         Method::POST,
         &format!("/items/{it}/checkin"),
         &admin,
-        Some(json!({ "sha256": blob["blob"]["sha256"], "filename": "part.step" })),
+        Some(json!({ "sha256": blob["blob"]["sha256"], "filename": format!("part-{it}.step") })),
     )
     .await;
     ok(

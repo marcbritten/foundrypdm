@@ -114,7 +114,7 @@ async fn item_with_version(c: &Client, token: &str, project: &str) -> (String, S
         Method::POST,
         &format!("/items/{item}/checkin"),
         token,
-        Some(json!({ "sha256": blob["blob"]["sha256"], "filename": "part.step" })),
+        Some(json!({ "sha256": blob["blob"]["sha256"], "filename": format!("part-{item}.step") })),
     )
     .await;
     assert!(s.is_success(), "checkin: {s}");

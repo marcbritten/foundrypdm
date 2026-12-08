@@ -2165,6 +2165,11 @@ pub async fn update_project(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
+    // Only a new name is checked, so a project with an old name that breaks a rule can still be saved.
+    let current = pdm_db::get_project(&state.pool, project_id, org).await?;
+    if current.as_ref().is_none_or(|p| p.name != body.name) {
+        pdm_core::check_name("Project", &body.name)?;
+    }
     let desc = body.description.unwrap_or_default();
     let project = pdm_db::update_project(
         &state.pool,
@@ -2234,6 +2239,7 @@ pub async fn create_project(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let user = require_role(&authed, "editor")?.clone();
     let org = require_org(&authed);
+    pdm_core::check_name("Project", &body.name)?;
     let desc = body.description.unwrap_or_default();
     let ids = match &body.external_ids {
         Some(map) if !map.is_empty() => normalize_external_ids(map)?,
@@ -2446,6 +2452,65 @@ pub async fn create_item(
 
 // ── Folders ─────────────────────────────────────────────────────────────
 
+/// GET /paths/problems: the projects, folders and items of the caller's organization that have no
+/// name key (see migration 0051), with the reason. Admin only. An admin renames each one.
+pub async fn list_name_problems(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_admin(&authed)?;
+    let org = require_org(&authed);
+    let rows = pdm_db::list_name_problems(&state.pool, org).await?;
+    let projects: Vec<serde_json::Value> = rows
+        .projects
+        .iter()
+        .map(|p| {
+            let reason = pdm_core::name_problem(&p.name).unwrap_or(CASE_CLASH_REASON);
+            serde_json::json!({ "id": p.id, "name": p.name, "reason": reason })
+        })
+        .collect();
+    let folders: Vec<serde_json::Value> = rows
+        .folders
+        .iter()
+        .map(|f| {
+            let reason = pdm_core::name_problem(&f.name).unwrap_or(CASE_CLASH_REASON);
+            serde_json::json!({
+                "id": f.id,
+                "name": f.name,
+                "project_id": f.project_id,
+                "parent_id": f.parent_id,
+                "reason": reason,
+            })
+        })
+        .collect();
+    let items: Vec<serde_json::Value> = rows
+        .items
+        .iter()
+        .map(|i| {
+            let file_name = i.file_name.as_deref().unwrap_or("");
+            let reason = if let Some(problem) = pdm_core::name_problem(file_name) {
+                problem
+            } else if i.folder_beside {
+                "A folder with this name is beside it."
+            } else {
+                CASE_CLASH_REASON
+            };
+            serde_json::json!({
+                "id": i.id,
+                "file_name": i.file_name,
+                "project_id": i.project_id,
+                "folder_id": i.folder_id,
+                "reason": reason,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "projects": projects, "folders": folders, "items": items }).into())
+}
+
+/// The reason for a name with no key that is a good name: another name in the same place differs
+/// only by case.
+const CASE_CLASH_REASON: &str = "Another name in this place differs only by case.";
+
 /// GET /projects/{project_id}/folders
 pub async fn list_folders(
     State(state): State<AppState>,
@@ -2466,6 +2531,7 @@ pub async fn create_folder(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
+    pdm_core::check_name("Folder", &body.name)?;
     require_project_and_folder(&state, org, project_id, body.parent_id).await?;
     let folder =
         pdm_db::create_folder(&state.pool, org, project_id, body.parent_id, &body.name).await?;
@@ -2785,6 +2851,13 @@ pub async fn checkin(
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
     require_item_in_org(&state, org, item_id).await?;
+    // The server stores the file name on the first check-in only, so only that check-in checks it.
+    // An empty file name is allowed. The item then has no path.
+    if let Some(name) = body.filename.as_deref().filter(|n| !n.is_empty())
+        && pdm_db::get_file(&state.pool, item_id).await?.is_none()
+    {
+        pdm_core::check_name("File", name)?;
+    }
 
     // 1. Verify lock is held by this user (a quick refusal; checked again in step 4)
     let lock = pdm_db::get_lock(&state.pool, item_id)
@@ -9428,6 +9501,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/item-counts", get(list_project_item_counts))
         .route("/projects/lookup", get(lookup_project))
+        .route("/paths/problems", get(list_name_problems))
         .route(
             "/projects/{project_id}/onshape-folder",
             get(get_folder_sync).put(put_folder_sync),

@@ -3075,6 +3075,75 @@ pub async fn remove_project_member(
     Ok(done.rows_affected() > 0)
 }
 
+/// A project whose name has no key (see migration 0051): the admin list of name problems.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct NameProblemProject {
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// A folder whose name has no key (see migration 0051).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct NameProblemFolder {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub name: String,
+}
+
+/// An item whose path has no key (see migration 0051). `file_name` is null when the item has no
+/// file record. `folder_beside` is true when a folder with the file name sits in the item's place.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct NameProblemItem {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub folder_id: Option<Uuid>,
+    pub file_name: Option<String>,
+    pub folder_beside: bool,
+}
+
+/// The rows with no name key in one organization, for the admin list `GET /paths/problems`.
+#[derive(Debug, Clone, Default)]
+pub struct NameProblems {
+    pub projects: Vec<NameProblemProject>,
+    pub folders: Vec<NameProblemFolder>,
+    pub items: Vec<NameProblemItem>,
+}
+
+pub async fn list_name_problems(pool: &PgPool, org_id: Uuid) -> Result<NameProblems, PdmError> {
+    let projects = sqlx::query_as::<_, NameProblemProject>(
+        "SELECT id, name FROM projects WHERE org_id = $1 AND name_key IS NULL ORDER BY name, id",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let folders = sqlx::query_as::<_, NameProblemFolder>(
+        "SELECT id, project_id, parent_id, name FROM folders
+          WHERE org_id = $1 AND name_key IS NULL ORDER BY project_id, name, id",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let items = sqlx::query_as::<_, NameProblemItem>(
+        "SELECT i.id, i.project_id, i.folder_id, f.filename AS file_name,
+                (f.filename IS NOT NULL AND f.filename <> '' AND EXISTS (
+                    SELECT 1 FROM folders fo
+                     WHERE fo.project_id = i.project_id
+                       AND fo.parent_id IS NOT DISTINCT FROM i.folder_id
+                       AND lower(fo.name) = lower(f.filename))) AS folder_beside
+           FROM items i JOIN files f ON f.item_id = i.id
+          WHERE i.org_id = $1 AND i.path_key IS NULL AND f.filename <> ''
+          ORDER BY i.project_id, i.created_at, i.id",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(NameProblems { projects, folders, items })
+}
+
 pub async fn list_folders(
     pool: &PgPool,
     org_id: Uuid,

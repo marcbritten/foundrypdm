@@ -105,7 +105,7 @@ async fn check_in_dxf(c: &Client, token: &str, item: &str) {
         token,
         Some(json!({
             "sha256": blob["blob"]["sha256"],
-            "filename": "part.dxf",
+            "filename": format!("part-{item}.dxf"),
         })),
     )
     .await;

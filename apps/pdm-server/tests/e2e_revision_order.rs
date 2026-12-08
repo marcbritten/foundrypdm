@@ -98,7 +98,7 @@ async fn check_in(c: &Client, token: &str, item: &str, base: Option<i64>) {
         Method::POST,
         &format!("/items/{item}/checkin"),
         token,
-        Some(json!({ "sha256": blob["blob"]["sha256"], "filename": "part.step", "base_version": base })),
+        Some(json!({ "sha256": blob["blob"]["sha256"], "filename": format!("part-{item}.step"), "base_version": base })),
     )
     .await;
     assert!(s.is_success(), "checkin: {s} {v}");
