@@ -71,7 +71,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cd /solidcraft \
     && cargo build --release --target "$TRIPLET" -p "$CAD_PKG" \
     && cp target/"$TRIPLET"/release/"$CAD_PKG" /dist-solidcraft-cli \
-    && cp target/"$TRIPLET"/release/solvecraft-cli /dist-solvecraft-cli
+    # SolidCraft builds no solvecraft-cli binary. Then the image gets a copy of the CLI under
+    # that name too, as docker/Dockerfile.dev does.
+    && (cp target/"$TRIPLET"/release/solvecraft-cli /dist-solvecraft-cli 2>/dev/null \
+        || cp /dist-solidcraft-cli /dist-solvecraft-cli)
 
 # PDM server + ops CLI.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
