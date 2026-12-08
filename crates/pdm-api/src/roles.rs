@@ -125,6 +125,8 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/projects/{project_id}/onshape-folder/sync/end", Editor),
     ("POST", "/projects/{project_id}/onshape-import", Editor),
     ("POST", "/projects/{project_id}/items", Editor),
+    // A new item at a project path. Viewers read paths. Only an editor adds an item.
+    ("POST", "/items/by-path", Editor),
     ("POST", "/projects/{project_id}/folders", Editor),
     // Items, files and versions.
     ("PUT", "/items/{item_id}", Editor),

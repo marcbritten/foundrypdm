@@ -364,7 +364,7 @@ pub const API_VERSION: u32 = 1;
 /// The optional features this server has now, sorted and without duplicates. `company_sign_in`
 /// is listed only when company sign-in (OIDC) is configured.
 pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
-    let mut features = vec!["device_sign_in", "events_stream", "laser_nests", "nc_programs"];
+    let mut features = vec!["device_sign_in", "events_stream", "item_paths", "laser_nests", "nc_programs"];
     if company_sign_in {
         features.push("company_sign_in");
     }
@@ -2558,6 +2558,12 @@ pub async fn get_item(
     Path(item_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
+    Ok(Json(item_answer(&state, org, item_id).await?))
+}
+
+/// The answer of `GET /items/{item_id}`: the item, its file, its lock, its versions and the head
+/// version. `GET /items/by-path` adds to it, so both share this code.
+async fn item_answer(state: &AppState, org: Uuid, item_id: Uuid) -> Result<serde_json::Value, AppError> {
     let item = pdm_db::get_item_summary(&state.pool, item_id, org)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound(format!("item {item_id}"))))?;
@@ -2575,8 +2581,7 @@ pub async fn get_item(
         "lock": lock,
         "versions": versions,
         "head_version": head_version,
-    })
-    .into())
+    }))
 }
 
 /// GET /projects/{project_id}/items — paginated, server-side filtered item
@@ -2693,6 +2698,186 @@ pub async fn lookup_items(
     }
     let items = pdm_db::items_by_ids(&state.pool, org, &ids).await?;
     Ok(serde_json::json!({ "items": items }).into())
+}
+
+/// GET /items/by-path?path=Project/folder/file
+#[derive(Deserialize)]
+pub struct ByPathQuery {
+    pub path: String,
+}
+
+/// POST /items/by-path
+#[derive(Deserialize)]
+pub struct AddByPathReq {
+    /// `Project/folder/.../file`. Missing folders are made. The project must exist.
+    pub path: String,
+    /// Without one, the server numbers the item as `POST /projects/{id}/items` does.
+    pub part_number: Option<String>,
+    pub description: Option<String>,
+    pub classification: Option<String>,
+    pub mime_type: Option<String>,
+}
+
+/// GET /items/paths?offset=0&limit=500
+#[derive(Deserialize)]
+pub struct ItemPathsQuery {
+    pub offset: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+/// The item's answer for a path: the `GET /items/{id}` answer, plus `path` (the stored names) and
+/// `head_blob` (the head version's SHA-256 and size, or null when the item has no version).
+async fn item_with_path(
+    state: &AppState,
+    org: Uuid,
+    item_id: Uuid,
+    path: String,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let mut body = item_answer(state, org, item_id).await?;
+    let head_blob = body["head_version"]
+        .as_object()
+        .map(|v| serde_json::json!({ "sha256": v["sha256"], "size_bytes": v["size_bytes"] }));
+    body["path"] = serde_json::json!(path);
+    body["head_blob"] = serde_json::json!(head_blob);
+    Ok(Json(body))
+}
+
+/// GET /items/by-path?path=Project/folder/file: the item at a project path. Names compare without
+/// case, and the answer's `path` has them as stored. 404 `no_project` when no project has the
+/// first name, and 404 `no_item` when a folder or the item is missing.
+pub async fn find_item_by_path(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Query(q): Query<ByPathQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    require_user(&authed)?;
+    let parts = pdm_core::split_project_path(&q.path)?;
+    match pdm_db::resolve_project_path(&state.pool, org, &parts).await? {
+        None => Err(AppError(PdmError::not_found_because(
+            "no_project",
+            format!("project {:?}", parts.project),
+        ))),
+        Some(r) => match r.item_id {
+            Some(item_id) => item_with_path(&state, org, item_id, r.stored.join("/")).await,
+            None => Err(AppError(PdmError::not_found_because(
+                "no_item",
+                format!("no item at {:?}", q.path),
+            ))),
+        },
+    }
+}
+
+/// POST /items/by-path: a new item at a project path (editor or above). Missing folders are made,
+/// and the item gets no version yet. The path is checked free before a part number is taken, so
+/// a refused add uses no number. The add itself is one transaction (`pdm_db::add_item_at_path`).
+/// The number and the category follow `create_item`.
+pub async fn add_item_by_path(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Json(body): Json<AddByPathReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_role(&authed, "editor")?.clone();
+    let parts = pdm_core::split_project_path(&body.path)?;
+    match pdm_db::resolve_project_path(&state.pool, org, &parts).await? {
+        None => {
+            return Err(AppError(PdmError::not_found_because(
+                "no_project",
+                format!("project {:?}", parts.project),
+            )));
+        }
+        Some(r) if r.item_id.is_some() => {
+            return Err(AppError(PdmError::conflict_because(
+                "path_taken",
+                format!("{} is already in the PDM", body.path),
+            )));
+        }
+        Some(_) => {}
+    }
+
+    let classification = body.classification.unwrap_or_else(|| "BE".to_string());
+    let part_number = match body.part_number {
+        Some(pn) => pn,
+        None => {
+            let prefixes = pdm_db::list_part_number_prefixes(&state.pool, org).await?;
+            let prefix = pdm_core::prefix_for_category(&prefixes, &classification);
+            let seq = pdm_db::next_part_number(&state.pool, org, &prefix).await?;
+            pdm_core::generate_part_number(&prefix, seq)
+        }
+    };
+    let mime = body
+        .mime_type
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let item = pdm_db::add_item_at_path(
+        &state.pool,
+        org,
+        user.id,
+        &body.path,
+        &parts,
+        &part_number,
+        &body.description.unwrap_or_default(),
+        &classification,
+        &mime,
+    )
+    .await?;
+
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "item.created",
+        "item",
+        Some(item.id),
+        Some(serde_json::json!({ "part_number": item.part_number, "path": body.path })),
+    )
+    .await?;
+
+    let stored = match pdm_db::resolve_project_path(&state.pool, org, &parts).await? {
+        Some(r) => r.stored.join("/"),
+        None => body.path.clone(),
+    };
+    item_with_path(&state, org, item.id, stored).await
+}
+
+/// GET /items/paths?offset=0&limit=500: the items of the caller's organization that have a path,
+/// sorted by path. Each row has the head version (or null) and the live lease (or null).
+/// `limit` is 1 to 2000.
+pub async fn list_item_paths(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Query(q): Query<ItemPathsQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    require_user(&authed)?;
+    let offset = q.offset.unwrap_or(0).max(0);
+    let limit = q.limit.unwrap_or(500).clamp(1, 2000);
+    let (rows, total) = pdm_db::item_paths_page(&state.pool, org, offset, limit).await?;
+    let item_ids: Vec<Uuid> = rows.iter().map(|r| r.item_id).collect();
+    let heads = pdm_db::path_head_versions(&state.pool, &item_ids).await?;
+    let leases = pdm_db::path_leases(&state.pool, &item_ids).await?;
+    let items: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            let head = heads
+                .iter()
+                .find(|v| v.item_id == row.item_id)
+                .map(|v| serde_json::json!({ "version": v, "links": [] }));
+            let lock = leases.iter().find(|l| l.item_id == row.item_id).map(|l| {
+                serde_json::json!({
+                    "user_id": l.user_id,
+                    "display_name": l.display_name,
+                    "email": l.email,
+                    "workstation": l.workstation,
+                    "acquired_at": l.acquired_at,
+                    "lease_expires_at": l.lease_expires_at,
+                })
+            });
+            serde_json::json!({ "item_id": row.item_id, "path": row.path, "head": head, "lock": lock })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "items": items, "total": total, "offset": offset, "limit": limit })))
 }
 
 /// PATCH /items/{item_id}/archive — soft-delete (archive) an item.
@@ -9553,6 +9738,8 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/items", get(list_items_org))
         .route("/items/lookup", get(lookup_items))
+        .route("/items/by-path", get(find_item_by_path).post(add_item_by_path))
+        .route("/items/paths", get(list_item_paths))
         .route(
             "/items/{item_id}",
             get(get_item).put(update_item).delete(delete_item),
