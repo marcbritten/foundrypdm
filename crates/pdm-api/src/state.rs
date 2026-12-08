@@ -18,6 +18,8 @@ pub struct AppState {
     pub max_upload: u64,
     /// Lock lease length in hours.
     pub lease_hours: i64,
+    /// Days a token made by device sign-in lasts (`PDM_DEVICE_TOKEN_DAYS`, 1 to 3650).
+    pub device_token_days: i64,
     /// When this process started, for uptime reporting.
     pub started_at: Instant,
     /// Latest-release check (refreshed at most once a day by the boot task).

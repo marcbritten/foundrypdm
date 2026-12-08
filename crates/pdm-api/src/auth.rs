@@ -58,6 +58,10 @@ fn is_public(path: &str) -> bool {
         // A one-time password link is used before any sign-in (see routes::password_link_use).
         || path == "/auth/password-link/check"
         || path == "/auth/password-link"
+        // Desktop client sign-in: starting a request and collecting its token. Exact paths only.
+        // Approving and refusing need a signed-in user.
+        || path == "/auth/device/start"
+        || path == "/auth/device/token"
         || path.starts_with("/static/")
         // The bundled SolidCraft web editor's design-link fetch sends no token; the link
         // carries an expiry and a signature instead (see public_design_download).
@@ -187,6 +191,8 @@ mod tests {
             "/auth/login",
             "/auth/password-link",
             "/auth/password-link/check",
+            "/auth/device/start",
+            "/auth/device/token",
             "/static/app.js",
             "/public/design/v/f.solvecraft",
             "/public/branding",
@@ -210,6 +216,10 @@ mod tests {
             "/auth/logout",
             "/auth/password-link/checkx",
             "/auth/password-linkx",
+            "/auth/device/start/x",
+            "/auth/device/tokens",
+            "/me/tokens",
+            "/me/tokens/1b4e28ba-2fa1-11d2-883f-0016d3cca427",
             "/users/u1/password-link",
             "/scim/v2x",
             "/scim/v20/Users",

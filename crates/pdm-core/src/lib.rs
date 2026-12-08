@@ -30,6 +30,9 @@ pub enum PdmError {
     /// A conflict with a machine-readable `reason` (see [`PdmError::reason`]) beside the message.
     #[error("conflict: {message}")]
     ConflictBecause { reason: &'static str, message: String },
+    /// A 404 with a machine-readable `reason` (see [`PdmError::reason`]) beside the message.
+    #[error("not found: {message}")]
+    NotFoundBecause { reason: &'static str, message: String },
     #[error("authentication failed")]
     AuthFailed,
     /// A web sign-in that was idle too long or reached its lifetime.
@@ -70,18 +73,25 @@ impl PdmError {
         Self::ConflictBecause { reason, message: message.into() }
     }
 
+    /// A 404 whose kind a client can act on without reading the message. Reason in use: `expired`
+    /// (a device sign-in request that is unknown, expired or already used).
+    pub fn not_found_because(reason: &'static str, message: impl Into<String>) -> Self {
+        Self::NotFoundBecause { reason, message: message.into() }
+    }
+
     /// The machine-readable reason, for the errors that carry one. The API sends it as
     /// `error.reason`.
     pub fn reason(&self) -> Option<&'static str> {
         match self {
             Self::ConflictBecause { reason, .. } => Some(reason),
+            Self::NotFoundBecause { reason, .. } => Some(reason),
             _ => None,
         }
     }
 
     pub fn status_code(&self) -> u16 {
         match self {
-            Self::NotFound(_) => 404,
+            Self::NotFound(_) | Self::NotFoundBecause { .. } => 404,
             Self::Conflict(_) => 409,
             Self::ConflictBecause { .. } => 409,
             Self::AuthFailed => 401,
@@ -102,7 +112,7 @@ impl PdmError {
 
     pub fn code(&self) -> &'static str {
         match self {
-            Self::NotFound(_) => "not_found",
+            Self::NotFound(_) | Self::NotFoundBecause { .. } => "not_found",
             Self::Conflict(_) | Self::ConflictBecause { .. } => "conflict",
             Self::AuthFailed => "auth_failed",
             Self::SessionExpired => "session_expired",

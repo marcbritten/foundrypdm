@@ -1,7 +1,8 @@
 # API Specification
 
-HTTP/JSON, bearer-token auth (except `/version`, `/capabilities`, `/healthz`, `/readyz`, `/auth/login` and the
-sign-in page's `/public/branding`, `/public/branding.css` and `/public/branding/logo`). All
+HTTP/JSON, bearer-token auth (except `/version`, `/capabilities`, `/healthz`, `/readyz`, `/auth/login`,
+`/auth/device/start`, `/auth/device/token` and the sign-in page's `/public/branding`,
+`/public/branding.css` and `/public/branding/logo`). All
 tenant-scoped routes operate in the caller's `org_id`. Errors: `4xx/5xx` with body
 `{ "error": { "code", "reason", "message" } }` (some include structured detail, e.g. check-in conflict).
 `reason` is `null` unless the error has a fixed reason code, such as the settings key codes under
@@ -16,8 +17,8 @@ Base URL in the dev image: `http://<host>:8080`.
   (`PDM_BUILD_TAG`, e.g. `V.01-03`), `commit` baked at build (`PDM_GIT_COMMIT`).
 - `GET /capabilities`: public. `{ api, version, features }`. `api` is the API version, an integer (now `1`).
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
-  that the server has now: `company_sign_in` (only when company sign-in is set up), `events_stream`,
-  `laser_nests` and `nc_programs`. A client keeps its old behavior for a feature that is not in the list.
+  that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
+  `events_stream`, `laser_nests` and `nc_programs`. A client keeps its old behavior for a feature that is not in the list.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -45,6 +46,29 @@ Base URL in the dev image: `http://<host>:8080`.
   the user's unused links. Needs the portal address in the mail settings (`login_url`). Returns
   `{ purpose, emailed, expires_at, link }`. The link is never logged or audited.
 - `POST /auth/logout` — invalidate the current token.
+- `POST /auth/device/start`: public. Body `{ client? }`, the name of the desktop app, one line of
+  at most 80 characters. Returns `{ device_code, user_code, expires_in, interval }`. The app keeps
+  `device_code` secret and shows `user_code`, which has the form `XXXX-XXXX`. The request expires
+  after 10 minutes. Every start counts on the address's own counter (`device-ip:<address>`), with
+  the limits of failed sign-ins (`PDM_LOGIN_IP_FAILURES`). At most 500 requests may wait at once.
+- `POST /auth/device/token`: public. Body `{ device_code }`. Answers 409 `authorization_pending`
+  while the user has not decided, and 403 when the user refused. Answers 404 `expired` when the
+  request is unknown, expired or already collected. Answers 200 with `{ token, expires_at, user }`
+  once, after approval. The token lasts `PDM_DEVICE_TOKEN_DAYS` days (90 by default). The audit
+  action is `auth.device_sign_in`.
+- `GET /auth/device/{user_code}`: signed in, role viewer or higher. Returns the waiting request
+  `{ user_code, client, created_at, expires_at }`. Answers 404 `expired` when no request waits with
+  the code. The portal uses it for the approval prompt.
+- `POST /auth/device/{user_code}/approve`: signed in, role viewer or higher. Signs the desktop app
+  in as the caller. Returns `{ ok }`. The audit action is `auth.device_approved`.
+- `POST /auth/device/{user_code}/deny`: signed in, role viewer or higher. Refuses the request.
+  Returns `{ ok }`. The audit action is `auth.device_denied`.
+- `GET /me/tokens`: signed in. Returns `{ tokens, current }`. Each token has `id`, `name`, `kind`,
+  `created_at`, `last_used_at` and `expires_at`. `kind` is `api` for an access token and `web` for a
+  portal sign-in session. `current` is the id of the token this request used. It never includes token
+  values.
+- `DELETE /me/tokens/{token_id}`: signed in. Revokes one of the caller's own tokens. Answers 404
+  when the token is not theirs or does not exist. The audit action is `auth.token_revoked`.
 - `GET /me` — the signed-in identity; `host_admin: true` for a host admin.
 - `GET /system-info` — the System page. Everyone signed in: `pdm` (build, release check),
   `solidcraft_cli` `{ present, version }`, `gpu` `{ policy }` and their own organization's

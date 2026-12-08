@@ -83,7 +83,15 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     // One-time password links, used before any sign-in. The routes check the link itself.
     ("POST", "/auth/password-link/check", Public),
     ("POST", "/auth/password-link", Public),
+    // Desktop client sign-in. The client's two calls are public: no one is signed in yet. Approving
+    // and refusing are for a signed-in user, who decides for their own desktop client.
+    ("POST", "/auth/device/start", Public),
+    ("POST", "/auth/device/token", Public),
+    ("POST", "/auth/device/{user_code}/approve", Viewer),
+    ("POST", "/auth/device/{user_code}/deny", Viewer),
     ("POST", "/auth/logout", Viewer),
+    // A user revokes one of their own tokens (for example, after a lost PC).
+    ("DELETE", "/me/tokens/{token_id}", Viewer),
     ("POST", "/me/password", Viewer),
     ("PUT", "/me/settings", Viewer),
     ("PUT", "/me/menu", Viewer),

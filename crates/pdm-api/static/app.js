@@ -946,7 +946,7 @@ function openModal(title, fields, submit, extraHtml, into){
     const err = document.createElement("div"); err.className = "modal-err"; err.id = uid + "-err";
     err.setAttribute("role", "alert"); err.hidden = true; body.appendChild(err);
     const foot = document.createElement("div"); foot.className = "modal-foot";
-    const cancel = document.createElement("button"); cancel.type = "button"; cancel.textContent = "Cancel";
+    const cancel = document.createElement("button"); cancel.type = "button"; cancel.textContent = opt.cancelLabel || "Cancel";
     const ok = document.createElement("button"); ok.type = "button"; ok.textContent = label;
     ok.className = opt.danger ? "danger" : "primary";
     foot.appendChild(cancel); foot.appendChild(ok);
@@ -1057,6 +1057,7 @@ async function connectFromToken(){
     ME = await api("GET", "/me");
     localStorage.setItem("pdm_token", TOKEN);
     enterWorkspace();
+    deviceSignInFromAddress();
   } catch(e){
     authBusy(false);
     if (silent){ TOKEN = ""; localStorage.removeItem("pdm_token");
@@ -1086,7 +1087,39 @@ async function signin(){
     $("login_password").value = "";
     ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full" };
     enterWorkspace();
+    deviceSignInFromAddress();
   } catch(e){ authBusy(false); toast("Sign in failed: " + e.message, "err"); }
+}
+
+// Desktop app sign-in. A desktop app opens /?device=CODE. Once the user is signed in, the portal
+// shows the app's name and code, and the user approves or refuses. Nothing is approved on load.
+function deviceSignInFromAddress(){
+  const code = new URLSearchParams(location.search).get("device");
+  if (!code) return;
+  history.replaceState(null, "", location.pathname + location.hash);
+  deviceSignInPrompt(code);
+}
+
+// Refuse, Escape and the close button refuse the request. An unexpected request is refused when the
+// user closes the dialog.
+async function deviceSignInPrompt(code){
+  let req;
+  try { req = await api("GET", "/auth/device/" + encodeURIComponent(code)); }
+  catch(e){ toast("This desktop sign-in expired or is not known: " + e.message, "err", 6000); return; }
+  const approved = await openModal("Approve desktop sign-in?", [],
+    { label: "Approve sign-in", busyLabel: "Approving…", cancelLabel: "Refuse", onSubmit: async () => {
+      await api("POST", "/auth/device/" + encodeURIComponent(req.user_code) + "/approve"); return true; } },
+    "<p class='modal-note'>A desktop app asks to sign in as you.</p>" +
+    "<p class='modal-note'>Desktop app: " + esc(req.client || "(no name)") + "<br>Code: " + esc(req.user_code) + "</p>" +
+    "<p class='modal-note'>Approve only if the desktop app shows this same code. If you did not start a sign-in, select Refuse. If you close this dialog, the sign-in is refused.</p>");
+  if (approved === null){
+    try {
+      await api("POST", "/auth/device/" + encodeURIComponent(req.user_code) + "/deny");
+      toast("Desktop sign-in refused", "err", 6000);
+    } catch(e){ toast("Desktop sign-in: " + e.message, "err"); }
+    return;
+  }
+  toast("The desktop app is signed in. You can close this tab.", "ok", 6000);
 }
 
 // /auth/login answers 400 bad_request when the email exists in several organizations
@@ -1182,6 +1215,12 @@ function ssoHopToPublic(cfg){
   location.assign(cfg.public_url.replace(/\/+$/, "") + location.pathname + location.search + "#sso_start");
   return true;
 }
+// Where the portal opens after a company sign-in: "/", or "/?device=CODE" while a desktop app waits
+// for approval, so that the prompt opens after the sign-in.
+function ssoReturnPath(){
+  const code = new URLSearchParams(location.search).get("device");
+  return code ? "/?device=" + encodeURIComponent(code) : "/";
+}
 // Makes the browser secret, sends its hash, then opens the provider's sign-in page.
 async function ssoBegin(){
   const btn = $("sso-start");
@@ -1190,7 +1229,7 @@ async function ssoBegin(){
     const secret = ssoRandomHex(32);
     sessionStorage.setItem("pdm_sso_secret", secret);
     const hash = await ssoSha256Hex(secret);
-    const r = await api("POST", "/auth/oidc/start", { browser_hash: hash, return_path: "/" });
+    const r = await api("POST", "/auth/oidc/start", { browser_hash: hash, return_path: ssoReturnPath() });
     if (!r || typeof r.url !== "string") throw new Error("the server sent no sign-in address");
     location.assign(r.url);
   } catch(e){
@@ -1221,6 +1260,7 @@ async function ssoCollect(handoff){
   ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", sign_in: signIn };
   try { history.replaceState(null, "", ssoSafeReturnPath(d.return_path)); } catch(e){}
   enterWorkspace();
+  deviceSignInFromAddress();
   return true;
 }
 // Start-up for the company sign-in fragment. Returns true when it took over the start-up. The start
@@ -2348,6 +2388,9 @@ const EVENT_LABELS = {
   "user.sso_link_confirmed":"confirmed the company account link of {t}",
   "user.sso_link_removed":"removed the company account link of {t}",
   "user.sign_in_method":"changed the sign-in method of {t}",
+  // Desktop app sign-in and access tokens.
+  "auth.device_sign_in":"signed in a desktop app", "auth.device_approved":"approved a desktop sign-in",
+  "auth.device_denied":"refused a desktop sign-in", "auth.token_revoked":"revoked an access token",
 };
 // The event as HTML: its phrase with the object linked, or the humanised code.
 function eventSentence(ev, targetHtml){
