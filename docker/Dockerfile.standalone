@@ -1,5 +1,9 @@
 # Self-contained build: no sibling CAD checkout or GPU is required.
+#
+#   PDM_GIT_COMMIT bakes the commit into `GET /version` (the build context has no .git dir; see
+#   deploy/build-image.sh).
 FROM rust:1.99-slim AS builder
+ARG PDM_GIT_COMMIT
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

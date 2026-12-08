@@ -1,0 +1,15 @@
+# Nightly backup of the FoundryPDM server. It runs backup.sh in the folder that holds the kit.
+# Change /opt/foundrypdm if the kit is in another folder.
+#   sudo cp systemd/foundrypdm-backup.* /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now foundrypdm-backup.timer
+#   systemctl list-timers foundrypdm-backup.timer    the next run
+#   systemctl status foundrypdm-backup.service       the last run (a failed run shows here)
+[Unit]
+Description=FoundryPDM backup
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/foundrypdm
+ExecStart=/usr/bin/bash /opt/foundrypdm/backup.sh

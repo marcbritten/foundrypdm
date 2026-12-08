@@ -1,0 +1,8 @@
+# Made on the server; private.
+.env
+pdm.env
+certs/*
+!certs/README.md
+secrets/*
+!secrets/README.md
+backups/
