@@ -105,3 +105,30 @@ test("the server orders revisions by release time and picks labels in one place"
   assert.match(routes, /let label = pdm_db::next_revision_label\(&state\.pool, item_id\)\.await\?;/);
   assert.match(routes, /asked_label\.as_deref\(\),\s*head\.id,/, "a blank label lets the server pick, under the item lock");
 });
+
+test("the Revisions tab downloads the file by label even after the head changes", async () => {
+  const downloads = [];
+  const ctx = loadFunctions(["tabRevisions", "sourceFilename"], {
+    DETAIL: {
+      id: "item",
+      revs: [{ id: "rev", label: "A / 1", version_id: "v1" }],
+      data: {
+        item: { part_number: "P1" },
+        versions: [{ id: "v2", seq: 2, filename: "head.step" }, { id: "v1", seq: 1, filename: "released.sc" }],
+      },
+    },
+    esc: String, kindBadge: () => "", fmtDate: () => "", fmtTime: () => "", UMAP: {},
+    downloadDesign: async (...args) => downloads.push(args),
+  });
+  let click;
+  const box = {
+    querySelectorAll: () => [{
+      dataset: { revisionDownload: "rev" },
+      addEventListener(_, listener){ click = listener; },
+    }],
+  };
+  ctx.tabRevisions(box);
+  assert.match(box.innerHTML, /data-revision-download='rev'/);
+  await click();
+  assert.deepEqual(downloads, [["/items/item/revisions/A%20%2F%201/blob", "released.sc"]]);
+});

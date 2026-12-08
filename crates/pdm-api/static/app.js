@@ -8908,6 +8908,16 @@ function versionDownloadName(vv,d){
   const name=sourceFilename(vv,d)||d.item.part_number, dot=name.lastIndexOf(".");
   return dot>0 ? name.slice(0,dot)+"-v"+vv.seq+name.slice(dot) : name+"-v"+vv.seq;
 }
+async function downloadDesign(path, filename){
+  try {
+    const buf = await api("GET", path);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([buf]));
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  } catch(e){ toast("Download: " + e.message, "err"); }
+}
 // Formats the server's `cad.solidcraft` job converts: native CAD goes through
 // Dutchman (feature history where it maps), geometry-only formats through the
 // SolidCraft CLI.
@@ -9829,14 +9839,7 @@ async function tabVersions(box){
   box.querySelectorAll("[data-dl]").forEach(b => b.addEventListener("click", async () => {
     const vv = vs.find(x => x.id === b.dataset.dl);
     if (!vv) return;
-    try {
-      const buf = await api("GET", "/versions/" + vv.id + "/blob");
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([buf]));
-      a.download = versionDownloadName(vv,d);
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    } catch(e){ toast("Download: " + e.message, "err"); }
+    await downloadDesign("/versions/" + vv.id + "/blob", versionDownloadName(vv,d));
   }));
   box.querySelectorAll("[data-rs]").forEach(b => b.addEventListener("click", () => {
     const vv = vs.find(x => x.id === b.dataset.rs);
@@ -9980,7 +9983,7 @@ function tabRevisions(box){
   const revs = DETAIL.revs, vs = DETAIL.data.versions || [];
   const byId = {}; vs.forEach(v => byId[v.id] = v);
   box.innerHTML = revs.length ?
-    "<table><thead><tr><th>Revision</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th></tr></thead><tbody>" +
+    "<table><thead><tr><th>Revision</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>File</th></tr></thead><tbody>" +
     revs.map(r => {
       const vv = byId[r.version_id];
       return "<tr>" +
@@ -9990,13 +9993,24 @@ function tabRevisions(box){
       "<td>" + (vv ? kindBadge(vv.mime_type, vv.native_format || sourceFilename(vv, DETAIL.data)) : "—") + "</td>" +
       "<td class='muted'>" + esc((UMAP[r.released_by] && (UMAP[r.released_by].display_name || UMAP[r.released_by].email)) || "—") + "</td>" +
       "<td class='muted' title='" + fmtDate(r.released_at) + "'>" + fmtTime(r.released_at) + "</td>" +
-      "<td class='muted'>" + esc(r.release_note || "") + "</td></tr>";
+      "<td class='muted'>" + esc(r.release_note || "") + "</td>" +
+      "<td>" + (vv ? "<button class='small' data-revision-download='" + esc(r.id) + "'>Download</button>" : "") + "</td></tr>";
     }).join("") +
     "</tbody></table>" +
     "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>A revision is a label that a release puts on one version. " +
     "It never changes, and a release never overwrites a version.</div>" :
     "<div class='empty'>No revisions yet. Use “Release revision” in the header to release the current version " +
     "(the labels go A, B, C…).</div>";
+  box.querySelectorAll("[data-revision-download]").forEach(button => button.addEventListener("click", () => {
+    const revision = revs.find(r => r.id === button.dataset.revisionDownload);
+    if (!revision) return;
+    const version = byId[revision.version_id];
+    // Browsers normalize dot segments in URLs. Older releases can have those labels.
+    const path = revision.label === "." || revision.label === ".."
+      ? "/versions/" + version.id + "/blob"
+      : "/items/" + DETAIL.id + "/revisions/" + encodeURIComponent(revision.label) + "/blob";
+    return downloadDesign(path, sourceFilename(version, DETAIL.data) || DETAIL.data.item.part_number);
+  }));
 }
 
 // ── comments / activity / permissions tabs ──

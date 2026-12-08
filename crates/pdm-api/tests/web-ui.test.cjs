@@ -280,7 +280,7 @@ function editorHarness(config, { fetch:fetchImpl } = {}){
   };
 }
 
-test("SolidCraft edited download releases busy state and saves collect fresh bytes", async () => {
+test("SolidCraft local saves never check in and explicit check-in collects fresh bytes", async () => {
   const saves = [];
   const checkin = async bytes => {
     saves.push(new TextDecoder().decode(bytes));
@@ -292,6 +292,10 @@ test("SolidCraft edited download releases busy state and saves collect fresh byt
   assert.equal(harness.downloads.length, 1);
   assert.equal(harness.downloads[0].name, "design.sc");
   assert.equal(await harness.downloads[0].blob.text(), "first design");
+  harness.design("second local save");
+  await harness.button("[data-edited]").onclick();
+  assert.equal(await harness.downloads[1].blob.text(), "second local save");
+  assert.deepEqual(saves, []);
   assert.equal(harness.button("[data-checkin]").disabled, false);
   harness.design("newer design");
   await harness.button("[data-checkin]").onclick();

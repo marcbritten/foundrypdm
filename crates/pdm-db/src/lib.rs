@@ -5731,6 +5731,20 @@ pub async fn next_revision_label(pool: &PgPool, item_id: Uuid) -> Result<String,
     next_label_in(&mut conn, item_id).await
 }
 
+/// Resolve the immutable version pinned by a release label on this item.
+pub async fn released_version_id(
+    pool: &PgPool,
+    item_id: Uuid,
+    label: &str,
+) -> Result<Option<Uuid>, PdmError> {
+    sqlx::query_scalar("SELECT version_id FROM file_revisions WHERE item_id = $1 AND label = $2")
+        .bind(item_id)
+        .bind(label)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
 pub async fn list_revisions(pool: &PgPool, item_id: Uuid) -> Result<Vec<FileRevision>, PdmError> {
     sqlx::query_as::<_, FileRevision>(
         "SELECT id, item_id, label, version_id, released_by, released_at, release_note, scheme
