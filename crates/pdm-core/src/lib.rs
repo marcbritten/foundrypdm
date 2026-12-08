@@ -648,6 +648,59 @@ pub struct VersionDetail {
     /// that named none.
     #[serde(default)]
     pub workstation: Option<String>,
+    /// How many items this version uses (distinct items, from its references).
+    #[serde(default)]
+    pub reference_items: i64,
+}
+
+/// The most versions one check-in may list as used.
+pub const MAX_VERSION_REFERENCES: usize = 5000;
+
+/// The most times one version may use another version.
+pub const MAX_REFERENCE_OCCURRENCES: i32 = 1_000_000;
+
+/// The kinds a reference may have. A reference with no kind is a `model`.
+pub const VERSION_REFERENCE_KINDS: [&str; 3] = ["model", "assembly", "drawing"];
+
+/// One version that a check-in uses: the version, how many times, and the kind of use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionReference {
+    pub version_id: Uuid,
+    pub occurrences: i32,
+    pub kind: String,
+}
+
+/// Checks the references of one check-in before anything is written. A version is given once. At
+/// most [`MAX_VERSION_REFERENCES`] are allowed. Each count is from 1 to
+/// [`MAX_REFERENCE_OCCURRENCES`], and each kind is one of [`VERSION_REFERENCE_KINDS`].
+pub fn validate_version_references(references: &[VersionReference]) -> Result<(), PdmError> {
+    if references.len() > MAX_VERSION_REFERENCES {
+        return Err(PdmError::Validation(format!(
+            "a version can use at most {MAX_VERSION_REFERENCES} versions"
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for r in references {
+        if !(1..=MAX_REFERENCE_OCCURRENCES).contains(&r.occurrences) {
+            return Err(PdmError::Validation(format!(
+                "reference to version {}: occurrences must be from 1 to {MAX_REFERENCE_OCCURRENCES}",
+                r.version_id
+            )));
+        }
+        if !VERSION_REFERENCE_KINDS.contains(&r.kind.as_str()) {
+            return Err(PdmError::Validation(format!(
+                "reference to version {}: kind must be model, assembly or drawing",
+                r.version_id
+            )));
+        }
+        if !seen.insert(r.version_id) {
+            return Err(PdmError::Validation(format!(
+                "version {} is referenced twice; give it once with its occurrences",
+                r.version_id
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// File extensions `solidcraft-cli convert` reads (lower case): the B-rep CAD formats the PDM's
@@ -2255,3 +2308,54 @@ mod tests {
         assert_eq!(MAX_EXTERNAL_IDS_PER_PROJECT, 20);
     }
 }
+
+#[cfg(test)]
+mod version_reference_tests {
+    use super::*;
+
+    fn reference(version_id: Uuid, occurrences: i32, kind: &str) -> VersionReference {
+        VersionReference { version_id, occurrences, kind: kind.to_string() }
+    }
+
+    #[test]
+    fn a_list_of_distinct_versions_with_counts_and_kinds_passes() {
+        let refs = vec![
+            reference(Uuid::new_v4(), 2, "model"),
+            reference(Uuid::new_v4(), 1, "drawing"),
+            reference(Uuid::new_v4(), MAX_REFERENCE_OCCURRENCES, "assembly"),
+        ];
+        assert!(validate_version_references(&refs).is_ok());
+        assert!(validate_version_references(&[]).is_ok());
+    }
+
+    #[test]
+    fn a_repeated_version_is_refused() {
+        let id = Uuid::new_v4();
+        let refs = vec![reference(id, 1, "model"), reference(id, 2, "model")];
+        assert!(matches!(validate_version_references(&refs), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn a_count_outside_one_to_a_million_is_refused() {
+        let id = Uuid::new_v4();
+        for n in [0, -1, MAX_REFERENCE_OCCURRENCES + 1] {
+            let refs = vec![reference(id, n, "model")];
+            assert!(matches!(validate_version_references(&refs), Err(PdmError::Validation(_))), "{n}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_kind_is_refused() {
+        let refs = vec![reference(Uuid::new_v4(), 1, "sketch")];
+        assert!(matches!(validate_version_references(&refs), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn more_than_five_thousand_references_are_refused() {
+        let refs: Vec<VersionReference> =
+            (0..=MAX_VERSION_REFERENCES).map(|_| reference(Uuid::new_v4(), 1, "model")).collect();
+        assert!(matches!(validate_version_references(&refs), Err(PdmError::Validation(_))));
+        assert!(validate_version_references(&refs[..MAX_VERSION_REFERENCES]).is_ok());
+    }
+}
+

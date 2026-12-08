@@ -9302,7 +9302,7 @@ async function renderDetailTab(){
 function whereUsedCount(used){
   const w = used && used.where_used;
   if (!w) return null;
-  const lists = [w.nc_programs || [], w.nests || [], w.production_jobs || []];
+  const lists = [w.nc_programs || [], w.nests || [], w.production_jobs || [], w.assemblies || []];
   const n = lists.reduce((sum, l) => sum + l.length, 0);
   if (!n) return null;
   return lists.some(l => l.length >= used.limit) ? n + "+" : n;
@@ -9336,21 +9336,40 @@ function tabWhereUsed(box){
   }
   const head = DETAIL.data.head_version, w = used.where_used;
   const rows = whereUsedRows(w, head ? head.seq : null);
-  if (!rows.length){
+  const asm = w.assemblies || [];
+  if (!rows.length && !asm.length){
     box.innerHTML = "<div class='empty'>No NC program, nest or production job uses this item yet. " +
       "Make NC programs and production jobs on the Manufacturing page, and nests on the Nesting page.</div>";
     return;
   }
-  const full = ["nc_programs", "nests", "production_jobs"].some(k => (w[k] || []).length >= used.limit);
-  box.innerHTML = "<table><thead><tr><th>Kind</th><th>Name</th><th>Version</th><th>State</th><th>Created</th></tr></thead><tbody>" +
-    rows.map(r => "<tr><td>" + esc(r.kind) + "</td>" +
-      "<td><a href='" + esc(r.href) + "'>" + esc(r.name || "Open the " + (r.kind === "NC program" ? r.kind : r.kind.toLowerCase())) + "</a></td>" +
-      "<td>" + (r.seq == null ? "<span class='dim'>No version recorded</span>"
-        : "v" + r.seq + (r.tag ? " · " + esc(r.tag) : "") + (r.older ? " <span class='dim'>older version</span>" : "")) + "</td>" +
-      "<td>" + esc(r.state) + "</td>" +
-      "<td class='muted' title='" + fmtDate(r.created) + "'>" + fmtTime(r.created) + "</td></tr>").join("") +
-    "</tbody></table>" +
-    (full ? "<div class='dim' style='margin-top:8px'>Each kind shows its newest " + used.limit + " records.</div>" : "");
+  // The manufacturing rows come first, as before. The assemblies follow: the items whose newest version uses this item.
+  let html = "";
+  if (rows.length){
+    const full = ["nc_programs", "nests", "production_jobs"].some(k => (w[k] || []).length >= used.limit);
+    html = (asm.length ? "<h3 class='sec'>Manufacturing</h3>" : "") +
+      "<table><thead><tr><th>Kind</th><th>Name</th><th>Version</th><th>State</th><th>Created</th></tr></thead><tbody>" +
+      rows.map(r => "<tr><td>" + esc(r.kind) + "</td>" +
+        "<td><a href='" + esc(r.href) + "'>" + esc(r.name || "Open the " + (r.kind === "NC program" ? r.kind : r.kind.toLowerCase())) + "</a></td>" +
+        "<td>" + (r.seq == null ? "<span class='dim'>No version recorded</span>"
+          : "v" + r.seq + (r.tag ? " · " + esc(r.tag) : "") + (r.older ? " <span class='dim'>older version</span>" : "")) + "</td>" +
+        "<td>" + esc(r.state) + "</td>" +
+        "<td class='muted' title='" + fmtDate(r.created) + "'>" + fmtTime(r.created) + "</td></tr>").join("") +
+      "</tbody></table>" +
+      (full ? "<div class='dim' style='margin-top:8px'>Each kind shows its newest " + used.limit + " records.</div>" : "");
+  }
+  if (asm.length){
+    html += "<h3 class='sec'>Assemblies</h3>" +
+      "<table><thead><tr><th>Item</th><th>Version</th></tr></thead><tbody>" +
+      asm.map(a => "<tr><td><a href='#/items/" + esc(a.item_id) + "'>" + esc(a.item_number || "Open the item") + "</a></td>" +
+        "<td>v" + esc(a.version) + "</td></tr>").join("") +
+      "</tbody></table>" +
+      (asm.length >= used.limit ? "<div class='dim' style='margin-top:8px'>The list shows its first " + used.limit + " assemblies.</div>" : "");
+  }
+  box.innerHTML = html;
+}
+// The count of items a version uses, as the version list shows it. Empty for a version that uses none.
+function usesItemsText(n){
+  return n ? "Uses " + n + (n === 1 ? " item" : " items") : "";
 }
 
 // ── sheet metal tab (MFG): spec + flat-pattern DXF attach/download ─────
@@ -9800,7 +9819,8 @@ async function tabVersions(box){
         (vv.thumbnail_sha256 ? "/versions/" + vv.id + "/thumbnail" : "") + "'></span>" +
         "<b>v" + vv.seq + "</b>" +
         (versionChangeTag(vv) ? " <span class='dim' style='white-space:nowrap'>" + versionChangeTag(vv) + "</span>" : "") +
-        (head && head.id === vv.id ? " <span class='badge'>Current</span>" : "") + "</span></td>" +
+        (head && head.id === vv.id ? " <span class='badge'>Current</span>" : "") +
+        (vv.reference_items ? " <span class='dim' style='white-space:nowrap'>" + usesItemsText(vv.reference_items) + "</span>" : "") + "</span></td>" +
       "<td>" + kindBadge(vv.mime_type, sourceFilename(vv,d) || vv.native_format) + "</td>" +
       "<td class='muted num'>" + bytes(vv.size_bytes) + "</td>" +
       "<td class='mono muted' title='" + esc(vv.sha256 || "") + "'>" + shaShort(vv.sha256) + "</td>" +

@@ -102,6 +102,27 @@ pub struct CheckinReq {
     /// Keep the lease after the check-in, renewed, with the new version as its base.
     #[serde(default)]
     pub keep_lease: Option<bool>,
+    /// The versions this version uses. Each one must be an existing version of the organization.
+    #[serde(default)]
+    pub references: Option<Vec<ReferenceReq>>,
+}
+
+/// One version that a check-in uses (`references`).
+#[derive(Deserialize)]
+pub struct ReferenceReq {
+    pub version_id: Uuid,
+    /// How many times the version is used. Default 1, at most 1000000.
+    pub occurrences: Option<i32>,
+    /// `model` (the default), `assembly` or `drawing`.
+    pub kind: Option<String>,
+}
+
+/// The `offset` and `limit` of a reference list. `offset` defaults to 0, and `limit` to 100 and
+/// is at most 1000.
+#[derive(Deserialize)]
+pub struct ReferencePageQuery {
+    pub offset: Option<i64>,
+    pub limit: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -388,7 +409,15 @@ pub const API_VERSION: u32 = 1;
 /// The optional features this server has now, sorted and without duplicates. `company_sign_in`
 /// is listed only when company sign-in (OIDC) is configured.
 pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
-    let mut features = vec!["device_sign_in", "events_stream", "item_paths", "laser_nests", "lease_holders", "nc_programs"];
+    let mut features = vec![
+        "device_sign_in",
+        "events_stream",
+        "item_paths",
+        "laser_nests",
+        "lease_holders",
+        "nc_programs",
+        "version_references",
+    ];
     if company_sign_in {
         features.push("company_sign_in");
     }
@@ -3143,6 +3172,28 @@ pub async fn checkin(
     {
         pdm_core::check_name("File", name)?;
     }
+    // The references are checked before anything is written. Each one must be an existing version
+    // of this organization. A new version cannot be one of them, because it does not exist yet.
+    let references: Vec<pdm_core::VersionReference> = body
+        .references
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| pdm_core::VersionReference {
+            version_id: r.version_id,
+            occurrences: r.occurrences.unwrap_or(1),
+            kind: r.kind.unwrap_or_else(|| "model".to_string()),
+        })
+        .collect();
+    pdm_core::validate_version_references(&references)?;
+    let ids: Vec<Uuid> = references.iter().map(|r| r.version_id).collect();
+    if !ids.is_empty() {
+        let found = pdm_db::version_ids_in_org(&state.pool, org, &ids).await?;
+        if let Some(missing) = ids.iter().find(|id| !found.contains(id)) {
+            return Err(AppError(PdmError::Validation(format!(
+                "version {missing} is not a version of this organization, or it does not exist"
+            ))));
+        }
+    }
     let workstation = pdm_core::lease_text(body.workstation.as_deref(), "workstation")?;
     let session = pdm_core::lease_text(body.session.as_deref(), "session")?;
     let workstation = (!workstation.is_empty()).then_some(workstation);
@@ -3205,6 +3256,7 @@ pub async fn checkin(
         &native_format,
         new_version,
         &lease,
+        &references,
     )
     .await?
     {
@@ -3950,6 +4002,60 @@ pub async fn list_item_versions(
         None => vec![],
     };
     Ok(serde_json::json!({ "versions": versions }).into())
+}
+
+/// The `offset` and `limit` of a reference list, checked.
+fn reference_page(query: &ReferencePageQuery) -> Result<(i64, i64), AppError> {
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(100);
+    if offset < 0 {
+        return Err(AppError(PdmError::Validation("offset must be 0 or more".into())));
+    }
+    if !(1..=1000).contains(&limit) {
+        return Err(AppError(PdmError::Validation("limit must be from 1 to 1000".into())));
+    }
+    Ok((offset, limit))
+}
+
+/// 404 for a version that does not exist in `org`, or that belongs to another organization.
+async fn require_version_in_org(state: &AppState, org: Uuid, version_id: Uuid) -> Result<(), AppError> {
+    if pdm_db::version_ids_in_org(&state.pool, org, &[version_id]).await?.is_empty() {
+        return Err(AppError(PdmError::NotFound(format!("version {version_id}"))));
+    }
+    Ok(())
+}
+
+/// GET /versions/{version_id}/references?offset=&limit=: the versions this version uses, each
+/// with its item, its item number, its `seq`, how it is used and how many times. `total` counts
+/// all of them.
+pub async fn get_version_references(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(version_id): Path<Uuid>,
+    Query(query): Query<ReferencePageQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let (offset, limit) = reference_page(&query)?;
+    require_version_in_org(&state, org, version_id).await?;
+    let (references, total) =
+        pdm_db::version_reference_page(&state.pool, org, version_id, true, offset, limit).await?;
+    Ok(serde_json::json!({ "references": references, "total": total }).into())
+}
+
+/// GET /versions/{version_id}/used-by?offset=&limit=: the versions that use this version, in the
+/// shape of `GET /versions/{version_id}/references`.
+pub async fn get_version_used_by(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(version_id): Path<Uuid>,
+    Query(query): Query<ReferencePageQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let (offset, limit) = reference_page(&query)?;
+    require_version_in_org(&state, org, version_id).await?;
+    let (used_by, total) =
+        pdm_db::version_reference_page(&state.pool, org, version_id, false, offset, limit).await?;
+    Ok(serde_json::json!({ "used_by": used_by, "total": total }).into())
 }
 
 /// GET /versions/{version_id}: one version, in the same shape as a row of
@@ -10259,6 +10365,8 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/blobs", put(upload_blob))
         .route("/versions/{version_id}", get(get_version))
+        .route("/versions/{version_id}/references", get(get_version_references))
+        .route("/versions/{version_id}/used-by", get(get_version_used_by))
         .route("/versions/{version_id}/blob", get(download_version_blob))
         .route(
             "/versions/{version_id}/derived-step",
@@ -10513,6 +10621,13 @@ mod tests {
 
     /// Company sign-in is listed only when it is configured. Both lists are sorted, have no
     /// duplicates and always name `events_stream`.
+    #[test]
+    fn capability_features_lists_version_references() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"version_references"));
+        }
+    }
+
     #[test]
     fn capability_features_lists_sign_in_only_when_configured() {
         let without = super::capability_features(false);

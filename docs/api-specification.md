@@ -18,7 +18,7 @@ Base URL in the dev image: `http://<host>:8080`.
 - `GET /capabilities`: public. `{ api, version, features }`. `api` is the API version, an integer (now `1`).
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
   that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
-  `events_stream`, `item_paths`, `laser_nests`, `lease_holders` and `nc_programs`. A client keeps its old behavior for a feature that is not in the list.
+  `events_stream`, `item_paths`, `laser_nests`, `lease_holders`, `nc_programs` and `version_references`. A client keeps its old behavior for a feature that is not in the list.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -139,10 +139,13 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
     `head_version` in `GET /items/{id}`.
   - `lock` is null, or the live lease: `{ user_id, display_name, email, workstation, acquired_at, lease_expires_at }`.
 - The three path routes are closed to outside accounts (`403`).
-- `GET /items/{id}/where-used` → `{ where_used: { nc_programs, nests, production_jobs }, limit }`: the
+- `GET /items/{id}/where-used` → `{ where_used: { nc_programs, nests, production_jobs, assemblies }, limit }`: the
   manufacturing records that pin a version of the item, newest first, at most `limit` rows in each list.
   Each row carries the pinned version (`version_seq`, `version`, `revision`). Nests come one row per nest
   and version, with the summed `quantity`. A production job uses the version of its NC program.
+  `assemblies` lists the items whose newest version uses a version of this item, by part number, at most
+  `limit` rows. Each row has `item_id`, `item_number`, `version_id` and `version` (the `seq` of the
+  using version). An item is listed once, even when it uses two versions of this item.
 - `POST /nc-programs/{id}/release` `{ note?, acknowledge? }` (editor, body optional) → `{ nc_program }`. Releases the program and adds a `released` row to its release log. A second release of a released program answers `409` with reason `already_released`. Before this change a second release reset `released_at`. An outdated program, or a program with warnings, answers `409` with reason `needs_acknowledge` unless `acknowledge` is `true`. The message names each cause.
 - `POST /nc-programs/{id}/withdraw` `{ note? }` (editor, body optional) → `{ nc_program }`. Sets `released` to `false` and adds a `withdrawn` row. A program that is not released answers `409` with reason `not_released`. `released_at` keeps the time of the last release.
 - `GET /nc-programs/{id}/releases` → `{ releases }` (any signed-in user). The release log, oldest first. Each row has `id`, `nc_program_id`, `action` (`released` or `withdrawn`), `note`, `by_user`, `by_name` (null when the user no longer exists) and `at`. `404` for an unknown program or one of another organization.
@@ -236,6 +239,8 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   `{ user_id, display_name, email, workstation, session, acquired_at, lease_expires_at }`. The message starts with
   "item is locked by another user or workstation". An ended lease goes to the next caller, with the current
   head as its base.
+- Deleting an item whose version another version uses gives `409` with reason `version_in_use`. The item that uses it
+  goes first. A project delete removes its assemblies and parts together, and it works.
 - `DELETE /items/{id}/checkout?workstation=&session=&force=` undoes a checkout. The holder releases its lease, and a
   request with no `workstation` releases a lease of the same user. `force=true` lets the same user release a
   lease from another workstation or session, and lets an admin release any lease. Another holder without
@@ -243,7 +248,12 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   released: false }`. A release answers `{ ok: true, released: true }`. The audit row `item.undo_checkout`
   has `holder`, `workstation`, `session` and `forced`.
 - `POST /items/{id}/checkin` `{ sha256, commit_message?, base_version?, filename?, mime_type?, new_version?,
-  workstation?, session?, keep_lease? }` → `{ version, lock }`. A request with a `workstation` must come from
+  workstation?, session?, keep_lease?, references? }` → `{ version, lock }`.
+  `references` lists the versions that the new version uses: `[{ version_id, occurrences?, kind? }]`. `occurrences`
+  is from 1 to 1000000 and defaults to 1. `kind` is `model`, `assembly` or `drawing` and defaults to `model`.
+  Each `version_id` must be an existing version of the organization, else `422`. A version given twice, a count
+  out of range, an unknown kind or more than 5000 references also give `422`. The references are stored with
+  the new version. A check-in that names none stores none. A request with a `workstation` must come from
   the holder, else 409 `held_elsewhere` with `lock`. A request with no `workstation` checks the user only. With
   no live lease the answer is 409 `not_checked_out` (message "no active checkout"). A stale `base_version` gives
   409 `stale_base`. `keep_lease: true` keeps the lease, renewed, with the new version as its base, and `lock`
@@ -258,6 +268,14 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   `thumbnail_sha256`/`size`.
 - `GET /items/{id}/versions` → `{ versions: [Version] }` (newest last). Each version has `workstation`, the
   computer that checked it in. It is null for an older version and for a check-in with no `workstation`.
+  Each version also has `reference_items`, the number of distinct items that it uses.
+- `GET /versions/{id}/references?offset=&limit=` → `{ references: [Reference], total }`: the versions this version
+  uses. `offset` defaults to 0. `limit` defaults to 100 and is at most 1000, else `422`. A reference has `item_id`,
+  `item_number` (the part number of the item), `version_id`, `version` (the `seq` of that version), `kind` and
+  `occurrences`. `total` counts every reference, not only the page. An unknown version, and a version of
+  another organization, give 404.
+- `GET /versions/{id}/used-by?offset=&limit=` → `{ used_by: [Reference], total }`: the versions that use this
+  version. It has the same fields and paging as `references`, and the same 404 rules.
 - `GET /versions/{id}` → `{ version: Version }`. The version has the same fields as a row of
   `GET /items/{id}/versions`, including `workstation`. An unknown version, and a version of another
   organization, give 404.
