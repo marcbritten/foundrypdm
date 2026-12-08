@@ -64,7 +64,21 @@ pub struct PartNumberPrefixReq {
 
 #[derive(Deserialize)]
 pub struct CheckoutReq {
+    /// The workstation that takes the lease. A missing one is the empty string.
     pub workstation: Option<String>,
+    /// An optional session id. Two sessions of one user on one workstation are two holders.
+    pub session: Option<String>,
+}
+
+/// DELETE /items/{item_id}/checkout?workstation=..&session=..&force=true
+#[derive(Deserialize)]
+pub struct UndoCheckoutQuery {
+    pub workstation: Option<String>,
+    pub session: Option<String>,
+    /// Release a lease held on another workstation or session: the same user's lease from any
+    /// workstation, or anyone's lease for an admin.
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +92,16 @@ pub struct CheckinReq {
     /// Default `false`: the save is a new revision of the current version.
     #[serde(default)]
     pub new_version: Option<bool>,
+    /// The workstation that holds the lease. A request that names one must come from the holder.
+    /// A request with none checks the user only, as older clients expect.
+    #[serde(default)]
+    pub workstation: Option<String>,
+    /// The session id of the holder (see `CheckoutReq`).
+    #[serde(default)]
+    pub session: Option<String>,
+    /// Keep the lease after the check-in, renewed, with the new version as its base.
+    #[serde(default)]
+    pub keep_lease: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -364,7 +388,7 @@ pub const API_VERSION: u32 = 1;
 /// The optional features this server has now, sorted and without duplicates. `company_sign_in`
 /// is listed only when company sign-in (OIDC) is configured.
 pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
-    let mut features = vec!["device_sign_in", "events_stream", "item_paths", "laser_nests", "nc_programs"];
+    let mut features = vec!["device_sign_in", "events_stream", "item_paths", "laser_nests", "lease_holders", "nc_programs"];
     if company_sign_in {
         features.push("company_sign_in");
     }
@@ -2570,6 +2594,8 @@ async fn item_answer(state: &AppState, org: Uuid, item_id: Uuid) -> Result<serde
     let path = pdm_db::item_path(&state.pool, org, item_id).await?;
     let file = pdm_db::get_file(&state.pool, item_id).await?;
     let lock = pdm_db::get_lock(&state.pool, item_id).await?;
+    // The live lease with its holder, or null. Staff of any role see it.
+    let lease = pdm_db::get_lease_holder(&state.pool, item_id).await?.as_ref().map(lease_json);
     let versions = match &file {
         Some(f) => pdm_db::list_version_details(&state.pool, f.id).await?,
         None => vec![],
@@ -2581,6 +2607,7 @@ async fn item_answer(state: &AppState, org: Uuid, item_id: Uuid) -> Result<serde
         "path": path,
         "file": file,
         "lock": lock,
+        "lease": lease,
         "versions": versions,
         "head_version": head_version,
     }))
@@ -2940,17 +2967,60 @@ pub async fn delete_item(
 
 // ── Checkout / Checkin ──────────────────────────────────────────────────
 
+/// A live lease as the API shows it: the holder (`user_id`, `display_name`, `email`), `workstation`,
+/// `session`, `acquired_at` and `lease_expires_at`. `GET /items/{id}` sends it as `lease`, and the
+/// `held_elsewhere` refusal sends it as `lock`.
+fn lease_json(h: &pdm_db::LeaseHolder) -> serde_json::Value {
+    serde_json::json!({
+        "user_id": h.user_id,
+        "display_name": h.display_name,
+        "email": h.email,
+        "workstation": h.workstation,
+        "session": h.session,
+        "acquired_at": h.acquired_at,
+        "lease_expires_at": h.lease_expires_at,
+    })
+}
+
+/// The 409 for a live lease held by another holder: `error.reason` is `held_elsewhere`, and `lock`
+/// names the holder (user id, display name, email, workstation, session and times). `lock` is null when the
+/// lease ended meanwhile.
+async fn held_elsewhere(state: &AppState, item_id: Uuid) -> Result<Response, AppError> {
+    let holder = pdm_db::get_lease_holder(&state.pool, item_id).await?;
+    let (message, lock) = match holder {
+        Some(h) => {
+            let who = if h.display_name.is_empty() { h.email.clone() } else { h.display_name.clone() };
+            let message = format!(
+                "item is locked by another user or workstation: checked out by {who} on {}",
+                h.workstation
+            );
+            let lock = lease_json(&h);
+            (message, lock)
+        }
+        None => (
+            "item is locked by another user or workstation".to_string(),
+            serde_json::Value::Null,
+        ),
+    };
+    let body = serde_json::json!({
+        "error": { "code": "conflict", "reason": "held_elsewhere", "message": message },
+        "lock": lock,
+    });
+    Ok((StatusCode::CONFLICT, Json(body)).into_response())
+}
+
 /// POST /items/{item_id}/checkout
 pub async fn checkout(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
     Path(item_id): Path<Uuid>,
     Json(body): Json<CheckoutReq>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Response, AppError> {
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
     require_item_in_org(&state, org, item_id).await?;
-    let workstation = body.workstation.unwrap_or_else(|| "unknown".to_string());
+    let workstation = pdm_core::lease_text(body.workstation.as_deref(), "workstation")?;
+    let session = pdm_core::lease_text(body.session.as_deref(), "session")?;
 
     // The file record may not exist before the first check-in.
     let file = pdm_db::get_file(&state.pool, item_id).await?;
@@ -2960,15 +3030,19 @@ pub async fn checkout(
     };
     let base_version_id = head.as_ref().map(|v| v.id);
 
-    let lock = pdm_db::acquire_lock(
+    let Some(lock) = pdm_db::acquire_lock(
         &state.pool,
         item_id,
         user.id,
         &workstation,
+        &session,
         base_version_id,
         state.lease_hours,
     )
-    .await?;
+    .await?
+    else {
+        return held_elsewhere(&state, item_id).await;
+    };
 
     pdm_db::record_audit(
         &state.pool,
@@ -2982,23 +3056,55 @@ pub async fn checkout(
     )
     .await?;
 
-    Ok(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "lock": lock,
         "base_version": head,
-    })
-    .into())
+    }))
+    .into_response())
 }
 
-/// DELETE /items/{item_id}/checkout
+/// DELETE /items/{item_id}/checkout?workstation=&session=&force=
+///
+/// The holder releases its lease. `force` lets the same user release a lease from another
+/// workstation or session, and lets an admin release anyone's lease. With no live lease the answer
+/// is `released: false`, so a retry after a lost answer does not fail.
 pub async fn undo_checkout(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
     Path(item_id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, AppError> {
+    Query(query): Query<UndoCheckoutQuery>,
+) -> Result<Response, AppError> {
     let org = require_org(&authed);
     let user = require_user(&authed)?.clone();
     require_item_in_org(&state, org, item_id).await?;
-    pdm_db::release_lock(&state.pool, item_id, user.id).await?;
+    let workstation = pdm_core::lease_text(query.workstation.as_deref(), "workstation")?;
+    let session = pdm_core::lease_text(query.session.as_deref(), "session")?;
+    let workstation = (!workstation.is_empty()).then_some(workstation);
+    let lock = pdm_db::get_lock(&state.pool, item_id).await?;
+    let decision = pdm_core::undo_checkout_decision(
+        lock.as_ref(),
+        user.id,
+        workstation.as_deref(),
+        &session,
+        query.force.unwrap_or(false),
+        user.role == "admin",
+    );
+    let lock = match decision {
+        pdm_core::UndoCheckout::NothingHeld => {
+            return Ok(Json(serde_json::json!({ "ok": true, "released": false })).into_response());
+        }
+        pdm_core::UndoCheckout::Refuse => return held_elsewhere(&state, item_id).await,
+        pdm_core::UndoCheckout::Release | pdm_core::UndoCheckout::ReleaseForced => {
+            // The decision read `lock`; the delete uses its row id, so a lease taken meanwhile stays.
+            let Some(lock) = lock else {
+                return Ok(Json(serde_json::json!({ "ok": true, "released": false })).into_response());
+            };
+            lock
+        }
+    };
+    if !pdm_db::delete_lock(&state.pool, lock.id).await? {
+        return Ok(Json(serde_json::json!({ "ok": true, "released": false })).into_response());
+    }
 
     pdm_db::record_audit(
         &state.pool,
@@ -3008,11 +3114,16 @@ pub async fn undo_checkout(
         "item.undo_checkout",
         "item",
         Some(item_id),
-        None,
+        Some(serde_json::json!({
+            "holder": lock.user_id,
+            "workstation": lock.workstation,
+            "session": lock.session,
+            "forced": decision == pdm_core::UndoCheckout::ReleaseForced,
+        })),
     )
     .await?;
 
-    Ok(serde_json::json!({ "ok": true }).into())
+    Ok(Json(serde_json::json!({ "ok": true, "released": true })).into_response())
 }
 
 /// POST /items/{item_id}/checkin
@@ -3021,7 +3132,7 @@ pub async fn checkin(
     Extension(authed): Extension<Authed>,
     Path(item_id): Path<Uuid>,
     Json(body): Json<CheckinReq>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Response, AppError> {
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
     require_item_in_org(&state, org, item_id).await?;
@@ -3032,15 +3143,17 @@ pub async fn checkin(
     {
         pdm_core::check_name("File", name)?;
     }
+    let workstation = pdm_core::lease_text(body.workstation.as_deref(), "workstation")?;
+    let session = pdm_core::lease_text(body.session.as_deref(), "session")?;
+    let workstation = (!workstation.is_empty()).then_some(workstation);
+    let keep_lease = body.keep_lease.unwrap_or(false);
 
-    // 1. Verify lock is held by this user (a quick refusal; checked again in step 4)
+    // 1. Verify the lease is held by this holder (a quick refusal; checked again in step 4)
     let lock = pdm_db::get_lock(&state.pool, item_id)
         .await?
-        .ok_or_else(|| AppError(PdmError::Conflict("no active checkout".into())))?;
-    if lock.user_id != user.id {
-        return Err(AppError(PdmError::Conflict(
-            "lock held by another user".into(),
-        )));
+        .ok_or_else(|| AppError(PdmError::conflict_because("not_checked_out", "no active checkout")))?;
+    if !pdm_core::checkin_allowed(&lock, user.id, workstation.as_deref(), &session) {
+        return held_elsewhere(&state, item_id).await;
     }
 
     let filename = body.filename.clone().unwrap_or_default();
@@ -3074,7 +3187,13 @@ pub async fn checkin(
         .unwrap_or_default()
         .to_ascii_lowercase();
     let new_version = body.new_version.unwrap_or(false);
-    let checked_in = pdm_db::checkin_version(
+    let lease = pdm_db::CheckinLease {
+        workstation: workstation.as_deref(),
+        session: &session,
+        keep: keep_lease,
+        lease_hours: state.lease_hours,
+    };
+    let checked_in = match pdm_db::checkin_version(
         &state.pool,
         item_id,
         user.id,
@@ -3085,10 +3204,19 @@ pub async fn checkin(
         &commit_msg,
         &native_format,
         new_version,
+        &lease,
     )
-    .await?;
+    .await?
+    {
+        pdm_db::CheckinResult::Done(checked_in) => *checked_in,
+        pdm_db::CheckinResult::NoActiveCheckout => {
+            return Err(AppError(PdmError::conflict_because("not_checked_out", "no active checkout")));
+        }
+        pdm_db::CheckinResult::HeldElsewhere(_) => return held_elsewhere(&state, item_id).await,
+    };
     let version = checked_in.version;
     let head = checked_in.previous_head;
+    let kept_lock = checked_in.lock;
 
     // 4b. Enqueue background analysis (measurements via `solvecraft-cli eval`) and
     //     thumbnail rendering (`solvecraft-cli snapshot`). The jobs are independent
@@ -3138,12 +3266,13 @@ pub async fn checkin(
             "version": version.version,
             "revision": version.revision,
             "commit_message": commit_msg,
-            "sha256": body.sha256
+            "sha256": body.sha256,
+            "kept_lease": keep_lease
         })),
     )
     .await?;
 
-    Ok(serde_json::json!({ "version": version }).into())
+    Ok(Json(serde_json::json!({ "version": version, "lock": kept_lock })).into_response())
 }
 
 // ── Blob upload / download ──────────────────────────────────────────────
@@ -10374,6 +10503,7 @@ mod tests {
         let with = super::capability_features(true);
         assert!(!without.contains(&"company_sign_in"));
         assert!(with.contains(&"company_sign_in"));
+        assert!(without.contains(&"lease_holders"));
         for list in [&without, &with] {
             assert!(list.contains(&"events_stream"));
             let mut sorted = list.clone();

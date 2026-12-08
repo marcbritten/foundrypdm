@@ -18,7 +18,7 @@ Base URL in the dev image: `http://<host>:8080`.
 - `GET /capabilities`: public. `{ api, version, features }`. `api` is the API version, an integer (now `1`).
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
   that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
-  `events_stream`, `item_paths`, `laser_nests` and `nc_programs`. A client keeps its old behavior for a feature that is not in the list.
+  `events_stream`, `item_paths`, `laser_nests`, `lease_holders` and `nc_programs`. A client keeps its old behavior for a feature that is not in the list.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -224,10 +224,31 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
 
 ### Files / versions
 - `PUT /blobs` — raw body → `{ blob: { sha256, size_bytes, ... } }` (content-addressed, org-scoped).
-- `POST /items/{id}/checkout` `{ workstation? }` → `{ lock, base_version }` (409 if held by another).
-- `DELETE /items/{id}/checkout` — undo.
-- `POST /items/{id}/checkin` `{ sha256, commit_message?, base_version?, filename?, mime_type?, new_version? }` →
-  `{ version }` (409 on stale `base_version`; verifies blob SHA). `new_version` (default `false`)
+- A lease is held by one holder: the user, the `workstation` and an optional `session` (trimmed text, at most
+  200 characters, no control characters). A missing `workstation` or `session` is the empty string. The
+  same user on another workstation or session is another holder.
+- `GET /items/{id}` has `lease`: null, or the live lease with its holder, `{ user_id, display_name, email, workstation,
+  session, acquired_at, lease_expires_at }`. This is the shape of the `lock` in a `held_elsewhere` refusal. Staff of
+  any role see it. A lease that ended shows as null.
+- `POST /items/{id}/checkout` `{ workstation?, session? }` → `{ lock, base_version }`. The holder renews a live
+  lease: the end moves forward, and `lock.acquired_at` and `base_version_id` stay. A live lease held by
+  someone else gives 409 `error.reason` = `held_elsewhere`, with the holder in a top-level `lock`:
+  `{ user_id, display_name, email, workstation, session, acquired_at, lease_expires_at }`. The message starts with
+  "item is locked by another user or workstation". An ended lease goes to the next caller, with the current
+  head as its base.
+- `DELETE /items/{id}/checkout?workstation=&session=&force=` undoes a checkout. The holder releases its lease, and a
+  request with no `workstation` releases a lease of the same user. `force=true` lets the same user release a
+  lease from another workstation or session, and lets an admin release any lease. Another holder without
+  `force` gets 409 `held_elsewhere` with `lock`. With no live lease the answer is `200 { ok: true,
+  released: false }`. A release answers `{ ok: true, released: true }`. The audit row `item.undo_checkout`
+  has `holder`, `workstation`, `session` and `forced`.
+- `POST /items/{id}/checkin` `{ sha256, commit_message?, base_version?, filename?, mime_type?, new_version?,
+  workstation?, session?, keep_lease? }` → `{ version, lock }`. A request with a `workstation` must come from
+  the holder, else 409 `held_elsewhere` with `lock`. A request with no `workstation` checks the user only. With
+  no live lease the answer is 409 `not_checked_out` (message "no active checkout"). A stale `base_version` gives
+  409 `stale_base`. `keep_lease: true` keeps the lease, renewed, with the new version as its base, and `lock`
+  is that lease. Otherwise `lock` is null and the lease ends. The audit row `item.checkin` has `kept_lease`.
+  Verifies the blob SHA. `new_version` (default `false`)
   controls versioning: a plain save is a new **revision** of the current version (V1 - R2), while
   `new_version: true` starts a new **major version** (V2 - R1). A new major version also flags the
   item's NC programs as outdated; a plain revision does not. **Version** includes `id`, `seq`,

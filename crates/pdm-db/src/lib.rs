@@ -4197,13 +4197,35 @@ pub struct CheckedIn {
     pub file: FileRecord,
     pub previous_head: Option<FileVersion>,
     pub version: FileVersion,
+    /// The renewed lease, when the check-in kept it. `None` when the lease was released.
+    pub lock: Option<FileLock>,
+}
+
+/// Who checks in, and what happens to the lease afterwards.
+pub struct CheckinLease<'a> {
+    /// The holder's workstation. `None` checks the user only (an old client).
+    pub workstation: Option<&'a str>,
+    /// The holder's session id ("" when none).
+    pub session: &'a str,
+    /// Keep the lease, renewed, with the new version as its base.
+    pub keep: bool,
+    pub lease_hours: i64,
+}
+
+/// What a check-in found under the item's lease row lock.
+pub enum CheckinResult {
+    /// No live lease: nothing was written.
+    NoActiveCheckout,
+    /// A live lease that this check-in does not hold: nothing was written.
+    HeldElsewhere(FileLock),
+    Done(Box<CheckedIn>),
 }
 
 /// A check-in as one transaction. The item's lease row is locked first, so check-ins of one item
-/// run one at a time. Inside it the lease must be live and the caller's, the base must be the head,
-/// and the version is written and the lease released together. Parallel check-ins now give one new
-/// version and "no active checkout" for the rest; before, they all passed the lease check and then
-/// clashed on the version number (a 500).
+/// run one at a time. Inside it the lease must be live and held by the caller, the base must be the
+/// head, and the version is written and the lease released (or kept) together. Parallel check-ins
+/// now give one new version and "no active checkout" for the rest; before, they all passed the
+/// lease check and then clashed on the version number (a 500).
 #[allow(clippy::too_many_arguments)]
 pub async fn checkin_version(
     pool: &PgPool,
@@ -4216,21 +4238,21 @@ pub async fn checkin_version(
     commit_message: &str,
     native_format: &str,
     new_version: bool,
-) -> Result<CheckedIn, PdmError> {
+    lease: &CheckinLease<'_>,
+) -> Result<CheckinResult, PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
-    let holder: Option<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM file_locks WHERE item_id = $1 AND lease_expires_at > now() FOR UPDATE",
-    )
+    let lock = sqlx::query_as::<_, FileLock>(&format!(
+        "SELECT {LOCK_COLUMNS} FROM file_locks WHERE item_id = $1 AND lease_expires_at > now() FOR UPDATE"
+    ))
     .bind(item_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
-    match holder {
-        None => return Err(PdmError::Conflict("no active checkout".into())),
-        Some(h) if h != user_id => {
-            return Err(PdmError::Conflict("lock held by another user".into()));
-        }
-        Some(_) => {}
+    let Some(lock) = lock else {
+        return Ok(CheckinResult::NoActiveCheckout);
+    };
+    if !pdm_core::checkin_allowed(&lock, user_id, lease.workstation, lease.session) {
+        return Ok(CheckinResult::HeldElsewhere(lock));
     }
     // The file record is made on the first check-in.
     sqlx::query(
@@ -4287,14 +4309,31 @@ pub async fn checkin_version(
     .fetch_one(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
-    sqlx::query("DELETE FROM file_locks WHERE item_id = $1 AND user_id = $2")
-        .bind(item_id)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(PdmError::Db)?;
+    // The lease is the one this check-in read (by its row id), so a lease that someone else took
+    // meanwhile is never touched.
+    let kept = if lease.keep {
+        Some(
+            sqlx::query_as::<_, FileLock>(&format!(
+                "UPDATE file_locks SET base_version_id = $2, lease_expires_at = now() + $3
+                 WHERE id = $1 RETURNING {LOCK_COLUMNS}"
+            ))
+            .bind(lock.id)
+            .bind(version.id)
+            .bind(Duration::hours(lease.lease_hours))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?,
+        )
+    } else {
+        sqlx::query("DELETE FROM file_locks WHERE id = $1")
+            .bind(lock.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+        None
+    };
     tx.commit().await.map_err(PdmError::Db)?;
-    Ok(CheckedIn { file, previous_head, version })
+    Ok(CheckinResult::Done(Box::new(CheckedIn { file, previous_head, version, lock: kept })))
 }
 
 pub async fn get_head_version(
@@ -4580,66 +4619,108 @@ pub async fn store_thumbnail(
 
 // ── Locks ────────────────────────────────────────────────────────────────
 
+/// The lease columns, in the order `FileLock` reads them.
+const LOCK_COLUMNS: &str =
+    "id, item_id, user_id, workstation, session, base_version_id, acquired_at, lease_expires_at";
+
+/// Take the item's lease for one holder (user, workstation and session), or renew it.
+///
+/// Returns `None` when another holder has the lease and it is live. The holder that has it renews
+/// it: the end moves on, and `acquired_at` and the base stay. An ended lease goes to whoever asks
+/// next, with a new start and `base_version_id` as its base. A new holder gets a new row id, so a
+/// later release by row id cannot remove the lease of that holder.
 pub async fn acquire_lock(
     pool: &PgPool,
     item_id: Uuid,
     user_id: Uuid,
     workstation: &str,
+    session: &str,
     base_version_id: Option<Uuid>,
     lease_hours: i64,
-) -> Result<FileLock, PdmError> {
+) -> Result<Option<FileLock>, PdmError> {
     let lease = Duration::hours(lease_hours);
-    let row = sqlx::query_as::<_, FileLock>(
-        "INSERT INTO file_locks (item_id, user_id, workstation, base_version_id, lease_expires_at)
-         VALUES ($1, $2, $3, $4, now() + $5)
+    // `same` is true when the live row is this holder's. In ON CONFLICT ... DO UPDATE,
+    // `file_locks.*` is the row as it was, and `EXCLUDED.*` is the row we tried to insert.
+    let same = "file_locks.lease_expires_at > now()
+                AND file_locks.user_id = EXCLUDED.user_id
+                AND file_locks.workstation = EXCLUDED.workstation
+                AND file_locks.session = EXCLUDED.session";
+    let sql = format!(
+        "INSERT INTO file_locks (item_id, user_id, workstation, session, base_version_id, lease_expires_at)
+         VALUES ($1, $2, $3, $4, $5, now() + $6)
          ON CONFLICT (item_id) DO UPDATE
-           SET user_id = EXCLUDED.user_id,
+           SET id = CASE WHEN {same} THEN file_locks.id ELSE gen_random_uuid() END,
+               acquired_at = CASE WHEN {same} THEN file_locks.acquired_at ELSE now() END,
+               base_version_id = CASE WHEN {same} THEN file_locks.base_version_id
+                                      ELSE EXCLUDED.base_version_id END,
+               user_id = EXCLUDED.user_id,
                workstation = EXCLUDED.workstation,
-               base_version_id = EXCLUDED.base_version_id,
-               acquired_at = now(),
+               session = EXCLUDED.session,
                lease_expires_at = EXCLUDED.lease_expires_at
-           WHERE file_locks.lease_expires_at < now() OR file_locks.user_id = EXCLUDED.user_id
-         RETURNING id, item_id, user_id, workstation, base_version_id, acquired_at, lease_expires_at",
-    )
-    .bind(item_id)
-    .bind(user_id)
-    .bind(workstation)
-    .bind(base_version_id)
-    .bind(lease)
-    .fetch_optional(pool)
-    .await
-    .map_err(PdmError::Db)?;
-
-    match row {
-        Some(lock) => Ok(lock),
-        None => Err(PdmError::Conflict("item is locked by another user".into())),
-    }
-}
-
-pub async fn release_lock(pool: &PgPool, item_id: Uuid, user_id: Uuid) -> Result<(), PdmError> {
-    let result = sqlx::query("DELETE FROM file_locks WHERE item_id = $1 AND user_id = $2")
+           WHERE file_locks.lease_expires_at <= now()
+              OR (file_locks.user_id = EXCLUDED.user_id
+                  AND file_locks.workstation = EXCLUDED.workstation
+                  AND file_locks.session = EXCLUDED.session)
+         RETURNING {LOCK_COLUMNS}"
+    );
+    sqlx::query_as::<_, FileLock>(&sql)
         .bind(item_id)
         .bind(user_id)
-        .execute(pool)
+        .bind(workstation)
+        .bind(session)
+        .bind(base_version_id)
+        .bind(lease)
+        .fetch_optional(pool)
         .await
-        .map_err(PdmError::Db)?;
-    if result.rows_affected() == 0 {
-        return Err(PdmError::Conflict(
-            "lock not found or owned by another user".into(),
-        ));
-    }
-    Ok(())
+        .map_err(PdmError::Db)
 }
 
+/// The live lease on the item, if any.
 pub async fn get_lock(pool: &PgPool, item_id: Uuid) -> Result<Option<FileLock>, PdmError> {
-    sqlx::query_as::<_, FileLock>(
-        "SELECT id, item_id, user_id, workstation, base_version_id, acquired_at, lease_expires_at
-             FROM file_locks WHERE item_id = $1 AND lease_expires_at > now()",
+    sqlx::query_as::<_, FileLock>(&format!(
+        "SELECT {LOCK_COLUMNS} FROM file_locks WHERE item_id = $1 AND lease_expires_at > now()"
+    ))
+    .bind(item_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Who holds a live lease, for a refusal that names them.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct LeaseHolder {
+    pub item_id: Uuid,
+    pub user_id: Uuid,
+    pub display_name: String,
+    pub email: String,
+    pub workstation: String,
+    pub session: String,
+    pub acquired_at: DateTime<Utc>,
+    pub lease_expires_at: DateTime<Utc>,
+}
+
+pub async fn get_lease_holder(pool: &PgPool, item_id: Uuid) -> Result<Option<LeaseHolder>, PdmError> {
+    sqlx::query_as::<_, LeaseHolder>(
+        "SELECT l.item_id, l.user_id, u.display_name, u.email, l.workstation, l.session,
+                l.acquired_at, l.lease_expires_at
+             FROM file_locks l JOIN users u ON u.id = l.user_id
+             WHERE l.item_id = $1 AND l.lease_expires_at > now()",
     )
     .bind(item_id)
     .fetch_optional(pool)
     .await
     .map_err(PdmError::Db)
+}
+
+/// Delete one lease row by its id. Returns false when the row is gone already. A lease that another
+/// holder took meanwhile has a new row id, so it stays.
+pub async fn delete_lock(pool: &PgPool, lock_id: Uuid) -> Result<bool, PdmError> {
+    let result = sqlx::query("DELETE FROM file_locks WHERE id = $1")
+        .bind(lock_id)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(result.rows_affected() > 0)
 }
 
 // ── Audit ────────────────────────────────────────────────────────────────
