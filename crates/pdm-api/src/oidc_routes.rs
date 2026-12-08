@@ -540,6 +540,7 @@ pub async fn collect(
         "user": user,
         "org": org,
         "return_path": flow.return_path,
+        "password_min_length": state.auth.password.rules.min_chars,
     }))
     .into_response())
 }

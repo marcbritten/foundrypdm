@@ -596,7 +596,8 @@ pub async fn me(
         "kind": kind,
         "sign_in": sign_in,
         "host_admin": host_admin,
-        "scopes": authed.scopes
+        "scopes": authed.scopes,
+        "password_min_length": state.auth.password.rules.min_chars
     })
     .into())
 }
@@ -660,11 +661,11 @@ pub async fn change_own_password(
     // The current password is right, so the count starts again now. A refused new password
     // below then leaves no count behind.
     pdm_db::clear_sign_in_failures_for_user(&state.pool, org, &user.email).await?;
-    if body.new.len() < 4 {
-        return Err(AppError(PdmError::Validation("password too short".into())));
-    }
     if body.new.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() {
         return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
+    }
+    if let Some(problem) = pdm_core::password_problem(&body.new, &state.auth.password.rules, &user.email) {
+        return Err(AppError(PdmError::Validation(problem)));
     }
     let hash = pdm_db::hash_password(&body.new)?;
     if !pdm_db::set_user_password(&state.pool, user.id, &hash).await? {
@@ -672,6 +673,12 @@ pub async fn change_own_password(
     }
     // A new password voids the links sent before it.
     pdm_db::void_password_links(&state.pool, user.id).await?;
+    // The caller's own session stays. The account's other web sign-ins end, when the setting is on.
+    let web_sessions_ended = if state.auth.password.ends_sessions {
+        Some(pdm_db::delete_web_sessions(&state.pool, user.id, Some(authed.token_id)).await?)
+    } else {
+        None
+    };
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -680,10 +687,10 @@ pub async fn change_own_password(
         "user.password_changed",
         "user",
         Some(user.id),
-        None,
+        web_sessions_ended.map(|n| serde_json::json!({ "web_sessions_ended": n })),
     )
     .await?;
-    Ok(serde_json::json!({ "ok": true }).into())
+    Ok(with_web_sessions_ended(serde_json::json!({ "ok": true }), web_sessions_ended).into())
 }
 
 // ── Settings: part-number prefixes ─────────────────────────────────────
@@ -4374,7 +4381,8 @@ pub async fn login(
     Ok(serde_json::json!({
         "token": token_value,
         "user": user,
-        "org": org
+        "org": org,
+        "password_min_length": state.auth.password.rules.min_chars
     })
     .into())
 }
@@ -4700,13 +4708,15 @@ pub async fn create_user_handler(
     let hash = match body.password.as_deref() {
         // A company sign-in account gets no password hash.
         _ if sign_in == "sso" => None,
-        Some(pw) if pw.len() < 4 => {
-            return Err(AppError(PdmError::Validation("password too short".into())));
-        }
         Some(pw) if pw.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() => {
             return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
         }
-        Some(pw) => Some(pdm_db::hash_password(pw)?),
+        Some(pw) => {
+            if let Some(problem) = pdm_core::password_problem(pw, &state.auth.password.rules, &body.email) {
+                return Err(AppError(PdmError::Validation(problem)));
+            }
+            Some(pdm_db::hash_password(pw)?)
+        }
         None => None,
     };
     let user = pdm_db::create_user_of_kind(
@@ -5188,6 +5198,15 @@ async fn usable_link(
     }
 }
 
+/// Add `web_sessions_ended` to a password answer. It is set only when `PDM_PASSWORD_ENDS_SESSIONS`
+/// is on, so the answer keeps its old shape otherwise.
+fn with_web_sessions_ended(mut reply: serde_json::Value, web_sessions_ended: Option<u64>) -> serde_json::Value {
+    if let Some(n) = web_sessions_ended {
+        reply["web_sessions_ended"] = serde_json::json!(n);
+    }
+    reply
+}
+
 /// POST /auth/password-link/check: public. Says whose link this is and what it is for, for the
 /// portal's page. Nothing else is said.
 pub async fn password_link_check(
@@ -5196,7 +5215,12 @@ pub async fn password_link_check(
     Json(body): Json<PasswordLinkCheckReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let found = usable_link(&state, crate::security::link_ip_key(&ip).as_deref(), &body.token).await?;
-    Ok(serde_json::json!({ "email": found.email, "purpose": found.purpose }).into())
+    Ok(serde_json::json!({
+        "email": found.email,
+        "purpose": found.purpose,
+        "password_min_length": state.auth.password.rules.min_chars
+    })
+    .into())
 }
 
 /// POST /auth/password-link: public. Chooses a password with a one-time link. The password is
@@ -5211,15 +5235,18 @@ pub async fn password_link_use(
     let ip_key = crate::security::link_ip_key(&ip);
     let found = usable_link(&state, ip_key.as_deref(), &body.token).await?;
     // The same rule as `set_user_password_handler`.
-    if body.password.len() < 4 {
-        return Err(AppError(PdmError::Validation("password too short".into())));
-    }
     if body.password.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() {
         return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
     }
+    if let Some(problem) = pdm_core::password_problem(&body.password, &state.auth.password.rules, &found.email) {
+        return Err(AppError(PdmError::Validation(problem)));
+    }
     let hash = pdm_db::hash_password(&body.password)?;
-    let link = match pdm_db::use_password_link(&state.pool, &link_hash(&body.token), &hash).await? {
-        pdm_db::PasswordLinkUse::Done(link) => link,
+    let (link, web_sessions_ended) = match pdm_db::use_password_link(&state.pool, &link_hash(&body.token), &hash).await? {
+        pdm_db::PasswordLinkUse::Done {
+            link,
+            web_sessions_ended,
+        } => (link, web_sessions_ended),
         // The link was used or expired between the check and this use.
         pdm_db::PasswordLinkUse::Unusable => {
             crate::security::note_ip_failure(&state, ip_key.as_deref()).await?;
@@ -5229,6 +5256,12 @@ pub async fn password_link_use(
         pdm_db::PasswordLinkUse::SsoAccount => return Err(sso_account_refusal()),
     };
     pdm_db::clear_sign_in_failures_for_user(&state.pool, link.org_id, &found.email).await?;
+    // The link already ends the account's web sign-ins. The count is reported when the setting is on.
+    let web_sessions_ended = state.auth.password.ends_sessions.then_some(web_sessions_ended);
+    let detail = match web_sessions_ended {
+        Some(n) => serde_json::json!({ "purpose": link.purpose, "web_sessions_ended": n }),
+        None => serde_json::json!({ "purpose": link.purpose }),
+    };
     pdm_db::record_audit(
         &state.pool,
         link.org_id,
@@ -5237,10 +5270,10 @@ pub async fn password_link_use(
         "user.password_set_by_link",
         "user",
         Some(link.user_id),
-        Some(serde_json::json!({ "purpose": link.purpose })),
+        Some(detail),
     )
     .await?;
-    Ok(serde_json::json!({ "ok": true, "email": found.email }).into())
+    Ok(with_web_sessions_ended(serde_json::json!({ "ok": true, "email": found.email }), web_sessions_ended).into())
 }
 
 #[derive(Deserialize)]
@@ -5301,11 +5334,11 @@ pub async fn set_user_password_handler(
     if pdm_db::get_user_sign_in(&state.pool, user_id).await?.as_deref() == Some("sso") {
         return Err(sso_account_refusal());
     }
-    if body.password.len() < 4 {
-        return Err(AppError(PdmError::Validation("password too short".into())));
-    }
     if body.password.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() {
         return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
+    }
+    if let Some(problem) = pdm_core::password_problem(&body.password, &state.auth.password.rules, &target.email) {
+        return Err(AppError(PdmError::Validation(problem)));
     }
     let hash = pdm_db::hash_password(&body.password)?;
     if !pdm_db::set_user_password(&state.pool, user_id, &hash).await? {
@@ -5315,6 +5348,16 @@ pub async fn set_user_password_handler(
     let links_voided = pdm_db::void_password_links(&state.pool, user_id).await?;
     // A new password ends a sign-in wait or hold on the account.
     let sign_in_cleared = pdm_db::clear_sign_in_failures_for_user(&state.pool, org, &target.email).await?;
+    // The admin's own session stays. The account's other web sign-ins end, when the setting is on.
+    let web_sessions_ended = if state.auth.password.ends_sessions {
+        Some(pdm_db::delete_web_sessions(&state.pool, user_id, Some(authed.token_id)).await?)
+    } else {
+        None
+    };
+    let mut detail = serde_json::json!({ "sign_in_cleared": sign_in_cleared, "links_voided": links_voided });
+    if let Some(n) = web_sessions_ended {
+        detail["web_sessions_ended"] = serde_json::json!(n);
+    }
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -5323,10 +5366,10 @@ pub async fn set_user_password_handler(
         "user.password_set",
         "user",
         Some(user_id),
-        Some(serde_json::json!({ "sign_in_cleared": sign_in_cleared, "links_voided": links_voided })),
+        Some(detail),
     )
     .await?;
-    Ok(serde_json::json!({ "ok": true }).into())
+    Ok(with_web_sessions_ended(serde_json::json!({ "ok": true }), web_sessions_ended).into())
 }
 
 /// DELETE /users/{user_id}/sign-in-lock: clear a user's failed sign-ins and any wait or hold they
