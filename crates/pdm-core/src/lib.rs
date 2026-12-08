@@ -775,6 +775,8 @@ pub struct FileLock {
     pub item_id: Uuid,
     pub user_id: Uuid,
     pub workstation: String,
+    /// The optional session id of the holder ("" when the request named none).
+    pub session: String,
     pub base_version_id: Option<Uuid>,
     pub acquired_at: DateTime<Utc>,
     pub lease_expires_at: DateTime<Utc>,
@@ -1426,15 +1428,97 @@ pub fn validate_checkin(base_seq: Option<i32>, head_seq: Option<i32>) -> Result<
             if b == h {
                 Ok(())
             } else {
-                Err(PdmError::Conflict(format!(
-                    "stale base version {b}, current head is {h}"
-                )))
+                Err(PdmError::conflict_because(
+                    "stale_base",
+                    format!("stale base version {b}, current head is {h}"),
+                ))
             }
         }
-        (None, Some(h)) => Err(PdmError::Conflict(format!(
-            "no base version supplied but head is {h}"
-        ))),
+        (None, Some(h)) => Err(PdmError::conflict_because(
+            "stale_base",
+            format!("no base version supplied but head is {h}"),
+        )),
         (Some(_), None) => Ok(()),
+    }
+}
+
+/// The longest workstation or session id a lease keeps, in characters.
+pub const LEASE_TEXT_MAX: usize = 200;
+
+/// A workstation or session id as a lease keeps it: trimmed, at most [`LEASE_TEXT_MAX`]
+/// characters, and no control characters. A missing id is the empty string.
+pub fn lease_text(value: Option<&str>, what: &str) -> Result<String, PdmError> {
+    let text = value.unwrap_or("").trim();
+    if text.chars().count() > LEASE_TEXT_MAX {
+        return Err(PdmError::Validation(format!(
+            "{what} is longer than {LEASE_TEXT_MAX} characters"
+        )));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(PdmError::Validation(format!("{what} has a control character")));
+    }
+    Ok(text.to_string())
+}
+
+/// Whether a live lease belongs to this holder. The holder is the user, the workstation and the
+/// session. The same user on another workstation or session is another holder.
+pub fn lease_holder_matches(lock: &FileLock, user_id: Uuid, workstation: &str, session: &str) -> bool {
+    lock.user_id == user_id && lock.workstation == workstation && lock.session == session
+}
+
+/// Whether a check-in may use a live lease. A request that names a workstation must come from the
+/// holder. A request with no workstation (an old client) checks the user only.
+pub fn checkin_allowed(
+    lock: &FileLock,
+    user_id: Uuid,
+    workstation: Option<&str>,
+    session: &str,
+) -> bool {
+    match workstation {
+        Some(ws) => lease_holder_matches(lock, user_id, ws, session),
+        None => lock.user_id == user_id,
+    }
+}
+
+/// What undoing a check-out does, given the live lease on the item (if any).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndoCheckout {
+    /// No live lease: nothing to release, and that is not an error.
+    NothingHeld,
+    /// The holder releases its own lease.
+    Release,
+    /// The same user releases a lease from another workstation or session, or an admin releases
+    /// anyone's lease. Only with `force`.
+    ReleaseForced,
+    /// Someone else holds the lease, and the request does not force.
+    Refuse,
+}
+
+/// The rule for undoing a check-out. A request with a workstation releases from its own holder.
+/// A request with no workstation releases when the lease is the caller's, as before. With `force`,
+/// the same user may release from another workstation (a lost PC), and an admin may release anyone's
+/// lease.
+pub fn undo_checkout_decision(
+    lock: Option<&FileLock>,
+    user_id: Uuid,
+    workstation: Option<&str>,
+    session: &str,
+    force: bool,
+    is_admin: bool,
+) -> UndoCheckout {
+    let Some(lock) = lock else {
+        return UndoCheckout::NothingHeld;
+    };
+    let holder = match workstation {
+        Some(ws) => lease_holder_matches(lock, user_id, ws, session),
+        None => lock.user_id == user_id,
+    };
+    if holder {
+        UndoCheckout::Release
+    } else if force && (lock.user_id == user_id || is_admin) {
+        UndoCheckout::ReleaseForced
+    } else {
+        UndoCheckout::Refuse
     }
 }
 
@@ -1726,7 +1810,7 @@ mod tests {
     fn checkin_stale_base() {
         assert!(matches!(
             validate_checkin(Some(1), Some(2)),
-            Err(PdmError::Conflict(ref msg)) if msg.contains("stale")
+            Err(PdmError::ConflictBecause { reason: "stale_base", ref message }) if message.contains("stale")
         ));
     }
 
@@ -1734,7 +1818,7 @@ mod tests {
     fn checkin_no_base_with_head() {
         assert!(matches!(
             validate_checkin(None, Some(3)),
-            Err(PdmError::Conflict(_))
+            Err(PdmError::ConflictBecause { reason: "stale_base", .. })
         ));
     }
 
@@ -1746,6 +1830,7 @@ mod tests {
             item_id: Uuid::new_v4(),
             user_id: Uuid::new_v4(),
             workstation: String::new(),
+            session: String::new(),
             base_version_id: None,
             acquired_at: now,
             lease_expires_at: now + chrono::Duration::hours(1),
@@ -1757,6 +1842,69 @@ mod tests {
             ..active.clone()
         };
         assert!(lock_expired(&expired, &now));
+    }
+
+    fn lease_for(user: Uuid, workstation: &str, session: &str) -> FileLock {
+        let now = Utc::now();
+        FileLock {
+            id: Uuid::new_v4(),
+            item_id: Uuid::new_v4(),
+            user_id: user,
+            workstation: workstation.into(),
+            session: session.into(),
+            base_version_id: None,
+            acquired_at: now,
+            lease_expires_at: now + chrono::Duration::hours(1),
+        }
+    }
+
+    #[test]
+    fn lease_holder_is_user_workstation_and_session() {
+        let ana = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let lock = lease_for(ana, "WS-A", "s1");
+        assert!(lease_holder_matches(&lock, ana, "WS-A", "s1"));
+        assert!(!lease_holder_matches(&lock, ana, "WS-B", "s1"), "other workstation");
+        assert!(!lease_holder_matches(&lock, ana, "WS-A", "s2"), "other session");
+        assert!(!lease_holder_matches(&lock, bob, "WS-A", "s1"), "other user");
+        // Check-in: a named workstation must match, a missing one checks the user only.
+        assert!(checkin_allowed(&lock, ana, Some("WS-A"), "s1"));
+        assert!(!checkin_allowed(&lock, ana, Some("WS-B"), "s1"));
+        assert!(checkin_allowed(&lock, ana, None, ""));
+        assert!(!checkin_allowed(&lock, bob, None, ""));
+    }
+
+    #[test]
+    fn undo_decision_follows_the_holder_force_and_admin() {
+        let ana = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let lock = lease_for(ana, "WS-A", "s1");
+        let undo = |user, ws: Option<&str>, session: &str, force, admin| {
+            undo_checkout_decision(Some(&lock), user, ws, session, force, admin)
+        };
+        assert_eq!(undo(ana, Some("WS-A"), "s1", false, false), UndoCheckout::Release, "same holder");
+        assert_eq!(undo(ana, Some("WS-B"), "", false, false), UndoCheckout::Refuse, "same user, other workstation");
+        assert_eq!(undo(ana, Some("WS-A"), "s2", false, false), UndoCheckout::Refuse, "other session");
+        assert_eq!(undo(bob, Some("WS-A"), "s1", false, false), UndoCheckout::Refuse, "other user");
+        assert_eq!(undo(ana, Some("WS-B"), "", true, false), UndoCheckout::ReleaseForced, "same user with force");
+        assert_eq!(undo(bob, Some("WS-B"), "", true, true), UndoCheckout::ReleaseForced, "admin with force");
+        assert_eq!(undo(bob, Some("WS-B"), "", false, true), UndoCheckout::Refuse, "admin without force");
+        assert_eq!(undo(ana, None, "", false, false), UndoCheckout::Release, "no workstation, same user");
+        assert_eq!(undo(bob, None, "", false, false), UndoCheckout::Refuse, "no workstation, other user");
+        assert_eq!(
+            undo_checkout_decision(None, ana, Some("WS-A"), "", true, true),
+            UndoCheckout::NothingHeld,
+            "no live lease"
+        );
+    }
+
+    #[test]
+    fn lease_text_trims_and_refuses_long_or_control_text() {
+        assert_eq!(lease_text(None, "workstation").ok().as_deref(), Some(""));
+        assert_eq!(lease_text(Some("  PC-1 "), "workstation").ok().as_deref(), Some("PC-1"));
+        assert!(lease_text(Some(&"x".repeat(201)), "workstation").is_err());
+        assert!(lease_text(Some(&"x".repeat(200)), "workstation").is_ok());
+        assert!(lease_text(Some("PC\u{7}1"), "workstation").is_err());
     }
 
     #[test]

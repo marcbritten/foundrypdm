@@ -857,15 +857,19 @@ pub async fn send_to_pdm(
         _ => "application/step",
     };
 
-    pdm_db::acquire_lock(
+    let lease = pdm_db::acquire_lock(
         &state.pool,
         item_id,
         user_id,
         "onshape",
+        "",
         None,
         state.lease_hours,
     )
-    .await?;
+    .await?
+    .ok_or_else(|| {
+        PdmError::conflict_because("held_elsewhere", "item is locked by another user or workstation")
+    })?;
     let file = pdm_db::ensure_file(&state.pool, item_id, &filename, mime).await?;
     let head = pdm_db::get_head_version(&state.pool, file.id).await?;
     let version = pdm_db::create_version(
@@ -882,7 +886,7 @@ pub async fn send_to_pdm(
     let job_payload = json!({ "version_id": version.id, "item_id": item_id });
     let _ = pdm_db::enqueue_job(&state.pool, org, "design.analyze", &job_payload).await;
     let _ = pdm_db::enqueue_job(&state.pool, org, "preview.render", &job_payload).await;
-    let _ = pdm_db::release_lock(&state.pool, item_id, user_id).await;
+    let _ = pdm_db::delete_lock(&state.pool, lease.id).await;
 
     for (k, v) in [
         ("source", json!("onshape")),

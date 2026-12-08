@@ -47,6 +47,7 @@ const MIGRATION_0041: &str = include_str!("../migrations/0041_scim.sql");
 const MIGRATION_0042: &str = include_str!("../migrations/0042_mail_oauth.sql");
 const MIGRATION_0043: &str = include_str!("../migrations/0043_nest_layer_roles.sql");
 const MIGRATION_0044: &str = include_str!("../migrations/0044_job_cancel.sql");
+const MIGRATION_0052: &str = include_str!("../migrations/0052_lease_session.sql");
 
 pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
@@ -116,6 +117,7 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
         (42, MIGRATION_0042),
         (43, MIGRATION_0043),
         (44, MIGRATION_0044),
+        (52, MIGRATION_0052),
     ];
     for (version, sql) in migrations {
         if !applied.contains(version) {
