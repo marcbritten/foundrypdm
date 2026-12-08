@@ -56,6 +56,10 @@ Each release and each withdrawal of an NC program adds one row to its release lo
 
 A released NC program with a G-code file has a Download button. Each download adds one row to the pull log, with the user, the time and the file digest. Editors see the Pulls button, which opens that log. Viewers and operators see released programs only. Editors and admins see every program. Creating a program does not check its G-code digest. If no upload has that digest, the file route answers 409 `no_program_file`.
 
+### Floor-edit log
+
+A shop-floor client reports a change to its pulled copy of an NC program. The report names the digest the program had when it was pulled, the digest after the change, the size, the changed lines and an optional note. Any signed-in user may send a report. Editors read the log with the Floor edits button on the program row. The log is append-only. A client sends an id with each report, so a resent report is the same row. The server answers the resent report with `duplicate: true` and records nothing new. A digest that the program never had in a pull answers 422. Changed lines are listed with `-` for a line of the pulled copy and `+` for a line of the edited copy. A report can list at most 2000 changed lines.
+
 ## Production & Inspection
 - **Production job:** a run of a part revision on a machine with a tool list + program + operator.
 - **Inspection:** plan + results (against the part's `properties`/measurements), traceable to a job.

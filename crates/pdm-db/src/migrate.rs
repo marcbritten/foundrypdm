@@ -49,6 +49,7 @@ const MIGRATION_0043: &str = include_str!("../migrations/0043_nest_layer_roles.s
 const MIGRATION_0044: &str = include_str!("../migrations/0044_job_cancel.sql");
 const MIGRATION_0045: &str = include_str!("../migrations/0045_nc_program_releases.sql");
 const MIGRATION_0046: &str = include_str!("../migrations/0046_nc_program_pulls.sql");
+const MIGRATION_0047: &str = include_str!("../migrations/0047_nc_program_floor_edits.sql");
 
 pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
@@ -120,6 +121,7 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
         (44, MIGRATION_0044),
         (45, MIGRATION_0045),
         (46, MIGRATION_0046),
+        (47, MIGRATION_0047),
     ];
     for (version, sql) in migrations {
         if !applied.contains(version) {

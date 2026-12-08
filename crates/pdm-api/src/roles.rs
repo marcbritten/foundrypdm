@@ -155,6 +155,8 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/nc-programs/{id}/release", Editor),
     ("POST", "/nc-programs/{id}/withdraw", Editor),
     ("GET", "/nc-programs/{id}/pulls", Editor),
+    ("POST", "/nc-programs/{id}/floor-edits", Viewer),
+    ("GET", "/nc-programs/{id}/floor-edits", Editor),
     ("POST", "/production-jobs", Editor),
     ("POST", "/print-jobs", Editor),
     ("POST", "/sheet-metal", Editor),

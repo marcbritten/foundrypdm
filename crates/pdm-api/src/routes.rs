@@ -6423,6 +6423,51 @@ pub async fn list_nc_program_pulls(
     Ok(serde_json::json!({ "pulls": pulls }).into())
 }
 
+/// POST /nc-programs/{id}/floor-edits: a shop-floor edit of a pulled NC program. Any signed-in
+/// user may report one. A report with an id already recorded answers with that row and
+/// `duplicate: true`, and adds no audit event.
+pub async fn create_nc_program_floor_edit(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<pdm_db::NcFloorEditIn>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "viewer")?.clone();
+    let org = require_org(&authed);
+    let (floor_edit, duplicate) =
+        pdm_db::record_nc_program_floor_edit(&state.pool, org, id, user.id, &body).await?;
+    if !duplicate {
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(user.id),
+            "",
+            "nc_program.floor_edit",
+            "nc_program",
+            Some(id),
+            Some(serde_json::json!({
+                "sha256_after": floor_edit.sha256_after,
+                "lines_added": floor_edit.lines_added,
+                "lines_removed": floor_edit.lines_removed,
+            })),
+        )
+        .await?;
+    }
+    Ok(serde_json::json!({ "floor_edit": floor_edit, "duplicate": duplicate }).into())
+}
+
+/// GET /nc-programs/{id}/floor-edits: the floor-edit log, newest first. Editors only.
+pub async fn list_nc_program_floor_edits(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    let floor_edits = pdm_db::list_nc_program_floor_edits(&state.pool, org, id).await?;
+    Ok(serde_json::json!({ "floor_edits": floor_edits }).into())
+}
+
 /// GET /production-jobs
 pub async fn list_production_jobs(
     State(state): State<AppState>,
@@ -9571,6 +9616,10 @@ pub fn api_router() -> Router<AppState> {
         .route("/nc-programs/{id}/releases", get(list_nc_program_releases))
         .route("/nc-programs/{id}/file", get(download_nc_program_file))
         .route("/nc-programs/{id}/pulls", get(list_nc_program_pulls))
+        .route(
+            "/nc-programs/{id}/floor-edits",
+            get(list_nc_program_floor_edits).post(create_nc_program_floor_edit),
+        )
         .route(
             "/production-jobs",
             get(list_production_jobs).post(create_production_job),
