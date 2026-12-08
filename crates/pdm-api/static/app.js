@@ -946,7 +946,7 @@ function openModal(title, fields, submit, extraHtml, into){
     const err = document.createElement("div"); err.className = "modal-err"; err.id = uid + "-err";
     err.setAttribute("role", "alert"); err.hidden = true; body.appendChild(err);
     const foot = document.createElement("div"); foot.className = "modal-foot";
-    const cancel = document.createElement("button"); cancel.type = "button"; cancel.textContent = "Cancel";
+    const cancel = document.createElement("button"); cancel.type = "button"; cancel.textContent = opt.cancelLabel || "Cancel";
     const ok = document.createElement("button"); ok.type = "button"; ok.textContent = label;
     ok.className = opt.danger ? "danger" : "primary";
     foot.appendChild(cancel); foot.appendChild(ok);
@@ -1057,6 +1057,7 @@ async function connectFromToken(){
     ME = await api("GET", "/me");
     localStorage.setItem("pdm_token", TOKEN);
     enterWorkspace();
+    deviceSignInFromAddress();
   } catch(e){
     authBusy(false);
     if (silent){ TOKEN = ""; localStorage.removeItem("pdm_token");
@@ -1086,7 +1087,39 @@ async function signin(){
     $("login_password").value = "";
     ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full" };
     enterWorkspace();
+    deviceSignInFromAddress();
   } catch(e){ authBusy(false); toast("Sign in failed: " + e.message, "err"); }
+}
+
+// Desktop app sign-in. A desktop app opens /?device=CODE. Once the user is signed in, the portal
+// shows the app's name and code, and the user approves or refuses. Nothing is approved on load.
+function deviceSignInFromAddress(){
+  const code = new URLSearchParams(location.search).get("device");
+  if (!code) return;
+  history.replaceState(null, "", location.pathname + location.hash);
+  deviceSignInPrompt(code);
+}
+
+// Refuse, Escape and the close button refuse the request. An unexpected request is refused when the
+// user closes the dialog.
+async function deviceSignInPrompt(code){
+  let req;
+  try { req = await api("GET", "/auth/device/" + encodeURIComponent(code)); }
+  catch(e){ toast("This desktop sign-in expired or is not known: " + e.message, "err", 6000); return; }
+  const approved = await openModal("Approve desktop sign-in?", [],
+    { label: "Approve sign-in", busyLabel: "Approving…", cancelLabel: "Refuse", onSubmit: async () => {
+      await api("POST", "/auth/device/" + encodeURIComponent(req.user_code) + "/approve"); return true; } },
+    "<p class='modal-note'>A desktop app asks to sign in as you.</p>" +
+    "<p class='modal-note'>Desktop app: " + esc(req.client || "(no name)") + "<br>Code: " + esc(req.user_code) + "</p>" +
+    "<p class='modal-note'>Approve only if the desktop app shows this same code. If you did not start a sign-in, select Refuse. If you close this dialog, the sign-in is refused.</p>");
+  if (approved === null){
+    try {
+      await api("POST", "/auth/device/" + encodeURIComponent(req.user_code) + "/deny");
+      toast("Desktop sign-in refused", "err", 6000);
+    } catch(e){ toast("Desktop sign-in: " + e.message, "err"); }
+    return;
+  }
+  toast("The desktop app is signed in. You can close this tab.", "ok", 6000);
 }
 
 // /auth/login answers 400 bad_request when the email exists in several organizations
@@ -1182,6 +1215,12 @@ function ssoHopToPublic(cfg){
   location.assign(cfg.public_url.replace(/\/+$/, "") + location.pathname + location.search + "#sso_start");
   return true;
 }
+// Where the portal opens after a company sign-in: "/", or "/?device=CODE" while a desktop app waits
+// for approval, so that the prompt opens after the sign-in.
+function ssoReturnPath(){
+  const code = new URLSearchParams(location.search).get("device");
+  return code ? "/?device=" + encodeURIComponent(code) : "/";
+}
 // Makes the browser secret, sends its hash, then opens the provider's sign-in page.
 async function ssoBegin(){
   const btn = $("sso-start");
@@ -1190,7 +1229,7 @@ async function ssoBegin(){
     const secret = ssoRandomHex(32);
     sessionStorage.setItem("pdm_sso_secret", secret);
     const hash = await ssoSha256Hex(secret);
-    const r = await api("POST", "/auth/oidc/start", { browser_hash: hash, return_path: "/" });
+    const r = await api("POST", "/auth/oidc/start", { browser_hash: hash, return_path: ssoReturnPath() });
     if (!r || typeof r.url !== "string") throw new Error("the server sent no sign-in address");
     location.assign(r.url);
   } catch(e){
@@ -1221,6 +1260,7 @@ async function ssoCollect(handoff){
   ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", sign_in: signIn };
   try { history.replaceState(null, "", ssoSafeReturnPath(d.return_path)); } catch(e){}
   enterWorkspace();
+  deviceSignInFromAddress();
   return true;
 }
 // Start-up for the company sign-in fragment. Returns true when it took over the start-up. The start
@@ -2348,6 +2388,9 @@ const EVENT_LABELS = {
   "user.sso_link_confirmed":"confirmed the company account link of {t}",
   "user.sso_link_removed":"removed the company account link of {t}",
   "user.sign_in_method":"changed the sign-in method of {t}",
+  // Desktop app sign-in and access tokens.
+  "auth.device_sign_in":"signed in a desktop app", "auth.device_approved":"approved a desktop sign-in",
+  "auth.device_denied":"refused a desktop sign-in", "auth.token_revoked":"revoked an access token",
 };
 // The event as HTML: its phrase with the object linked, or the humanised code.
 function eventSentence(ev, targetHtml){
@@ -3027,12 +3070,40 @@ async function doCheckout(id, item){
   finally { doCheckout.busy.delete(id); }
 }
 doCheckout.busy = new Set();
+// The lease calls name this computer, so the server matches the lease holder (see lockHeldError).
+function workstationQuery(){ return "workstation=" + encodeURIComponent(location.hostname); }
+// The same user's lease on another computer. The user takes it over on purpose: the dialog asks
+// first, and says that unsaved work on that computer is not checked in.
+async function takeOverLease(itemId, lock){
+  const ws = (lock && lock.workstation) || "another computer";
+  const ok = await openModal("Take over the lease from " + ws + "?", [],
+    { label: "Take over", busyLabel: "Taking over…", onSubmit: async () => {
+      await api("DELETE", "/items/" + itemId + "/checkout?" + workstationQuery() + "&force=true");
+      await api("POST", "/items/" + itemId + "/checkout", { workstation: location.hostname });
+      return true; } },
+    "<p class='modal-note'>Unsaved work on that computer is not checked in.</p>");
+  if (!ok) return;
+  toast("Lease taken over from " + ws, "ok");
+  CUR_RELOAD && CUR_RELOAD();
+}
+// An admin ends another user's lease. The dialog asks first and names the holder.
+async function releaseLease(itemId, lock){
+  const who = lockName(lock) || "another user";
+  const ok = await openModal("Release the lease held by " + who + "?", [],
+    { label: "Release lease", danger: true, busyLabel: "Releasing…", onSubmit: async () => {
+      await api("DELETE", "/items/" + itemId + "/checkout?" + workstationQuery() + "&force=true");
+      return true; } },
+    "<p class='modal-note'>Unsaved work on their computer is not checked in.</p>");
+  if (!ok) return;
+  toast("Lease released", "ok");
+  CUR_RELOAD && CUR_RELOAD();
+}
 async function doUndo(id, item){
   if (doUndo.busy.has(id)) return;
   doUndo.busy.add(id);
   const it = item || cachedItem(id), pn = (it && it.part_number) || "the item";
   try {
-    await api("DELETE", "/items/" + id + "/checkout");
+    await api("DELETE", "/items/" + id + "/checkout?" + workstationQuery());
     if (ROUTE.name === "detail" && DETAIL.id === id) render(false);
     else CUR_RELOAD && CUR_RELOAD();
     toast("Lock ended for " + pn, "ok", { action: { label:"Undo", run: () => doCheckout(id, it) } });
@@ -4292,6 +4363,12 @@ function lockSummary(lock){
     fmtTime(lock.acquired_at) + " · lock ends at " + clockTime(lock.lease_expires_at);
 }
 function lockHeldError(lock){
+  if (lock.user_id === myId()){
+    const e = new Error("You have this item checked out on " + (lock.workstation || "another computer") +
+      " (lock ends at " + clockTime(lock.lease_expires_at) + "). Open the item and choose Take over, then try again.");
+    e.lockHeld = true;
+    return e;
+  }
   const e = new Error(lockName(lock) + " has this item checked out (lock ends at " + clockTime(lock.lease_expires_at) +
     "). Ask them to check in or to choose Undo checkout, then try again.");
   e.lockHeld = true;
@@ -4316,21 +4393,22 @@ async function checkinPrecheck(itemId, base){
   const cur = await api("GET", "/items/" + itemId);
   const head = cur.head_version;
   if (head && base !== "head" && head.seq !== base) throw newerVersionError(head, base);
-  if (cur.lock && cur.lock.user_id !== myId()) throw lockHeldError(cur.lock);
+  if (cur.lock && (cur.lock.user_id !== myId() || (cur.lock.workstation && cur.lock.workstation !== location.hostname)))
+    throw lockHeldError(cur.lock);
   return cur;
 }
 // Turn the server's check-in refusals (409) into what happened and what to do next.
 async function checkinRefusal(itemId, e, base){
   if (e.status !== 409) return e;
-  const msg = String(e.message || "");
+  const msg = String(e.message || ""), reason = e.reason || "";
   try {
-    if (/stale base|no base version/.test(msg)){
+    if (reason === "stale_base" || /stale base|no base version/.test(msg)){
       const h = (await api("GET", "/items/" + itemId)).head_version;
       if (h) return newerVersionError(h, base);
-    } else if (/lock held by another user/.test(msg)){
+    } else if (reason === "held_elsewhere" || /locked by another user|lock held by another user/.test(msg)){
       const l = (await api("GET", "/items/" + itemId)).lock;
       if (l) return lockHeldError(l);
-    } else if (/no active checkout/.test(msg)){
+    } else if (reason === "not_checked_out" || /no active checkout/.test(msg)){
       return new Error("Your lock ended before the check-in finished. Check out again, then try again.");
     }
   } catch(_){ /* keep the server's own words below */ }
@@ -4345,11 +4423,11 @@ async function commitVersion(itemId, base, blob, fields){
   if (took) await api("POST", "/items/" + itemId + "/checkout", { workstation: location.hostname });
   try {
     const d = await api("POST", "/items/" + itemId + "/checkin",
-      Object.assign({ sha256: blob.sha256, size: blob.size_bytes, base_version: base }, fields));
+      Object.assign({ sha256: blob.sha256, size: blob.size_bytes, base_version: base, workstation: location.hostname }, fields));
     ALLITEMS = []; ALLITEMS_AT = 0;
     return { version: d.version, cur };
   } catch(e){
-    if (took) await api("DELETE", "/items/" + itemId + "/checkout").catch(() => {});
+    if (took) await api("DELETE", "/items/" + itemId + "/checkout?" + workstationQuery()).catch(() => {});
     throw await checkinRefusal(itemId, e, base);
   }
 }
@@ -8907,7 +8985,8 @@ async function scCheckin(itemId, base, versionId, designName, buffer, message){
   const cur = await api("GET", "/items/" + itemId);
   if (base !== null && (!cur.head_version || cur.head_version.id !== versionId))
     throw new Error("The current version changed after you opened this design. Download your edits and compare them with the latest version.");
-  if (cur.lock && cur.lock.user_id !== myId()) throw lockHeldError(cur.lock);
+  if (cur.lock && (cur.lock.user_id !== myId() || (cur.lock.workstation && cur.lock.workstation !== location.hostname)))
+    throw lockHeldError(cur.lock);
   // A checkout taken here is let go again if the check-in fails, so no lock is left behind.
   const took = !cur.lock;
   if (took) await api("POST", "/items/" + itemId + "/checkout", { workstation:location.hostname });
@@ -8916,10 +8995,10 @@ async function scCheckin(itemId, base, versionId, designName, buffer, message){
     const up = await api("PUT", "/blobs", null, new Uint8Array(buffer));
     result = await api("POST", "/items/" + itemId + "/checkin", {
       sha256:up.blob.sha256, base_version:base, commit_message:message,
-      filename:designName, mime_type:"application/octet-stream",
+      filename:designName, mime_type:"application/octet-stream", workstation:location.hostname,
     });
   } catch(e){
-    if (took) await api("DELETE", "/items/" + itemId + "/checkout").catch(() => {});
+    if (took) await api("DELETE", "/items/" + itemId + "/checkout?" + workstationQuery()).catch(() => {});
     throw e;
   }
   ALLITEMS = []; ALLITEMS_AT = 0;
@@ -9009,8 +9088,8 @@ async function importVersionToSolidcraft(itemId, version, button){
   const item = await api("GET","/items/"+itemId);
   const dup = (item.versions||[]).find(v=>v.sha256 === meta.artifact.sha256);
   if (dup){ toast("Already imported to SolidCraft. See v"+dup.seq+".","ok"); return; }
-  if (item.lock && item.lock.user_id !== myId())
-    throw new Error("checked out by " + lockName(item.lock) + ". Ask them to check in or to choose Undo checkout, then try again");
+  if (item.lock && (item.lock.user_id !== myId() || (item.lock.workstation && item.lock.workstation !== location.hostname)))
+    throw lockHeldError(item.lock);
   if (button) button.textContent = "Checking in…";
   if (!item.lock) await api("POST","/items/"+itemId+"/checkout",{workstation:location.hostname});
   const bytes = await api("GET","/versions/"+version.id+"/solidcraft/blob");
@@ -9019,7 +9098,7 @@ async function importVersionToSolidcraft(itemId, version, button){
     sha256:up.blob.sha256, size:up.blob.size_bytes,
     base_version: item.head_version ? item.head_version.seq : null,
     commit_message:"Converted v"+version.seq+" to SolidCraft",
-    filename:meta.filename, mime_type:"application/octet-stream",
+    filename:meta.filename, mime_type:"application/octet-stream", workstation:location.hostname,
   });
   toast("Imported to SolidCraft as v"+attempt.version.seq+". The source version stays as it was.","ok",7000);
   ALLITEMS = []; ALLITEMS_AT = 0;
@@ -9090,7 +9169,11 @@ async function viewDetail(v){
   if (ROUTE._tab){ DETAIL.tab = ROUTE._tab; delete ROUTE._tab; }
   const it = d.item, head = d.head_version, lock = d.lock;
   const proj = PMAP[it.project_id] || {};
-  const mine = lock && lock.user_id === myId();
+  // This computer holds the lease when the user holds it on this host. The same user on another
+  // computer holds it elsewhere: the user may take it over. An admin may release any lease.
+  const mine = !!lock && lock.user_id === myId() && (!lock.workstation || lock.workstation === location.hostname);
+  const takeOver = !!lock && lock.user_id === myId() && !mine;
+  const releasable = !!lock && lock.user_id !== myId() && isRole("admin");
   v.innerHTML =
     "<div class='row' style='margin-bottom:4px'>" +
     "<button id='dback' class='small'>← " + esc(ROUTE.origin === "explorer" ? (proj.name || "Project") : "Back") + "</button>" +
@@ -9113,6 +9196,8 @@ async function viewDetail(v){
         "<button id='dwebeditor' class='small'>Open in web editor</button>" : "") +
       "<button id='dco' class='small'" + (lock && !mine ? " disabled" : "") + ">" +
         (lock ? (mine ? "Undo checkout" : "Checked out") : "Check out") + "</button>" +
+      (takeOver ? "<button id='dtake' class='small'>Take over</button>" : "") +
+      (releasable ? "<button id='drelease' class='small'>Release lease</button>" : "") +
       "<input type='file' id='dfile' class='hidden'>" +
       "<button id='dnew' class='small primary'" + (lock && !mine ? " disabled title='" +
         esc(lockName(lock) + " has this item checked out. You can check in a new version after they check in or choose Undo checkout.") + "'" : "") +
@@ -9135,9 +9220,11 @@ async function viewDetail(v){
   if ($("ddownload")) $("ddownload").onclick = () => downloadLatest({ id, filename:d.file && d.file.filename, part_number:it.part_number });
   if ($("dwebeditor")) $("dwebeditor").onclick = () => openWebEditor(id);
   wireNativeActions(v);
+  if ($("dtake")) $("dtake").onclick = () => takeOverLease(id, lock);
+  if ($("drelease")) $("drelease").onclick = () => releaseLease(id, lock);
   $("dco").onclick = async () => {
     try {
-      if (lock) await api("DELETE", "/items/" + id + "/checkout");
+      if (lock) await api("DELETE", "/items/" + id + "/checkout?" + workstationQuery());
       else await api("POST", "/items/" + id + "/checkout", { workstation: location.hostname });
       toast(lock ? "Lock ended" : "Checked out", "ok");
       CUR_RELOAD && CUR_RELOAD();

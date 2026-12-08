@@ -224,7 +224,7 @@ test("native conversions deduplicate by content and never silently rebase confli
       }
       assert.fail("unexpected API request " + url);
     },
-    myId:() => "user", toast:message => notices.push(message), Uint8Array,
+    myId:() => "user", toast:message => notices.push(message), Uint8Array, location:{ hostname:"test" },
   });
   const button = {};
   await context.nativeVersionAction("source", button);

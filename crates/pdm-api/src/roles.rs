@@ -83,7 +83,15 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     // One-time password links, used before any sign-in. The routes check the link itself.
     ("POST", "/auth/password-link/check", Public),
     ("POST", "/auth/password-link", Public),
+    // Desktop client sign-in. The client's two calls are public: no one is signed in yet. Approving
+    // and refusing are for a signed-in user, who decides for their own desktop client.
+    ("POST", "/auth/device/start", Public),
+    ("POST", "/auth/device/token", Public),
+    ("POST", "/auth/device/{user_code}/approve", Viewer),
+    ("POST", "/auth/device/{user_code}/deny", Viewer),
     ("POST", "/auth/logout", Viewer),
+    // A user revokes one of their own tokens (for example, after a lost PC).
+    ("DELETE", "/me/tokens/{token_id}", Viewer),
     ("POST", "/me/password", Viewer),
     ("PUT", "/me/settings", Viewer),
     ("PUT", "/me/menu", Viewer),
@@ -117,6 +125,8 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/projects/{project_id}/onshape-folder/sync/end", Editor),
     ("POST", "/projects/{project_id}/onshape-import", Editor),
     ("POST", "/projects/{project_id}/items", Editor),
+    // A new item at a project path. Viewers read paths. Only an editor adds an item.
+    ("POST", "/items/by-path", Editor),
     ("POST", "/projects/{project_id}/folders", Editor),
     // Items, files and versions.
     ("PUT", "/items/{item_id}", Editor),
@@ -182,6 +192,8 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/users/{user_id}/sso-link/confirm", Admin),
     ("DELETE", "/users/{user_id}/sso-link", Admin),
     ("GET", "/projects/{project_id}/members", Admin),
+    // Name problems: projects, folders and items with no name key, for an admin to rename.
+    ("GET", "/paths/problems", Admin),
     // Leaver sync: the admin's view of the SCIM link (the card on the admin page).
     ("GET", "/scim/status", Admin),
     ("PUT", "/projects/{project_id}/members/{user_id}", Admin),

@@ -1,7 +1,8 @@
 # API Specification
 
-HTTP/JSON, bearer-token auth (except `/version`, `/capabilities`, `/healthz`, `/readyz`, `/auth/login` and the
-sign-in page's `/public/branding`, `/public/branding.css` and `/public/branding/logo`). All
+HTTP/JSON, bearer-token auth (except `/version`, `/capabilities`, `/healthz`, `/readyz`, `/auth/login`,
+`/auth/device/start`, `/auth/device/token` and the sign-in page's `/public/branding`,
+`/public/branding.css` and `/public/branding/logo`). All
 tenant-scoped routes operate in the caller's `org_id`. Errors: `4xx/5xx` with body
 `{ "error": { "code", "reason", "message" } }` (some include structured detail, e.g. check-in conflict).
 `reason` is `null` unless the error has a fixed reason code, such as the settings key codes under
@@ -16,8 +17,8 @@ Base URL in the dev image: `http://<host>:8080`.
   (`PDM_BUILD_TAG`, e.g. `V.01-03`), `commit` baked at build (`PDM_GIT_COMMIT`).
 - `GET /capabilities`: public. `{ api, version, features }`. `api` is the API version, an integer (now `1`).
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
-  that the server has now: `company_sign_in` (only when company sign-in is set up), `events_stream`,
-  `laser_nests` and `nc_programs`. A client keeps its old behavior for a feature that is not in the list.
+  that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
+  `events_stream`, `item_paths`, `laser_nests`, `lease_holders` and `nc_programs`. A client keeps its old behavior for a feature that is not in the list.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -45,6 +46,29 @@ Base URL in the dev image: `http://<host>:8080`.
   the user's unused links. Needs the portal address in the mail settings (`login_url`). Returns
   `{ purpose, emailed, expires_at, link }`. The link is never logged or audited.
 - `POST /auth/logout` — invalidate the current token.
+- `POST /auth/device/start`: public. Body `{ client? }`, the name of the desktop app, one line of
+  at most 80 characters. Returns `{ device_code, user_code, expires_in, interval }`. The app keeps
+  `device_code` secret and shows `user_code`, which has the form `XXXX-XXXX`. The request expires
+  after 10 minutes. Every start counts on the address's own counter (`device-ip:<address>`), with
+  the limits of failed sign-ins (`PDM_LOGIN_IP_FAILURES`). At most 500 requests may wait at once.
+- `POST /auth/device/token`: public. Body `{ device_code }`. Answers 409 `authorization_pending`
+  while the user has not decided, and 403 when the user refused. Answers 404 `expired` when the
+  request is unknown, expired or already collected. Answers 200 with `{ token, expires_at, user }`
+  once, after approval. The token lasts `PDM_DEVICE_TOKEN_DAYS` days (90 by default). The audit
+  action is `auth.device_sign_in`.
+- `GET /auth/device/{user_code}`: signed in, role viewer or higher. Returns the waiting request
+  `{ user_code, client, created_at, expires_at }`. Answers 404 `expired` when no request waits with
+  the code. The portal uses it for the approval prompt.
+- `POST /auth/device/{user_code}/approve`: signed in, role viewer or higher. Signs the desktop app
+  in as the caller. Returns `{ ok }`. The audit action is `auth.device_approved`.
+- `POST /auth/device/{user_code}/deny`: signed in, role viewer or higher. Refuses the request.
+  Returns `{ ok }`. The audit action is `auth.device_denied`.
+- `GET /me/tokens`: signed in. Returns `{ tokens, current }`. Each token has `id`, `name`, `kind`,
+  `created_at`, `last_used_at` and `expires_at`. `kind` is `api` for an access token and `web` for a
+  portal sign-in session. `current` is the id of the token this request used. It never includes token
+  values.
+- `DELETE /me/tokens/{token_id}`: signed in. Revokes one of the caller's own tokens. Answers 404
+  when the token is not theirs or does not exist. The audit action is `auth.token_revoked`.
 - `GET /me` — the signed-in identity; `host_admin: true` for a host admin.
 - `GET /system-info` — the System page. Everyone signed in: `pdm` (build, release check),
   `solidcraft_cli` `{ present, version }`, `gpu` `{ policy }` and their own organization's
@@ -57,12 +81,30 @@ Base URL in the dev image: `http://<host>:8080`.
 - `GET /me/settings`, `PUT /me/settings` — per-user jsonb payload (`{ payload }`). SolidCraft
   syncs its Prefs here.
 
+### Name rules (`name_problem` in `crates/pdm-core/src/lib.rs`)
+Projects, folders and files use one rule set.
+1. A name is 1 to 255 bytes.
+2. A name has no control character. It has none of these: `< > : " / \ | ? *`.
+3. A name does not end in a dot or a space. It is not `.` or `..`.
+4. A name is not a Windows device name: `CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9` or `LPT1` to `LPT9`. The check ignores case and an extension, so `con.txt` is refused.
+5. Two names in one place that differ only by case are one name. The places are:
+   - projects in one organization.
+   - folders in one parent folder, or at the project root.
+   - file names in one folder, or at the project root.
+   - a folder and a file beside each other.
+
+A create or a rename that breaks rules 1 to 4 gets `400` with `error.reason` `bad_name`. The message names the kind of name and the problem, for example "Folder name ends in a dot or a space." A name that clashes under rule 5 gets `409` with `error.reason` `name_taken`.
+
+These routes check the rules: `POST /projects`, `PATCH /projects/{id}`, `POST /projects/{id}/folders`, `POST /items/{id}/checkin` (when the request sends a non-empty `filename`) and the Onshape send to PDM. A check-in with an empty `filename` stores no file name, so the item has no path. The database enforces rule 5 for every write, through unique indexes and triggers (migration `0051_name_rules.sql`). Reads are not checked.
+
+Data from before the rules can break a rule. Such a row keeps no name key, and the upgrade does not stop. `GET /paths/problems` lists these rows. An admin renames them.
+
 ### Projects / folders / items
 - `GET /projects` → `{ projects: [ {id, name, description, external_ids, ...} ] }`. `external_ids` maps each system name to its ID value (`{}` when there is none).
 - `GET /projects/{id}` → `{ project }`, with the same `external_ids` field. `404` for an unknown project or one of another organization.
 - `GET /projects/item-counts` → `{ item_counts: { "<project id>": n } }`: the item count of every project of the
   caller's organization in one request. Archived items count. A project with no items has 0.
-- `POST /projects` `{ name, description?, external_ids? }` → `{ project, created }`. Needs the editor role. `external_ids` maps system names to ID values. When an ID value already names a project, the reply returns that project with `created: false` and changes nothing. A name already in use gets `409`.
+- `POST /projects` `{ name, description?, external_ids? }` → `{ project, created }`. Needs the editor role. `external_ids` maps system names to ID values. When an ID value already names a project, the reply returns that project with `created: false` and changes nothing. A name already in use gets `409` with reason `name_taken`. A bad name gets `400` with reason `bad_name`. See Name rules.
 - `GET /projects/{id}/items` → `{ items: [ItemSummary] }`. **ItemSummary** includes
   `part_number`, `description`, `classification`, `lifecycle_state`, `doc_id`, `head_version_seq`,
   `head_version`, `head_revision`, `latest_revision`, `modified_by`, `locked_by`, and (new) `filename`, `mime_type`.
@@ -74,7 +116,29 @@ Base URL in the dev image: `http://<host>:8080`.
 - `PUT /projects/{id}/main-assembly` `{ item_id? }` → `{ project }` — set a project's **main assembly** (the
   item the BOM is built off); `item_id: null` clears it. The item must belong to the project. The
   project's cover image is this item's thumbnail; `Project` responses now include `main_assembly_id`.
-- `GET /items/{id}` — item detail (incl. head version).
+- `GET /items/{id}` — item detail (incl. head version). `path` is the item's project path, the stored names
+  joined with `/`, or null when the item has no path (no file record, or a name with no key).
+- `GET /items/by-path?path=Project/folder/file` (any signed-in staff user) → the answer of `GET /items/{id}`, with its
+  `path`, plus `head_blob`. `head_blob` is `{ sha256, size_bytes }` of
+  the head version, or null when the item has no version. The separator is `/` only. The path needs at least
+  two parts. Each part must pass the name rules. Names compare without case. A bad part gets `400` with reason
+  `bad_name`, and a path with one part gets `400`. `404` with reason `no_project` when no project has the first
+  name. `404` with reason `no_item` when a folder or the item is missing. A row with no name key has no path and
+  is not found.
+- `POST /items/by-path` `{ path, part_number?, description?, classification?, mime_type? }` (editor) → the answer
+  of `GET /items/by-path` for the new item, with `head_blob: null`. The item has no version yet. The server makes
+  the missing folders and the item in one transaction. It takes the project's lock first, then checks that no
+  item has the path. A path with an item gets `409` with reason `path_taken` and the message "<path> is already in
+  the PDM". `404` with reason `no_project` when the project is missing (projects are made in the portal). Without
+  a part number, the server numbers the item as `POST /projects/{id}/items` does. A name clash gets `409` with
+  reason `name_taken`. The audit event is `item.created`, with the path in its detail.
+- `GET /items/paths?offset=0&limit=500` (any signed-in staff user) → `{ items, total, offset, limit }`. `items` are
+  the items of the caller's organization that have a path, sorted by path. `limit` is 1 to 2000, default 500, and
+  `offset` defaults to 0. Each row is `{ item_id, path, head, lock }`:
+  - `head` is null when the item has no version. Otherwise it is the head version, the same object as
+    `head_version` in `GET /items/{id}`.
+  - `lock` is null, or the live lease: `{ user_id, display_name, email, workstation, acquired_at, lease_expires_at }`.
+- The three path routes are closed to outside accounts (`403`).
 - `GET /items/{id}/where-used` → `{ where_used: { nc_programs, nests, production_jobs }, limit }`: the
   manufacturing records that pin a version of the item, newest first, at most `limit` rows in each list.
   Each row carries the pinned version (`version_seq`, `version`, `revision`). Nests come one row per nest
@@ -160,10 +224,31 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
 
 ### Files / versions
 - `PUT /blobs` — raw body → `{ blob: { sha256, size_bytes, ... } }` (content-addressed, org-scoped).
-- `POST /items/{id}/checkout` `{ workstation? }` → `{ lock, base_version }` (409 if held by another).
-- `DELETE /items/{id}/checkout` — undo.
-- `POST /items/{id}/checkin` `{ sha256, commit_message?, base_version?, filename?, mime_type?, new_version? }` →
-  `{ version }` (409 on stale `base_version`; verifies blob SHA). `new_version` (default `false`)
+- A lease is held by one holder: the user, the `workstation` and an optional `session` (trimmed text, at most
+  200 characters, no control characters). A missing `workstation` or `session` is the empty string. The
+  same user on another workstation or session is another holder.
+- `GET /items/{id}` has `lease`: null, or the live lease with its holder, `{ user_id, display_name, email, workstation,
+  session, acquired_at, lease_expires_at }`. This is the shape of the `lock` in a `held_elsewhere` refusal. Staff of
+  any role see it. A lease that ended shows as null.
+- `POST /items/{id}/checkout` `{ workstation?, session? }` → `{ lock, base_version }`. The holder renews a live
+  lease: the end moves forward, and `lock.acquired_at` and `base_version_id` stay. A live lease held by
+  someone else gives 409 `error.reason` = `held_elsewhere`, with the holder in a top-level `lock`:
+  `{ user_id, display_name, email, workstation, session, acquired_at, lease_expires_at }`. The message starts with
+  "item is locked by another user or workstation". An ended lease goes to the next caller, with the current
+  head as its base.
+- `DELETE /items/{id}/checkout?workstation=&session=&force=` undoes a checkout. The holder releases its lease, and a
+  request with no `workstation` releases a lease of the same user. `force=true` lets the same user release a
+  lease from another workstation or session, and lets an admin release any lease. Another holder without
+  `force` gets 409 `held_elsewhere` with `lock`. With no live lease the answer is `200 { ok: true,
+  released: false }`. A release answers `{ ok: true, released: true }`. The audit row `item.undo_checkout`
+  has `holder`, `workstation`, `session` and `forced`.
+- `POST /items/{id}/checkin` `{ sha256, commit_message?, base_version?, filename?, mime_type?, new_version?,
+  workstation?, session?, keep_lease? }` → `{ version, lock }`. A request with a `workstation` must come from
+  the holder, else 409 `held_elsewhere` with `lock`. A request with no `workstation` checks the user only. With
+  no live lease the answer is 409 `not_checked_out` (message "no active checkout"). A stale `base_version` gives
+  409 `stale_base`. `keep_lease: true` keeps the lease, renewed, with the new version as its base, and `lock`
+  is that lease. Otherwise `lock` is null and the lease ends. The audit row `item.checkin` has `kept_lease`.
+  Verifies the blob SHA. `new_version` (default `false`)
   controls versioning: a plain save is a new **revision** of the current version (V1 - R2), while
   `new_version: true` starts a new **major version** (V2 - R1). A new major version also flags the
   item's NC programs as outdated; a plain revision does not. **Version** includes `id`, `seq`,
@@ -198,6 +283,7 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   `docker-server.md`. The stream has no `project` filter.
 
 ### Admin (Phase-1)
+- `GET /paths/problems` (admin) → `{ projects: [...], folders: [...], items: [...] }` for the caller's organization. Each row has `id`, its `name` (an item row has `file_name`), its place (`project_id`, and `parent_id` for a folder or `folder_id` for an item) and `reason`. The reason is the name rule that the name breaks, or "Another name in this place differs only by case." An item with a folder of its file name beside it has the reason "A folder with this name is beside it." Only rows with no name key are listed (see Name rules). An item with no file is not listed: it gets its key at its first check-in. A save that keeps an old name does not check it, so a row in this list can still be saved until an admin renames it. The list has no paging.
 - `POST /users` — create a user. `POST /users/{id}/tokens` — issue a token.
 - `PUT /users/{id}` — admin updates a member's `display_name`, `role`, or `active`
   status within the current organization. Set `active: false` to disable access

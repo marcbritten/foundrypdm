@@ -1819,6 +1819,216 @@ pub async fn touch_token(pool: &PgPool, id: Uuid) -> Result<(), PdmError> {
     Ok(())
 }
 
+// ── Device sign-in for desktop clients ─────────────────────────────────────
+
+/// One of the caller's own tokens, for listing and revoking (no hash).
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct OwnToken {
+    pub id: Uuid,
+    pub name: String,
+    /// `api` for an access token (a device sign-in makes one), `web` for a portal sign-in session.
+    pub kind: String,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// The caller's tokens, oldest first. This includes the portal sign-in sessions the caller has
+/// open (`kind` is `web`), so a user can also end a session on another computer.
+pub async fn list_own_tokens(pool: &PgPool, user_id: Uuid) -> Result<Vec<OwnToken>, PdmError> {
+    sqlx::query_as::<_, OwnToken>(
+        "SELECT id, name, kind, created_at, last_used_at, expires_at FROM api_tokens
+          WHERE user_id = $1 ORDER BY created_at",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Revoke one of the caller's own tokens. False when it is not theirs or does not exist.
+pub async fn delete_own_token(pool: &PgPool, user_id: Uuid, token_id: Uuid) -> Result<bool, PdmError> {
+    let r = sqlx::query("DELETE FROM api_tokens WHERE id = $1 AND user_id = $2")
+        .bind(token_id)
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(r.rows_affected() > 0)
+}
+
+/// A device sign-in request that waits for approval, as the approving user sees it.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct DeviceLogin {
+    pub user_code: String,
+    pub client: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Start a request. Expired requests are purged first. When `max_pending` requests are already
+/// waiting, approved or refused but not yet collected, the new request is refused
+/// (`too_many_pending`). A user-code clash is a unique violation. The caller retries with a new code.
+pub async fn start_device_login(
+    pool: &PgPool,
+    device_code_hash: &str,
+    user_code: &str,
+    client: &str,
+    lifetime_minutes: i64,
+    max_pending: i64,
+) -> Result<(), PdmError> {
+    sqlx::query("DELETE FROM device_logins WHERE expires_at < now()")
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM device_logins WHERE collected_at IS NULL")
+        .fetch_one(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    if pending >= max_pending {
+        return Err(PdmError::conflict_because(
+            "too_many_pending",
+            "too many sign-in requests are waiting. Try again in a few minutes.",
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO device_logins (device_code_hash, user_code, client, expires_at)
+         VALUES ($1, $2, $3, now() + make_interval(mins => $4::int))",
+    )
+    .bind(device_code_hash)
+    .bind(user_code)
+    .bind(client)
+    .bind(i32::try_from(lifetime_minutes).unwrap_or(10))
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// A request that still waits for a decision: not expired, approved, refused or collected.
+pub async fn waiting_device_login(pool: &PgPool, user_code: &str) -> Result<Option<DeviceLogin>, PdmError> {
+    sqlx::query_as::<_, DeviceLogin>(
+        "SELECT user_code, client, created_at, expires_at FROM device_logins
+          WHERE user_code = $1 AND expires_at > now()
+            AND approved_at IS NULL AND denied_at IS NULL AND collected_at IS NULL",
+    )
+    .bind(user_code)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Approve (`approve = true`, for `user_id`) or refuse a waiting request. False when no request
+/// waits with that code.
+pub async fn decide_device_login(
+    pool: &PgPool,
+    user_code: &str,
+    user_id: Uuid,
+    approve: bool,
+) -> Result<bool, PdmError> {
+    let sql = if approve {
+        "UPDATE device_logins SET approved_by = $2, approved_at = now()
+          WHERE user_code = $1 AND expires_at > now()
+            AND approved_at IS NULL AND denied_at IS NULL AND collected_at IS NULL"
+    } else {
+        "UPDATE device_logins SET denied_at = now()
+          WHERE user_code = $1 AND expires_at > now() AND $2::uuid IS NOT NULL
+            AND approved_at IS NULL AND denied_at IS NULL AND collected_at IS NULL"
+    };
+    let r = sqlx::query(sql)
+        .bind(user_code)
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(r.rows_affected() > 0)
+}
+
+/// A device sign-in row as the collect reads it: id, approver, refusal, collection, still live,
+/// client.
+type DeviceLoginRow = (Uuid, Option<Uuid>, Option<DateTime<Utc>>, Option<DateTime<Utc>>, bool, String);
+
+/// What a collect found.
+#[derive(Debug)]
+pub enum DeviceCollect {
+    /// A token was made for the approving user. `token_id` is its id. The caller made the value.
+    Signed { org_id: Uuid, user: User, token_id: Uuid, expires_at: DateTime<Utc> },
+    /// Still waits for the user's decision.
+    Pending,
+    /// Refused in the portal.
+    Denied,
+    /// No such request, or it expired, or it was already collected.
+    Gone,
+}
+
+/// Collect an approved request, once. The request row is locked, marked collected and the token
+/// made in one transaction, so parallel collects make exactly one token.
+pub async fn collect_device_login(
+    pool: &PgPool,
+    device_code_hash: &str,
+    token_hash: &str,
+    token_days: i64,
+) -> Result<DeviceCollect, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let row: Option<DeviceLoginRow> = sqlx::query_as(
+        "SELECT id, approved_by, denied_at, collected_at, expires_at > now(), client
+           FROM device_logins WHERE device_code_hash = $1 FOR UPDATE",
+    )
+    .bind(device_code_hash)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let Some((id, approved_by, denied_at, collected_at, live, client)) = row else {
+        return Ok(DeviceCollect::Gone);
+    };
+    if collected_at.is_some() || !live {
+        return Ok(DeviceCollect::Gone);
+    }
+    if denied_at.is_some() {
+        return Ok(DeviceCollect::Denied);
+    }
+    let Some(user_id) = approved_by else {
+        return Ok(DeviceCollect::Pending);
+    };
+    sqlx::query("UPDATE device_logins SET collected_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let user = sqlx::query_as::<_, User>(
+        "SELECT id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash
+         FROM users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if !user.active {
+        tx.commit().await.map_err(PdmError::Db)?;
+        return Ok(DeviceCollect::Denied);
+    }
+    let name = if client.is_empty() {
+        "Device sign-in".to_string()
+    } else {
+        format!("Device sign-in: {client}")
+    };
+    let (token_id, expires_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
+        "INSERT INTO api_tokens (org_id, user_id, name, token_hash, scopes, expires_at)
+         VALUES ($1, $2, $3, $4, 'full', now() + make_interval(days => $5::int))
+         RETURNING id, expires_at",
+    )
+    .bind(user.org_id)
+    .bind(user.id)
+    .bind(&name)
+    .bind(token_hash)
+    .bind(i32::try_from(token_days).unwrap_or(90))
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(DeviceCollect::Signed { org_id: user.org_id, user, token_id, expires_at })
+}
+
 // ── Projects ─────────────────────────────────────────────────────────────
 
 pub async fn create_project(
@@ -2863,6 +3073,75 @@ pub async fn remove_project_member(
     .await
     .map_err(PdmError::Db)?;
     Ok(done.rows_affected() > 0)
+}
+
+/// A project whose name has no key (see migration 0051): the admin list of name problems.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct NameProblemProject {
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// A folder whose name has no key (see migration 0051).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct NameProblemFolder {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub name: String,
+}
+
+/// An item whose path has no key (see migration 0051). `file_name` is null when the item has no
+/// file record. `folder_beside` is true when a folder with the file name sits in the item's place.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct NameProblemItem {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub folder_id: Option<Uuid>,
+    pub file_name: Option<String>,
+    pub folder_beside: bool,
+}
+
+/// The rows with no name key in one organization, for the admin list `GET /paths/problems`.
+#[derive(Debug, Clone, Default)]
+pub struct NameProblems {
+    pub projects: Vec<NameProblemProject>,
+    pub folders: Vec<NameProblemFolder>,
+    pub items: Vec<NameProblemItem>,
+}
+
+pub async fn list_name_problems(pool: &PgPool, org_id: Uuid) -> Result<NameProblems, PdmError> {
+    let projects = sqlx::query_as::<_, NameProblemProject>(
+        "SELECT id, name FROM projects WHERE org_id = $1 AND name_key IS NULL ORDER BY name, id",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let folders = sqlx::query_as::<_, NameProblemFolder>(
+        "SELECT id, project_id, parent_id, name FROM folders
+          WHERE org_id = $1 AND name_key IS NULL ORDER BY project_id, name, id",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let items = sqlx::query_as::<_, NameProblemItem>(
+        "SELECT i.id, i.project_id, i.folder_id, f.filename AS file_name,
+                (f.filename IS NOT NULL AND f.filename <> '' AND EXISTS (
+                    SELECT 1 FROM folders fo
+                     WHERE fo.project_id = i.project_id
+                       AND fo.parent_id IS NOT DISTINCT FROM i.folder_id
+                       AND lower(fo.name) = lower(f.filename))) AS folder_beside
+           FROM items i JOIN files f ON f.item_id = i.id
+          WHERE i.org_id = $1 AND i.path_key IS NULL AND f.filename <> ''
+          ORDER BY i.project_id, i.created_at, i.id",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(NameProblems { projects, folders, items })
 }
 
 pub async fn list_folders(
@@ -3918,13 +4197,35 @@ pub struct CheckedIn {
     pub file: FileRecord,
     pub previous_head: Option<FileVersion>,
     pub version: FileVersion,
+    /// The renewed lease, when the check-in kept it. `None` when the lease was released.
+    pub lock: Option<FileLock>,
+}
+
+/// Who checks in, and what happens to the lease afterwards.
+pub struct CheckinLease<'a> {
+    /// The holder's workstation. `None` checks the user only (an old client).
+    pub workstation: Option<&'a str>,
+    /// The holder's session id ("" when none).
+    pub session: &'a str,
+    /// Keep the lease, renewed, with the new version as its base.
+    pub keep: bool,
+    pub lease_hours: i64,
+}
+
+/// What a check-in found under the item's lease row lock.
+pub enum CheckinResult {
+    /// No live lease: nothing was written.
+    NoActiveCheckout,
+    /// A live lease that this check-in does not hold: nothing was written.
+    HeldElsewhere(FileLock),
+    Done(Box<CheckedIn>),
 }
 
 /// A check-in as one transaction. The item's lease row is locked first, so check-ins of one item
-/// run one at a time. Inside it the lease must be live and the caller's, the base must be the head,
-/// and the version is written and the lease released together. Parallel check-ins now give one new
-/// version and "no active checkout" for the rest; before, they all passed the lease check and then
-/// clashed on the version number (a 500).
+/// run one at a time. Inside it the lease must be live and held by the caller, the base must be the
+/// head, and the version is written and the lease released (or kept) together. Parallel check-ins
+/// now give one new version and "no active checkout" for the rest; before, they all passed the
+/// lease check and then clashed on the version number (a 500).
 #[allow(clippy::too_many_arguments)]
 pub async fn checkin_version(
     pool: &PgPool,
@@ -3937,21 +4238,21 @@ pub async fn checkin_version(
     commit_message: &str,
     native_format: &str,
     new_version: bool,
-) -> Result<CheckedIn, PdmError> {
+    lease: &CheckinLease<'_>,
+) -> Result<CheckinResult, PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
-    let holder: Option<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM file_locks WHERE item_id = $1 AND lease_expires_at > now() FOR UPDATE",
-    )
+    let lock = sqlx::query_as::<_, FileLock>(&format!(
+        "SELECT {LOCK_COLUMNS} FROM file_locks WHERE item_id = $1 AND lease_expires_at > now() FOR UPDATE"
+    ))
     .bind(item_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
-    match holder {
-        None => return Err(PdmError::Conflict("no active checkout".into())),
-        Some(h) if h != user_id => {
-            return Err(PdmError::Conflict("lock held by another user".into()));
-        }
-        Some(_) => {}
+    let Some(lock) = lock else {
+        return Ok(CheckinResult::NoActiveCheckout);
+    };
+    if !pdm_core::checkin_allowed(&lock, user_id, lease.workstation, lease.session) {
+        return Ok(CheckinResult::HeldElsewhere(lock));
     }
     // The file record is made on the first check-in.
     sqlx::query(
@@ -4008,14 +4309,31 @@ pub async fn checkin_version(
     .fetch_one(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
-    sqlx::query("DELETE FROM file_locks WHERE item_id = $1 AND user_id = $2")
-        .bind(item_id)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(PdmError::Db)?;
+    // The lease is the one this check-in read (by its row id), so a lease that someone else took
+    // meanwhile is never touched.
+    let kept = if lease.keep {
+        Some(
+            sqlx::query_as::<_, FileLock>(&format!(
+                "UPDATE file_locks SET base_version_id = $2, lease_expires_at = now() + $3
+                 WHERE id = $1 RETURNING {LOCK_COLUMNS}"
+            ))
+            .bind(lock.id)
+            .bind(version.id)
+            .bind(Duration::hours(lease.lease_hours))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?,
+        )
+    } else {
+        sqlx::query("DELETE FROM file_locks WHERE id = $1")
+            .bind(lock.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+        None
+    };
     tx.commit().await.map_err(PdmError::Db)?;
-    Ok(CheckedIn { file, previous_head, version })
+    Ok(CheckinResult::Done(Box::new(CheckedIn { file, previous_head, version, lock: kept })))
 }
 
 pub async fn get_head_version(
@@ -4049,28 +4367,32 @@ pub async fn list_versions(pool: &PgPool, file_id: Uuid) -> Result<Vec<FileVersi
     .map_err(PdmError::Db)
 }
 
-/// Version history joined with the blob's SHA-256 and size (for listing + the portal).
-pub async fn list_version_details(
-    pool: &PgPool,
-    file_id: Uuid,
-) -> Result<Vec<pdm_core::VersionDetail>, PdmError> {
-    let mut versions = sqlx::query_as::<_, pdm_core::VersionDetail>(
-        "SELECT v.id, v.file_id, v.seq, v.version, v.revision, v.blob_id, v.author_id, v.committed_at,
-                v.commit_message, v.base_version_id, v.native_format,
+/// The columns of a [`pdm_core::VersionDetail`]. `v` is the version, `b` its blob, `f` its file and
+/// `au` its author, as [`VERSION_DETAIL_JOINS`] names them.
+const VERSION_DETAIL_COLUMNS: &str = "v.id, v.file_id, v.seq, v.version, v.revision, v.blob_id, v.author_id,
+                v.committed_at, v.commit_message, v.base_version_id, v.native_format,
                 b.sha256, b.size_bytes, v.thumbnail_sha256,
                 v.thumbnail_error,
                 v.derived_step_sha256, v.derived_step_size_bytes,
                 v.derived_solidcraft_sha256, v.derived_solidcraft_size_bytes,
                 v.derived_solidcraft_error, v.derived_solidcraft_job_id,
                 f.mime_type, f.filename,
-                COALESCE(NULLIF(au.display_name, ''), au.email) AS author_name
-         FROM file_versions v
+                COALESCE(NULLIF(au.display_name, ''), au.email) AS author_name";
+
+/// The tables of [`VERSION_DETAIL_COLUMNS`].
+const VERSION_DETAIL_JOINS: &str = "FROM file_versions v
          JOIN file_blobs b ON b.id = v.blob_id
          JOIN files f ON f.id = v.file_id
-         LEFT JOIN users au ON au.id = v.author_id
-         WHERE v.file_id = $1
-         ORDER BY v.seq DESC",
-    )
+         LEFT JOIN users au ON au.id = v.author_id";
+
+/// Version history joined with the blob's SHA-256 and size (for listing + the portal).
+pub async fn list_version_details(
+    pool: &PgPool,
+    file_id: Uuid,
+) -> Result<Vec<pdm_core::VersionDetail>, PdmError> {
+    let mut versions = sqlx::query_as::<_, pdm_core::VersionDetail>(&format!(
+        "SELECT {VERSION_DETAIL_COLUMNS} {VERSION_DETAIL_JOINS} WHERE v.file_id = $1 ORDER BY v.seq DESC"
+    ))
     .bind(file_id)
     .fetch_all(pool)
     .await
@@ -4297,66 +4619,108 @@ pub async fn store_thumbnail(
 
 // ── Locks ────────────────────────────────────────────────────────────────
 
+/// The lease columns, in the order `FileLock` reads them.
+const LOCK_COLUMNS: &str =
+    "id, item_id, user_id, workstation, session, base_version_id, acquired_at, lease_expires_at";
+
+/// Take the item's lease for one holder (user, workstation and session), or renew it.
+///
+/// Returns `None` when another holder has the lease and it is live. The holder that has it renews
+/// it: the end moves on, and `acquired_at` and the base stay. An ended lease goes to whoever asks
+/// next, with a new start and `base_version_id` as its base. A new holder gets a new row id, so a
+/// later release by row id cannot remove the lease of that holder.
 pub async fn acquire_lock(
     pool: &PgPool,
     item_id: Uuid,
     user_id: Uuid,
     workstation: &str,
+    session: &str,
     base_version_id: Option<Uuid>,
     lease_hours: i64,
-) -> Result<FileLock, PdmError> {
+) -> Result<Option<FileLock>, PdmError> {
     let lease = Duration::hours(lease_hours);
-    let row = sqlx::query_as::<_, FileLock>(
-        "INSERT INTO file_locks (item_id, user_id, workstation, base_version_id, lease_expires_at)
-         VALUES ($1, $2, $3, $4, now() + $5)
+    // `same` is true when the live row is this holder's. In ON CONFLICT ... DO UPDATE,
+    // `file_locks.*` is the row as it was, and `EXCLUDED.*` is the row we tried to insert.
+    let same = "file_locks.lease_expires_at > now()
+                AND file_locks.user_id = EXCLUDED.user_id
+                AND file_locks.workstation = EXCLUDED.workstation
+                AND file_locks.session = EXCLUDED.session";
+    let sql = format!(
+        "INSERT INTO file_locks (item_id, user_id, workstation, session, base_version_id, lease_expires_at)
+         VALUES ($1, $2, $3, $4, $5, now() + $6)
          ON CONFLICT (item_id) DO UPDATE
-           SET user_id = EXCLUDED.user_id,
+           SET id = CASE WHEN {same} THEN file_locks.id ELSE gen_random_uuid() END,
+               acquired_at = CASE WHEN {same} THEN file_locks.acquired_at ELSE now() END,
+               base_version_id = CASE WHEN {same} THEN file_locks.base_version_id
+                                      ELSE EXCLUDED.base_version_id END,
+               user_id = EXCLUDED.user_id,
                workstation = EXCLUDED.workstation,
-               base_version_id = EXCLUDED.base_version_id,
-               acquired_at = now(),
+               session = EXCLUDED.session,
                lease_expires_at = EXCLUDED.lease_expires_at
-           WHERE file_locks.lease_expires_at < now() OR file_locks.user_id = EXCLUDED.user_id
-         RETURNING id, item_id, user_id, workstation, base_version_id, acquired_at, lease_expires_at",
-    )
-    .bind(item_id)
-    .bind(user_id)
-    .bind(workstation)
-    .bind(base_version_id)
-    .bind(lease)
-    .fetch_optional(pool)
-    .await
-    .map_err(PdmError::Db)?;
-
-    match row {
-        Some(lock) => Ok(lock),
-        None => Err(PdmError::Conflict("item is locked by another user".into())),
-    }
-}
-
-pub async fn release_lock(pool: &PgPool, item_id: Uuid, user_id: Uuid) -> Result<(), PdmError> {
-    let result = sqlx::query("DELETE FROM file_locks WHERE item_id = $1 AND user_id = $2")
+           WHERE file_locks.lease_expires_at <= now()
+              OR (file_locks.user_id = EXCLUDED.user_id
+                  AND file_locks.workstation = EXCLUDED.workstation
+                  AND file_locks.session = EXCLUDED.session)
+         RETURNING {LOCK_COLUMNS}"
+    );
+    sqlx::query_as::<_, FileLock>(&sql)
         .bind(item_id)
         .bind(user_id)
-        .execute(pool)
+        .bind(workstation)
+        .bind(session)
+        .bind(base_version_id)
+        .bind(lease)
+        .fetch_optional(pool)
         .await
-        .map_err(PdmError::Db)?;
-    if result.rows_affected() == 0 {
-        return Err(PdmError::Conflict(
-            "lock not found or owned by another user".into(),
-        ));
-    }
-    Ok(())
+        .map_err(PdmError::Db)
 }
 
+/// The live lease on the item, if any.
 pub async fn get_lock(pool: &PgPool, item_id: Uuid) -> Result<Option<FileLock>, PdmError> {
-    sqlx::query_as::<_, FileLock>(
-        "SELECT id, item_id, user_id, workstation, base_version_id, acquired_at, lease_expires_at
-             FROM file_locks WHERE item_id = $1 AND lease_expires_at > now()",
+    sqlx::query_as::<_, FileLock>(&format!(
+        "SELECT {LOCK_COLUMNS} FROM file_locks WHERE item_id = $1 AND lease_expires_at > now()"
+    ))
+    .bind(item_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Who holds a live lease, for a refusal that names them.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct LeaseHolder {
+    pub item_id: Uuid,
+    pub user_id: Uuid,
+    pub display_name: String,
+    pub email: String,
+    pub workstation: String,
+    pub session: String,
+    pub acquired_at: DateTime<Utc>,
+    pub lease_expires_at: DateTime<Utc>,
+}
+
+pub async fn get_lease_holder(pool: &PgPool, item_id: Uuid) -> Result<Option<LeaseHolder>, PdmError> {
+    sqlx::query_as::<_, LeaseHolder>(
+        "SELECT l.item_id, l.user_id, u.display_name, u.email, l.workstation, l.session,
+                l.acquired_at, l.lease_expires_at
+             FROM file_locks l JOIN users u ON u.id = l.user_id
+             WHERE l.item_id = $1 AND l.lease_expires_at > now()",
     )
     .bind(item_id)
     .fetch_optional(pool)
     .await
     .map_err(PdmError::Db)
+}
+
+/// Delete one lease row by its id. Returns false when the row is gone already. A lease that another
+/// holder took meanwhile has a new row id, so it stays.
+pub async fn delete_lock(pool: &PgPool, lock_id: Uuid) -> Result<bool, PdmError> {
+    let result = sqlx::query("DELETE FROM file_locks WHERE id = $1")
+        .bind(lock_id)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(result.rows_affected() > 0)
 }
 
 // ── Audit ────────────────────────────────────────────────────────────────
@@ -11631,4 +11995,305 @@ mod cam_project_event_tests {
         ahead.happened_at = Utc::now().timestamp() + 3_600;
         assert!(!refused(&ahead));
     }
+}
+
+// ── Project paths ───────────────────────────────────────────────────────
+//
+// A project path is `Project/folder/.../file`. Each name compares without case through the key
+// columns of migration 0051 (`projects.name_key`, `folders.name_key`, `items.path_key`). A row
+// with a null key has no path, so no lookup here finds it.
+
+/// What a project path resolves to. `item_id` is set only when every folder and the item exist.
+#[derive(Debug, Clone)]
+pub struct ResolvedPath {
+    pub project_id: Uuid,
+    pub item_id: Option<Uuid>,
+}
+
+/// Follow a project path in one organization. `None` when no project has the name. A missing
+/// folder or item gives `item_id: None`.
+pub async fn resolve_project_path(
+    pool: &PgPool,
+    org_id: Uuid,
+    parts: &ProjectPathParts,
+) -> Result<Option<ResolvedPath>, PdmError> {
+    let project_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM projects WHERE org_id = $1 AND name_key = lower($2)")
+            .bind(org_id)
+            .bind(&parts.project)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    let Some(project_id) = project_id else {
+        return Ok(None);
+    };
+    let mut parent: Option<Uuid> = None;
+    for name in &parts.folders {
+        let folder: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM folders
+             WHERE project_id = $1 AND parent_id IS NOT DISTINCT FROM $2 AND name_key = lower($3)",
+        )
+        .bind(project_id)
+        .bind(parent)
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)?;
+        let Some(id) = folder else {
+            return Ok(Some(ResolvedPath { project_id, item_id: None }));
+        };
+        parent = Some(id);
+    }
+    let item_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT i.id FROM items i JOIN files f ON f.item_id = i.id
+         WHERE i.project_id = $1 AND i.folder_id IS NOT DISTINCT FROM $2 AND i.path_key = lower($3)",
+    )
+    .bind(project_id)
+    .bind(parent)
+    .bind(&parts.file)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(Some(ResolvedPath { project_id, item_id }))
+}
+
+/// The path of one item as stored, `Project/folder/.../file`. `None` when the item has no path: it
+/// has no file record, or its project, a folder above it or its file name has no name key. The rules
+/// are those of [`item_paths_page`], so both give the same path. The walk up the folders stops after
+/// 1000 levels.
+pub async fn item_path(pool: &PgPool, org_id: Uuid, item_id: Uuid) -> Result<Option<String>, PdmError> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE up(id, parent_id, name, keyed, depth) AS (
+             SELECT f.id, f.parent_id, f.name::text, f.name_key IS NOT NULL, 1
+               FROM items i JOIN folders f ON f.id = i.folder_id
+              WHERE i.id = $2
+             UNION ALL
+             SELECT p.id, p.parent_id, p.name::text, p.name_key IS NOT NULL, up.depth + 1
+               FROM folders p JOIN up ON p.id = up.parent_id
+              WHERE up.depth < 1000
+         )
+         SELECT pr.name || '/'
+                || COALESCE((SELECT string_agg(up.name, '/' ORDER BY up.depth DESC) FROM up) || '/', '')
+                || fl.filename
+           FROM items i
+           JOIN projects pr ON pr.id = i.project_id AND pr.name_key IS NOT NULL
+           JOIN files fl ON fl.item_id = i.id
+          WHERE i.id = $2 AND i.org_id = $1 AND i.path_key IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM up WHERE NOT up.keyed)
+            AND (i.folder_id IS NULL OR EXISTS (SELECT 1 FROM up WHERE up.parent_id IS NULL))",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The items with a path, with the path as stored. Folders count only with a name key, and only
+/// when every folder above them has one too. Used by the page query and its count. [`item_path`]
+/// follows the same rules for one item.
+const PATHED_ITEMS: &str = "WITH RECURSIVE fp(id, path) AS (
+         SELECT f.id, f.name::text FROM folders f
+          WHERE f.org_id = $1 AND f.parent_id IS NULL AND f.name_key IS NOT NULL
+         UNION ALL
+         SELECT c.id, fp.path || '/' || c.name::text FROM folders c JOIN fp ON c.parent_id = fp.id
+          WHERE c.name_key IS NOT NULL
+     ),
+     pathed AS (
+         SELECT i.id AS item_id, pr.name || '/' || COALESCE(fp.path || '/', '') || fl.filename AS path
+           FROM items i
+           JOIN projects pr ON pr.id = i.project_id AND pr.name_key IS NOT NULL
+           JOIN files fl ON fl.item_id = i.id
+           LEFT JOIN fp ON fp.id = i.folder_id
+          WHERE i.org_id = $1 AND i.path_key IS NOT NULL
+            AND (i.folder_id IS NULL OR fp.id IS NOT NULL)
+     )";
+
+/// One item with a path: its id and the path as stored.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PathRow {
+    pub item_id: Uuid,
+    pub path: String,
+}
+
+/// One page of items that have a path, sorted by path, and the total of such items.
+pub async fn item_paths_page(
+    pool: &PgPool,
+    org_id: Uuid,
+    offset: i64,
+    limit: i64,
+) -> Result<(Vec<PathRow>, i64), PdmError> {
+    let rows = sqlx::query_as::<_, PathRow>(&format!(
+        "{PATHED_ITEMS} SELECT item_id, path FROM pathed ORDER BY path, item_id LIMIT $2 OFFSET $3"
+    ))
+    .bind(org_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let total: i64 = sqlx::query_scalar(&format!("{PATHED_ITEMS} SELECT count(*) FROM pathed"))
+        .bind(org_id)
+        .fetch_one(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok((rows, total))
+}
+
+/// The head version of one item. `version` is the same object as `head_version` in
+/// `GET /items/{id}`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ItemHeadVersion {
+    pub item_id: Uuid,
+    #[sqlx(flatten)]
+    pub version: pdm_core::VersionDetail,
+}
+
+/// The head version of each of the given items. An item with no version has no row.
+pub async fn head_version_details(pool: &PgPool, item_ids: &[Uuid]) -> Result<Vec<ItemHeadVersion>, PdmError> {
+    let mut heads = sqlx::query_as::<_, ItemHeadVersion>(&format!(
+        "SELECT DISTINCT ON (f.item_id) f.item_id, {VERSION_DETAIL_COLUMNS} {VERSION_DETAIL_JOINS}
+          WHERE f.item_id = ANY($1)
+          ORDER BY f.item_id, v.seq DESC"
+    ))
+    .bind(item_ids)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    for head in &mut heads {
+        head.version.filename = pdm_core::version_filename(&head.version.filename, &head.version.native_format);
+    }
+    Ok(heads)
+}
+
+/// A live lease with its holder, for `GET /items/paths`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PathLease {
+    pub item_id: Uuid,
+    pub user_id: Uuid,
+    pub display_name: String,
+    pub email: String,
+    pub workstation: String,
+    pub acquired_at: DateTime<Utc>,
+    pub lease_expires_at: DateTime<Utc>,
+}
+
+/// The live leases on the given items, with their holders.
+pub async fn path_leases(pool: &PgPool, item_ids: &[Uuid]) -> Result<Vec<PathLease>, PdmError> {
+    sqlx::query_as::<_, PathLease>(
+        "SELECT l.item_id, l.user_id, u.display_name, u.email, l.workstation, l.acquired_at, l.lease_expires_at
+           FROM file_locks l JOIN users u ON u.id = l.user_id
+          WHERE l.item_id = ANY($1) AND l.lease_expires_at > now()",
+    )
+    .bind(item_ids)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// A new item at a project path, in one transaction. The project must exist. Missing folders
+/// are made. The path is checked free (`path_taken`, 409) and the item and its file record are
+/// written. The file record reserves the path through the key columns of migration 0051.
+///
+/// The project's advisory lock (`pdm-names:<project id>`, the same key the triggers use) keeps
+/// two path changes in one project apart. A clash that the database still finds is a unique
+/// violation, which the API turns into 409.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_item_at_path(
+    pool: &PgPool,
+    org_id: Uuid,
+    owner_id: Uuid,
+    path: &str,
+    parts: &ProjectPathParts,
+    part_number: &str,
+    description: &str,
+    classification: &str,
+    mime: &str,
+) -> Result<Item, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let project_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM projects WHERE org_id = $1 AND name_key = lower($2)")
+            .bind(org_id)
+            .bind(&parts.project)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+    let Some(project_id) = project_id else {
+        return Err(PdmError::not_found_because("no_project", format!("project {:?}", parts.project)));
+    };
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pdm-names:' || $1::text))")
+        .bind(project_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+
+    let mut parent: Option<Uuid> = None;
+    for name in &parts.folders {
+        let existing: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM folders
+             WHERE project_id = $1 AND parent_id IS NOT DISTINCT FROM $2 AND name_key = lower($3)",
+        )
+        .bind(project_id)
+        .bind(parent)
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+        let id = match existing {
+            Some(id) => id,
+            None => sqlx::query_scalar(
+                "INSERT INTO folders (org_id, project_id, parent_id, name) VALUES ($1, $2, $3, $4)
+                 RETURNING id",
+            )
+            .bind(org_id)
+            .bind(project_id)
+            .bind(parent)
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?,
+        };
+        parent = Some(id);
+    }
+
+    let taken: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM items
+         WHERE project_id = $1 AND folder_id IS NOT DISTINCT FROM $2 AND path_key = lower($3)",
+    )
+    .bind(project_id)
+    .bind(parent)
+    .bind(&parts.file)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if taken.is_some() {
+        return Err(PdmError::conflict_because("path_taken", format!("{path} is already in the PDM")));
+    }
+
+    let item = sqlx::query_as::<_, Item>(
+        "INSERT INTO items (org_id, project_id, folder_id, part_number, description, classification, owner_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id, org_id, project_id, folder_id, part_number, description, classification, doc_id,
+                   lifecycle_state, owner_id, created_at, updated_at, archived_at",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .bind(parent)
+    .bind(part_number)
+    .bind(description)
+    .bind(classification)
+    .bind(owner_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    sqlx::query("INSERT INTO files (item_id, filename, mime_type) VALUES ($1, $2, $3)")
+        .bind(item.id)
+        .bind(&parts.file)
+        .bind(mime)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(item)
 }

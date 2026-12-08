@@ -213,6 +213,12 @@ async fn main() -> Result<(), MainError> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(24);
+    // Days a token made by a desktop client's device sign-in lasts. The client signs in again after.
+    let device_token_days: i64 = std::env::var("PDM_DEVICE_TOKEN_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(90)
+        .clamp(1, 3650);
     let sessions = pdm_api::SessionLimits::from_env();
     info!(
         idle_minutes = sessions.idle_minutes,
@@ -230,6 +236,7 @@ async fn main() -> Result<(), MainError> {
         store: store.clone(),
         max_upload,
         lease_hours,
+        device_token_days,
         started_at: std::time::Instant::now(),
         update: std::sync::Arc::new(tokio::sync::RwLock::new(pdm_update::UpdateState::default())),
         design_links,

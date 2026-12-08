@@ -28,11 +28,43 @@ fn unique_conflict_message(constraint: &str) -> Option<&'static str> {
         "project_external_ids_org_system_id_key" => {
             Some("conflict: this external ID is already on another project")
         }
+        "projects_name_key_unique" => Some(
+            "A project with this name already exists. Names that differ only by case count as the same name.",
+        ),
+        "folders_name_key_unique" => Some(
+            "A folder with this name already exists here. Names that differ only by case count as the same name.",
+        ),
+        "items_path_key_unique" => Some(
+            "A file with this name already exists in this folder. Names that differ only by case count as the same name.",
+        ),
+        "folder_file_name_clash" => Some(
+            "A folder and a file cannot have the same name in one place. Names that differ only by case count as the same name.",
+        ),
+        _ => None,
+    }
+}
+
+/// The `error.reason` for a unique constraint that is a name clash: `name_taken`.
+fn unique_conflict_reason(constraint: &str) -> Option<&'static str> {
+    match constraint {
+        "projects_org_id_name_key"
+        | "projects_name_key_unique"
+        | "folders_name_key_unique"
+        | "items_path_key_unique"
+        | "folder_file_name_clash" => Some("name_taken"),
         _ => None,
     }
 }
 
 impl AppError {
+    /// `name_taken` when a database unique constraint broke by a name clash (see migration 0051).
+    fn name_clash_reason(&self) -> Option<&'static str> {
+        match &self.0 {
+            PdmError::Db(e) => unique_violation(e).and_then(unique_conflict_reason),
+            _ => None,
+        }
+    }
+
     /// The status, code and message sent for this error. Two database errors that are the
     /// caller's, not the server's, are answered as such; they were 500s:
     /// - a query that expected a row and found none (e.g. releasing an NC program that isn't
@@ -65,7 +97,7 @@ impl IntoResponse for AppError {
             PdmError::TooManyRequests { retry_after_secs, .. } => Some((*retry_after_secs).max(1)),
             _ => None,
         };
-        let reason = self.0.reason();
+        let reason = self.0.reason().or_else(|| self.name_clash_reason());
         let (status, code, message) = self.parts();
         let body = serde_json::json!({
             "error": {
@@ -100,6 +132,32 @@ mod tests {
             Some("conflict: this external ID is already on another project")
         );
         assert_eq!(unique_conflict_message("items_pkey"), None);
+    }
+
+    #[test]
+    fn a_name_clash_is_a_conflict_with_the_name_taken_reason() {
+        for constraint in [
+            "projects_name_key_unique",
+            "folders_name_key_unique",
+            "items_path_key_unique",
+            "folder_file_name_clash",
+        ] {
+            assert!(unique_conflict_message(constraint).is_some(), "{constraint}");
+            assert_eq!(unique_conflict_reason(constraint), Some("name_taken"), "{constraint}");
+        }
+        assert_eq!(unique_conflict_reason("projects_org_id_name_key"), Some("name_taken"));
+        assert_eq!(unique_conflict_reason("items_pkey"), None);
+    }
+
+    #[test]
+    fn a_bad_name_is_a_400_with_its_reason() {
+        let error = PdmError::BadRequestBecause {
+            reason: "bad_name",
+            message: "Folder name ends in a dot or a space.".into(),
+        };
+        assert_eq!(error.status_code(), 400);
+        assert_eq!(error.code(), "bad_request");
+        assert_eq!(error.reason(), Some("bad_name"));
     }
 
     #[test]

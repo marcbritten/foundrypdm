@@ -64,7 +64,21 @@ pub struct PartNumberPrefixReq {
 
 #[derive(Deserialize)]
 pub struct CheckoutReq {
+    /// The workstation that takes the lease. A missing one is the empty string.
     pub workstation: Option<String>,
+    /// An optional session id. Two sessions of one user on one workstation are two holders.
+    pub session: Option<String>,
+}
+
+/// DELETE /items/{item_id}/checkout?workstation=..&session=..&force=true
+#[derive(Deserialize)]
+pub struct UndoCheckoutQuery {
+    pub workstation: Option<String>,
+    pub session: Option<String>,
+    /// Release a lease held on another workstation or session: the same user's lease from any
+    /// workstation, or anyone's lease for an admin.
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +92,16 @@ pub struct CheckinReq {
     /// Default `false`: the save is a new revision of the current version.
     #[serde(default)]
     pub new_version: Option<bool>,
+    /// The workstation that holds the lease. A request that names one must come from the holder.
+    /// A request with none checks the user only, as older clients expect.
+    #[serde(default)]
+    pub workstation: Option<String>,
+    /// The session id of the holder (see `CheckoutReq`).
+    #[serde(default)]
+    pub session: Option<String>,
+    /// Keep the lease after the check-in, renewed, with the new version as its base.
+    #[serde(default)]
+    pub keep_lease: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -364,7 +388,7 @@ pub const API_VERSION: u32 = 1;
 /// The optional features this server has now, sorted and without duplicates. `company_sign_in`
 /// is listed only when company sign-in (OIDC) is configured.
 pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
-    let mut features = vec!["events_stream", "laser_nests", "nc_programs"];
+    let mut features = vec!["device_sign_in", "events_stream", "item_paths", "laser_nests", "lease_holders", "nc_programs"];
     if company_sign_in {
         features.push("company_sign_in");
     }
@@ -2165,6 +2189,11 @@ pub async fn update_project(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
+    // Only a new name is checked, so a project with an old name that breaks a rule can still be saved.
+    let current = pdm_db::get_project(&state.pool, project_id, org).await?;
+    if current.as_ref().is_none_or(|p| p.name != body.name) {
+        pdm_core::check_name("Project", &body.name)?;
+    }
     let desc = body.description.unwrap_or_default();
     let project = pdm_db::update_project(
         &state.pool,
@@ -2234,6 +2263,7 @@ pub async fn create_project(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let user = require_role(&authed, "editor")?.clone();
     let org = require_org(&authed);
+    pdm_core::check_name("Project", &body.name)?;
     let desc = body.description.unwrap_or_default();
     let ids = match &body.external_ids {
         Some(map) if !map.is_empty() => normalize_external_ids(map)?,
@@ -2446,6 +2476,65 @@ pub async fn create_item(
 
 // ── Folders ─────────────────────────────────────────────────────────────
 
+/// GET /paths/problems: the projects, folders and items of the caller's organization that have no
+/// name key (see migration 0051), with the reason. Admin only. An admin renames each one.
+pub async fn list_name_problems(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_admin(&authed)?;
+    let org = require_org(&authed);
+    let rows = pdm_db::list_name_problems(&state.pool, org).await?;
+    let projects: Vec<serde_json::Value> = rows
+        .projects
+        .iter()
+        .map(|p| {
+            let reason = pdm_core::name_problem(&p.name).unwrap_or(CASE_CLASH_REASON);
+            serde_json::json!({ "id": p.id, "name": p.name, "reason": reason })
+        })
+        .collect();
+    let folders: Vec<serde_json::Value> = rows
+        .folders
+        .iter()
+        .map(|f| {
+            let reason = pdm_core::name_problem(&f.name).unwrap_or(CASE_CLASH_REASON);
+            serde_json::json!({
+                "id": f.id,
+                "name": f.name,
+                "project_id": f.project_id,
+                "parent_id": f.parent_id,
+                "reason": reason,
+            })
+        })
+        .collect();
+    let items: Vec<serde_json::Value> = rows
+        .items
+        .iter()
+        .map(|i| {
+            let file_name = i.file_name.as_deref().unwrap_or("");
+            let reason = if let Some(problem) = pdm_core::name_problem(file_name) {
+                problem
+            } else if i.folder_beside {
+                "A folder with this name is beside it."
+            } else {
+                CASE_CLASH_REASON
+            };
+            serde_json::json!({
+                "id": i.id,
+                "file_name": i.file_name,
+                "project_id": i.project_id,
+                "folder_id": i.folder_id,
+                "reason": reason,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "projects": projects, "folders": folders, "items": items }).into())
+}
+
+/// The reason for a name with no key that is a good name: another name in the same place differs
+/// only by case.
+const CASE_CLASH_REASON: &str = "Another name in this place differs only by case.";
+
 /// GET /projects/{project_id}/folders
 pub async fn list_folders(
     State(state): State<AppState>,
@@ -2466,6 +2555,7 @@ pub async fn create_folder(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
+    pdm_core::check_name("Folder", &body.name)?;
     require_project_and_folder(&state, org, project_id, body.parent_id).await?;
     let folder =
         pdm_db::create_folder(&state.pool, org, project_id, body.parent_id, &body.name).await?;
@@ -2492,11 +2582,20 @@ pub async fn get_item(
     Path(item_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
+    Ok(Json(item_answer(&state, org, item_id).await?))
+}
+
+/// The answer of `GET /items/{item_id}`: the item, its path (or null), its file, its lock, its
+/// versions and the head version. `GET /items/by-path` adds to it, so both share this code.
+async fn item_answer(state: &AppState, org: Uuid, item_id: Uuid) -> Result<serde_json::Value, AppError> {
     let item = pdm_db::get_item_summary(&state.pool, item_id, org)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound(format!("item {item_id}"))))?;
+    let path = pdm_db::item_path(&state.pool, org, item_id).await?;
     let file = pdm_db::get_file(&state.pool, item_id).await?;
     let lock = pdm_db::get_lock(&state.pool, item_id).await?;
+    // The live lease with its holder, or null. Staff of any role see it.
+    let lease = pdm_db::get_lease_holder(&state.pool, item_id).await?.as_ref().map(lease_json);
     let versions = match &file {
         Some(f) => pdm_db::list_version_details(&state.pool, f.id).await?,
         None => vec![],
@@ -2505,12 +2604,13 @@ pub async fn get_item(
 
     Ok(serde_json::json!({
         "item": item,
+        "path": path,
         "file": file,
         "lock": lock,
+        "lease": lease,
         "versions": versions,
         "head_version": head_version,
-    })
-    .into())
+    }))
 }
 
 /// GET /projects/{project_id}/items — paginated, server-side filtered item
@@ -2629,6 +2729,173 @@ pub async fn lookup_items(
     Ok(serde_json::json!({ "items": items }).into())
 }
 
+/// GET /items/by-path?path=Project/folder/file
+#[derive(Deserialize)]
+pub struct ByPathQuery {
+    pub path: String,
+}
+
+/// POST /items/by-path
+#[derive(Deserialize)]
+pub struct AddByPathReq {
+    /// `Project/folder/.../file`. Missing folders are made. The project must exist.
+    pub path: String,
+    /// Without one, the server numbers the item as `POST /projects/{id}/items` does.
+    pub part_number: Option<String>,
+    pub description: Option<String>,
+    pub classification: Option<String>,
+    pub mime_type: Option<String>,
+}
+
+/// GET /items/paths?offset=0&limit=500
+#[derive(Deserialize)]
+pub struct ItemPathsQuery {
+    pub offset: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+/// The item's answer for a path: the `GET /items/{id}` answer, with its `path`, plus `head_blob`
+/// (the head version's SHA-256 and size, or null when the item has no version).
+async fn item_with_blob(state: &AppState, org: Uuid, item_id: Uuid) -> Result<Json<serde_json::Value>, AppError> {
+    let mut body = item_answer(state, org, item_id).await?;
+    let head_blob = body["head_version"]
+        .as_object()
+        .map(|v| serde_json::json!({ "sha256": v["sha256"], "size_bytes": v["size_bytes"] }));
+    body["head_blob"] = serde_json::json!(head_blob);
+    Ok(Json(body))
+}
+
+/// GET /items/by-path?path=Project/folder/file: the item at a project path. Names compare without
+/// case, and the answer's `path` has them as stored. 404 `no_project` when no project has the
+/// first name, and 404 `no_item` when a folder or the item is missing.
+pub async fn find_item_by_path(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Query(q): Query<ByPathQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    require_user(&authed)?;
+    let parts = pdm_core::split_project_path(&q.path)?;
+    match pdm_db::resolve_project_path(&state.pool, org, &parts).await? {
+        None => Err(AppError(PdmError::not_found_because(
+            "no_project",
+            format!("project {:?}", parts.project),
+        ))),
+        Some(r) => match r.item_id {
+            Some(item_id) => item_with_blob(&state, org, item_id).await,
+            None => Err(AppError(PdmError::not_found_because(
+                "no_item",
+                format!("no item at {:?}", q.path),
+            ))),
+        },
+    }
+}
+
+/// POST /items/by-path: a new item at a project path (editor or above). Missing folders are made,
+/// and the item gets no version yet. The path is checked free before a part number is taken, so
+/// a refused add uses no number. The add itself is one transaction (`pdm_db::add_item_at_path`).
+/// The number and the category follow `create_item`.
+pub async fn add_item_by_path(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Json(body): Json<AddByPathReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_role(&authed, "editor")?.clone();
+    let parts = pdm_core::split_project_path(&body.path)?;
+    match pdm_db::resolve_project_path(&state.pool, org, &parts).await? {
+        None => {
+            return Err(AppError(PdmError::not_found_because(
+                "no_project",
+                format!("project {:?}", parts.project),
+            )));
+        }
+        Some(r) if r.item_id.is_some() => {
+            return Err(AppError(PdmError::conflict_because(
+                "path_taken",
+                format!("{} is already in the PDM", body.path),
+            )));
+        }
+        Some(_) => {}
+    }
+
+    let classification = body.classification.unwrap_or_else(|| "BE".to_string());
+    let part_number = match body.part_number {
+        Some(pn) => pn,
+        None => {
+            let prefixes = pdm_db::list_part_number_prefixes(&state.pool, org).await?;
+            let prefix = pdm_core::prefix_for_category(&prefixes, &classification);
+            let seq = pdm_db::next_part_number(&state.pool, org, &prefix).await?;
+            pdm_core::generate_part_number(&prefix, seq)
+        }
+    };
+    let mime = body
+        .mime_type
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let item = pdm_db::add_item_at_path(
+        &state.pool,
+        org,
+        user.id,
+        &body.path,
+        &parts,
+        &part_number,
+        &body.description.unwrap_or_default(),
+        &classification,
+        &mime,
+    )
+    .await?;
+
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "item.created",
+        "item",
+        Some(item.id),
+        Some(serde_json::json!({ "part_number": item.part_number, "path": body.path })),
+    )
+    .await?;
+
+    item_with_blob(&state, org, item.id).await
+}
+
+/// GET /items/paths?offset=0&limit=500: the items of the caller's organization that have a path,
+/// sorted by path. Each row has the head version (the same object as `head_version` in
+/// `GET /items/{id}`, or null) and the live lease (or null). `limit` is 1 to 2000.
+pub async fn list_item_paths(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Query(q): Query<ItemPathsQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    require_user(&authed)?;
+    let offset = q.offset.unwrap_or(0).max(0);
+    let limit = q.limit.unwrap_or(500).clamp(1, 2000);
+    let (rows, total) = pdm_db::item_paths_page(&state.pool, org, offset, limit).await?;
+    let item_ids: Vec<Uuid> = rows.iter().map(|r| r.item_id).collect();
+    let heads = pdm_db::head_version_details(&state.pool, &item_ids).await?;
+    let leases = pdm_db::path_leases(&state.pool, &item_ids).await?;
+    let items: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            let head = heads.iter().find(|h| h.item_id == row.item_id).map(|h| &h.version);
+            let lock = leases.iter().find(|l| l.item_id == row.item_id).map(|l| {
+                serde_json::json!({
+                    "user_id": l.user_id,
+                    "display_name": l.display_name,
+                    "email": l.email,
+                    "workstation": l.workstation,
+                    "acquired_at": l.acquired_at,
+                    "lease_expires_at": l.lease_expires_at,
+                })
+            });
+            serde_json::json!({ "item_id": row.item_id, "path": row.path, "head": head, "lock": lock })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "items": items, "total": total, "offset": offset, "limit": limit })))
+}
+
 /// PATCH /items/{item_id}/archive — soft-delete (archive) an item.
 pub async fn archive_item(
     State(state): State<AppState>,
@@ -2700,17 +2967,60 @@ pub async fn delete_item(
 
 // ── Checkout / Checkin ──────────────────────────────────────────────────
 
+/// A live lease as the API shows it: the holder (`user_id`, `display_name`, `email`), `workstation`,
+/// `session`, `acquired_at` and `lease_expires_at`. `GET /items/{id}` sends it as `lease`, and the
+/// `held_elsewhere` refusal sends it as `lock`.
+fn lease_json(h: &pdm_db::LeaseHolder) -> serde_json::Value {
+    serde_json::json!({
+        "user_id": h.user_id,
+        "display_name": h.display_name,
+        "email": h.email,
+        "workstation": h.workstation,
+        "session": h.session,
+        "acquired_at": h.acquired_at,
+        "lease_expires_at": h.lease_expires_at,
+    })
+}
+
+/// The 409 for a live lease held by another holder: `error.reason` is `held_elsewhere`, and `lock`
+/// names the holder (user id, display name, email, workstation, session and times). `lock` is null when the
+/// lease ended meanwhile.
+async fn held_elsewhere(state: &AppState, item_id: Uuid) -> Result<Response, AppError> {
+    let holder = pdm_db::get_lease_holder(&state.pool, item_id).await?;
+    let (message, lock) = match holder {
+        Some(h) => {
+            let who = if h.display_name.is_empty() { h.email.clone() } else { h.display_name.clone() };
+            let message = format!(
+                "item is locked by another user or workstation: checked out by {who} on {}",
+                h.workstation
+            );
+            let lock = lease_json(&h);
+            (message, lock)
+        }
+        None => (
+            "item is locked by another user or workstation".to_string(),
+            serde_json::Value::Null,
+        ),
+    };
+    let body = serde_json::json!({
+        "error": { "code": "conflict", "reason": "held_elsewhere", "message": message },
+        "lock": lock,
+    });
+    Ok((StatusCode::CONFLICT, Json(body)).into_response())
+}
+
 /// POST /items/{item_id}/checkout
 pub async fn checkout(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
     Path(item_id): Path<Uuid>,
     Json(body): Json<CheckoutReq>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Response, AppError> {
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
     require_item_in_org(&state, org, item_id).await?;
-    let workstation = body.workstation.unwrap_or_else(|| "unknown".to_string());
+    let workstation = pdm_core::lease_text(body.workstation.as_deref(), "workstation")?;
+    let session = pdm_core::lease_text(body.session.as_deref(), "session")?;
 
     // The file record may not exist before the first check-in.
     let file = pdm_db::get_file(&state.pool, item_id).await?;
@@ -2720,15 +3030,19 @@ pub async fn checkout(
     };
     let base_version_id = head.as_ref().map(|v| v.id);
 
-    let lock = pdm_db::acquire_lock(
+    let Some(lock) = pdm_db::acquire_lock(
         &state.pool,
         item_id,
         user.id,
         &workstation,
+        &session,
         base_version_id,
         state.lease_hours,
     )
-    .await?;
+    .await?
+    else {
+        return held_elsewhere(&state, item_id).await;
+    };
 
     pdm_db::record_audit(
         &state.pool,
@@ -2742,23 +3056,55 @@ pub async fn checkout(
     )
     .await?;
 
-    Ok(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "lock": lock,
         "base_version": head,
-    })
-    .into())
+    }))
+    .into_response())
 }
 
-/// DELETE /items/{item_id}/checkout
+/// DELETE /items/{item_id}/checkout?workstation=&session=&force=
+///
+/// The holder releases its lease. `force` lets the same user release a lease from another
+/// workstation or session, and lets an admin release anyone's lease. With no live lease the answer
+/// is `released: false`, so a retry after a lost answer does not fail.
 pub async fn undo_checkout(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
     Path(item_id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, AppError> {
+    Query(query): Query<UndoCheckoutQuery>,
+) -> Result<Response, AppError> {
     let org = require_org(&authed);
     let user = require_user(&authed)?.clone();
     require_item_in_org(&state, org, item_id).await?;
-    pdm_db::release_lock(&state.pool, item_id, user.id).await?;
+    let workstation = pdm_core::lease_text(query.workstation.as_deref(), "workstation")?;
+    let session = pdm_core::lease_text(query.session.as_deref(), "session")?;
+    let workstation = (!workstation.is_empty()).then_some(workstation);
+    let lock = pdm_db::get_lock(&state.pool, item_id).await?;
+    let decision = pdm_core::undo_checkout_decision(
+        lock.as_ref(),
+        user.id,
+        workstation.as_deref(),
+        &session,
+        query.force.unwrap_or(false),
+        user.role == "admin",
+    );
+    let lock = match decision {
+        pdm_core::UndoCheckout::NothingHeld => {
+            return Ok(Json(serde_json::json!({ "ok": true, "released": false })).into_response());
+        }
+        pdm_core::UndoCheckout::Refuse => return held_elsewhere(&state, item_id).await,
+        pdm_core::UndoCheckout::Release | pdm_core::UndoCheckout::ReleaseForced => {
+            // The decision read `lock`; the delete uses its row id, so a lease taken meanwhile stays.
+            let Some(lock) = lock else {
+                return Ok(Json(serde_json::json!({ "ok": true, "released": false })).into_response());
+            };
+            lock
+        }
+    };
+    if !pdm_db::delete_lock(&state.pool, lock.id).await? {
+        return Ok(Json(serde_json::json!({ "ok": true, "released": false })).into_response());
+    }
 
     pdm_db::record_audit(
         &state.pool,
@@ -2768,11 +3114,16 @@ pub async fn undo_checkout(
         "item.undo_checkout",
         "item",
         Some(item_id),
-        None,
+        Some(serde_json::json!({
+            "holder": lock.user_id,
+            "workstation": lock.workstation,
+            "session": lock.session,
+            "forced": decision == pdm_core::UndoCheckout::ReleaseForced,
+        })),
     )
     .await?;
 
-    Ok(serde_json::json!({ "ok": true }).into())
+    Ok(Json(serde_json::json!({ "ok": true, "released": true })).into_response())
 }
 
 /// POST /items/{item_id}/checkin
@@ -2781,19 +3132,28 @@ pub async fn checkin(
     Extension(authed): Extension<Authed>,
     Path(item_id): Path<Uuid>,
     Json(body): Json<CheckinReq>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Response, AppError> {
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
     require_item_in_org(&state, org, item_id).await?;
+    // The server stores the file name on the first check-in only, so only that check-in checks it.
+    // An empty file name is allowed. The item then has no path.
+    if let Some(name) = body.filename.as_deref().filter(|n| !n.is_empty())
+        && pdm_db::get_file(&state.pool, item_id).await?.is_none()
+    {
+        pdm_core::check_name("File", name)?;
+    }
+    let workstation = pdm_core::lease_text(body.workstation.as_deref(), "workstation")?;
+    let session = pdm_core::lease_text(body.session.as_deref(), "session")?;
+    let workstation = (!workstation.is_empty()).then_some(workstation);
+    let keep_lease = body.keep_lease.unwrap_or(false);
 
-    // 1. Verify lock is held by this user (a quick refusal; checked again in step 4)
+    // 1. Verify the lease is held by this holder (a quick refusal; checked again in step 4)
     let lock = pdm_db::get_lock(&state.pool, item_id)
         .await?
-        .ok_or_else(|| AppError(PdmError::Conflict("no active checkout".into())))?;
-    if lock.user_id != user.id {
-        return Err(AppError(PdmError::Conflict(
-            "lock held by another user".into(),
-        )));
+        .ok_or_else(|| AppError(PdmError::conflict_because("not_checked_out", "no active checkout")))?;
+    if !pdm_core::checkin_allowed(&lock, user.id, workstation.as_deref(), &session) {
+        return held_elsewhere(&state, item_id).await;
     }
 
     let filename = body.filename.clone().unwrap_or_default();
@@ -2827,7 +3187,13 @@ pub async fn checkin(
         .unwrap_or_default()
         .to_ascii_lowercase();
     let new_version = body.new_version.unwrap_or(false);
-    let checked_in = pdm_db::checkin_version(
+    let lease = pdm_db::CheckinLease {
+        workstation: workstation.as_deref(),
+        session: &session,
+        keep: keep_lease,
+        lease_hours: state.lease_hours,
+    };
+    let checked_in = match pdm_db::checkin_version(
         &state.pool,
         item_id,
         user.id,
@@ -2838,10 +3204,19 @@ pub async fn checkin(
         &commit_msg,
         &native_format,
         new_version,
+        &lease,
     )
-    .await?;
+    .await?
+    {
+        pdm_db::CheckinResult::Done(checked_in) => *checked_in,
+        pdm_db::CheckinResult::NoActiveCheckout => {
+            return Err(AppError(PdmError::conflict_because("not_checked_out", "no active checkout")));
+        }
+        pdm_db::CheckinResult::HeldElsewhere(_) => return held_elsewhere(&state, item_id).await,
+    };
     let version = checked_in.version;
     let head = checked_in.previous_head;
+    let kept_lock = checked_in.lock;
 
     // 4b. Enqueue background analysis (measurements via `solvecraft-cli eval`) and
     //     thumbnail rendering (`solvecraft-cli snapshot`). The jobs are independent
@@ -2891,12 +3266,13 @@ pub async fn checkin(
             "version": version.version,
             "revision": version.revision,
             "commit_message": commit_msg,
-            "sha256": body.sha256
+            "sha256": body.sha256,
+            "kept_lease": keep_lease
         })),
     )
     .await?;
 
-    Ok(serde_json::json!({ "version": version }).into())
+    Ok(Json(serde_json::json!({ "version": version, "lock": kept_lock })).into_response())
 }
 
 // ── Blob upload / download ──────────────────────────────────────────────
@@ -4010,6 +4386,247 @@ pub async fn logout(
 ) -> Result<Json<serde_json::Value>, AppError> {
     pdm_db::delete_token(&state.pool, authed.token_id).await?;
     Ok(serde_json::json!({ "ok": true }).into())
+}
+
+// ── Device sign-in for desktop clients ─────────────────────────────────────
+
+/// How long a device sign-in request waits for approval.
+const DEVICE_LOGIN_MINUTES: i64 = 10;
+/// Requests allowed to wait at once. This caps the public start route.
+const DEVICE_LOGIN_MAX_PENDING: i64 = 500;
+/// Letters and digits that do not look alike. The user compares the code, so the alphabet leaves out
+/// 0, 1, O, I, U, A, E and Y.
+const USER_CODE_ALPHABET: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ23456789";
+
+#[derive(Deserialize)]
+pub struct DeviceStartReq {
+    pub client: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct DeviceTokenReq {
+    pub device_code: String,
+}
+
+fn sha256_text(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+
+/// The client's own description of itself. An unauthenticated caller sends it, and the portal
+/// shows it. It is one line of printable text, at most 80 characters.
+fn clean_client(raw: Option<&str>) -> String {
+    raw.unwrap_or_default().chars().filter(|c| !c.is_control()).take(80).collect::<String>().trim().to_string()
+}
+
+/// A user code in the form `XXXX-XXXX`, from [`USER_CODE_ALPHABET`].
+fn new_user_code() -> String {
+    use rand::Rng;
+    let mut rng = rand::rng();
+    let mut code = String::with_capacity(9);
+    for i in 0..8 {
+        if i == 4 {
+            code.push('-');
+        }
+        code.push(char::from(USER_CODE_ALPHABET[rng.random_range(0..USER_CODE_ALPHABET.len())]));
+    }
+    code
+}
+
+fn normal_user_code(code: &str) -> String {
+    code.trim().to_ascii_uppercase()
+}
+
+/// POST /auth/device/start. Public. Starts a sign-in request. The client keeps `device_code` to
+/// itself and shows `user_code`. The user approves the code in the portal at `/?device=<user_code>`.
+/// The request expires in 10 minutes.
+///
+/// Every start counts on the address's own counter ([`crate::security::device_ip_key`]). The
+/// address is refused while it waits after too many failures, as with failed sign-ins. The
+/// global cap on waiting requests still applies.
+pub async fn device_start(
+    State(state): State<AppState>,
+    Extension(ip): Extension<crate::security::ClientIp>,
+    Json(body): Json<DeviceStartReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let ip_key = crate::security::device_ip_key(&ip);
+    crate::security::check_ip_locked(&state, ip_key.as_deref()).await?;
+    crate::security::note_ip_failure(&state, ip_key.as_deref()).await?;
+    let client = clean_client(body.client.as_deref());
+    let mut secret = [0u8; 32];
+    {
+        use rand::RngCore;
+        rand::rng().fill_bytes(&mut secret);
+    }
+    let device_code = hex::encode(secret);
+    for _ in 0..5 {
+        let user_code = new_user_code();
+        match pdm_db::start_device_login(
+            &state.pool,
+            &sha256_text(&device_code),
+            &user_code,
+            &client,
+            DEVICE_LOGIN_MINUTES,
+            DEVICE_LOGIN_MAX_PENDING,
+        )
+        .await
+        {
+            Ok(()) => {
+                return Ok(Json(serde_json::json!({
+                    "device_code": device_code,
+                    "user_code": user_code,
+                    "expires_in": DEVICE_LOGIN_MINUTES * 60,
+                    "interval": 3,
+                })));
+            }
+            Err(PdmError::Db(e))
+                if e.as_database_error().and_then(|d| d.constraint()) == Some("device_logins_user_code_key") =>
+            {
+                continue;
+            }
+            Err(e) => return Err(AppError(e)),
+        }
+    }
+    Err(AppError(PdmError::Internal("could not pick a free sign-in code".into())))
+}
+
+/// POST /auth/device/token. Public. The client polls with its device code.
+/// 409 `authorization_pending` while the user has not decided. 403 when the user refused. 404
+/// `expired` when the request is unknown, expired or already collected. 200 with the token, once,
+/// after approval.
+pub async fn device_token(
+    State(state): State<AppState>,
+    Json(body): Json<DeviceTokenReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let token_value = format!("pdm_{}", Uuid::new_v4());
+    match pdm_db::collect_device_login(
+        &state.pool,
+        &sha256_text(body.device_code.trim()),
+        &sha256_text(&token_value),
+        state.device_token_days,
+    )
+    .await?
+    {
+        pdm_db::DeviceCollect::Signed { org_id, user, token_id, expires_at } => {
+            pdm_db::record_audit(
+                &state.pool,
+                org_id,
+                Some(user.id),
+                "",
+                "auth.device_sign_in",
+                "token",
+                Some(token_id),
+                None,
+            )
+            .await?;
+            Ok(Json(serde_json::json!({
+                "token": token_value,
+                "expires_at": expires_at,
+                "user": { "id": user.id, "email": user.email, "display_name": user.display_name },
+            })))
+        }
+        pdm_db::DeviceCollect::Pending => Err(AppError(PdmError::conflict_because(
+            "authorization_pending",
+            "Waiting for the code to be approved in the portal.",
+        ))),
+        pdm_db::DeviceCollect::Denied => Err(AppError(PdmError::Forbidden(
+            "The sign-in was refused in the portal.".into(),
+        ))),
+        pdm_db::DeviceCollect::Gone => Err(AppError(PdmError::not_found_because(
+            "expired",
+            "This sign-in request expired or was already used. Start again.",
+        ))),
+    }
+}
+
+/// GET /auth/device/{user_code}. A request that waits for a decision, for the portal's prompt.
+pub async fn device_show(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_code): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_user(&authed)?;
+    let waiting = pdm_db::waiting_device_login(&state.pool, &normal_user_code(&user_code))
+        .await?
+        .ok_or_else(|| {
+            AppError(PdmError::not_found_because("expired", "No sign-in request waits with this code."))
+        })?;
+    Ok(Json(serde_json::json!(waiting)))
+}
+
+/// POST /auth/device/{user_code}/approve. Signs the desktop client in as the caller.
+pub async fn device_approve(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_code): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    device_decide(&state, &authed, &user_code, true).await
+}
+
+/// POST /auth/device/{user_code}/deny. Refuses the desktop client's request.
+pub async fn device_deny(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_code): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    device_decide(&state, &authed, &user_code, false).await
+}
+
+async fn device_decide(
+    state: &AppState,
+    authed: &Authed,
+    user_code: &str,
+    approve: bool,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(authed);
+    let user = require_user(authed)?.clone();
+    let code = normal_user_code(user_code);
+    if !pdm_db::decide_device_login(&state.pool, &code, user.id, approve).await? {
+        return Err(AppError(PdmError::not_found_because(
+            "expired",
+            "No sign-in request waits with this code.",
+        )));
+    }
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        if approve { "auth.device_approved" } else { "auth.device_denied" },
+        "device_login",
+        None,
+        Some(serde_json::json!({ "user_code": code })),
+    )
+    .await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// GET /me/tokens. The caller's own tokens: names, dates and the token this request used. Never
+/// the token values.
+pub async fn my_tokens(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_user(&authed)?;
+    let tokens = pdm_db::list_own_tokens(&state.pool, user.id).await?;
+    Ok(Json(serde_json::json!({ "tokens": tokens, "current": authed.token_id })))
+}
+
+/// DELETE /me/tokens/{token_id}. Revokes one of the caller's own tokens, for example after a lost
+/// PC.
+pub async fn revoke_my_token(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(token_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_user(&authed)?.clone();
+    if !pdm_db::delete_own_token(&state.pool, user.id, token_id).await? {
+        return Err(AppError(PdmError::NotFound(format!("token {token_id}"))));
+    }
+    pdm_db::record_audit(&state.pool, org, Some(user.id), "", "auth.token_revoked", "token", Some(token_id), None)
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 // ── Users / Admin ───────────────────────────────────────────────────────
@@ -9545,6 +10162,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/item-counts", get(list_project_item_counts))
         .route("/projects/lookup", get(lookup_project))
+        .route("/paths/problems", get(list_name_problems))
         .route(
             "/projects/{project_id}/onshape-folder",
             get(get_folder_sync).put(put_folder_sync),
@@ -9596,6 +10214,8 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/items", get(list_items_org))
         .route("/items/lookup", get(lookup_items))
+        .route("/items/by-path", get(find_item_by_path).post(add_item_by_path))
+        .route("/items/paths", get(list_item_paths))
         .route(
             "/items/{item_id}",
             get(get_item).put(update_item).delete(delete_item),
@@ -9801,6 +10421,13 @@ pub fn api_router() -> Router<AppState> {
         .route("/auth/oauth/mail/callback", get(crate::mail_oauth_routes::callback))
         .route("/auth/oidc/collect", post(oidc_routes::collect))
         .route("/auth/logout", post(logout))
+        .route("/auth/device/start", post(device_start))
+        .route("/auth/device/token", post(device_token))
+        .route("/auth/device/{user_code}", get(device_show))
+        .route("/auth/device/{user_code}/approve", post(device_approve))
+        .route("/auth/device/{user_code}/deny", post(device_deny))
+        .route("/me/tokens", get(my_tokens))
+        .route("/me/tokens/{token_id}", delete(revoke_my_token))
         .route("/auth/password-link/check", post(password_link_check))
         .route("/auth/password-link", post(password_link_use))
 }
@@ -9876,6 +10503,7 @@ mod tests {
         let with = super::capability_features(true);
         assert!(!without.contains(&"company_sign_in"));
         assert!(with.contains(&"company_sign_in"));
+        assert!(without.contains(&"lease_holders"));
         for list in [&without, &with] {
             assert!(list.contains(&"events_stream"));
             let mut sorted = list.clone();

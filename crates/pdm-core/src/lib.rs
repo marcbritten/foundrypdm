@@ -30,6 +30,12 @@ pub enum PdmError {
     /// A conflict with a machine-readable `reason` (see [`PdmError::reason`]) beside the message.
     #[error("conflict: {message}")]
     ConflictBecause { reason: &'static str, message: String },
+    /// A 404 with a machine-readable `reason` (see [`PdmError::reason`]) beside the message.
+    #[error("not found: {message}")]
+    NotFoundBecause { reason: &'static str, message: String },
+    /// A 400 with a machine-readable `reason` (see [`PdmError::reason`]) beside the message.
+    #[error("bad request: {message}")]
+    BadRequestBecause { reason: &'static str, message: String },
     #[error("authentication failed")]
     AuthFailed,
     /// A web sign-in that was idle too long or reached its lifetime.
@@ -70,25 +76,33 @@ impl PdmError {
         Self::ConflictBecause { reason, message: message.into() }
     }
 
+    /// A 404 whose kind a client can act on without reading the message. Reason in use: `expired`
+    /// (a device sign-in request that is unknown, expired or already used).
+    pub fn not_found_because(reason: &'static str, message: impl Into<String>) -> Self {
+        Self::NotFoundBecause { reason, message: message.into() }
+    }
+
     /// The machine-readable reason, for the errors that carry one. The API sends it as
     /// `error.reason`.
     pub fn reason(&self) -> Option<&'static str> {
         match self {
-            Self::ConflictBecause { reason, .. } => Some(reason),
+            Self::ConflictBecause { reason, .. }
+            | Self::NotFoundBecause { reason, .. }
+            | Self::BadRequestBecause { reason, .. } => Some(reason),
             _ => None,
         }
     }
 
     pub fn status_code(&self) -> u16 {
         match self {
-            Self::NotFound(_) => 404,
+            Self::NotFound(_) | Self::NotFoundBecause { .. } => 404,
             Self::Conflict(_) => 409,
             Self::ConflictBecause { .. } => 409,
             Self::AuthFailed => 401,
             Self::SessionExpired => 401,
             Self::BadCredentials => 401,
             Self::Forbidden(_) => 403,
-            Self::BadRequest(_) => 400,
+            Self::BadRequest(_) | Self::BadRequestBecause { .. } => 400,
             Self::IntegrityMismatch { .. } => 422,
             Self::Validation(_) => 422,
             Self::Cancelled => 409,
@@ -102,13 +116,13 @@ impl PdmError {
 
     pub fn code(&self) -> &'static str {
         match self {
-            Self::NotFound(_) => "not_found",
+            Self::NotFound(_) | Self::NotFoundBecause { .. } => "not_found",
             Self::Conflict(_) | Self::ConflictBecause { .. } => "conflict",
             Self::AuthFailed => "auth_failed",
             Self::SessionExpired => "session_expired",
             Self::BadCredentials => "bad_credentials",
             Self::Forbidden(_) => "forbidden",
-            Self::BadRequest(_) => "bad_request",
+            Self::BadRequest(_) | Self::BadRequestBecause { .. } => "bad_request",
             Self::IntegrityMismatch { .. } => "integrity_mismatch",
             Self::Validation(_) => "validation",
             Self::Cancelled => "cancelled",
@@ -118,6 +132,216 @@ impl PdmError {
             Self::TooManyRequests { .. } => "too_many_requests",
             Self::LinkUnusable => "link_unusable",
         }
+    }
+}
+
+// ── Names ────────────────────────────────────────────────────────────────
+
+/// Why `name` can't be a project, folder or file name, or `None` when it can.
+///
+/// One rule set for every client. A name is 1 to 255 bytes, has no control character and none
+/// of `<>:"/\|?*`, does not end in a dot or a space, is not `.` or `..`, and is not a reserved
+/// Windows device name (`CON`, `COM1`, `LPT9` and so on), also with an extension. The text is a
+/// short reason that follows "<what> name ".
+pub fn name_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("is empty");
+    }
+    if name.len() > 255 {
+        return Some("is longer than 255 bytes");
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+    {
+        return Some("has a character that is not allowed: < > : \" / \\ | ? * or a control character");
+    }
+    if name == "." || name == ".." {
+        return Some("is . or ..");
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Some("ends in a dot or a space");
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    if reserved {
+        return Some("is a reserved device name such as CON");
+    }
+    None
+}
+
+/// Check a name before a write. `what` names the kind of name ("Project", "Folder", "File").
+/// A bad name answers 400 with reason `bad_name` and a message such as "Folder name ends in a
+/// dot or a space."
+pub fn check_name(what: &str, name: &str) -> Result<(), PdmError> {
+    match name_problem(name) {
+        None => Ok(()),
+        Some(problem) => Err(PdmError::BadRequestBecause {
+            reason: "bad_name",
+            message: format!("{what} name {problem}."),
+        }),
+    }
+}
+
+/// A project path, `Project/folder/.../file`, split into its parts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectPathParts {
+    pub project: String,
+    pub folders: Vec<String>,
+    pub file: String,
+}
+
+/// Split and check a project path. Parts are separated by `/` only. The path needs at least a
+/// project and a file name, and each part must pass [`name_problem`]. A bad part answers 400 with
+/// reason `bad_name`. A path with too few parts answers 400 with no reason.
+pub fn split_project_path(path: &str) -> Result<ProjectPathParts, PdmError> {
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() < 2 {
+        return Err(PdmError::BadRequest(format!(
+            "path {path:?} needs a project and a file name: Project/folder/file"
+        )));
+    }
+    for part in &parts {
+        if let Some(problem) = name_problem(part) {
+            return Err(PdmError::BadRequestBecause {
+                reason: "bad_name",
+                message: format!("path part {part:?} {problem}."),
+            });
+        }
+    }
+    let last = parts.len() - 1;
+    Ok(ProjectPathParts {
+        project: parts[0].to_string(),
+        folders: parts[1..last].iter().map(|s| s.to_string()).collect(),
+        file: parts[last].to_string(),
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod path_tests {
+    use super::*;
+
+    fn bad_name_message(path: &str) -> String {
+        match split_project_path(path) {
+            Err(PdmError::BadRequestBecause { reason: "bad_name", message }) => message,
+            other => panic!("{path:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_path_needs_a_project_and_a_file_name() {
+        let parts = split_project_path("Paths/Bracket.sc").unwrap();
+        assert_eq!(parts.project, "Paths");
+        assert!(parts.folders.is_empty());
+        assert_eq!(parts.file, "Bracket.sc");
+        assert!(matches!(split_project_path("Paths"), Err(PdmError::BadRequest(_))));
+        assert!(matches!(split_project_path(""), Err(PdmError::BadRequest(_))));
+    }
+
+    #[test]
+    fn folders_sit_between_the_project_and_the_file() {
+        let parts = split_project_path("P/Sub/Deep/Bracket.sc").unwrap();
+        assert_eq!(parts.folders, vec!["Sub".to_string(), "Deep".to_string()]);
+        assert_eq!(parts.file, "Bracket.sc");
+    }
+
+    #[test]
+    fn only_the_slash_separates_parts() {
+        assert!(split_project_path("P\\Sub\\Bracket.sc").is_err());
+        assert_eq!(bad_name_message("P\\Sub/Bracket.sc"), "path part \"P\\\\Sub\" has a character that is not allowed: < > : \" / \\ | ? * or a control character.");
+    }
+
+    #[test]
+    fn a_bad_part_gives_its_problem() {
+        assert_eq!(
+            bad_name_message("P/CON/Bracket.sc"),
+            "path part \"CON\" is a reserved device name such as CON."
+        );
+        assert_eq!(bad_name_message("P/Trail./x.sc"), "path part \"Trail.\" ends in a dot or a space.");
+    }
+
+    #[test]
+    fn empty_parts_are_refused() {
+        assert_eq!(bad_name_message("P//Bracket.sc"), "path part \"\" is empty.");
+        assert_eq!(bad_name_message("P/Sub/"), "path part \"\" is empty.");
+        assert_eq!(bad_name_message("/Bracket.sc"), "path part \"\" is empty.");
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_name_is_refused() {
+        assert_eq!(name_problem(""), Some("is empty"));
+    }
+
+    #[test]
+    fn a_name_is_at_most_255_bytes() {
+        assert!(name_problem(&"a".repeat(255)).is_none());
+        assert_eq!(name_problem(&"a".repeat(256)), Some("is longer than 255 bytes"));
+        // 128 two-byte letters are 256 bytes, though only 128 characters.
+        assert_eq!(name_problem(&"é".repeat(128)), Some("is longer than 255 bytes"));
+    }
+
+    #[test]
+    fn separators_and_windows_characters_are_refused() {
+        for bad in ["a<b", "a>b", "a:b", "a\"b", "a/b", "a\\b", "a|b", "a?b", "a*b", "a\tb", "a\u{7f}b"] {
+            assert_eq!(
+                name_problem(bad),
+                Some("has a character that is not allowed: < > : \" / \\ | ? * or a control character"),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dot_or_a_space_at_the_end_is_refused() {
+        assert_eq!(name_problem("Trail."), Some("ends in a dot or a space"));
+        assert_eq!(name_problem("Trail "), Some("ends in a dot or a space"));
+    }
+
+    #[test]
+    fn a_dot_name_is_refused() {
+        assert_eq!(name_problem("."), Some("is . or .."));
+        assert_eq!(name_problem(".."), Some("is . or .."));
+    }
+
+    #[test]
+    fn a_reserved_device_name_is_refused_with_or_without_case_or_extension() {
+        for bad in ["CON", "con", "PRN", "aux", "NUL", "COM1", "com9", "LPT1", "Lpt5", "con.txt", "Lpt1.sc", "NUL.tar.gz"] {
+            assert_eq!(name_problem(bad), Some("is a reserved device name such as CON"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_that_only_look_like_device_names_are_allowed() {
+        for good in ["COM0", "COM10", "LPT", "CONTROL", "console", "Nuts", "auxiliary.sc", "com1x"] {
+            assert!(name_problem(good).is_none(), "{good}");
+        }
+    }
+
+    #[test]
+    fn good_names_pass() {
+        for good in ["Bracket", "Bracket Plate 2", "v1.2.sc", "Ünïcode Teil", "件", "a.b.c", ".hidden", "Parts"] {
+            assert!(name_problem(good).is_none(), "{good}");
+        }
+    }
+
+    #[test]
+    fn check_name_gives_a_bad_name_reason_and_a_plain_message() {
+        let err = check_name("Folder", "Trail.").err();
+        assert_eq!(err.as_ref().and_then(PdmError::reason), Some("bad_name"));
+        assert_eq!(
+            err.map(|e| e.to_string()),
+            Some("bad request: Folder name ends in a dot or a space.".to_string())
+        );
+        assert!(check_name("Folder", "Parts").is_ok());
     }
 }
 
@@ -778,6 +1002,8 @@ pub struct FileLock {
     pub item_id: Uuid,
     pub user_id: Uuid,
     pub workstation: String,
+    /// The optional session id of the holder ("" when the request named none).
+    pub session: String,
     pub base_version_id: Option<Uuid>,
     pub acquired_at: DateTime<Utc>,
     pub lease_expires_at: DateTime<Utc>,
@@ -1442,15 +1668,97 @@ pub fn validate_checkin(base_seq: Option<i32>, head_seq: Option<i32>) -> Result<
             if b == h {
                 Ok(())
             } else {
-                Err(PdmError::Conflict(format!(
-                    "stale base version {b}, current head is {h}"
-                )))
+                Err(PdmError::conflict_because(
+                    "stale_base",
+                    format!("stale base version {b}, current head is {h}"),
+                ))
             }
         }
-        (None, Some(h)) => Err(PdmError::Conflict(format!(
-            "no base version supplied but head is {h}"
-        ))),
+        (None, Some(h)) => Err(PdmError::conflict_because(
+            "stale_base",
+            format!("no base version supplied but head is {h}"),
+        )),
         (Some(_), None) => Ok(()),
+    }
+}
+
+/// The longest workstation or session id a lease keeps, in characters.
+pub const LEASE_TEXT_MAX: usize = 200;
+
+/// A workstation or session id as a lease keeps it: trimmed, at most [`LEASE_TEXT_MAX`]
+/// characters, and no control characters. A missing id is the empty string.
+pub fn lease_text(value: Option<&str>, what: &str) -> Result<String, PdmError> {
+    let text = value.unwrap_or("").trim();
+    if text.chars().count() > LEASE_TEXT_MAX {
+        return Err(PdmError::Validation(format!(
+            "{what} is longer than {LEASE_TEXT_MAX} characters"
+        )));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(PdmError::Validation(format!("{what} has a control character")));
+    }
+    Ok(text.to_string())
+}
+
+/// Whether a live lease belongs to this holder. The holder is the user, the workstation and the
+/// session. The same user on another workstation or session is another holder.
+pub fn lease_holder_matches(lock: &FileLock, user_id: Uuid, workstation: &str, session: &str) -> bool {
+    lock.user_id == user_id && lock.workstation == workstation && lock.session == session
+}
+
+/// Whether a check-in may use a live lease. A request that names a workstation must come from the
+/// holder. A request with no workstation (an old client) checks the user only.
+pub fn checkin_allowed(
+    lock: &FileLock,
+    user_id: Uuid,
+    workstation: Option<&str>,
+    session: &str,
+) -> bool {
+    match workstation {
+        Some(ws) => lease_holder_matches(lock, user_id, ws, session),
+        None => lock.user_id == user_id,
+    }
+}
+
+/// What undoing a check-out does, given the live lease on the item (if any).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndoCheckout {
+    /// No live lease: nothing to release, and that is not an error.
+    NothingHeld,
+    /// The holder releases its own lease.
+    Release,
+    /// The same user releases a lease from another workstation or session, or an admin releases
+    /// anyone's lease. Only with `force`.
+    ReleaseForced,
+    /// Someone else holds the lease, and the request does not force.
+    Refuse,
+}
+
+/// The rule for undoing a check-out. A request with a workstation releases from its own holder.
+/// A request with no workstation releases when the lease is the caller's, as before. With `force`,
+/// the same user may release from another workstation (a lost PC), and an admin may release anyone's
+/// lease.
+pub fn undo_checkout_decision(
+    lock: Option<&FileLock>,
+    user_id: Uuid,
+    workstation: Option<&str>,
+    session: &str,
+    force: bool,
+    is_admin: bool,
+) -> UndoCheckout {
+    let Some(lock) = lock else {
+        return UndoCheckout::NothingHeld;
+    };
+    let holder = match workstation {
+        Some(ws) => lease_holder_matches(lock, user_id, ws, session),
+        None => lock.user_id == user_id,
+    };
+    if holder {
+        UndoCheckout::Release
+    } else if force && (lock.user_id == user_id || is_admin) {
+        UndoCheckout::ReleaseForced
+    } else {
+        UndoCheckout::Refuse
     }
 }
 
@@ -1742,7 +2050,7 @@ mod tests {
     fn checkin_stale_base() {
         assert!(matches!(
             validate_checkin(Some(1), Some(2)),
-            Err(PdmError::Conflict(ref msg)) if msg.contains("stale")
+            Err(PdmError::ConflictBecause { reason: "stale_base", ref message }) if message.contains("stale")
         ));
     }
 
@@ -1750,7 +2058,7 @@ mod tests {
     fn checkin_no_base_with_head() {
         assert!(matches!(
             validate_checkin(None, Some(3)),
-            Err(PdmError::Conflict(_))
+            Err(PdmError::ConflictBecause { reason: "stale_base", .. })
         ));
     }
 
@@ -1762,6 +2070,7 @@ mod tests {
             item_id: Uuid::new_v4(),
             user_id: Uuid::new_v4(),
             workstation: String::new(),
+            session: String::new(),
             base_version_id: None,
             acquired_at: now,
             lease_expires_at: now + chrono::Duration::hours(1),
@@ -1773,6 +2082,69 @@ mod tests {
             ..active.clone()
         };
         assert!(lock_expired(&expired, &now));
+    }
+
+    fn lease_for(user: Uuid, workstation: &str, session: &str) -> FileLock {
+        let now = Utc::now();
+        FileLock {
+            id: Uuid::new_v4(),
+            item_id: Uuid::new_v4(),
+            user_id: user,
+            workstation: workstation.into(),
+            session: session.into(),
+            base_version_id: None,
+            acquired_at: now,
+            lease_expires_at: now + chrono::Duration::hours(1),
+        }
+    }
+
+    #[test]
+    fn lease_holder_is_user_workstation_and_session() {
+        let ana = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let lock = lease_for(ana, "WS-A", "s1");
+        assert!(lease_holder_matches(&lock, ana, "WS-A", "s1"));
+        assert!(!lease_holder_matches(&lock, ana, "WS-B", "s1"), "other workstation");
+        assert!(!lease_holder_matches(&lock, ana, "WS-A", "s2"), "other session");
+        assert!(!lease_holder_matches(&lock, bob, "WS-A", "s1"), "other user");
+        // Check-in: a named workstation must match, a missing one checks the user only.
+        assert!(checkin_allowed(&lock, ana, Some("WS-A"), "s1"));
+        assert!(!checkin_allowed(&lock, ana, Some("WS-B"), "s1"));
+        assert!(checkin_allowed(&lock, ana, None, ""));
+        assert!(!checkin_allowed(&lock, bob, None, ""));
+    }
+
+    #[test]
+    fn undo_decision_follows_the_holder_force_and_admin() {
+        let ana = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let lock = lease_for(ana, "WS-A", "s1");
+        let undo = |user, ws: Option<&str>, session: &str, force, admin| {
+            undo_checkout_decision(Some(&lock), user, ws, session, force, admin)
+        };
+        assert_eq!(undo(ana, Some("WS-A"), "s1", false, false), UndoCheckout::Release, "same holder");
+        assert_eq!(undo(ana, Some("WS-B"), "", false, false), UndoCheckout::Refuse, "same user, other workstation");
+        assert_eq!(undo(ana, Some("WS-A"), "s2", false, false), UndoCheckout::Refuse, "other session");
+        assert_eq!(undo(bob, Some("WS-A"), "s1", false, false), UndoCheckout::Refuse, "other user");
+        assert_eq!(undo(ana, Some("WS-B"), "", true, false), UndoCheckout::ReleaseForced, "same user with force");
+        assert_eq!(undo(bob, Some("WS-B"), "", true, true), UndoCheckout::ReleaseForced, "admin with force");
+        assert_eq!(undo(bob, Some("WS-B"), "", false, true), UndoCheckout::Refuse, "admin without force");
+        assert_eq!(undo(ana, None, "", false, false), UndoCheckout::Release, "no workstation, same user");
+        assert_eq!(undo(bob, None, "", false, false), UndoCheckout::Refuse, "no workstation, other user");
+        assert_eq!(
+            undo_checkout_decision(None, ana, Some("WS-A"), "", true, true),
+            UndoCheckout::NothingHeld,
+            "no live lease"
+        );
+    }
+
+    #[test]
+    fn lease_text_trims_and_refuses_long_or_control_text() {
+        assert_eq!(lease_text(None, "workstation").ok().as_deref(), Some(""));
+        assert_eq!(lease_text(Some("  PC-1 "), "workstation").ok().as_deref(), Some("PC-1"));
+        assert!(lease_text(Some(&"x".repeat(201)), "workstation").is_err());
+        assert!(lease_text(Some(&"x".repeat(200)), "workstation").is_ok());
+        assert!(lease_text(Some("PC\u{7}1"), "workstation").is_err());
     }
 
     #[test]

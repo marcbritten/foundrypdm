@@ -24,7 +24,7 @@ function loadFunctions(names, globals){
 // Arrays made inside a vm context have their own prototype; compare plain copies.
 const plain = x => JSON.parse(JSON.stringify(x));
 const CHECKIN = ["checkinItem", "commitVersion", "checkinPrecheck", "checkinRefusal", "uploadBlob",
-  "newerVersionError", "lockHeldError", "clockTime"];
+  "newerVersionError", "lockHeldError", "clockTime", "workstationQuery"];
 
 // A server double for one item: `state.head` is the head version, `state.lock` the lock.
 // Every request is recorded; `refuse` makes the next check-in fail with that 409 message.
@@ -34,7 +34,7 @@ function server(state){
     calls.push([method, url, body]);
     if (method === "GET" && url === "/items/item") return { head_version: state.head, lock: state.lock, file: { filename: "part.step" } };
     if (method === "POST" && url === "/items/item/checkout"){ state.lock = { user_id: "me" }; return {}; }
-    if (method === "DELETE" && url === "/items/item/checkout"){ state.lock = null; return {}; }
+    if (method === "DELETE" && url.split("?")[0] === "/items/item/checkout"){ state.lock = null; return {}; }
     if (method === "POST" && url === "/items/item/checkin"){
       if (state.refuse){
         const msg = state.refuse; state.refuse = null;
@@ -99,7 +99,7 @@ test("the shown base is sent, and a refused check-in lets go of the lock it took
   assert.equal(checkin[2].sha256, "abc");
   assert.equal(err.conflict.seq, 2);
   assert.match(err.message, /v2 was checked in by Bob/);
-  assert.ok(calls.some(c => c[0] === "DELETE" && c[1] === "/items/item/checkout"), "the lock taken here is released");
+  assert.ok(calls.some(c => c[0] === "DELETE" && c[1] === "/items/item/checkout?workstation=test"), "the lock taken here is released");
   assert.equal(state.lock, null);
 });
 
@@ -159,7 +159,7 @@ function uploadHarness({ uploadFails = 0, checkinFails = 0 } = {}){
   };
   let uploads = 0;
   const ctx = loadFunctions(["doUpload", "commitVersion", "checkinPrecheck", "checkinRefusal", "newerVersionError",
-    "lockHeldError", "clockTime", "folderPathOptions"], {
+    "lockHeldError", "clockTime", "folderPathOptions", "workstationQuery"], {
     api, myId: () => "me", lockName: () => "x", fmtTime: () => "", location: { hostname: "t" },
     ALLITEMS: [], ALLITEMS_AT: 0, Date, String, Object, Error,
     ROUTE: { name: "explorer", pid: "p1", _folder: null, _folders: [{ id: "f1", name: "Housings" }, { id: "f2", name: "Rev B", parent_id: "f1" }] },
