@@ -45,6 +45,7 @@ fn is_public(path: &str) -> bool {
     path == "/healthz"
         || path == "/readyz"
         || path == "/version"
+        || path == "/capabilities"
         || path == "/"
         || path == "/auth/login"
         // Company sign-in: the config, the start, the provider's return and the collect. Exact paths only.
@@ -181,6 +182,7 @@ mod tests {
             "/healthz",
             "/readyz",
             "/version",
+            "/capabilities",
             "/",
             "/auth/login",
             "/auth/password-link",
