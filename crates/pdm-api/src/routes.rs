@@ -3322,6 +3322,10 @@ pub async fn download_version_blob(
     Path(version_id): Path<Uuid>,
 ) -> Result<Response, AppError> {
     owned_version_source(&state, &authed, version_id).await?;
+    version_blob_response(&state, version_id).await
+}
+
+async fn version_blob_response(state: &AppState, version_id: Uuid) -> Result<Response, AppError> {
     let version = pdm_db::get_version(&state.pool, version_id)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound(format!("version {version_id}"))))?;
@@ -3900,6 +3904,19 @@ pub async fn list_revisions(
     owned_item(&state, require_org(&authed), item_id).await?;
     let revisions = pdm_db::list_revisions(&state.pool, item_id).await?;
     Ok(serde_json::json!({ "revisions": revisions }).into())
+}
+
+/// GET /items/{item_id}/revisions/{label}/blob — original design bytes pinned by the release.
+pub async fn download_revision_blob(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((item_id, label)): Path<(Uuid, String)>,
+) -> Result<Response, AppError> {
+    owned_item(&state, require_org(&authed), item_id).await?;
+    let version_id = pdm_db::released_version_id(&state.pool, item_id, &label)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("revision {label}"))))?;
+    version_blob_response(&state, version_id).await
 }
 
 /// GET /items/{item_id}/revisions/next: the label the next release gets when it names none.
@@ -10237,6 +10254,10 @@ pub fn api_router() -> Router<AppState> {
         .route("/items/{item_id}/release", post(release))
         .route("/items/{item_id}/revisions", get(list_revisions))
         .route("/items/{item_id}/revisions/next", get(next_revision))
+        .route(
+            "/items/{item_id}/revisions/{label}/blob",
+            get(download_revision_blob),
+        )
         .route("/items/{item_id}/where-used", get(item_where_used))
         .route(
             "/items/{item_id}/comments",
