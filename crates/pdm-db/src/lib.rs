@@ -4328,28 +4328,32 @@ pub async fn list_versions(pool: &PgPool, file_id: Uuid) -> Result<Vec<FileVersi
     .map_err(PdmError::Db)
 }
 
-/// Version history joined with the blob's SHA-256 and size (for listing + the portal).
-pub async fn list_version_details(
-    pool: &PgPool,
-    file_id: Uuid,
-) -> Result<Vec<pdm_core::VersionDetail>, PdmError> {
-    let mut versions = sqlx::query_as::<_, pdm_core::VersionDetail>(
-        "SELECT v.id, v.file_id, v.seq, v.version, v.revision, v.blob_id, v.author_id, v.committed_at,
-                v.commit_message, v.base_version_id, v.native_format,
+/// The columns of a [`pdm_core::VersionDetail`]. `v` is the version, `b` its blob, `f` its file and
+/// `au` its author, as [`VERSION_DETAIL_JOINS`] names them.
+const VERSION_DETAIL_COLUMNS: &str = "v.id, v.file_id, v.seq, v.version, v.revision, v.blob_id, v.author_id,
+                v.committed_at, v.commit_message, v.base_version_id, v.native_format,
                 b.sha256, b.size_bytes, v.thumbnail_sha256,
                 v.thumbnail_error,
                 v.derived_step_sha256, v.derived_step_size_bytes,
                 v.derived_solidcraft_sha256, v.derived_solidcraft_size_bytes,
                 v.derived_solidcraft_error, v.derived_solidcraft_job_id,
                 f.mime_type, f.filename,
-                COALESCE(NULLIF(au.display_name, ''), au.email) AS author_name
-         FROM file_versions v
+                COALESCE(NULLIF(au.display_name, ''), au.email) AS author_name";
+
+/// The tables of [`VERSION_DETAIL_COLUMNS`].
+const VERSION_DETAIL_JOINS: &str = "FROM file_versions v
          JOIN file_blobs b ON b.id = v.blob_id
          JOIN files f ON f.id = v.file_id
-         LEFT JOIN users au ON au.id = v.author_id
-         WHERE v.file_id = $1
-         ORDER BY v.seq DESC",
-    )
+         LEFT JOIN users au ON au.id = v.author_id";
+
+/// Version history joined with the blob's SHA-256 and size (for listing + the portal).
+pub async fn list_version_details(
+    pool: &PgPool,
+    file_id: Uuid,
+) -> Result<Vec<pdm_core::VersionDetail>, PdmError> {
+    let mut versions = sqlx::query_as::<_, pdm_core::VersionDetail>(&format!(
+        "SELECT {VERSION_DETAIL_COLUMNS} {VERSION_DETAIL_JOINS} WHERE v.file_id = $1 ORDER BY v.seq DESC"
+    ))
     .bind(file_id)
     .fetch_all(pool)
     .await
@@ -11910,4 +11914,305 @@ mod cam_project_event_tests {
         ahead.happened_at = Utc::now().timestamp() + 3_600;
         assert!(!refused(&ahead));
     }
+}
+
+// ── Project paths ───────────────────────────────────────────────────────
+//
+// A project path is `Project/folder/.../file`. Each name compares without case through the key
+// columns of migration 0051 (`projects.name_key`, `folders.name_key`, `items.path_key`). A row
+// with a null key has no path, so no lookup here finds it.
+
+/// What a project path resolves to. `item_id` is set only when every folder and the item exist.
+#[derive(Debug, Clone)]
+pub struct ResolvedPath {
+    pub project_id: Uuid,
+    pub item_id: Option<Uuid>,
+}
+
+/// Follow a project path in one organization. `None` when no project has the name. A missing
+/// folder or item gives `item_id: None`.
+pub async fn resolve_project_path(
+    pool: &PgPool,
+    org_id: Uuid,
+    parts: &ProjectPathParts,
+) -> Result<Option<ResolvedPath>, PdmError> {
+    let project_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM projects WHERE org_id = $1 AND name_key = lower($2)")
+            .bind(org_id)
+            .bind(&parts.project)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    let Some(project_id) = project_id else {
+        return Ok(None);
+    };
+    let mut parent: Option<Uuid> = None;
+    for name in &parts.folders {
+        let folder: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM folders
+             WHERE project_id = $1 AND parent_id IS NOT DISTINCT FROM $2 AND name_key = lower($3)",
+        )
+        .bind(project_id)
+        .bind(parent)
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)?;
+        let Some(id) = folder else {
+            return Ok(Some(ResolvedPath { project_id, item_id: None }));
+        };
+        parent = Some(id);
+    }
+    let item_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT i.id FROM items i JOIN files f ON f.item_id = i.id
+         WHERE i.project_id = $1 AND i.folder_id IS NOT DISTINCT FROM $2 AND i.path_key = lower($3)",
+    )
+    .bind(project_id)
+    .bind(parent)
+    .bind(&parts.file)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(Some(ResolvedPath { project_id, item_id }))
+}
+
+/// The path of one item as stored, `Project/folder/.../file`. `None` when the item has no path: it
+/// has no file record, or its project, a folder above it or its file name has no name key. The rules
+/// are those of [`item_paths_page`], so both give the same path. The walk up the folders stops after
+/// 1000 levels.
+pub async fn item_path(pool: &PgPool, org_id: Uuid, item_id: Uuid) -> Result<Option<String>, PdmError> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE up(id, parent_id, name, keyed, depth) AS (
+             SELECT f.id, f.parent_id, f.name::text, f.name_key IS NOT NULL, 1
+               FROM items i JOIN folders f ON f.id = i.folder_id
+              WHERE i.id = $2
+             UNION ALL
+             SELECT p.id, p.parent_id, p.name::text, p.name_key IS NOT NULL, up.depth + 1
+               FROM folders p JOIN up ON p.id = up.parent_id
+              WHERE up.depth < 1000
+         )
+         SELECT pr.name || '/'
+                || COALESCE((SELECT string_agg(up.name, '/' ORDER BY up.depth DESC) FROM up) || '/', '')
+                || fl.filename
+           FROM items i
+           JOIN projects pr ON pr.id = i.project_id AND pr.name_key IS NOT NULL
+           JOIN files fl ON fl.item_id = i.id
+          WHERE i.id = $2 AND i.org_id = $1 AND i.path_key IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM up WHERE NOT up.keyed)
+            AND (i.folder_id IS NULL OR EXISTS (SELECT 1 FROM up WHERE up.parent_id IS NULL))",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The items with a path, with the path as stored. Folders count only with a name key, and only
+/// when every folder above them has one too. Used by the page query and its count. [`item_path`]
+/// follows the same rules for one item.
+const PATHED_ITEMS: &str = "WITH RECURSIVE fp(id, path) AS (
+         SELECT f.id, f.name::text FROM folders f
+          WHERE f.org_id = $1 AND f.parent_id IS NULL AND f.name_key IS NOT NULL
+         UNION ALL
+         SELECT c.id, fp.path || '/' || c.name::text FROM folders c JOIN fp ON c.parent_id = fp.id
+          WHERE c.name_key IS NOT NULL
+     ),
+     pathed AS (
+         SELECT i.id AS item_id, pr.name || '/' || COALESCE(fp.path || '/', '') || fl.filename AS path
+           FROM items i
+           JOIN projects pr ON pr.id = i.project_id AND pr.name_key IS NOT NULL
+           JOIN files fl ON fl.item_id = i.id
+           LEFT JOIN fp ON fp.id = i.folder_id
+          WHERE i.org_id = $1 AND i.path_key IS NOT NULL
+            AND (i.folder_id IS NULL OR fp.id IS NOT NULL)
+     )";
+
+/// One item with a path: its id and the path as stored.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PathRow {
+    pub item_id: Uuid,
+    pub path: String,
+}
+
+/// One page of items that have a path, sorted by path, and the total of such items.
+pub async fn item_paths_page(
+    pool: &PgPool,
+    org_id: Uuid,
+    offset: i64,
+    limit: i64,
+) -> Result<(Vec<PathRow>, i64), PdmError> {
+    let rows = sqlx::query_as::<_, PathRow>(&format!(
+        "{PATHED_ITEMS} SELECT item_id, path FROM pathed ORDER BY path, item_id LIMIT $2 OFFSET $3"
+    ))
+    .bind(org_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let total: i64 = sqlx::query_scalar(&format!("{PATHED_ITEMS} SELECT count(*) FROM pathed"))
+        .bind(org_id)
+        .fetch_one(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok((rows, total))
+}
+
+/// The head version of one item. `version` is the same object as `head_version` in
+/// `GET /items/{id}`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ItemHeadVersion {
+    pub item_id: Uuid,
+    #[sqlx(flatten)]
+    pub version: pdm_core::VersionDetail,
+}
+
+/// The head version of each of the given items. An item with no version has no row.
+pub async fn head_version_details(pool: &PgPool, item_ids: &[Uuid]) -> Result<Vec<ItemHeadVersion>, PdmError> {
+    let mut heads = sqlx::query_as::<_, ItemHeadVersion>(&format!(
+        "SELECT DISTINCT ON (f.item_id) f.item_id, {VERSION_DETAIL_COLUMNS} {VERSION_DETAIL_JOINS}
+          WHERE f.item_id = ANY($1)
+          ORDER BY f.item_id, v.seq DESC"
+    ))
+    .bind(item_ids)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    for head in &mut heads {
+        head.version.filename = pdm_core::version_filename(&head.version.filename, &head.version.native_format);
+    }
+    Ok(heads)
+}
+
+/// A live lease with its holder, for `GET /items/paths`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PathLease {
+    pub item_id: Uuid,
+    pub user_id: Uuid,
+    pub display_name: String,
+    pub email: String,
+    pub workstation: String,
+    pub acquired_at: DateTime<Utc>,
+    pub lease_expires_at: DateTime<Utc>,
+}
+
+/// The live leases on the given items, with their holders.
+pub async fn path_leases(pool: &PgPool, item_ids: &[Uuid]) -> Result<Vec<PathLease>, PdmError> {
+    sqlx::query_as::<_, PathLease>(
+        "SELECT l.item_id, l.user_id, u.display_name, u.email, l.workstation, l.acquired_at, l.lease_expires_at
+           FROM file_locks l JOIN users u ON u.id = l.user_id
+          WHERE l.item_id = ANY($1) AND l.lease_expires_at > now()",
+    )
+    .bind(item_ids)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// A new item at a project path, in one transaction. The project must exist. Missing folders
+/// are made. The path is checked free (`path_taken`, 409) and the item and its file record are
+/// written. The file record reserves the path through the key columns of migration 0051.
+///
+/// The project's advisory lock (`pdm-names:<project id>`, the same key the triggers use) keeps
+/// two path changes in one project apart. A clash that the database still finds is a unique
+/// violation, which the API turns into 409.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_item_at_path(
+    pool: &PgPool,
+    org_id: Uuid,
+    owner_id: Uuid,
+    path: &str,
+    parts: &ProjectPathParts,
+    part_number: &str,
+    description: &str,
+    classification: &str,
+    mime: &str,
+) -> Result<Item, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let project_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM projects WHERE org_id = $1 AND name_key = lower($2)")
+            .bind(org_id)
+            .bind(&parts.project)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+    let Some(project_id) = project_id else {
+        return Err(PdmError::not_found_because("no_project", format!("project {:?}", parts.project)));
+    };
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pdm-names:' || $1::text))")
+        .bind(project_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+
+    let mut parent: Option<Uuid> = None;
+    for name in &parts.folders {
+        let existing: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM folders
+             WHERE project_id = $1 AND parent_id IS NOT DISTINCT FROM $2 AND name_key = lower($3)",
+        )
+        .bind(project_id)
+        .bind(parent)
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+        let id = match existing {
+            Some(id) => id,
+            None => sqlx::query_scalar(
+                "INSERT INTO folders (org_id, project_id, parent_id, name) VALUES ($1, $2, $3, $4)
+                 RETURNING id",
+            )
+            .bind(org_id)
+            .bind(project_id)
+            .bind(parent)
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?,
+        };
+        parent = Some(id);
+    }
+
+    let taken: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM items
+         WHERE project_id = $1 AND folder_id IS NOT DISTINCT FROM $2 AND path_key = lower($3)",
+    )
+    .bind(project_id)
+    .bind(parent)
+    .bind(&parts.file)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if taken.is_some() {
+        return Err(PdmError::conflict_because("path_taken", format!("{path} is already in the PDM")));
+    }
+
+    let item = sqlx::query_as::<_, Item>(
+        "INSERT INTO items (org_id, project_id, folder_id, part_number, description, classification, owner_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id, org_id, project_id, folder_id, part_number, description, classification, doc_id,
+                   lifecycle_state, owner_id, created_at, updated_at, archived_at",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .bind(parent)
+    .bind(part_number)
+    .bind(description)
+    .bind(classification)
+    .bind(owner_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    sqlx::query("INSERT INTO files (item_id, filename, mime_type) VALUES ($1, $2, $3)")
+        .bind(item.id)
+        .bind(&parts.file)
+        .bind(mime)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(item)
 }

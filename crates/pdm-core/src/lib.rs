@@ -186,6 +186,92 @@ pub fn check_name(what: &str, name: &str) -> Result<(), PdmError> {
     }
 }
 
+/// A project path, `Project/folder/.../file`, split into its parts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectPathParts {
+    pub project: String,
+    pub folders: Vec<String>,
+    pub file: String,
+}
+
+/// Split and check a project path. Parts are separated by `/` only. The path needs at least a
+/// project and a file name, and each part must pass [`name_problem`]. A bad part answers 400 with
+/// reason `bad_name`. A path with too few parts answers 400 with no reason.
+pub fn split_project_path(path: &str) -> Result<ProjectPathParts, PdmError> {
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() < 2 {
+        return Err(PdmError::BadRequest(format!(
+            "path {path:?} needs a project and a file name: Project/folder/file"
+        )));
+    }
+    for part in &parts {
+        if let Some(problem) = name_problem(part) {
+            return Err(PdmError::BadRequestBecause {
+                reason: "bad_name",
+                message: format!("path part {part:?} {problem}."),
+            });
+        }
+    }
+    let last = parts.len() - 1;
+    Ok(ProjectPathParts {
+        project: parts[0].to_string(),
+        folders: parts[1..last].iter().map(|s| s.to_string()).collect(),
+        file: parts[last].to_string(),
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod path_tests {
+    use super::*;
+
+    fn bad_name_message(path: &str) -> String {
+        match split_project_path(path) {
+            Err(PdmError::BadRequestBecause { reason: "bad_name", message }) => message,
+            other => panic!("{path:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_path_needs_a_project_and_a_file_name() {
+        let parts = split_project_path("Paths/Bracket.sc").unwrap();
+        assert_eq!(parts.project, "Paths");
+        assert!(parts.folders.is_empty());
+        assert_eq!(parts.file, "Bracket.sc");
+        assert!(matches!(split_project_path("Paths"), Err(PdmError::BadRequest(_))));
+        assert!(matches!(split_project_path(""), Err(PdmError::BadRequest(_))));
+    }
+
+    #[test]
+    fn folders_sit_between_the_project_and_the_file() {
+        let parts = split_project_path("P/Sub/Deep/Bracket.sc").unwrap();
+        assert_eq!(parts.folders, vec!["Sub".to_string(), "Deep".to_string()]);
+        assert_eq!(parts.file, "Bracket.sc");
+    }
+
+    #[test]
+    fn only_the_slash_separates_parts() {
+        assert!(split_project_path("P\\Sub\\Bracket.sc").is_err());
+        assert_eq!(bad_name_message("P\\Sub/Bracket.sc"), "path part \"P\\\\Sub\" has a character that is not allowed: < > : \" / \\ | ? * or a control character.");
+    }
+
+    #[test]
+    fn a_bad_part_gives_its_problem() {
+        assert_eq!(
+            bad_name_message("P/CON/Bracket.sc"),
+            "path part \"CON\" is a reserved device name such as CON."
+        );
+        assert_eq!(bad_name_message("P/Trail./x.sc"), "path part \"Trail.\" ends in a dot or a space.");
+    }
+
+    #[test]
+    fn empty_parts_are_refused() {
+        assert_eq!(bad_name_message("P//Bracket.sc"), "path part \"\" is empty.");
+        assert_eq!(bad_name_message("P/Sub/"), "path part \"\" is empty.");
+        assert_eq!(bad_name_message("/Bracket.sc"), "path part \"\" is empty.");
+    }
+}
+
 #[cfg(test)]
 mod name_tests {
     use super::*;

@@ -18,7 +18,7 @@ Base URL in the dev image: `http://<host>:8080`.
 - `GET /capabilities`: public. `{ api, version, features }`. `api` is the API version, an integer (now `1`).
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
   that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
-  `events_stream`, `laser_nests` and `nc_programs`. A client keeps its old behavior for a feature that is not in the list.
+  `events_stream`, `item_paths`, `laser_nests` and `nc_programs`. A client keeps its old behavior for a feature that is not in the list.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -116,7 +116,29 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
 - `PUT /projects/{id}/main-assembly` `{ item_id? }` → `{ project }` — set a project's **main assembly** (the
   item the BOM is built off); `item_id: null` clears it. The item must belong to the project. The
   project's cover image is this item's thumbnail; `Project` responses now include `main_assembly_id`.
-- `GET /items/{id}` — item detail (incl. head version).
+- `GET /items/{id}` — item detail (incl. head version). `path` is the item's project path, the stored names
+  joined with `/`, or null when the item has no path (no file record, or a name with no key).
+- `GET /items/by-path?path=Project/folder/file` (any signed-in staff user) → the answer of `GET /items/{id}`, with its
+  `path`, plus `head_blob`. `head_blob` is `{ sha256, size_bytes }` of
+  the head version, or null when the item has no version. The separator is `/` only. The path needs at least
+  two parts. Each part must pass the name rules. Names compare without case. A bad part gets `400` with reason
+  `bad_name`, and a path with one part gets `400`. `404` with reason `no_project` when no project has the first
+  name. `404` with reason `no_item` when a folder or the item is missing. A row with no name key has no path and
+  is not found.
+- `POST /items/by-path` `{ path, part_number?, description?, classification?, mime_type? }` (editor) → the answer
+  of `GET /items/by-path` for the new item, with `head_blob: null`. The item has no version yet. The server makes
+  the missing folders and the item in one transaction. It takes the project's lock first, then checks that no
+  item has the path. A path with an item gets `409` with reason `path_taken` and the message "<path> is already in
+  the PDM". `404` with reason `no_project` when the project is missing (projects are made in the portal). Without
+  a part number, the server numbers the item as `POST /projects/{id}/items` does. A name clash gets `409` with
+  reason `name_taken`. The audit event is `item.created`, with the path in its detail.
+- `GET /items/paths?offset=0&limit=500` (any signed-in staff user) → `{ items, total, offset, limit }`. `items` are
+  the items of the caller's organization that have a path, sorted by path. `limit` is 1 to 2000, default 500, and
+  `offset` defaults to 0. Each row is `{ item_id, path, head, lock }`:
+  - `head` is null when the item has no version. Otherwise it is the head version, the same object as
+    `head_version` in `GET /items/{id}`.
+  - `lock` is null, or the live lease: `{ user_id, display_name, email, workstation, acquired_at, lease_expires_at }`.
+- The three path routes are closed to outside accounts (`403`).
 - `GET /items/{id}/where-used` → `{ where_used: { nc_programs, nests, production_jobs }, limit }`: the
   manufacturing records that pin a version of the item, newest first, at most `limit` rows in each list.
   Each row carries the pinned version (`version_seq`, `version`, `revision`). Nests come one row per nest
