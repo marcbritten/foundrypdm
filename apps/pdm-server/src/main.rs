@@ -69,6 +69,11 @@ async fn main() -> Result<(), MainError> {
         pdm_api::secrets::SettingsKey::NotSet => info!("settings key: not set"),
         pdm_api::secrets::SettingsKey::Broken(reason) => warn!("settings key: broken ({reason})"),
     }
+    // PDM_SETTINGS_KEY_REQUIRED refuses a new mail secret while no key is set. Read once here.
+    let settings_key_required = pdm_api::secrets::key_required_from_env();
+    if settings_key_required && matches!(settings_key, pdm_api::secrets::SettingsKey::NotSet) {
+        warn!("PDM_SETTINGS_KEY_REQUIRED is on and no settings key is set, so new mail secrets will be refused until a key is set");
+    }
     if let Some(mode) = pdm_api::secrets::loose_key_file_mode() {
         warn!(
             mode = format!("{mode:o}"),
@@ -244,6 +249,7 @@ async fn main() -> Result<(), MainError> {
         auth: std::sync::Arc::new(pdm_api::AuthPolicy::from_env()),
         events: pdm_api::EventHub::default(),
         settings_key,
+        settings_key_required,
         public_url,
         oidc,
         scim,

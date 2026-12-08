@@ -265,6 +265,19 @@ test("a refused save shows the server message under the form and starts nothing"
   assert.equal(h.toasts.length, 0, "no toast for a refusal shown under the form");
 });
 
+test("a refused mail save shows the key-required message under the form and says what to do", async () => {
+  const message = "The new mail secret was not saved. No settings key is set, and PDM_SETTINGS_KEY_REQUIRED is on. Set PDM_SETTINGS_KEY_FILE to a key file, then restart the server. See \"Settings key\" in docs/docker-server.md.";
+  const refused = Object.assign(new Error("conflict: " + message), { status: 409, reason: "settings_key_not_set", detail: message });
+  const h = wire({ api: async () => { throw refused; } });
+  h.ctx.wireMail(h.view);
+  h.d.$("mail-pass").value = "new-pw";
+  await h.d.$("mail-save").onclick();
+  assert.equal(h.d.$("mail-err").textContent, message);
+  assert.match(h.d.$("mail-err").textContent, /PDM_SETTINGS_KEY_FILE/);
+  assert.match(h.d.$("mail-err").textContent, /docs\/docker-server\.md/);
+  assert.equal(h.toasts.length, 0, "no toast for a refusal shown under the form");
+});
+
 test("a refused start shows the server message and removes the secret", async () => {
   const detail = "Save the client ID and secret first.";
   const h = wire({ session: {}, api: async (m, p) => {

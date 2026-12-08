@@ -83,6 +83,7 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_GOOGLE_ISSUER_OVERRIDE` | unset | Replaces the Google issuer address of the signed-in Google mail mode. Read only with `PDM_MAIL_OAUTH_TEST=1`. Tests only. |
 | `PDM_GMAIL_API_BASE` | unset | Replaces the Gmail API address. Read only with `PDM_MAIL_OAUTH_TEST=1`. Tests only. |
 | `PDM_SETTINGS_KEY_FILE` | unset | File that holds the settings key. It seals the SMTP password and the JMAP token. Read once at start. See "Settings key". |
+| `PDM_SETTINGS_KEY_REQUIRED` | `off` | When `1` or `true`, a new SMTP password or JMAP token is refused while no settings key is set (409, `settings_key_not_set`). A save that sends no new secret still works. |
 | `PDM_WEB_UPDATE_HOURS` | `6` | Hours between SolidCraft web release checks |
 | `PDM_CRAFT_UPDATE` | `1` | Auto-update the bundled ArtCraft editors (PdfCraft / CadCraft, boot + every 6 h); `0` opts out |
 | `PDM_CRAFT_UPDATE_HOURS` | `6` | Hours between ArtCraft editor release checks |
@@ -187,7 +188,7 @@ Set `PDM_S3_*` to AWS, MinIO, Garage, etc. Create the bucket before starting PDM
 
 ### Settings key
 
-When a settings key is set, the SMTP password and the JMAP token are stored sealed, with AES-256-GCM. The server seals them with a key that it reads from a file outside the database. Set `PDM_SETTINGS_KEY_FILE` to the path of that file. You choose the path. Without a key, the secrets are stored in plain text, as before. A mailbox sign-in is the exception: a connect needs a ready key, and a new OAuth client secret needs one too. The refresh token of a mailbox is a long-lived grant to send mail, so it is never stored in plain text. See [Mail accounts](mail-accounts.md).
+When a settings key is set, the SMTP password and the JMAP token are stored sealed, with AES-256-GCM. The server seals them with a key that it reads from a file outside the database. Set `PDM_SETTINGS_KEY_FILE` to the path of that file. You choose the path. Without a key, the secrets are stored in plain text, as before. With `PDM_SETTINGS_KEY_REQUIRED` on, a new secret is refused in place of that, and the start log says so. A mailbox sign-in is the exception: a connect needs a ready key, and a new OAuth client secret needs one too. The refresh token of a mailbox is a long-lived grant to send mail, so it is never stored in plain text. See [Mail accounts](mail-accounts.md).
 
 The file holds 64 hex characters, which is one 32-byte key. Make it with:
 
