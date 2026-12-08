@@ -375,6 +375,7 @@ mod tests {
             ("GET", "/items/{item_id}/properties"),
             ("GET", "/items/{item_id}/comments"),
             ("GET", "/projects/{project_id}/members"),
+            ("GET", "/paths/problems"),
             ("PUT", "/projects/{project_id}/members/{user_id}"),
             ("DELETE", "/projects/{project_id}/members/{user_id}"),
             ("PUT", "/users/{user_id}/kind"),

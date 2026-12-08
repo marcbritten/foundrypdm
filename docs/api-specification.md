@@ -81,12 +81,30 @@ Base URL in the dev image: `http://<host>:8080`.
 - `GET /me/settings`, `PUT /me/settings` — per-user jsonb payload (`{ payload }`). SolidCraft
   syncs its Prefs here.
 
+### Name rules (`name_problem` in `crates/pdm-core/src/lib.rs`)
+Projects, folders and files use one rule set.
+1. A name is 1 to 255 bytes.
+2. A name has no control character. It has none of these: `< > : " / \ | ? *`.
+3. A name does not end in a dot or a space. It is not `.` or `..`.
+4. A name is not a Windows device name: `CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9` or `LPT1` to `LPT9`. The check ignores case and an extension, so `con.txt` is refused.
+5. Two names in one place that differ only by case are one name. The places are:
+   - projects in one organization.
+   - folders in one parent folder, or at the project root.
+   - file names in one folder, or at the project root.
+   - a folder and a file beside each other.
+
+A create or a rename that breaks rules 1 to 4 gets `400` with `error.reason` `bad_name`. The message names the kind of name and the problem, for example "Folder name ends in a dot or a space." A name that clashes under rule 5 gets `409` with `error.reason` `name_taken`.
+
+These routes check the rules: `POST /projects`, `PATCH /projects/{id}`, `POST /projects/{id}/folders`, `POST /items/{id}/checkin` (when the request sends a non-empty `filename`) and the Onshape send to PDM. A check-in with an empty `filename` stores no file name, so the item has no path. The database enforces rule 5 for every write, through unique indexes and triggers (migration `0051_name_rules.sql`). Reads are not checked.
+
+Data from before the rules can break a rule. Such a row keeps no name key, and the upgrade does not stop. `GET /paths/problems` lists these rows. An admin renames them.
+
 ### Projects / folders / items
 - `GET /projects` → `{ projects: [ {id, name, description, external_ids, ...} ] }`. `external_ids` maps each system name to its ID value (`{}` when there is none).
 - `GET /projects/{id}` → `{ project }`, with the same `external_ids` field. `404` for an unknown project or one of another organization.
 - `GET /projects/item-counts` → `{ item_counts: { "<project id>": n } }`: the item count of every project of the
   caller's organization in one request. Archived items count. A project with no items has 0.
-- `POST /projects` `{ name, description?, external_ids? }` → `{ project, created }`. Needs the editor role. `external_ids` maps system names to ID values. When an ID value already names a project, the reply returns that project with `created: false` and changes nothing. A name already in use gets `409`.
+- `POST /projects` `{ name, description?, external_ids? }` → `{ project, created }`. Needs the editor role. `external_ids` maps system names to ID values. When an ID value already names a project, the reply returns that project with `created: false` and changes nothing. A name already in use gets `409` with reason `name_taken`. A bad name gets `400` with reason `bad_name`. See Name rules.
 - `GET /projects/{id}/items` → `{ items: [ItemSummary] }`. **ItemSummary** includes
   `part_number`, `description`, `classification`, `lifecycle_state`, `doc_id`, `head_version_seq`,
   `head_version`, `head_revision`, `latest_revision`, `modified_by`, `locked_by`, and (new) `filename`, `mime_type`.
@@ -222,6 +240,7 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   `docker-server.md`. The stream has no `project` filter.
 
 ### Admin (Phase-1)
+- `GET /paths/problems` (admin) → `{ projects: [...], folders: [...], items: [...] }` for the caller's organization. Each row has `id`, its `name` (an item row has `file_name`), its place (`project_id`, and `parent_id` for a folder or `folder_id` for an item) and `reason`. The reason is the name rule that the name breaks, or "Another name in this place differs only by case." An item with a folder of its file name beside it has the reason "A folder with this name is beside it." Only rows with no name key are listed (see Name rules). An item with no file is not listed: it gets its key at its first check-in. A save that keeps an old name does not check it, so a row in this list can still be saved until an admin renames it. The list has no paging.
 - `POST /users` — create a user. `POST /users/{id}/tokens` — issue a token.
 - `PUT /users/{id}` — admin updates a member's `display_name`, `role`, or `active`
   status within the current organization. Set `active: false` to disable access

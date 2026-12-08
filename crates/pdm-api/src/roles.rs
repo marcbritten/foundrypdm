@@ -190,6 +190,8 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/users/{user_id}/sso-link/confirm", Admin),
     ("DELETE", "/users/{user_id}/sso-link", Admin),
     ("GET", "/projects/{project_id}/members", Admin),
+    // Name problems: projects, folders and items with no name key, for an admin to rename.
+    ("GET", "/paths/problems", Admin),
     // Leaver sync: the admin's view of the SCIM link (the card on the admin page).
     ("GET", "/scim/status", Admin),
     ("PUT", "/projects/{project_id}/members/{user_id}", Admin),

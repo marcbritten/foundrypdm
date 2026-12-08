@@ -33,6 +33,9 @@ pub enum PdmError {
     /// A 404 with a machine-readable `reason` (see [`PdmError::reason`]) beside the message.
     #[error("not found: {message}")]
     NotFoundBecause { reason: &'static str, message: String },
+    /// A 400 with a machine-readable `reason` (see [`PdmError::reason`]) beside the message.
+    #[error("bad request: {message}")]
+    BadRequestBecause { reason: &'static str, message: String },
     #[error("authentication failed")]
     AuthFailed,
     /// A web sign-in that was idle too long or reached its lifetime.
@@ -83,8 +86,9 @@ impl PdmError {
     /// `error.reason`.
     pub fn reason(&self) -> Option<&'static str> {
         match self {
-            Self::ConflictBecause { reason, .. } => Some(reason),
-            Self::NotFoundBecause { reason, .. } => Some(reason),
+            Self::ConflictBecause { reason, .. }
+            | Self::NotFoundBecause { reason, .. }
+            | Self::BadRequestBecause { reason, .. } => Some(reason),
             _ => None,
         }
     }
@@ -98,7 +102,7 @@ impl PdmError {
             Self::SessionExpired => 401,
             Self::BadCredentials => 401,
             Self::Forbidden(_) => 403,
-            Self::BadRequest(_) => 400,
+            Self::BadRequest(_) | Self::BadRequestBecause { .. } => 400,
             Self::IntegrityMismatch { .. } => 422,
             Self::Validation(_) => 422,
             Self::Cancelled => 409,
@@ -118,7 +122,7 @@ impl PdmError {
             Self::SessionExpired => "session_expired",
             Self::BadCredentials => "bad_credentials",
             Self::Forbidden(_) => "forbidden",
-            Self::BadRequest(_) => "bad_request",
+            Self::BadRequest(_) | Self::BadRequestBecause { .. } => "bad_request",
             Self::IntegrityMismatch { .. } => "integrity_mismatch",
             Self::Validation(_) => "validation",
             Self::Cancelled => "cancelled",
@@ -128,6 +132,130 @@ impl PdmError {
             Self::TooManyRequests { .. } => "too_many_requests",
             Self::LinkUnusable => "link_unusable",
         }
+    }
+}
+
+// ── Names ────────────────────────────────────────────────────────────────
+
+/// Why `name` can't be a project, folder or file name, or `None` when it can.
+///
+/// One rule set for every client. A name is 1 to 255 bytes, has no control character and none
+/// of `<>:"/\|?*`, does not end in a dot or a space, is not `.` or `..`, and is not a reserved
+/// Windows device name (`CON`, `COM1`, `LPT9` and so on), also with an extension. The text is a
+/// short reason that follows "<what> name ".
+pub fn name_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("is empty");
+    }
+    if name.len() > 255 {
+        return Some("is longer than 255 bytes");
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+    {
+        return Some("has a character that is not allowed: < > : \" / \\ | ? * or a control character");
+    }
+    if name == "." || name == ".." {
+        return Some("is . or ..");
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Some("ends in a dot or a space");
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    if reserved {
+        return Some("is a reserved device name such as CON");
+    }
+    None
+}
+
+/// Check a name before a write. `what` names the kind of name ("Project", "Folder", "File").
+/// A bad name answers 400 with reason `bad_name` and a message such as "Folder name ends in a
+/// dot or a space."
+pub fn check_name(what: &str, name: &str) -> Result<(), PdmError> {
+    match name_problem(name) {
+        None => Ok(()),
+        Some(problem) => Err(PdmError::BadRequestBecause {
+            reason: "bad_name",
+            message: format!("{what} name {problem}."),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_name_is_refused() {
+        assert_eq!(name_problem(""), Some("is empty"));
+    }
+
+    #[test]
+    fn a_name_is_at_most_255_bytes() {
+        assert!(name_problem(&"a".repeat(255)).is_none());
+        assert_eq!(name_problem(&"a".repeat(256)), Some("is longer than 255 bytes"));
+        // 128 two-byte letters are 256 bytes, though only 128 characters.
+        assert_eq!(name_problem(&"é".repeat(128)), Some("is longer than 255 bytes"));
+    }
+
+    #[test]
+    fn separators_and_windows_characters_are_refused() {
+        for bad in ["a<b", "a>b", "a:b", "a\"b", "a/b", "a\\b", "a|b", "a?b", "a*b", "a\tb", "a\u{7f}b"] {
+            assert_eq!(
+                name_problem(bad),
+                Some("has a character that is not allowed: < > : \" / \\ | ? * or a control character"),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dot_or_a_space_at_the_end_is_refused() {
+        assert_eq!(name_problem("Trail."), Some("ends in a dot or a space"));
+        assert_eq!(name_problem("Trail "), Some("ends in a dot or a space"));
+    }
+
+    #[test]
+    fn a_dot_name_is_refused() {
+        assert_eq!(name_problem("."), Some("is . or .."));
+        assert_eq!(name_problem(".."), Some("is . or .."));
+    }
+
+    #[test]
+    fn a_reserved_device_name_is_refused_with_or_without_case_or_extension() {
+        for bad in ["CON", "con", "PRN", "aux", "NUL", "COM1", "com9", "LPT1", "Lpt5", "con.txt", "Lpt1.sc", "NUL.tar.gz"] {
+            assert_eq!(name_problem(bad), Some("is a reserved device name such as CON"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_that_only_look_like_device_names_are_allowed() {
+        for good in ["COM0", "COM10", "LPT", "CONTROL", "console", "Nuts", "auxiliary.sc", "com1x"] {
+            assert!(name_problem(good).is_none(), "{good}");
+        }
+    }
+
+    #[test]
+    fn good_names_pass() {
+        for good in ["Bracket", "Bracket Plate 2", "v1.2.sc", "Ünïcode Teil", "件", "a.b.c", ".hidden", "Parts"] {
+            assert!(name_problem(good).is_none(), "{good}");
+        }
+    }
+
+    #[test]
+    fn check_name_gives_a_bad_name_reason_and_a_plain_message() {
+        let err = check_name("Folder", "Trail.").err();
+        assert_eq!(err.as_ref().and_then(PdmError::reason), Some("bad_name"));
+        assert_eq!(
+            err.map(|e| e.to_string()),
+            Some("bad request: Folder name ends in a dot or a space.".to_string())
+        );
+        assert!(check_name("Folder", "Parts").is_ok());
     }
 }
 

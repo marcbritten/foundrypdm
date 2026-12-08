@@ -119,7 +119,7 @@ async fn check_in(c: &Client, token: &str, item: &str, base: Option<i64>) -> Str
         token,
         Some(json!({
             "sha256": blob["blob"]["sha256"],
-            "filename": "part.step",
+            "filename": format!("part-{item}.step"),
             "base_version": base,
         })),
     )
