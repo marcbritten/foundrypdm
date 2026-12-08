@@ -5952,8 +5952,9 @@ function ncNoteField(value){
 // The release dialog asks for an optional note and sends { note }. When the server answers 409
 // with reason needs_acknowledge (the source has a newer version), the dialog shows the server's
 // message and a second dialog offers "Release anyway", which sends acknowledge. Cancel sends
-// nothing. Resolves true when the program was released, false when the user cancelled.
-async function releaseNcProgramFlow(send){
+// nothing. Resolves true when the program was released, false when the user cancelled. The
+// optional program names its failed checks in the second dialog.
+async function releaseNcProgramFlow(send, program){
   let note = "";
   const first = await openModal("Release NC program", [ncNoteField("")], { label:"Release", busyLabel:"Releasing…",
     onSubmit: async v => {
@@ -5966,7 +5967,7 @@ async function releaseNcProgramFlow(send){
   const again = await openModal("Release anyway?", [ncNoteField(note)],
     { label:"Release anyway", busyLabel:"Releasing…",
       onSubmit: async v => { await send({ note: v.note || "", acknowledge: true }); return true; } },
-    "<p>" + esc(first.message) + "</p>");
+    "<p>" + esc(first.message) + "</p>" + ncFailedChecksHTML((program || {}).checks));
   return again !== null;
 }
 // The release log of one NC program. Each event shows the action, the user, the time and the note.
@@ -5986,13 +5987,26 @@ function ncFileButtons(p, canEdit){
     (canEdit ? "<button class='small' data-ncl='" + esc(p.id) + "'>Pulls</button> " : "") +
     (canEdit ? "<button class='small' data-nfe='" + esc(p.id) + "'>Floor edits</button> " : "");
 }
-// The generator, its version and the warning count of an NC program row. Empty when none is set.
+// The failed checks of an NC program: the check name and its detail. Empty when none failed.
+// Every server text is escaped.
+function ncFailedChecksHTML(checks){
+  const failed = (Array.isArray(checks) ? checks : []).filter(c => !c.passed);
+  if (!failed.length) return "";
+  return "<ul class='dim'>" + failed.map(c => "<li><span class='mono'>" + esc(String(c.name || "")) + "</span>" +
+    (c.detail ? " · " + esc(String(c.detail)).replace(/\n/g, "<br>") : "") + "</li>").join("") + "</ul>";
+}
+// The generator, its version, the warning count and the checks of an NC program row. Empty when
+// none is set. A failed check shows its count and its names. When every check passed, it says so.
 function ncProvenanceHTML(p){
   const parts = [];
   if (p.generator) parts.push(esc(p.generator) + (p.generator_version ? " " + esc(p.generator_version) : ""));
   const n = (p.warnings || []).length;
   if (n) parts.push("<span class='state outdated'>" + n + (n === 1 ? " warning" : " warnings") + "</span>");
-  return parts.length ? "<div class='dim'>" + parts.join(" · ") + "</div>" : "";
+  const checks = Array.isArray(p.checks) ? p.checks : [];
+  const failed = checks.filter(c => !c.passed).length;
+  if (failed) parts.push("<span class='state outdated'>" + failed + (failed === 1 ? " failed check" : " failed checks") + "</span>");
+  else if (checks.length) parts.push("All " + checks.length + " checks passed");
+  return parts.length ? "<div class='dim'>" + parts.join(" · ") + "</div>" + ncFailedChecksHTML(checks) : "";
 }
 // The inputs of an NC program: role, item, version number, short digest, and a mark for a newer
 // version. nameOf gives the item's name for an item id. Every server text is escaped.
@@ -6009,12 +6023,23 @@ function ncInputsHTML(inputs, nameOf){
 }
 // The floor-edit log of an NC program: when noticed, who, the digest after the edit, the counts,
 // the note and the changed lines with their marks. Every server text is escaped.
+// The computer, the user on it, the file name and the file time of a floor edit. Only the parts
+// that the client sent are shown.
+function ncFloorEditOriginHTML(e){
+  const parts = [];
+  if (e.workstation) parts.push("Computer " + esc(e.workstation));
+  if (e.os_user) parts.push("User " + esc(e.os_user));
+  if (e.file_name) parts.push("File " + esc(e.file_name));
+  if (e.file_modified_at) parts.push("File time " + esc(fmtTime(e.file_modified_at)));
+  return parts.length ? "<div class='dim'>" + parts.join(" · ") + "</div>" : "";
+}
 function ncFloorEditsHTML(edits){
   if (!edits.length) return "<p class='muted'>No floor edits yet.</p>";
   return "<ol>" + edits.map(e =>
     "<li><strong>" + esc(fmtTime(e.noticed_at)) + "</strong> · " + esc(e.recorded_by_name || "Removed user") +
     " · <span class='mono'>" + esc(String(e.sha256_after || "").slice(0, 12)) + "</span>" +
     " · " + esc(String(e.lines_added ?? "?")) + " added, " + esc(String(e.lines_removed ?? "?")) + " removed" +
+    ncFloorEditOriginHTML(e) +
     (e.note ? "<div class='dim' style='white-space:pre-line'>" + esc(e.note) + "</div>" : "") +
     (Array.isArray(e.lines) && e.lines.length
       ? "<pre class='mono' style='white-space:pre-wrap'>" +
@@ -6168,7 +6193,8 @@ async function viewMfg(v){
   const step = to => STEP[to] || ["Saving…", "Could not change the status"];
   v.querySelectorAll("[data-ncr]").forEach(b => b.addEventListener("click", async () => {
     if (b.disabled) return;
-    try { if (await releaseNcProgramFlow(body => api("POST", "/nc-programs/" + b.dataset.ncr + "/release", body))) render(false); }
+    const program = ncs.find(n => n.id === b.dataset.ncr) || {};
+    try { if (await releaseNcProgramFlow(body => api("POST", "/nc-programs/" + b.dataset.ncr + "/release", body), program)) render(false); }
     catch(e){ toast("Could not release the NC program: " + e.message, "err"); }
   }));
   v.querySelectorAll("[data-ncw]").forEach(b => b.addEventListener("click", async () => {

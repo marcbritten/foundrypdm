@@ -23,7 +23,7 @@ function loadFunctions(names, globals){
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[c]);
 const fmtTime = () => "just now";
 
-const ctx = loadFunctions(["ncFileButtons", "ncFloorEditsHTML"], { esc, fmtTime });
+const ctx = loadFunctions(["ncFileButtons", "ncFloorEditsHTML", "ncFloorEditOriginHTML"], { esc, fmtTime });
 const program = { id: "p1", released: true, gcode_sha256: "a".repeat(64) };
 
 test("Floor edits shows for an editor only", () => {

@@ -1199,6 +1199,11 @@ pub struct NcProgram {
     pub generator_version: Option<String>,
     /// Messages the generator raised for this program. Empty when none.
     pub warnings: Vec<String>,
+    /// The checks the generator ran on this program: one object with `name`, `passed` and
+    /// `detail` for each. Empty when none.
+    pub checks: serde_json::Value,
+    /// How many checks did not pass. A release needs an acknowledge when this is more than 0.
+    pub failed_checks: i32,
     /// The user who recorded the program. NULL when none or the user was removed.
     pub created_by: Option<Uuid>,
 }
