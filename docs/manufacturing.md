@@ -52,6 +52,10 @@ linkage to machines (which machines hold which tools).
 
 Each release and each withdrawal of an NC program adds one row to its release log. The row names the user, the time and an optional note. The log keeps its rows when the user is removed. A program with a newer source version needs acknowledge before it is released. The Manufacturing page shows the log behind the History button.
 
+### Shop-floor pull
+
+A released NC program with a G-code file has a Download button. Each download adds one row to the pull log, with the user, the time and the file digest. Editors see the Pulls button, which opens that log. Viewers and operators see released programs only. Editors and admins see every program. Creating a program does not check its G-code digest. If no upload has that digest, the file route answers 409 `no_program_file`.
+
 ## Production & Inspection
 - **Production job:** a run of a part revision on a machine with a tool list + program + operator.
 - **Inspection:** plan + results (against the part's `properties`/measurements), traceable to a job.

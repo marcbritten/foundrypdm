@@ -229,6 +229,20 @@ async fn e2e_where_used_lists_programs_nests_and_jobs_with_their_versions() {
         .expect("nest id")
         .to_string();
 
+    // Below the editor role, an unreleased NC program is not listed. The editor releases it.
+    let (s, v) = where_used(&c, &viewer, item).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["where_used"]["nc_programs"], json!([]), "unreleased: {v}");
+    let (s, rel) = send(
+        &c,
+        Method::POST,
+        &format!("/nc-programs/{nc}/release"),
+        &admin_token(),
+        Some(json!({})),
+    )
+    .await;
+    assert!(s.is_success(), "release the NC program: {s} {rel}");
+
     // A viewer reads the same lists, each row with the version it uses.
     let (s, v) = where_used(&c, &viewer, item).await;
     assert_eq!(s, StatusCode::OK, "{v}");

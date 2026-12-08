@@ -6820,7 +6820,10 @@ pub async fn create_nc_program(
     post_processor_id: Option<Uuid>,
     post_processor_version: Option<&str>,
     gcode_sha256: Option<&str>,
+    file_name: Option<&str>,
 ) -> Result<NcProgram, PdmError> {
+    let file_name = file_name.map(clean_nc_file_name).transpose()?;
+    let gcode_sha256 = gcode_sha256.map(str::to_ascii_lowercase);
     let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
     let mut refs = vec![OrgRef::Item(item_id)];
     refs.extend(file_version_id.map(|version_id| OrgRef::ItemVersion {
@@ -6834,8 +6837,8 @@ pub async fn create_nc_program(
     require_org_refs(&mut conn, org_id, &refs).await?;
     sqlx::query_as::<_, NcProgram>(
         "INSERT INTO nc_programs (org_id, item_id, file_version_id, mfg_setup_id, cam_project_id,
-            machine_id, post_processor_id, post_processor_version, gcode_sha256)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *",
+            machine_id, post_processor_id, post_processor_version, gcode_sha256, file_name)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *",
     )
     .bind(org_id)
     .bind(item_id)
@@ -6846,9 +6849,140 @@ pub async fn create_nc_program(
     .bind(post_processor_id)
     .bind(post_processor_version)
     .bind(gcode_sha256)
+    .bind(file_name)
     .fetch_one(&mut *conn)
     .await
     .map_err(PdmError::Db)
+}
+
+/// The longest NC program file name, in characters.
+pub const NC_FILE_NAME_MAX_CHARS: usize = 255;
+
+/// Trim an NC program file name and check it. The name holds 1 to 255 characters and no slash,
+/// backslash or control character.
+pub fn clean_nc_file_name(name: &str) -> Result<String, PdmError> {
+    let trimmed = name.trim();
+    let len = trimmed.chars().count();
+    if len == 0 || len > NC_FILE_NAME_MAX_CHARS {
+        return Err(PdmError::Validation(format!(
+            "the file name must hold 1 to {NC_FILE_NAME_MAX_CHARS} characters"
+        )));
+    }
+    if trimmed.chars().any(|c| c == '/' || c == '\\' || c.is_control()) {
+        return Err(PdmError::Validation(
+            "the file name may not hold a slash, a backslash or a control character".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// One NC program of the organization, or None.
+pub async fn get_nc_program(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<NcProgram>, PdmError> {
+    sqlx::query_as::<_, NcProgram>("SELECT * FROM nc_programs WHERE org_id = $1 AND id = $2")
+        .bind(org_id)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// One row of the pull log: a download of an NC program's G-code file.
+/// `by_name` is the user's display name, or NULL when the user no longer exists.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct NcProgramPull {
+    pub id: i64,
+    pub sha256: String,
+    pub by_user: Option<Uuid>,
+    pub by_name: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// Add one pull row for a download of an NC program's G-code file.
+pub async fn record_nc_program_pull(
+    pool: &PgPool,
+    org_id: Uuid,
+    nc_program_id: Uuid,
+    sha256: &str,
+    by_user: Option<Uuid>,
+) -> Result<(), PdmError> {
+    sqlx::query(
+        "INSERT INTO nc_program_pulls (org_id, nc_program_id, sha256, by_user)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(org_id)
+    .bind(nc_program_id)
+    .bind(sha256)
+    .bind(by_user)
+    .execute(pool)
+    .await
+    .map(|_| ())
+    .map_err(PdmError::Db)
+}
+
+/// The pull log of one NC program, newest first. NotFound when the program is not in the
+/// organization.
+pub async fn list_nc_program_pulls(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Vec<NcProgramPull>, PdmError> {
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM nc_programs WHERE org_id = $1 AND id = $2")
+            .bind(org_id)
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    if exists.is_none() {
+        return Err(PdmError::NotFound(format!("NC program {id}")));
+    }
+    sqlx::query_as::<_, NcProgramPull>(
+        "SELECT p.id, p.sha256, p.by_user, u.display_name AS by_name, p.at
+         FROM nc_program_pulls p
+         LEFT JOIN users u ON u.id = p.by_user AND u.org_id = p.org_id
+         WHERE p.org_id = $1 AND p.nc_program_id = $2
+         ORDER BY p.id DESC",
+    )
+    .bind(org_id)
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+#[cfg(test)]
+mod nc_file_name_tests {
+    use super::*;
+
+    #[test]
+    fn file_name_is_trimmed_and_keeps_spaces_inside() {
+        assert_eq!(clean_nc_file_name("  bracket 01.nc ").ok().as_deref(), Some("bracket 01.nc"));
+    }
+
+    #[test]
+    fn file_name_holds_1_to_255_characters() {
+        assert!(matches!(clean_nc_file_name(""), Err(PdmError::Validation(_))));
+        assert!(matches!(clean_nc_file_name("   "), Err(PdmError::Validation(_))));
+        let max = "a".repeat(NC_FILE_NAME_MAX_CHARS);
+        assert!(clean_nc_file_name(&max).is_ok());
+        let too_long = "a".repeat(NC_FILE_NAME_MAX_CHARS + 1);
+        assert!(matches!(clean_nc_file_name(&too_long), Err(PdmError::Validation(_))));
+        // The limit counts characters, not bytes.
+        let wide = "é".repeat(NC_FILE_NAME_MAX_CHARS);
+        assert!(clean_nc_file_name(&wide).is_ok());
+    }
+
+    #[test]
+    fn file_name_refuses_separators_and_control_characters() {
+        assert!(matches!(clean_nc_file_name("a/b.nc"), Err(PdmError::Validation(_))));
+        assert!(matches!(clean_nc_file_name("a\\b.nc"), Err(PdmError::Validation(_))));
+        assert!(matches!(clean_nc_file_name("a\nb.nc"), Err(PdmError::Validation(_))));
+        assert!(matches!(clean_nc_file_name("a\tb.nc"), Err(PdmError::Validation(_))));
+    }
 }
 
 /// The longest release or withdrawal note, in characters.

@@ -956,6 +956,8 @@ pub struct NcProgram {
     pub post_processor_id: Option<Uuid>,
     pub post_processor_version: Option<String>,
     pub gcode_sha256: Option<String>,
+    /// The file name for the G-code download. NULL when none was given.
+    pub file_name: Option<String>,
     pub simulation_result: Option<serde_json::Value>,
     pub released: bool,
     pub released_at: Option<DateTime<Utc>>,
