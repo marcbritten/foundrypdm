@@ -116,9 +116,10 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
 - `PUT /projects/{id}/main-assembly` `{ item_id? }` → `{ project }` — set a project's **main assembly** (the
   item the BOM is built off); `item_id: null` clears it. The item must belong to the project. The
   project's cover image is this item's thumbnail; `Project` responses now include `main_assembly_id`.
-- `GET /items/{id}` — item detail (incl. head version).
-- `GET /items/by-path?path=Project/folder/file` (any signed-in staff user) → the answer of `GET /items/{id}`, plus
-  `path` and `head_blob`. `path` is the stored names joined with `/`. `head_blob` is `{ sha256, size_bytes }` of
+- `GET /items/{id}` — item detail (incl. head version). `path` is the item's project path, the stored names
+  joined with `/`, or null when the item has no path (no file record, or a name with no key).
+- `GET /items/by-path?path=Project/folder/file` (any signed-in staff user) → the answer of `GET /items/{id}`, with its
+  `path`, plus `head_blob`. `head_blob` is `{ sha256, size_bytes }` of
   the head version, or null when the item has no version. The separator is `/` only. The path needs at least
   two parts. Each part must pass the name rules. Names compare without case. A bad part gets `400` with reason
   `bad_name`, and a path with one part gets `400`. `404` with reason `no_project` when no project has the first
@@ -134,9 +135,8 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
 - `GET /items/paths?offset=0&limit=500` (any signed-in staff user) → `{ items, total, offset, limit }`. `items` are
   the items of the caller's organization that have a path, sorted by path. `limit` is 1 to 2000, default 500, and
   `offset` defaults to 0. Each row is `{ item_id, path, head, lock }`:
-  - `head` is null when the item has no version. Otherwise it is `{ version, links }`. `version` has `id`,
-    `item_id`, `seq`, `version`, `revision`, `sha256`, `size_bytes`, `author_id`, `author_name`, `author_email`,
-    `workstation` (always null), `committed_at`, `commit_message` and `base_version_id`. `links` is always `[]`.
+  - `head` is null when the item has no version. Otherwise it is the head version, the same object as
+    `head_version` in `GET /items/{id}`.
   - `lock` is null, or the live lease: `{ user_id, display_name, email, workstation, acquired_at, lease_expires_at }`.
 - The three path routes are closed to outside accounts (`403`).
 - `GET /items/{id}/where-used` → `{ where_used: { nc_programs, nests, production_jobs }, limit }`: the

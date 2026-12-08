@@ -52,6 +52,7 @@ async fn e2e_item_paths_lookup_add_and_list() {
     // 1. A project for the paths.
     let (s, v) = send(&c, &admin, Method::POST, "/projects", Some(json!({ "name": format!("Paths-{u}") }))).await;
     assert!(s.is_success(), "create project: {s} {v}");
+    let project_id = v["project"]["id"].as_str().expect("project id").to_string();
     let project_name = format!("Paths-{u}");
 
     // 2. Adding an item makes the two folders and the item. The same path in other case is taken.
@@ -94,6 +95,25 @@ async fn e2e_item_paths_lookup_add_and_list() {
     assert!(v["head_version"].is_null(), "{v}");
     assert!(v["head_blob"].is_null(), "{v}");
     assert_eq!(v["item"]["id"], item_id, "{v}");
+    let (s, v) = send(&c, &admin, Method::GET, &format!("/items/{item_id}"), None).await;
+    assert_eq!(s, StatusCode::OK, "get item: {v}");
+    assert_eq!(v["path"], format!("{project_name}/Sub/Deep/Bracket.sc"), "{v}");
+
+    // 3b. An item with no path: the answer has the key `path`, and it is null.
+    let (s, v) = send(
+        &c,
+        &admin,
+        Method::POST,
+        &format!("/projects/{project_id}/items"),
+        Some(json!({ "description": "no path", "classification": "BE" })),
+    )
+    .await;
+    assert!(s.is_success(), "create item without path: {s} {v}");
+    let nopath_id = v["item"]["id"].as_str().expect("item id").to_string();
+    let (s, v) = send(&c, &admin, Method::GET, &format!("/items/{nopath_id}"), None).await;
+    assert_eq!(s, StatusCode::OK, "get item without path: {v}");
+    assert!(v.as_object().unwrap().contains_key("path"), "{v}");
+    assert!(v["path"].is_null(), "{v}");
 
     // 4. Refusals: no project, no item, one part, and a device name.
     let (s, v) = send(&c, &admin, Method::GET, &format!("/items/by-path?path=Nope-{u}/x.sc"), None).await;
@@ -144,37 +164,54 @@ async fn e2e_item_paths_lookup_add_and_list() {
     assert!(!v["head_version"].is_null(), "a head version: {v}");
     assert_eq!(v["head_blob"]["sha256"], sha, "{v}");
 
-    // 6. The list has the item with its path, its head version and no links.
-    let mut found: Option<Value> = None;
-    let mut offset = 0;
-    loop {
-        let (s, v) = send(&c, &admin, Method::GET, &format!("/items/paths?limit=2000&offset={offset}"), None).await;
-        assert_eq!(s, StatusCode::OK, "list: {v}");
-        let rows = v["items"].as_array().cloned().unwrap_or_default();
-        if let Some(row) = rows.iter().find(|r| r["item_id"] == item_id) {
-            found = Some(row.clone());
-            break;
-        }
-        if rows.is_empty() || offset + rows.len() as i64 >= v["total"].as_i64().unwrap_or(0) {
-            break;
-        }
-        offset += rows.len() as i64;
-    }
-    let row = found.expect("the item is in the list");
+    // 6. The list has the item with its path and its head version.
+    let row = find_row(&c, &admin, &item_id).await.expect("the item is in the list");
     assert_eq!(row["path"], format!("{project_name}/Sub/Deep/Bracket.sc"), "{row}");
-    let version = &row["head"]["version"];
-    assert!(version["seq"].as_i64().is_some(), "{row}");
-    assert_eq!(version["size_bytes"], b"bracket design".len() as i64, "{row}");
-    assert_eq!(version["sha256"], sha, "{row}");
-    assert_eq!(version["item_id"], item_id, "{row}");
-    assert!(version["committed_at"].is_string(), "{row}");
-    assert!(version["author_email"].is_string(), "{row}");
-    assert!(row["head"]["links"].as_array().is_some_and(|a| a.is_empty()), "{row}");
+    let head = &row["head"];
+    assert!(head["version"].as_i64().is_some(), "{row}");
+    assert_eq!(head["sha256"], sha, "{row}");
+    assert_eq!(head["size_bytes"], b"bracket design".len() as i64, "{row}");
+    assert!(head["seq"].as_i64().is_some(), "{row}");
+    assert!(head["committed_at"].is_string(), "{row}");
+    assert!(head["author_name"].is_string(), "{row}");
+    assert!(row["lock"].is_null(), "the check-in ended the lease: {row}");
+
+    // The row head is the same object as head_version in GET /items/{id}. Background jobs can fill
+    // the thumbnail and derived fields between the two reads, so those fields are not compared.
+    let (s, item) = send(&c, &admin, Method::GET, &format!("/items/{item_id}"), None).await;
+    assert_eq!(s, StatusCode::OK, "get item: {item}");
+    let head_version = &item["head_version"];
+    assert_eq!(sorted_keys(head), sorted_keys(head_version), "{row}");
+    for (key, value) in head_version.as_object().expect("head_version object") {
+        if key.starts_with("thumbnail_") || key.starts_with("derived_") {
+            continue;
+        }
+        assert_eq!(&head[key], value, "head field {key}");
+    }
+
+    // 6b. A checkout shows the holder and the workstation in the row lock.
+    let (s, v) = send(&c, &admin, Method::POST, &format!("/items/{item_id}/checkout"), Some(json!({ "workstation": "e2e-lock" }))).await;
+    assert!(s.is_success(), "checkout for the lock: {s} {v}");
+    let row = find_row(&c, &admin, &item_id).await.expect("the item is in the list");
+    assert_eq!(
+        sorted_keys(&row["lock"]),
+        ["acquired_at", "display_name", "email", "lease_expires_at", "user_id", "workstation"],
+        "{row}"
+    );
+    assert_eq!(row["lock"]["workstation"], "e2e-lock", "{row}");
+    for key in ["user_id", "email", "acquired_at", "lease_expires_at"] {
+        assert!(row["lock"][key].is_string(), "lock {key}: {row}");
+    }
+    let (s, v) = send(&c, &admin, Method::DELETE, &format!("/items/{item_id}/checkout"), None).await;
+    assert!(s.is_success(), "undo the checkout: {s} {v}");
 
     // 7. A viewer reads the paths and is refused the add.
     let (_, viewer) = user_with_role(&c, &u, "viewer").await;
     let (s, v) = send(&c, &viewer, Method::GET, &format!("/items/by-path?path=paths-{u}/sub/deep/bracket.sc"), None).await;
     assert_eq!(s, StatusCode::OK, "viewer lookup: {v}");
+    let (s, v) = send(&c, &viewer, Method::GET, &format!("/items/{item_id}"), None).await;
+    assert_eq!(s, StatusCode::OK, "viewer get item: {v}");
+    assert_eq!(v["path"], format!("{project_name}/Sub/Deep/Bracket.sc"), "{v}");
     let (s, v) = send(&c, &viewer, Method::GET, "/items/paths?limit=5", None).await;
     assert_eq!(s, StatusCode::OK, "viewer list: {v}");
     let (s, v) = send(
@@ -186,6 +223,31 @@ async fn e2e_item_paths_lookup_add_and_list() {
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "viewer add: {v}");
+}
+
+/// The keys of a JSON object, sorted.
+fn sorted_keys(v: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = v.as_object().expect("object").keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+/// The row of one item in `GET /items/paths`, found by paging through the list. `None` when the
+/// item is not in it.
+async fn find_row(c: &Client, token: &str, item_id: &str) -> Option<Value> {
+    let mut offset = 0;
+    loop {
+        let (s, v) = send(c, token, Method::GET, &format!("/items/paths?limit=2000&offset={offset}"), None).await;
+        assert_eq!(s, StatusCode::OK, "list: {v}");
+        let rows = v["items"].as_array().cloned().unwrap_or_default();
+        if let Some(row) = rows.iter().find(|r| r["item_id"] == item_id) {
+            return Some(row.clone());
+        }
+        if rows.is_empty() || offset + rows.len() as i64 >= v["total"].as_i64().unwrap_or(0) {
+            return None;
+        }
+        offset += rows.len() as i64;
+    }
 }
 
 /// A new user of one role in the admin's organization, with a token. Returns the user id and the token.

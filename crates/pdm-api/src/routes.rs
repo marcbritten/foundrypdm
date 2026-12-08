@@ -2561,12 +2561,13 @@ pub async fn get_item(
     Ok(Json(item_answer(&state, org, item_id).await?))
 }
 
-/// The answer of `GET /items/{item_id}`: the item, its file, its lock, its versions and the head
-/// version. `GET /items/by-path` adds to it, so both share this code.
+/// The answer of `GET /items/{item_id}`: the item, its path (or null), its file, its lock, its
+/// versions and the head version. `GET /items/by-path` adds to it, so both share this code.
 async fn item_answer(state: &AppState, org: Uuid, item_id: Uuid) -> Result<serde_json::Value, AppError> {
     let item = pdm_db::get_item_summary(&state.pool, item_id, org)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound(format!("item {item_id}"))))?;
+    let path = pdm_db::item_path(&state.pool, org, item_id).await?;
     let file = pdm_db::get_file(&state.pool, item_id).await?;
     let lock = pdm_db::get_lock(&state.pool, item_id).await?;
     let versions = match &file {
@@ -2577,6 +2578,7 @@ async fn item_answer(state: &AppState, org: Uuid, item_id: Uuid) -> Result<serde
 
     Ok(serde_json::json!({
         "item": item,
+        "path": path,
         "file": file,
         "lock": lock,
         "versions": versions,
@@ -2725,19 +2727,13 @@ pub struct ItemPathsQuery {
     pub limit: Option<i64>,
 }
 
-/// The item's answer for a path: the `GET /items/{id}` answer, plus `path` (the stored names) and
-/// `head_blob` (the head version's SHA-256 and size, or null when the item has no version).
-async fn item_with_path(
-    state: &AppState,
-    org: Uuid,
-    item_id: Uuid,
-    path: String,
-) -> Result<Json<serde_json::Value>, AppError> {
+/// The item's answer for a path: the `GET /items/{id}` answer, with its `path`, plus `head_blob`
+/// (the head version's SHA-256 and size, or null when the item has no version).
+async fn item_with_blob(state: &AppState, org: Uuid, item_id: Uuid) -> Result<Json<serde_json::Value>, AppError> {
     let mut body = item_answer(state, org, item_id).await?;
     let head_blob = body["head_version"]
         .as_object()
         .map(|v| serde_json::json!({ "sha256": v["sha256"], "size_bytes": v["size_bytes"] }));
-    body["path"] = serde_json::json!(path);
     body["head_blob"] = serde_json::json!(head_blob);
     Ok(Json(body))
 }
@@ -2759,7 +2755,7 @@ pub async fn find_item_by_path(
             format!("project {:?}", parts.project),
         ))),
         Some(r) => match r.item_id {
-            Some(item_id) => item_with_path(&state, org, item_id, r.stored.join("/")).await,
+            Some(item_id) => item_with_blob(&state, org, item_id).await,
             None => Err(AppError(PdmError::not_found_because(
                 "no_item",
                 format!("no item at {:?}", q.path),
@@ -2834,16 +2830,12 @@ pub async fn add_item_by_path(
     )
     .await?;
 
-    let stored = match pdm_db::resolve_project_path(&state.pool, org, &parts).await? {
-        Some(r) => r.stored.join("/"),
-        None => body.path.clone(),
-    };
-    item_with_path(&state, org, item.id, stored).await
+    item_with_blob(&state, org, item.id).await
 }
 
 /// GET /items/paths?offset=0&limit=500: the items of the caller's organization that have a path,
-/// sorted by path. Each row has the head version (or null) and the live lease (or null).
-/// `limit` is 1 to 2000.
+/// sorted by path. Each row has the head version (the same object as `head_version` in
+/// `GET /items/{id}`, or null) and the live lease (or null). `limit` is 1 to 2000.
 pub async fn list_item_paths(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -2855,15 +2847,12 @@ pub async fn list_item_paths(
     let limit = q.limit.unwrap_or(500).clamp(1, 2000);
     let (rows, total) = pdm_db::item_paths_page(&state.pool, org, offset, limit).await?;
     let item_ids: Vec<Uuid> = rows.iter().map(|r| r.item_id).collect();
-    let heads = pdm_db::path_head_versions(&state.pool, &item_ids).await?;
+    let heads = pdm_db::head_version_details(&state.pool, &item_ids).await?;
     let leases = pdm_db::path_leases(&state.pool, &item_ids).await?;
     let items: Vec<serde_json::Value> = rows
         .iter()
         .map(|row| {
-            let head = heads
-                .iter()
-                .find(|v| v.item_id == row.item_id)
-                .map(|v| serde_json::json!({ "version": v, "links": [] }));
+            let head = heads.iter().find(|h| h.item_id == row.item_id).map(|h| &h.version);
             let lock = leases.iter().find(|l| l.item_id == row.item_id).map(|l| {
                 serde_json::json!({
                     "user_id": l.user_id,
