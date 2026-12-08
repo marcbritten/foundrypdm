@@ -364,7 +364,7 @@ pub const API_VERSION: u32 = 1;
 /// The optional features this server has now, sorted and without duplicates. `company_sign_in`
 /// is listed only when company sign-in (OIDC) is configured.
 pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
-    let mut features = vec!["events_stream", "laser_nests", "nc_programs"];
+    let mut features = vec!["device_sign_in", "events_stream", "laser_nests", "nc_programs"];
     if company_sign_in {
         features.push("company_sign_in");
     }
@@ -4007,6 +4007,247 @@ pub async fn logout(
 ) -> Result<Json<serde_json::Value>, AppError> {
     pdm_db::delete_token(&state.pool, authed.token_id).await?;
     Ok(serde_json::json!({ "ok": true }).into())
+}
+
+// ── Device sign-in for desktop clients ─────────────────────────────────────
+
+/// How long a device sign-in request waits for approval.
+const DEVICE_LOGIN_MINUTES: i64 = 10;
+/// Requests allowed to wait at once. This caps the public start route.
+const DEVICE_LOGIN_MAX_PENDING: i64 = 500;
+/// Letters and digits that do not look alike. The user compares the code, so the alphabet leaves out
+/// 0, 1, O, I, U, A, E and Y.
+const USER_CODE_ALPHABET: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ23456789";
+
+#[derive(Deserialize)]
+pub struct DeviceStartReq {
+    pub client: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct DeviceTokenReq {
+    pub device_code: String,
+}
+
+fn sha256_text(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+
+/// The client's own description of itself. An unauthenticated caller sends it, and the portal
+/// shows it. It is one line of printable text, at most 80 characters.
+fn clean_client(raw: Option<&str>) -> String {
+    raw.unwrap_or_default().chars().filter(|c| !c.is_control()).take(80).collect::<String>().trim().to_string()
+}
+
+/// A user code in the form `XXXX-XXXX`, from [`USER_CODE_ALPHABET`].
+fn new_user_code() -> String {
+    use rand::Rng;
+    let mut rng = rand::rng();
+    let mut code = String::with_capacity(9);
+    for i in 0..8 {
+        if i == 4 {
+            code.push('-');
+        }
+        code.push(char::from(USER_CODE_ALPHABET[rng.random_range(0..USER_CODE_ALPHABET.len())]));
+    }
+    code
+}
+
+fn normal_user_code(code: &str) -> String {
+    code.trim().to_ascii_uppercase()
+}
+
+/// POST /auth/device/start. Public. Starts a sign-in request. The client keeps `device_code` to
+/// itself and shows `user_code`. The user approves the code in the portal at `/?device=<user_code>`.
+/// The request expires in 10 minutes.
+///
+/// Every start counts on the address's own counter ([`crate::security::device_ip_key`]). The
+/// address is refused while it waits after too many failures, as with failed sign-ins. The
+/// global cap on waiting requests still applies.
+pub async fn device_start(
+    State(state): State<AppState>,
+    Extension(ip): Extension<crate::security::ClientIp>,
+    Json(body): Json<DeviceStartReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let ip_key = crate::security::device_ip_key(&ip);
+    crate::security::check_ip_locked(&state, ip_key.as_deref()).await?;
+    crate::security::note_ip_failure(&state, ip_key.as_deref()).await?;
+    let client = clean_client(body.client.as_deref());
+    let mut secret = [0u8; 32];
+    {
+        use rand::RngCore;
+        rand::rng().fill_bytes(&mut secret);
+    }
+    let device_code = hex::encode(secret);
+    for _ in 0..5 {
+        let user_code = new_user_code();
+        match pdm_db::start_device_login(
+            &state.pool,
+            &sha256_text(&device_code),
+            &user_code,
+            &client,
+            DEVICE_LOGIN_MINUTES,
+            DEVICE_LOGIN_MAX_PENDING,
+        )
+        .await
+        {
+            Ok(()) => {
+                return Ok(Json(serde_json::json!({
+                    "device_code": device_code,
+                    "user_code": user_code,
+                    "expires_in": DEVICE_LOGIN_MINUTES * 60,
+                    "interval": 3,
+                })));
+            }
+            Err(PdmError::Db(e))
+                if e.as_database_error().and_then(|d| d.constraint()) == Some("device_logins_user_code_key") =>
+            {
+                continue;
+            }
+            Err(e) => return Err(AppError(e)),
+        }
+    }
+    Err(AppError(PdmError::Internal("could not pick a free sign-in code".into())))
+}
+
+/// POST /auth/device/token. Public. The client polls with its device code.
+/// 409 `authorization_pending` while the user has not decided. 403 when the user refused. 404
+/// `expired` when the request is unknown, expired or already collected. 200 with the token, once,
+/// after approval.
+pub async fn device_token(
+    State(state): State<AppState>,
+    Json(body): Json<DeviceTokenReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let token_value = format!("pdm_{}", Uuid::new_v4());
+    match pdm_db::collect_device_login(
+        &state.pool,
+        &sha256_text(body.device_code.trim()),
+        &sha256_text(&token_value),
+        state.device_token_days,
+    )
+    .await?
+    {
+        pdm_db::DeviceCollect::Signed { org_id, user, token_id, expires_at } => {
+            pdm_db::record_audit(
+                &state.pool,
+                org_id,
+                Some(user.id),
+                "",
+                "auth.device_sign_in",
+                "token",
+                Some(token_id),
+                None,
+            )
+            .await?;
+            Ok(Json(serde_json::json!({
+                "token": token_value,
+                "expires_at": expires_at,
+                "user": { "id": user.id, "email": user.email, "display_name": user.display_name },
+            })))
+        }
+        pdm_db::DeviceCollect::Pending => Err(AppError(PdmError::conflict_because(
+            "authorization_pending",
+            "Waiting for the code to be approved in the portal.",
+        ))),
+        pdm_db::DeviceCollect::Denied => Err(AppError(PdmError::Forbidden(
+            "The sign-in was refused in the portal.".into(),
+        ))),
+        pdm_db::DeviceCollect::Gone => Err(AppError(PdmError::not_found_because(
+            "expired",
+            "This sign-in request expired or was already used. Start again.",
+        ))),
+    }
+}
+
+/// GET /auth/device/{user_code}. A request that waits for a decision, for the portal's prompt.
+pub async fn device_show(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_code): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_user(&authed)?;
+    let waiting = pdm_db::waiting_device_login(&state.pool, &normal_user_code(&user_code))
+        .await?
+        .ok_or_else(|| {
+            AppError(PdmError::not_found_because("expired", "No sign-in request waits with this code."))
+        })?;
+    Ok(Json(serde_json::json!(waiting)))
+}
+
+/// POST /auth/device/{user_code}/approve. Signs the desktop client in as the caller.
+pub async fn device_approve(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_code): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    device_decide(&state, &authed, &user_code, true).await
+}
+
+/// POST /auth/device/{user_code}/deny. Refuses the desktop client's request.
+pub async fn device_deny(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(user_code): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    device_decide(&state, &authed, &user_code, false).await
+}
+
+async fn device_decide(
+    state: &AppState,
+    authed: &Authed,
+    user_code: &str,
+    approve: bool,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(authed);
+    let user = require_user(authed)?.clone();
+    let code = normal_user_code(user_code);
+    if !pdm_db::decide_device_login(&state.pool, &code, user.id, approve).await? {
+        return Err(AppError(PdmError::not_found_because(
+            "expired",
+            "No sign-in request waits with this code.",
+        )));
+    }
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        if approve { "auth.device_approved" } else { "auth.device_denied" },
+        "device_login",
+        None,
+        Some(serde_json::json!({ "user_code": code })),
+    )
+    .await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// GET /me/tokens. The caller's own tokens: names, dates and the token this request used. Never
+/// the token values.
+pub async fn my_tokens(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_user(&authed)?;
+    let tokens = pdm_db::list_own_tokens(&state.pool, user.id).await?;
+    Ok(Json(serde_json::json!({ "tokens": tokens, "current": authed.token_id })))
+}
+
+/// DELETE /me/tokens/{token_id}. Revokes one of the caller's own tokens, for example after a lost
+/// PC.
+pub async fn revoke_my_token(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(token_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_user(&authed)?.clone();
+    if !pdm_db::delete_own_token(&state.pool, user.id, token_id).await? {
+        return Err(AppError(PdmError::NotFound(format!("token {token_id}"))));
+    }
+    pdm_db::record_audit(&state.pool, org, Some(user.id), "", "auth.token_revoked", "token", Some(token_id), None)
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 // ── Users / Admin ───────────────────────────────────────────────────────
@@ -9430,6 +9671,13 @@ pub fn api_router() -> Router<AppState> {
         .route("/auth/oauth/mail/callback", get(crate::mail_oauth_routes::callback))
         .route("/auth/oidc/collect", post(oidc_routes::collect))
         .route("/auth/logout", post(logout))
+        .route("/auth/device/start", post(device_start))
+        .route("/auth/device/token", post(device_token))
+        .route("/auth/device/{user_code}", get(device_show))
+        .route("/auth/device/{user_code}/approve", post(device_approve))
+        .route("/auth/device/{user_code}/deny", post(device_deny))
+        .route("/me/tokens", get(my_tokens))
+        .route("/me/tokens/{token_id}", delete(revoke_my_token))
         .route("/auth/password-link/check", post(password_link_check))
         .route("/auth/password-link", post(password_link_use))
 }

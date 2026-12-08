@@ -59,7 +59,7 @@ function fakeDom(){
 
 // A portal page at `url` with the sign-in helpers loaded. `api` answers the requests the page makes.
 const SSO_FNS = ["takeSsoFragment", "ssoSafeReturnPath", "ssoHex", "ssoRandomHex",
-  "ssoSha256Hex", "ssoErrorText", "ssoShowError", "ssoLoadConfig", "ssoHopToPublic", "ssoBegin", "ssoCollect", "ssoOnLoad"];
+  "ssoSha256Hex", "ssoErrorText", "ssoShowError", "ssoLoadConfig", "ssoHopToPublic", "ssoReturnPath", "ssoBegin", "ssoCollect", "ssoOnLoad"];
 const settle = () => new Promise(r => setTimeout(r, 50));
 function sso(opts){
   opts = opts || {};
@@ -81,6 +81,7 @@ function sso(opts){
     },
     toast: (msg, kind) => { toasts.push({ msg, kind }); },
     enterWorkspace: () => { entered.n++; },
+    deviceSignInFromAddress: () => { entered.device = (entered.device || 0) + 1; },
     TOKEN: "", ME: null, SSO_ON: false, SSO_CFG: null,
   };
   const ctx = loadFunctions(SSO_FNS, globals);
@@ -138,6 +139,17 @@ test("#sso_start clears itself and starts the flow on the public origin", async 
   assert.equal(stored, SECRET, "the browser secret is kept in sessionStorage, with its leading zeros");
   assert.equal(start.body.browser_hash, nodeCrypto.createHash("sha256").update(stored).digest("hex"));
   assert.deepEqual(h.loc.assigned, ["https://auth.example.test/authorize?x=1"]);
+});
+
+test("a company sign-in keeps a waiting desktop sign-in code in its return path", async () => {
+  const h = sso({ url: "https://pdm.example.test/?device=BCDF-GHJK#sso_start", api: async (m, p) => {
+    if (p === "/auth/oidc/start") return { url: "https://auth.example.test/authorize?x=1" };
+    throw new Error("unexpected " + p);
+  } });
+  h.ctx.takeSsoFragment();
+  await h.ctx.ssoBegin();
+  const start = h.calls.find(c => c.path === "/auth/oidc/start");
+  assert.equal(start.body.return_path, "/?device=BCDF-GHJK", "the desktop prompt opens after the sign-in");
 });
 
 test("a failed start removes the secret, enables the button and shows the message", async () => {
@@ -249,6 +261,7 @@ test("collect keeps the token, opens the safe return path and runs the normal st
   assert.equal(h.ss.map.has("pdm_sso_secret"), false, "the secret is removed after collect");
   assert.equal(h.ls.map.get("pdm_token"), "pdm_web_token");
   assert.equal(h.ctx.TOKEN, "pdm_web_token");
+  assert.equal(h.entered.device, 1, "a waiting desktop sign-in prompt can open after the start-up");
   assert.equal(h.ctx.ME.user.id, "u1");
   assert.equal(h.hist.calls.at(-1), "/projects", "the return path replaces the address");
   assert.equal(h.entered.n, 1);

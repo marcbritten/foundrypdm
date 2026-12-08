@@ -193,6 +193,13 @@ pub fn mail_oauth_ip_key(ip: &ClientIp) -> Option<String> {
     ip.0.as_ref().map(|a| format!("mailauth-ip:{a}"))
 }
 
+/// The key for device sign-in starts from an address. Every start counts on this counter, with the
+/// same limits as failed sign-ins from one address. It has its own counter, so starts from a
+/// desktop client cannot lock password sign-in for others behind the address.
+pub fn device_ip_key(ip: &ClientIp) -> Option<String> {
+    ip.0.as_ref().map(|a| format!("device-ip:{a}"))
+}
+
 /// A hash to check a password against when there is no usable account, so the work and the time
 /// are the same as for a real account.
 pub fn dummy_hash() -> &'static str {
@@ -405,6 +412,15 @@ mod tests {
         assert_eq!(ip_key(&ClientIp(Some("10.0.0.7".into()))).as_deref(), Some("ip:10.0.0.7"));
         assert_eq!(mail_oauth_ip_key(&ClientIp(Some("10.0.0.7".into()))).as_deref(), Some("mailauth-ip:10.0.0.7"));
         assert_eq!(ip_key(&ClientIp(None)), None);
+    }
+
+    #[test]
+    fn device_sign_in_starts_have_their_own_address_key() {
+        let ip = ClientIp(Some("203.0.113.7".into()));
+        assert_eq!(device_ip_key(&ip).as_deref(), Some("device-ip:203.0.113.7"));
+        assert_ne!(device_ip_key(&ip), ip_key(&ip));
+        assert_ne!(device_ip_key(&ip), sso_ip_key(&ip));
+        assert_eq!(device_ip_key(&ClientIp(None)), None);
     }
 
     #[test]

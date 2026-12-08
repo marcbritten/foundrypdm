@@ -1819,6 +1819,216 @@ pub async fn touch_token(pool: &PgPool, id: Uuid) -> Result<(), PdmError> {
     Ok(())
 }
 
+// ── Device sign-in for desktop clients ─────────────────────────────────────
+
+/// One of the caller's own tokens, for listing and revoking (no hash).
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct OwnToken {
+    pub id: Uuid,
+    pub name: String,
+    /// `api` for an access token (a device sign-in makes one), `web` for a portal sign-in session.
+    pub kind: String,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// The caller's tokens, oldest first. This includes the portal sign-in sessions the caller has
+/// open (`kind` is `web`), so a user can also end a session on another computer.
+pub async fn list_own_tokens(pool: &PgPool, user_id: Uuid) -> Result<Vec<OwnToken>, PdmError> {
+    sqlx::query_as::<_, OwnToken>(
+        "SELECT id, name, kind, created_at, last_used_at, expires_at FROM api_tokens
+          WHERE user_id = $1 ORDER BY created_at",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Revoke one of the caller's own tokens. False when it is not theirs or does not exist.
+pub async fn delete_own_token(pool: &PgPool, user_id: Uuid, token_id: Uuid) -> Result<bool, PdmError> {
+    let r = sqlx::query("DELETE FROM api_tokens WHERE id = $1 AND user_id = $2")
+        .bind(token_id)
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(r.rows_affected() > 0)
+}
+
+/// A device sign-in request that waits for approval, as the approving user sees it.
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct DeviceLogin {
+    pub user_code: String,
+    pub client: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Start a request. Expired requests are purged first. When `max_pending` requests are already
+/// waiting, approved or refused but not yet collected, the new request is refused
+/// (`too_many_pending`). A user-code clash is a unique violation. The caller retries with a new code.
+pub async fn start_device_login(
+    pool: &PgPool,
+    device_code_hash: &str,
+    user_code: &str,
+    client: &str,
+    lifetime_minutes: i64,
+    max_pending: i64,
+) -> Result<(), PdmError> {
+    sqlx::query("DELETE FROM device_logins WHERE expires_at < now()")
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM device_logins WHERE collected_at IS NULL")
+        .fetch_one(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    if pending >= max_pending {
+        return Err(PdmError::conflict_because(
+            "too_many_pending",
+            "too many sign-in requests are waiting. Try again in a few minutes.",
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO device_logins (device_code_hash, user_code, client, expires_at)
+         VALUES ($1, $2, $3, now() + make_interval(mins => $4::int))",
+    )
+    .bind(device_code_hash)
+    .bind(user_code)
+    .bind(client)
+    .bind(i32::try_from(lifetime_minutes).unwrap_or(10))
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// A request that still waits for a decision: not expired, approved, refused or collected.
+pub async fn waiting_device_login(pool: &PgPool, user_code: &str) -> Result<Option<DeviceLogin>, PdmError> {
+    sqlx::query_as::<_, DeviceLogin>(
+        "SELECT user_code, client, created_at, expires_at FROM device_logins
+          WHERE user_code = $1 AND expires_at > now()
+            AND approved_at IS NULL AND denied_at IS NULL AND collected_at IS NULL",
+    )
+    .bind(user_code)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Approve (`approve = true`, for `user_id`) or refuse a waiting request. False when no request
+/// waits with that code.
+pub async fn decide_device_login(
+    pool: &PgPool,
+    user_code: &str,
+    user_id: Uuid,
+    approve: bool,
+) -> Result<bool, PdmError> {
+    let sql = if approve {
+        "UPDATE device_logins SET approved_by = $2, approved_at = now()
+          WHERE user_code = $1 AND expires_at > now()
+            AND approved_at IS NULL AND denied_at IS NULL AND collected_at IS NULL"
+    } else {
+        "UPDATE device_logins SET denied_at = now()
+          WHERE user_code = $1 AND expires_at > now() AND $2::uuid IS NOT NULL
+            AND approved_at IS NULL AND denied_at IS NULL AND collected_at IS NULL"
+    };
+    let r = sqlx::query(sql)
+        .bind(user_code)
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(r.rows_affected() > 0)
+}
+
+/// A device sign-in row as the collect reads it: id, approver, refusal, collection, still live,
+/// client.
+type DeviceLoginRow = (Uuid, Option<Uuid>, Option<DateTime<Utc>>, Option<DateTime<Utc>>, bool, String);
+
+/// What a collect found.
+#[derive(Debug)]
+pub enum DeviceCollect {
+    /// A token was made for the approving user. `token_id` is its id. The caller made the value.
+    Signed { org_id: Uuid, user: User, token_id: Uuid, expires_at: DateTime<Utc> },
+    /// Still waits for the user's decision.
+    Pending,
+    /// Refused in the portal.
+    Denied,
+    /// No such request, or it expired, or it was already collected.
+    Gone,
+}
+
+/// Collect an approved request, once. The request row is locked, marked collected and the token
+/// made in one transaction, so parallel collects make exactly one token.
+pub async fn collect_device_login(
+    pool: &PgPool,
+    device_code_hash: &str,
+    token_hash: &str,
+    token_days: i64,
+) -> Result<DeviceCollect, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let row: Option<DeviceLoginRow> = sqlx::query_as(
+        "SELECT id, approved_by, denied_at, collected_at, expires_at > now(), client
+           FROM device_logins WHERE device_code_hash = $1 FOR UPDATE",
+    )
+    .bind(device_code_hash)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let Some((id, approved_by, denied_at, collected_at, live, client)) = row else {
+        return Ok(DeviceCollect::Gone);
+    };
+    if collected_at.is_some() || !live {
+        return Ok(DeviceCollect::Gone);
+    }
+    if denied_at.is_some() {
+        return Ok(DeviceCollect::Denied);
+    }
+    let Some(user_id) = approved_by else {
+        return Ok(DeviceCollect::Pending);
+    };
+    sqlx::query("UPDATE device_logins SET collected_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let user = sqlx::query_as::<_, User>(
+        "SELECT id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash
+         FROM users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if !user.active {
+        tx.commit().await.map_err(PdmError::Db)?;
+        return Ok(DeviceCollect::Denied);
+    }
+    let name = if client.is_empty() {
+        "Device sign-in".to_string()
+    } else {
+        format!("Device sign-in: {client}")
+    };
+    let (token_id, expires_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
+        "INSERT INTO api_tokens (org_id, user_id, name, token_hash, scopes, expires_at)
+         VALUES ($1, $2, $3, $4, 'full', now() + make_interval(days => $5::int))
+         RETURNING id, expires_at",
+    )
+    .bind(user.org_id)
+    .bind(user.id)
+    .bind(&name)
+    .bind(token_hash)
+    .bind(i32::try_from(token_days).unwrap_or(90))
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(DeviceCollect::Signed { org_id: user.org_id, user, token_id, expires_at })
+}
+
 // ── Projects ─────────────────────────────────────────────────────────────
 
 pub async fn create_project(
