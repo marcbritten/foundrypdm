@@ -7537,7 +7537,7 @@ const NEST_LEN_FIELDS = [["nd-width","width","Sheet width"],["nd-length","length
 function nestDefaultsBody(f){
   const body = { units: f.units, partUnit: f.partUnit, grainDirection: f.grainDirection,
     nestingCorner: f.nestingCorner, guillotine: !!f.guillotine, addPartLabels: !!f.addPartLabels,
-    nestInCutouts: !!f.nestInCutouts };
+    nestInCutouts: !!f.nestInCutouts, routerLayers: !!f.routerLayers };
   const bad = [];
   for (const [, key, label] of NEST_LEN_FIELDS){
     const s = String(f[key] ?? "").trim();
@@ -7656,6 +7656,7 @@ async function viewSettings(v){
       "<div class='modal-field'><label><input id='nd-gull' type='checkbox' style='width:auto'" + (nd.guillotine?" checked":"") + (canEdit?"":" disabled") + "> Guillotine cut</label>" + setHint("nd-gull", "Default: off.") + "</div>" +
       "<div class='modal-field'><label><input id='nd-labels' type='checkbox' style='width:auto'" + (nd.addPartLabels?" checked":"") + (canEdit?"":" disabled") + "> Add part labels</label>" + setHint("nd-labels", "Default: off.") + "</div>" +
       "<div class='modal-field'><label><input id='nd-cutouts' type='checkbox' style='width:auto'" + (nd.nestInCutouts?" checked":"") + (canEdit?"":" disabled") + "> Nest in cut-outs</label>" + setHint("nd-cutouts", "Seat part copies inside open cut-outs of already-placed parts, so a run finishes on fewer sheets. Default: off.") + "</div>" +
+      "<div class='modal-field'><label><input id='nd-router' type='checkbox' style='width:auto'" + (nd.routerLayers?" checked":"") + (canEdit?"":" disabled") + "> Router layers</label>" + setHint("nd-router", "Flat patterns and nests keep the layers a CNC router needs: OUTLINE, THROUGH and DEPTH_&lt;mm&gt;. Off by default.") + "</div>" +
     "</div>" +
     (canEdit ? "<div class='row' style='margin-top:10px'><button id='nd-save'>Save nesting defaults</button>" + unsavedHTML() + "</div>" : "") +
     "</div>" +
@@ -7746,7 +7747,7 @@ async function viewSettings(v){
     const f = { units: $("nd-units").value, partUnit: $("nd-punit").value,
       grainDirection: $("nd-grain").value, nestingCorner: $("nd-corner").value,
       guillotine: $("nd-gull").checked, addPartLabels: $("nd-labels").checked,
-      nestInCutouts: $("nd-cutouts").checked };
+      nestInCutouts: $("nd-cutouts").checked, routerLayers: $("nd-router").checked };
     for (const [id, key] of NEST_LEN_FIELDS) f[key] = $(id).value;
     const { body, bad } = nestDefaultsBody(f);
     if (bad.length){

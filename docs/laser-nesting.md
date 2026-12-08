@@ -357,6 +357,11 @@ and names the layer; so does a flat pattern that already uses a router layer
 name for something else. Other layers (bend lines, `TEXT`, `ETCH`,
 `PERFORATION`) are left as they are. Uploaded flat patterns are not renamed.
 
+An admin can also turn router layers on for the organization. Open the
+Nesting defaults card on the Settings page and tick Router layers. The
+setting is stored as `routerLayers` in the nest defaults. `PDM_ROUTER_LAYERS=1`
+turns router layers on for every organization. Off is the default.
+
 The nest then keeps each contour's own layer through to the sheet DXF
 (`part::assemble_keeping_layers`; `STOCK` is the sheet border), and chains loose
 edges layer by layer. A blind feature leaves material under it, so it doesn't
