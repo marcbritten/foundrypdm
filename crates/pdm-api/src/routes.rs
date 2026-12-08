@@ -596,7 +596,8 @@ pub async fn me(
         "kind": kind,
         "sign_in": sign_in,
         "host_admin": host_admin,
-        "scopes": authed.scopes
+        "scopes": authed.scopes,
+        "hard_delete_role": state.hard_delete_role
     })
     .into())
 }
@@ -2164,7 +2165,7 @@ pub async fn delete_project(
     Path(project_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
-    let user = require_role(&authed, "editor")?.clone();
+    let user = require_role(&authed, state.hard_delete_role)?.clone();
     let project = pdm_db::delete_project(&state.pool, org, project_id).await?;
     pdm_db::record_audit(
         &state.pool,
@@ -2949,7 +2950,7 @@ pub async fn delete_item(
     Path(item_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
-    let user = require_role(&authed, "editor")?.clone();
+    let user = require_role(&authed, state.hard_delete_role)?.clone();
     let item = pdm_db::delete_item(&state.pool, org, item_id).await?;
     pdm_db::record_audit(
         &state.pool,

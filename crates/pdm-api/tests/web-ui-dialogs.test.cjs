@@ -283,9 +283,9 @@ test("repeated errors are not stacked twice and at most three stay", () => {
 
 // ── item action menus ────────────────────────────────────────────────────
 function menuCtx(role, extra){
-  return loadFunctions(["itemMenuEntries"], Object.assign({
+  return loadFunctions(["itemMenuEntries", "canHardDelete"], Object.assign({
     isRole: min => ({ viewer:0, editor:1, admin:2 })[role] >= ({ viewer:0, editor:1, admin:2 })[min],
-    ROUTE:{ name:"items" }, DETAIL:{}, PMAP:{}, myName: () => "Me",
+    ME:{}, ROUTE:{ name:"items" }, DETAIL:{}, PMAP:{}, myName: () => "Me",
     PdmEditors:{ forFile: () => null }, convertibleByName: () => false,
   }, extra));
 }

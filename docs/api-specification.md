@@ -196,6 +196,8 @@ A `POST /projects` with `external_ids` is safe to retry. When the IDs already na
 
 - `GET /projects/lookup?system=<system>&external_id=<id>` → `{ project }`. Any member. Archived projects are found too. `400` when `system` or `external_id` is missing or blank. `404` when no project has that pair.
 - `PUT /projects/{id}/external-ids/{system}` `{ external_id }` → `{ project }`. Needs the editor role. Sets the ID value for a system name, and replaces the value when the project already has one. `404` for an unknown project or one of another organization. `422` when the project already has 20 external IDs and the system name is new. `409` when another project of the organization has the same pair.
+- `DELETE /projects/{id}`: hard-deletes the project and its items. Needs the role that `PDM_HARD_DELETE_ROLE` names: editor by default, or admin. A lower role gets 403.
+- `DELETE /items/{id}`: hard-deletes the item and its versions. Needs the role that `PDM_HARD_DELETE_ROLE` names: editor by default, or admin. A lower role gets 403.
 - `DELETE /projects/{id}/external-ids/{system}` → `{ project }`. Needs the editor role. Removes the ID value for the system name. `404` when the project is not in the organization or has no ID value for that system name.
 - `GET /projects/{id}/releases?include_archived=` → `{ releases }`. Any member. The reply has one row for each item that has a release, with the item's latest released revision. Items without a release are left out. Archived items are left out unless `include_archived=true`. `404` for another organization's project. Each row has these objects:
   - `item`: `id`, `part_number`, `description`, `lifecycle_state`, `archived_at`.
