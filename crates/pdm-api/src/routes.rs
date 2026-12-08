@@ -2521,6 +2521,8 @@ pub async fn get_item(
         .ok_or_else(|| AppError(PdmError::NotFound(format!("item {item_id}"))))?;
     let file = pdm_db::get_file(&state.pool, item_id).await?;
     let lock = pdm_db::get_lock(&state.pool, item_id).await?;
+    // The live lease with its holder, or null. Staff of any role see it.
+    let lease = pdm_db::get_lease_holder(&state.pool, item_id).await?.as_ref().map(lease_json);
     let versions = match &file {
         Some(f) => pdm_db::list_version_details(&state.pool, f.id).await?,
         None => vec![],
@@ -2531,6 +2533,7 @@ pub async fn get_item(
         "item": item,
         "file": file,
         "lock": lock,
+        "lease": lease,
         "versions": versions,
         "head_version": head_version,
     })
@@ -2724,6 +2727,21 @@ pub async fn delete_item(
 
 // ── Checkout / Checkin ──────────────────────────────────────────────────
 
+/// A live lease as the API shows it: the holder (`user_id`, `display_name`, `email`), `workstation`,
+/// `session`, `acquired_at` and `lease_expires_at`. `GET /items/{id}` sends it as `lease`, and the
+/// `held_elsewhere` refusal sends it as `lock`.
+fn lease_json(h: &pdm_db::LeaseHolder) -> serde_json::Value {
+    serde_json::json!({
+        "user_id": h.user_id,
+        "display_name": h.display_name,
+        "email": h.email,
+        "workstation": h.workstation,
+        "session": h.session,
+        "acquired_at": h.acquired_at,
+        "lease_expires_at": h.lease_expires_at,
+    })
+}
+
 /// The 409 for a live lease held by another holder: `error.reason` is `held_elsewhere`, and `lock`
 /// names the holder (user id, display name, email, workstation, session and times). `lock` is null when the
 /// lease ended meanwhile.
@@ -2736,15 +2754,7 @@ async fn held_elsewhere(state: &AppState, item_id: Uuid) -> Result<Response, App
                 "item is locked by another user or workstation: checked out by {who} on {}",
                 h.workstation
             );
-            let lock = serde_json::json!({
-                "user_id": h.user_id,
-                "display_name": h.display_name,
-                "email": h.email,
-                "workstation": h.workstation,
-                "session": h.session,
-                "acquired_at": h.acquired_at,
-                "lease_expires_at": h.lease_expires_at,
-            });
+            let lock = lease_json(&h);
             (message, lock)
         }
         None => (

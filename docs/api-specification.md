@@ -148,6 +148,9 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
 - A lease is held by one holder: the user, the `workstation` and an optional `session` (trimmed text, at most
   200 characters, no control characters). A missing `workstation` or `session` is the empty string. The
   same user on another workstation or session is another holder.
+- `GET /items/{id}` has `lease`: null, or the live lease with its holder, `{ user_id, display_name, email, workstation,
+  session, acquired_at, lease_expires_at }`. This is the shape of the `lock` in a `held_elsewhere` refusal. Staff of
+  any role see it. A lease that ended shows as null.
 - `POST /items/{id}/checkout` `{ workstation?, session? }` → `{ lock, base_version }`. The holder renews a live
   lease: the end moves forward, and `lock.acquired_at` and `base_version_id` stay. A live lease held by
   someone else gives 409 `error.reason` = `held_elsewhere`, with the holder in a top-level `lock`:

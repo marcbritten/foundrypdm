@@ -4,9 +4,11 @@
 //!   PDM_E2E=1
 //!   PDM_E2E_BASE   (default http://127.0.0.1:8080)
 //!   PDM_E2E_ADMIN_TOKEN
+//!   PDM_E2E_DATABASE_URL  (optional) the server's database, for the ended-lease step
 //!
 //! Checks:
-//!   1. The same holder renews a lease and keeps its start time.
+//!   0. Before a check-out, `GET /items/{id}` has `lease: null`.
+//!   1. The same holder renews a lease and keeps its start time. `GET /items/{id}` shows the lease with its holder, also to a viewer.
 //!   2. The same user on another workstation is refused with `held_elsewhere` and the holder.
 //!   3. A check-in from another workstation is refused with `held_elsewhere`.
 //!   4. A check-in from the holder with `keep_lease` keeps the lease, with the new base.
@@ -14,6 +16,7 @@
 //!   6. Undo from another workstation is refused without `force`, and `force` releases it.
 //!   7. Undo with no lease answers `released: false`.
 //!   8. Another user is refused, and an admin releases that lease with `force`.
+//!   9. A lease that ended shows as `lease: null`, and the next caller takes it (needs PDM_E2E_DATABASE_URL).
 
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
@@ -63,6 +66,25 @@ fn reason(body: &Value) -> &str {
     body["error"]["reason"].as_str().unwrap_or("")
 }
 
+/// `GET /items/{item_id}` as the given token sees it. Asserts status 200 and returns the JSON.
+async fn item_answer(client: &Client, token: &str, item_id: &str) -> Value {
+    let r = client
+        .get(format!("{}/items/{item_id}", base()))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("GET /items/{id}");
+    assert_eq!(r.status(), StatusCode::OK, "GET /items/{item_id}");
+    r.json().await.expect("item JSON")
+}
+
+/// The keys of a JSON object, sorted.
+fn sorted_keys(v: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = v.as_object().expect("a JSON object").keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_lease_holders() {
@@ -75,8 +97,9 @@ async fn e2e_lease_holders() {
         .build()
         .expect("client");
 
-    let (_uid_a, token_a) = create_user_and_token(&client, "lease-a@test.dev", "Ana", "editor").await;
+    let (uid_a, token_a) = create_user_and_token(&client, "lease-a@test.dev", "Ana", "editor").await;
     let (_uid_b, token_b) = create_user_and_token(&client, "lease-b@test.dev", "Ben", "editor").await;
+    let (_uid_v, token_v) = create_user_and_token(&client, "lease-v@test.dev", "Vic", "viewer").await;
 
     let proj_name = format!("e2e-lease-{}", std::process::id());
     let r = client
@@ -131,6 +154,11 @@ async fn e2e_lease_holders() {
         }
     };
 
+    // 0. No lease yet: the item answer has a lease key, and it is null.
+    let v0 = item_answer(&client, &token_a, &item_id).await;
+    assert!(v0.as_object().unwrap().contains_key("lease"), "the item answer has a lease key");
+    assert!(v0["lease"].is_null(), "no lease yet");
+
     // 1. Ana checks out on WS-A, then renews from the same holder.
     let r = checkout(token_a.clone(), "e2e-a", "").await;
     assert_eq!(r.status(), StatusCode::OK, "first checkout");
@@ -146,6 +174,23 @@ async fn e2e_lease_holders() {
     let expires_renewed = renewed["lock"]["lease_expires_at"].as_str().unwrap().to_string();
     assert!(expires_renewed >= expires_first, "renewal moves the end forward");
 
+    // The item answer shows the live lease with its holder, to the holder and to a viewer.
+    let v = item_answer(&client, &token_a, &item_id).await;
+    let live_lease = v["lease"].clone();
+    assert_eq!(
+        sorted_keys(&live_lease),
+        ["acquired_at", "display_name", "email", "lease_expires_at", "session", "user_id", "workstation"]
+    );
+    assert_eq!(live_lease["user_id"], uid_a);
+    assert_eq!(live_lease["display_name"], "Ana");
+    assert_eq!(live_lease["email"], "lease-a@test.dev");
+    assert_eq!(live_lease["workstation"], "e2e-a");
+    assert_eq!(live_lease["session"], "");
+    assert_eq!(live_lease["acquired_at"], acquired);
+    assert_eq!(live_lease["lease_expires_at"], renewed["lock"]["lease_expires_at"]);
+    let viewer_answer = item_answer(&client, &token_v, &item_id).await;
+    assert_eq!(viewer_answer["lease"], live_lease, "a viewer sees the same lease");
+
     // 2. Ana on WS-B, the same user: refused, and the holder is named.
     let r = checkout(token_a.clone(), "e2e-b", "").await;
     assert_eq!(r.status(), StatusCode::CONFLICT, "same user, other workstation");
@@ -155,6 +200,7 @@ async fn e2e_lease_holders() {
     assert!(body["lock"]["user_id"].is_string(), "holder user id");
     assert_eq!(body["lock"]["display_name"], "Ana");
     assert!(body["lock"]["email"].is_string(), "holder email, which desktop clients read");
+    assert_eq!(body["lock"], live_lease, "the refusal names the same lease as GET /items/{{id}}");
 
     // 3. A check-in from WS-B is refused. Nothing is written.
     let r = client
@@ -224,6 +270,8 @@ async fn e2e_lease_holders() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK, "undo with no lease");
     assert_eq!(r.json::<Value>().await.unwrap()["released"], false);
+    let v = item_answer(&client, &token_a, &item_id).await;
+    assert!(v["lease"].is_null(), "no lease after the undo");
 
     // 8. Ana checks out again. Ben is refused. The admin releases Ana's lease with force.
     let r = checkout(token_a.clone(), "e2e-a", "").await;
@@ -258,4 +306,30 @@ async fn e2e_lease_holders() {
         .flatten()
         .any(|e| e["action"] == "item.undo_checkout" && e["detail"]["forced"] == true);
     assert!(forced, "the forced release is in the audit trail");
+
+    // 9. Ana checks out again. The item answer shows her lease. Then the lease ends in the database.
+    let r = checkout(token_a.clone(), "e2e-a", "").await;
+    assert_eq!(r.status(), StatusCode::OK, "checkout before the lease ends");
+    let v = item_answer(&client, &token_a, &item_id).await;
+    assert!(v["lease"].is_object(), "the live lease is shown");
+
+    if let Ok(url) = std::env::var("PDM_E2E_DATABASE_URL") {
+        let pool = sqlx::PgPool::connect(&url).await.expect("PDM_E2E_DATABASE_URL");
+        let done = sqlx::query("UPDATE file_locks SET lease_expires_at = now() - interval '1 minute' WHERE item_id = $1")
+            .bind(uuid::Uuid::parse_str(&item_id).unwrap())
+            .execute(&pool)
+            .await
+            .expect("end the lease");
+        assert_eq!(done.rows_affected(), 1, "one lease ended");
+
+        let v = item_answer(&client, &token_a, &item_id).await;
+        assert!(v["lease"].is_null(), "an ended lease shows as null");
+        assert!(v["lock"].is_null(), "an ended lock shows as null");
+
+        // Ben takes the ended lease.
+        let r = checkout(token_b.clone(), "e2e-b", "").await;
+        assert_eq!(r.status(), StatusCode::OK, "the next caller takes the ended lease");
+    } else {
+        eprintln!("PDM_E2E_DATABASE_URL not set: the ended-lease step is skipped");
+    }
 }
