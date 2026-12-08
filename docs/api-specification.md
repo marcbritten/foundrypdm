@@ -248,6 +248,7 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   no live lease the answer is 409 `not_checked_out` (message "no active checkout"). A stale `base_version` gives
   409 `stale_base`. `keep_lease: true` keeps the lease, renewed, with the new version as its base, and `lock`
   is that lease. Otherwise `lock` is null and the lease ends. The audit row `item.checkin` has `kept_lease`.
+  The new version stores `workstation`. An outside account gets the version without `workstation`.
   Verifies the blob SHA. `new_version` (default `false`)
   controls versioning: a plain save is a new **revision** of the current version (V1 - R2), while
   `new_version: true` starts a new **major version** (V2 - R1). A new major version also flags the
@@ -255,7 +256,11 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   `version`, `revision`, `file_id`, `author_id`/`author_name`, `commit_message`, `base_version_id`,
   `blob_id`, `sha256`, `size_bytes`, `native_format`, `mime_type`, `measurements`,
   `thumbnail_sha256`/`size`.
-- `GET /items/{id}/versions` → `{ versions: [Version] }` (newest last).
+- `GET /items/{id}/versions` → `{ versions: [Version] }` (newest last). Each version has `workstation`, the
+  computer that checked it in. It is null for an older version and for a check-in with no `workstation`.
+- `GET /versions/{id}` → `{ version: Version }`. The version has the same fields as a row of
+  `GET /items/{id}/versions`, including `workstation`. An unknown version, and a version of another
+  organization, give 404.
 - `GET /versions/{id}/blob` — raw bytes + `Content-Digest: sha-256=…`.
 - `GET /versions/{id}/thumbnail`, `GET /items/{id}/thumbnail` — PNG preview (**auth-gated**; 401 without
   a token, 404 when none). `PUT /versions/{id}/thumbnail` — store a client-rendered preview (raw PNG body).
@@ -366,7 +371,7 @@ member of. Staff accounts see every project.
 - An outside account may call only the routes in `ALLOWED` in `outside.rs`: its own account
   (`GET /me`, `GET` and `PUT /me/settings`, `POST /me/password`, `POST /auth/logout`), `GET /projects`,
   `GET /projects/{id}/folders`, `GET /projects/{id}/items`, `GET /items/{id}`,
-  `GET /items/{id}/versions`, `GET /versions/{id}/blob`, `GET /versions/{id}/derived-step`,
+  `GET /items/{id}/versions`, `GET /versions/{id}`, `GET /versions/{id}/blob`, `GET /versions/{id}/derived-step`,
   `GET /versions/{id}/thumbnail` and `GET /items/{id}/thumbnail`. Every other route answers `403`.
 - A project, item or version that the account may not see answers `404`, the same as an id that
   does not exist. Archived projects and items are not visible.

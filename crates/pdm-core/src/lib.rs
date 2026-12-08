@@ -644,6 +644,10 @@ pub struct VersionDetail {
     pub filename: String,
     /// Display name (falling back to email) of the version's author.
     pub author_name: String,
+    /// The workstation that checked the version in. Null for older versions and for a check-in
+    /// that named none.
+    #[serde(default)]
+    pub workstation: Option<String>,
 }
 
 /// File extensions `solidcraft-cli convert` reads (lower case): the B-rep CAD formats the PDM's
