@@ -1,0 +1,20 @@
+[package]
+name = "pdm-agent-mcp-connector"
+description = "MCP connectors: a program's own MCP server mapped to PDM operations, or a PDM plugin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+pdm-agent-core = { path = "../pdm-agent-core" }
+pdm-agent-mcp-lite = { path = "../pdm-agent-mcp-lite" }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

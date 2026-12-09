@@ -1,0 +1,59 @@
+[package]
+name = "pdm-agent"
+description = "The local PDM agent: one per signed-in user, the only part that talks to the PDM server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[features]
+# Development aids that a release does not include: `pdm-agent call`, which can change the open SolidCraft design.
+dev-commands = []
+
+[dependencies]
+pdm-agent-core = { path = "../../crates/pdm-agent-core" }
+pdm-agent-solidcraft = { path = "../../crates/pdm-agent-solidcraft" }
+pdm-agent-camcraft = { path = "../../crates/pdm-agent-camcraft" }
+pdm-agent-mcp-lite = { path = "../../crates/pdm-agent-mcp-lite" }
+pdm-agent-mcp-connector = { path = "../../crates/pdm-agent-mcp-connector" }
+pdm-agent-menu-rule = { path = "../../crates/pdm-agent-menu-rule" }
+pdm-agent-http = { path = "../../crates/pdm-agent-http" }
+serde_json = "1"
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+# The Allow prompt, the always-running agent's pipe (access list, random token, no impersonation),
+# its tray icon and status window.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+# WinRT toasts for the tray (spec C, 2026-12-07).
+windows = { version = "0.101", default-features = false, features = ["std", "Data_Xml_Dom", "UI_Notifications"] }
+
+[dev-dependencies]
+tempfile = "3"
+toml = "0.8"
+ureq = { version = "2", default-features = false }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Builds pdm_menu.dll for the menu_dll tests.
+pdm-agent-menu = { path = "../pdm-agent-menu" }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

@@ -1,0 +1,1889 @@
+//! The always-running agent (milestone M5, part 2): `pdm-agent serve`, and the commands that
+//! talk to it (`mcp` as the bridge, `stop`, `agent-status`).
+//!
+//! - **One worker thread owns everything that acts:** the server connection, the workspace (and
+//!   so the local root's lock), the connectors and the Allow prompt. Requests reach it in order;
+//!   only JSON crosses threads.
+//! - **The worker keeps going whatever the state:** not signed in, the server unreachable, the
+//!   local root busy. It reports the state and answers each tool call with it, and tries again
+//!   every tick. When the kept sign-in changes (`sign-in`, `sign-out`), it drops the server and
+//!   the workspace and opens them again.
+//! - **Leases are renewed on a timer** (hourly), and the results go to the log file, since an
+//!   agent started at login has no console.
+//! - **`status` and `stop`** are answered off the worker, so they work while an Allow prompt is
+//!   open. `stop` lets the current request finish.
+//! - **Part 3:** the server is checked on every tick (a revoked sign-in reopens, an outage shows in
+//!   the state), the local root is watched (saves, open documents, CAM job folders; see
+//!   [`crate::activity`]), and notices for the tray are kept in the status.
+
+use crate::Failure;
+use crate::activity::{Activity, Local, Note};
+use crate::mcp_server::{Approver, NotReady, PdmTools};
+use crate::pipe::{self, ConnectError, CreateError, Endpoint, Listener, Mode, PipeStream};
+use pdm_agent_core::config::AgentConfig;
+use pdm_agent_core::paths::ProjectPath;
+use pdm_agent_core::server::{Holder, MemoryServer, Server, ServerError};
+use pdm_agent_core::store::State;
+use pdm_agent_core::watch::{FolderEvent, SaveWatcher, WatchOptions};
+use pdm_agent_core::workspace::{Renewal, Workspace};
+use serde_json::{Value, json};
+use pdm_agent_http::tokens::TokenStore;
+use std::io::{BufReader, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Connections at once, most of them short (a handshake must finish in 3 s); more wait.
+const MAX_CONNECTIONS: usize = 64;
+/// MCP sessions at once (each open MCP client holds one). Control requests don't count, so
+/// `stop` and `agent-status` always get through.
+const MAX_MCP: usize = 16;
+/// Kept renewal warnings, newest last.
+const MAX_WARNINGS: usize = 20;
+/// Kept notices for the tray, newest last.
+const MAX_NOTICES: usize = 20;
+/// User actions waiting at once (each holds a connection); the next one is told at once, so
+/// `status` and `stop` always get through.
+const MAX_ACTIONS: usize = 32;
+/// How long a connection waits for the worker's answer to an action.
+const ACTION_WAIT: Duration = Duration::from_secs(600);
+/// How long the local root's files must be quiet before a save is read.
+const QUIET: Duration = Duration::from_millis(750);
+/// The log's size past which it is set aside at the next start.
+const LOG_LIMIT: u64 = 5 * 1024 * 1024;
+
+/// Where the agent's server comes from.
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// A development server kept in a folder (`--dev-server`). No sign-in.
+    Dev(PathBuf),
+    /// The PDM server, signed in with the token kept for `url`.
+    Http { url: String, timeout: Duration },
+}
+
+/// What `serve` needs. Everything that acts is made inside the worker from these.
+pub struct Options {
+    pub config: AgentConfig,
+    pub root: PathBuf,
+    pub source: Source,
+    /// How often check-outs are renewed.
+    pub renew_every: Duration,
+    /// How often the worker wakes with nothing to do: retry a failed start, notice a changed
+    /// sign-in, renew when due.
+    pub tick: Duration,
+    pub store: Arc<dyn TokenStore + Send + Sync>,
+    /// Makes the Allow prompt, inside the worker.
+    pub approver: Box<dyn Fn() -> Box<dyn Approver> + Send>,
+}
+
+/// Something the tray shows once, as a notification.
+#[derive(Clone, Debug)]
+struct Notice {
+    seq: u64,
+    note: Note,
+}
+
+/// What `agent-status` and the status window show.
+#[derive(Clone, Debug, Default)]
+struct Status {
+    started: String,
+    root: String,
+    server: String,
+    state: String,
+    user: Option<String>,
+    /// The user's role on the server (`editor`, `viewer`, ...); none for a development server.
+    role: Option<String>,
+    busy: bool,
+    /// What the worker is doing for a user action, in words (none when idle).
+    doing: Option<String>,
+    requests: u64,
+    last_renewal: Option<String>,
+    /// The last time the server answered the periodic check (or the open).
+    last_check: Option<String>,
+    warnings: Vec<String>,
+    local: Local,
+    notices: Vec<Notice>,
+    next_notice: u64,
+}
+
+impl Status {
+    fn json(&self) -> Value {
+        json!({
+            "pid": std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "started": self.started,
+            "root": self.root,
+            "server": self.server,
+            "state": self.state,
+            "user": self.user,
+            "role": self.role,
+            "busy": self.busy,
+            "doing": self.doing,
+            "requests": self.requests,
+            "last_renewal": self.last_renewal,
+            "last_check": self.last_check,
+            "warnings": self.warnings,
+            "local": self.local.json(),
+            "notices": self.notices.iter().map(|n| json!({ "seq": n.seq, "warning": n.note.warning, "title": n.note.title, "text": n.note.text })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+type Shared = Arc<Mutex<Status>>;
+
+fn with<T>(status: &Shared, f: impl FnOnce(&mut Status) -> T) -> T {
+    f(&mut status.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Keep `note` for the tray (numbered, so each is shown once).
+fn notify(status: &Shared, note: Note) {
+    with(status, |s| {
+        s.next_notice += 1;
+        let seq = s.next_notice;
+        s.notices.push(Notice { seq, note });
+        let over = s.notices.len().saturating_sub(MAX_NOTICES);
+        s.notices.drain(..over);
+    });
+}
+
+fn warn(status: &Shared, text: String) {
+    with(status, |s| {
+        s.warnings.push(format!("{} {text}", utc_now()));
+        let over = s.warnings.len().saturating_sub(MAX_WARNINGS);
+        s.warnings.drain(..over);
+    });
+}
+
+/// The agent's log file, one line per event.
+#[derive(Clone)]
+pub struct Log(Arc<Mutex<Option<std::fs::File>>>);
+
+impl Log {
+    /// Past [`LOG_LIMIT`] the log is moved to `agent.log.1` (replacing the one before) when it is
+    /// opened, so an agent that starts at every sign-in doesn't grow it for ever.
+    fn open(path: &std::path::Path) -> Log {
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > LOG_LIMIT) {
+            let _ = std::fs::rename(path, path.with_extension("log.1"));
+        }
+        Log(Arc::new(Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(path).ok())))
+    }
+
+    pub fn line(&self, text: &str) {
+        if let Some(f) = self.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            let _ = writeln!(f, "{} {text}", utc_now());
+        }
+    }
+}
+
+/// Now, as `2026-11-24T17:15:26Z`.
+pub fn utc_now() -> String {
+    pdm_agent_core::lock::utc_now()
+}
+
+/// Write one line to the agent's log without a running agent: a start that failed (at sign-in
+/// nobody sees the console).
+pub fn note_in_log(ep: &Endpoint, text: &str) {
+    let _ = std::fs::create_dir_all(&ep.data_dir);
+    Log::open(&ep.log_file()).line(text);
+}
+
+/// A request for the worker.
+enum Job {
+    Mcp { msg: Value, reply: Sender<Option<Value>> },
+    /// A user action from the tray or the Explorer menu; `reply` gets its answer (see
+    /// [`crate::actions`]).
+    Action { name: String, path: Option<String>, reply: Sender<Value> },
+    /// What the folder watcher saw in the local root.
+    Folder(Vec<FolderEvent>),
+    Stop,
+}
+
+/// How `serve` ended before serving.
+pub enum Started {
+    /// Another agent already serves this user and data folder.
+    AlreadyRunning(Value),
+}
+
+/// Run the agent until `stop`. `Ok(Some(..))` when one was already running.
+pub fn serve(ep: &Endpoint, opts: Options) -> Result<Option<Started>, Failure> {
+    let mut listener = match Listener::create(ep) {
+        Ok(l) => l,
+        Err(CreateError::InUse) => {
+            return match control(ep, "status") {
+                Ok(status) => Ok(Some(Started::AlreadyRunning(status))),
+                Err(why) => Err(Failure::Other(format!(
+                    "another program holds the PDM agent's pipe name and isn't the agent ({why}); not starting"
+                ))),
+            };
+        }
+        Err(CreateError::Io(e)) => return Err(Failure::Other(format!("can't create the PDM agent's pipe: {e}"))),
+    };
+    std::fs::create_dir_all(&ep.data_dir).map_err(|e| Failure::Other(format!("{}: {e}", ep.data_dir.display())))?;
+    let token = Arc::new(pipe::random_hex(32).map_err(|e| Failure::Other(e.to_string()))?);
+    std::fs::write(ep.token_file(), token.as_bytes()).map_err(|e| Failure::Other(format!("{}: {e}", ep.token_file().display())))?;
+    let log = Log::open(&ep.log_file());
+    let status: Shared = Arc::new(Mutex::new(Status {
+        started: utc_now(),
+        root: opts.root.display().to_string(),
+        server: match &opts.source {
+            Source::Dev(d) => format!("development server {}", d.display()),
+            Source::Http { url, .. } => url.clone(),
+        },
+        state: "starting".into(),
+        ..Status::default()
+    }));
+    log.line(&format!("started, process {}, root {}, server {}", std::process::id(), opts.root.display(), with(&status, |s| s.server.clone())));
+    if let Source::Http { url, timeout } = &opts.source {
+        // Read the server's capabilities in the background, so a slow or missing server never
+        // delays the start. The agent's behavior does not depend on the answer.
+        let (log, url, timeout, data_dir) = (log.clone(), url.clone(), *timeout, ep.data_dir.clone());
+        std::thread::spawn(move || log.line(&crate::capabilities::read_and_keep(Some(data_dir.as_path()), &url, timeout)));
+    }
+    println!("the PDM agent is running (process {}); `pdm-agent stop` ends it, `pdm-agent agent-status` shows it", std::process::id());
+
+    let (jobs, inbox) = mpsc::channel::<Job>();
+    let stopping = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let mut options = crate::registry(&opts.config).watch_options(QUIET);
+        options.any_type_under = [&opts.config.cam_jobs_dir, &opts.config.shop_dir]
+            .into_iter()
+            .filter_map(|d| d.as_deref().and_then(|d| ProjectPath::new(d).ok()))
+            .map(|d| d.to_local(&opts.root))
+            .collect();
+        let (root, jobs, stopping, log, retry) = (opts.root.clone(), jobs.clone(), Arc::clone(&stopping), log.clone(), opts.tick);
+        std::thread::spawn(move || watch_root(&root, &options, &jobs, &stopping, &log, retry))
+    };
+    let worker = {
+        let (status, log, stopping, ep) = (Arc::clone(&status), log.clone(), Arc::clone(&stopping), ep.clone());
+        std::thread::spawn(move || {
+            worker(opts, inbox, &status, &log);
+            // Wake the accept loop so `serve` can return.
+            stopping.store(true, Ordering::SeqCst);
+            let _ = pipe::connect(&ep, Duration::from_secs(1));
+        })
+    };
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let actions = Arc::new(AtomicUsize::new(0));
+    while !stopping.load(Ordering::SeqCst) {
+        while active.load(Ordering::SeqCst) >= MAX_CONNECTIONS && !stopping.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let stream = match listener.accept() {
+            Ok(s) => s,
+            Err(e) => {
+                log.line(&format!("accept: {e}"));
+                continue;
+            }
+        };
+        if stopping.load(Ordering::SeqCst) {
+            break;
+        }
+        active.fetch_add(1, Ordering::SeqCst);
+        let (token, jobs, status, log, active, sessions, actions) = (
+            Arc::clone(&token),
+            jobs.clone(),
+            Arc::clone(&status),
+            log.clone(),
+            Arc::clone(&active),
+            Arc::clone(&sessions),
+            Arc::clone(&actions),
+        );
+        std::thread::spawn(move || {
+            connection(stream, &token, &jobs, &status, &log, &sessions, &actions);
+            active.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+    let _ = worker.join();
+    let _ = watcher.join();
+    let _ = std::fs::remove_file(ep.token_file());
+    log.line("stopped");
+    Ok(None)
+}
+
+/// Watch the local root until the agent stops, and hand what changes to the worker. A root that
+/// can't be watched yet (a drive not there yet at sign-in) is tried again every `retry`.
+fn watch_root(root: &std::path::Path, options: &WatchOptions, jobs: &Sender<Job>, stopping: &AtomicBool, log: &Log, retry: Duration) {
+    let mut told = false;
+    let mut w = loop {
+        let started = std::fs::create_dir_all(root)
+            .map_err(|e| e.to_string())
+            .and_then(|()| SaveWatcher::new(root, options.clone()).map_err(|e| e.to_string()));
+        match started {
+            Ok(w) => {
+                if told {
+                    log.line(&format!("watching {} now", root.display()));
+                }
+                break w;
+            }
+            Err(e) => {
+                if !told {
+                    let why = format!("can't watch {} yet ({e}); trying again every {} s", root.display(), retry.as_secs().max(1));
+                    log.line(&why);
+                    let _ = jobs.send(Job::Folder(vec![FolderEvent::Error(why)]));
+                    told = true;
+                }
+                let until = Instant::now() + retry;
+                while Instant::now() < until {
+                    if stopping.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    };
+    let open = w.scan_locks(root);
+    if !open.is_empty() && jobs.send(Job::Folder(open)).is_err() {
+        return;
+    }
+    while !stopping.load(Ordering::SeqCst) {
+        let events = w.poll(Duration::from_millis(500));
+        if !events.is_empty() && jobs.send(Job::Folder(events)).is_err() {
+            return;
+        }
+    }
+}
+
+/// Counts an MCP session while it lasts.
+struct Session<'a>(&'a AtomicUsize);
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Counts a user action waiting at the worker while it lasts.
+struct ActionSlot<'a>(&'a AtomicUsize);
+
+impl Drop for ActionSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Runs one user action on the worker, and waits for its answer (see [`crate::actions`]).
+fn run_action(ask: &Value, jobs: &Sender<Job>, log: &Log, actions: &AtomicUsize) -> Value {
+    if actions.fetch_add(1, Ordering::SeqCst) >= MAX_ACTIONS {
+        actions.fetch_sub(1, Ordering::SeqCst);
+        return json!({
+            "ok": false,
+            "busy": true,
+            "title": "The PDM agent is busy",
+            "text": format!("The PDM agent has {MAX_ACTIONS} actions waiting. Try again when they are done."),
+        });
+    }
+    let _slot = ActionSlot(actions);
+    let name = ask["action"].as_str().unwrap_or_default().to_string();
+    let path = ask["path"].as_str().map(str::to_string);
+    if !crate::actions::NAMES.contains(&name.as_str()) {
+        return json!({"ok": false, "title": "Unknown action", "text": format!("The PDM agent does not know the action {name}.")});
+    }
+    log.line(&format!("action {name} asked"));
+    let (reply, answer) = mpsc::channel();
+    if jobs.send(Job::Action { name: name.clone(), path, reply }).is_err() {
+        return stopped_answer();
+    }
+    match answer.recv_timeout(ACTION_WAIT) {
+        Ok(v) => v,
+        Err(RecvTimeoutError::Timeout) => json!({
+            "ok": false,
+            "busy": true,
+            "title": "The PDM agent is still busy",
+            "text": "The PDM agent is still busy with this action. Its result comes as a notice from the tray.",
+        }),
+        Err(RecvTimeoutError::Disconnected) => stopped_answer(),
+    }
+}
+
+/// The answer to an action that the agent stopped before it did.
+fn stopped_answer() -> Value {
+    json!({
+        "ok": false,
+        "title": "The PDM agent stopped",
+        "text": "The PDM agent stopped before it did this action. Nothing was changed. Start the agent, then try again.",
+    })
+}
+
+/// One client: the handshake, then MCP lines or one control request.
+fn connection(mut s: PipeStream, token: &str, jobs: &Sender<Job>, status: &Shared, log: &Log, sessions: &AtomicUsize, actions: &AtomicUsize) {
+    let hello = json!({ "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION") });
+    let mut session = None;
+    let admit = |mode: Mode| {
+        if mode == Mode::Mcp {
+            if sessions.fetch_add(1, Ordering::SeqCst) >= MAX_MCP {
+                sessions.fetch_sub(1, Ordering::SeqCst);
+                return Err(format!("too many MCP clients at once (at most {MAX_MCP})"));
+            }
+            session = Some(Session(sessions));
+        }
+        Ok(())
+    };
+    let mode = match pipe::server_handshake(&mut s, token, &hello, admit) {
+        Ok(m) => m,
+        Err(pipe::Refused::Closed) => return,
+        Err(pipe::Refused::Because(why)) => {
+            log.line(&format!("refused a connection: {why}"));
+            return;
+        }
+    };
+    let _session = session;
+    match mode {
+        Mode::Control => {
+            let deadline = Instant::now() + pipe::HANDSHAKE_WITHIN;
+            let Ok(line) = s.read_line_by(deadline, pipe::MAX_SMALL_LINE) else { return };
+            let ask: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            let answer = match ask["control"].as_str() {
+                Some("status") => with(status, |st| st.json()),
+                Some("stop") => {
+                    log.line("stop asked");
+                    let _ = jobs.send(Job::Stop);
+                    json!({ "stopping": true })
+                }
+                Some("action") => run_action(&ask, jobs, log, actions),
+                _ => json!({ "error": "unknown control request" }),
+            };
+            let _ = s.write_json(&answer);
+        }
+        Mode::Mcp => {
+            let Ok(reader) = s.try_clone() else { return };
+            let mut reader = BufReader::new(reader);
+            loop {
+                let line = match pipe::read_line(&mut reader, pipe::MAX_LINE) {
+                    Ok(Some(l)) => l,
+                    Ok(None) => return,
+                    Err(e) => {
+                        log.line(&format!("an MCP connection ended: {e}"));
+                        return;
+                    }
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let reply = match serde_json::from_str::<Value>(&line) {
+                    Ok(Value::Array(_)) => Some(rpc_error(Value::Null, -32600, "batches aren't supported")),
+                    Ok(msg) => {
+                        let (tx, rx) = mpsc::channel();
+                        if jobs.send(Job::Mcp { msg, reply: tx }).is_err() {
+                            return;
+                        }
+                        match rx.recv() {
+                            Ok(r) => r,
+                            Err(_) => return, // the agent is stopping
+                        }
+                    }
+                    Err(e) => Some(rpc_error(Value::Null, -32700, &format!("not JSON: {e}"))),
+                };
+                if let Some(r) = reply
+                    && s.write_json(&r).is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// The server, who this agent is to it, and a fingerprint of the sign-in it used.
+struct Connected {
+    server: Box<dyn Server>,
+    holder: Holder,
+    signed_in: Option<String>,
+}
+
+/// A fingerprint of a token (never the token itself).
+fn token_fingerprint(token: &str) -> String {
+    pipe::hex(&pipe::hmac_sha256(b"pdm-agent sign-in", token.as_bytes())[..8])
+}
+
+/// The fingerprint of the sign-in kept for the configured server now; `None` for a development
+/// server, when not signed in, or when the store can't be read.
+fn current_fingerprint(opts: &Options) -> Option<String> {
+    match &opts.source {
+        Source::Dev(_) => None,
+        Source::Http { url, .. } => opts.store.get(url).ok().flatten().map(|t| token_fingerprint(&t.token)),
+    }
+}
+
+fn connect_source(opts: &Options) -> Result<Connected, String> {
+    let host = Holder::this_computer().host;
+    match &opts.source {
+        Source::Dev(dir) => {
+            let server = MemoryServer::open_dir(dir).map_err(|e| format!("development server {}: {e}", dir.display()))?;
+            Ok(Connected { server: Box::new(server), holder: Holder::this_computer(), signed_in: None })
+        }
+        Source::Http { url, timeout } => {
+            let stored = opts.store.get(url)?.ok_or_else(|| format!("not signed in to {url}: run `pdm-agent sign-in`"))?;
+            let server = pdm_agent_http::HttpServer::connect(url, &stored.token, *timeout).map_err(|e| format!("{url}: {e}"))?;
+            let holder = server.holder(&host);
+            Ok(Connected { server: Box::new(server), holder, signed_in: Some(token_fingerprint(&stored.token)) })
+        }
+    }
+}
+
+fn log_renewals(renewals: &[Renewal], status: &Shared, log: &Log) {
+    let mut renewed = 0;
+    for r in renewals {
+        let warning = match r {
+            Renewal::Renewed(_) => {
+                renewed += 1;
+                continue;
+            }
+            Renewal::Lost { path, holder } => format!("lost the check-out of {path}: {holder} has it now; local edits are kept"),
+            Renewal::Failed { path, why } => format!("couldn't renew the check-out of {path}: {why}"),
+        };
+        log.line(&warning);
+        if matches!(r, Renewal::Lost { .. }) {
+            notify(status, Note { warning: true, title: "Check-out lost".into(), text: warning.clone() });
+        }
+        warn(status, warning);
+    }
+    if renewed > 0 {
+        log.line(&format!("renewed {renewed} check-out(s)"));
+    }
+    with(status, |s| s.last_renewal = Some(utc_now()));
+}
+
+/// Not ready: answer every request with `why` until the next tick, or until the kept sign-in
+/// changes (that request is kept for the next try). `false` when asked to stop.
+fn not_ready(opts: &Options, inbox: &Receiver<Job>, pending: &mut Option<Job>, activity: &mut Activity, why: String) -> bool {
+    let seen = current_fingerprint(opts);
+    let mut handler = NotReady { why };
+    let until = Instant::now() + opts.tick;
+    loop {
+        let job = match pending.take() {
+            Some(j) => Ok(j),
+            None => inbox.recv_timeout(until.saturating_duration_since(Instant::now())),
+        };
+        match job {
+            Ok(Job::Stop) | Err(RecvTimeoutError::Disconnected) => return false,
+            Ok(Job::Mcp { msg, reply }) => {
+                if current_fingerprint(opts) != seen {
+                    *pending = Some(Job::Mcp { msg, reply });
+                    return true;
+                }
+                let _ = reply.send(pdm_agent_mcp_lite::server::handle(&mut handler, &msg));
+            }
+            Ok(Job::Action { name, path, reply }) => {
+                if current_fingerprint(opts) != seen {
+                    *pending = Some(Job::Action { name, path, reply });
+                    return true;
+                }
+                let _ = reply.send(json!({"ok": false, "title": "The PDM agent cannot work now", "text": handler.why.clone()}));
+            }
+            Ok(Job::Folder(events)) => activity.defer(events),
+            Err(RecvTimeoutError::Timeout) => return true,
+        }
+    }
+}
+
+/// The agent's state as last set, with a notice when it changes between ready and not.
+#[derive(Default)]
+struct States {
+    last: String,
+}
+
+impl States {
+    fn set(&mut self, status: &Shared, log: &Log, state: String, user: Option<String>) {
+        if state != self.last {
+            log.line(&format!("state: {state}"));
+            if state == "ready" {
+                if !self.last.is_empty() {
+                    notify(status, Note { warning: false, title: "PDM agent".into(), text: "Ready again.".into() });
+                }
+            } else {
+                notify(status, Note { warning: true, title: "The PDM agent can't work now".into(), text: state.clone() });
+            }
+            self.last.clone_from(&state);
+        }
+        with(status, |s| {
+            s.state = state;
+            s.user = user;
+        });
+    }
+}
+
+/// Bring the status's view of the local root up to date, and keep the notices it raised.
+fn publish(activity: &mut Activity, state: &State, mut notes: Vec<Note>, status: &Shared, log: &Log) {
+    let (local, more) = activity.summary(state);
+    notes.extend(more);
+    with(status, |s| s.local = local);
+    for n in notes {
+        log.line(&format!("{}: {}", n.title, n.text));
+        if n.warning {
+            warn(status, format!("{}: {}", n.title, n.text));
+        }
+        notify(status, n);
+    }
+}
+
+/// The worker: open, serve, and open again when the sign-in changes; until `Stop`.
+fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
+    let cam_jobs_dir = opts.config.cam_jobs_dir.as_deref().and_then(|d| ProjectPath::new(d).ok());
+    let mut activity = Activity::new(&opts.root, cam_jobs_dir.clone());
+    let mut pending: Option<Job> = None;
+    let mut states = States::default();
+    let settings = crate::actions::Settings { post_dir: opts.config.post_dir.clone(), program_extension: opts.config.program_extension.clone() };
+    loop {
+        // Open what the agent acts with, or say why it can't.
+        let conn = match connect_source(&opts) {
+            Ok(c) => c,
+            Err(why) => {
+                with(status, |s| s.role = None);
+                states.set(status, log, why.clone(), None);
+                if !not_ready(&opts, &inbox, &mut pending, &mut activity, why) {
+                    return;
+                }
+                continue;
+            }
+        };
+        with(status, |s| s.role = conn.server.role());
+        let mut ws = match Workspace::open(&opts.root, conn.server.as_ref(), conn.holder.clone()) {
+            Ok(ws) => ws,
+            Err(e) => {
+                let why = e.to_string();
+                states.set(status, log, why.clone(), Some(conn.holder.user.clone()));
+                if !not_ready(&opts, &inbox, &mut pending, &mut activity, why) {
+                    return;
+                }
+                continue;
+            }
+        };
+        let user = conn.holder.user.clone();
+        let mut registry = crate::registry(&opts.config);
+        let mut monitor = crate::monitor::Monitor::default();
+        ws.set_lock_conventions(registry.lock_conventions());
+        ws.set_design_stamp(opts.config.design_stamp_key.clone(), registry.design_stamps());
+        log_renewals(&ws.renew_leases(), status, log);
+        with(status, |s| s.last_check = Some(utc_now()));
+        states.set(status, log, "ready".into(), Some(user.clone()));
+        let mut notes = activity.look_at_open(ws.state());
+        let deferred = activity.take_deferred();
+        notes.extend(activity.on_events(ws.state(), &deferred, &utc_now()));
+        publish(&mut activity, ws.state(), notes, status, log);
+        let mut last_check = Instant::now();
+        // Withdrawn programs already warned about (record ids), so each is warned about once.
+        let mut warned_withdrawn = std::collections::HashSet::new();
+        warn_withdrawn(&ws, &mut warned_withdrawn, status, log);
+        log_floor_edits(&ws, floor_settle(opts.tick), log);
+        let shop_dir = opts.config.shop_dir.as_deref().and_then(|d| ProjectPath::new(d).ok());
+        let mut tools = PdmTools {
+            workspace: &mut ws,
+            registry: &mut registry,
+            approver: (opts.approver)(),
+            cam_jobs_dir: cam_jobs_dir.clone(),
+            shop_dir,
+            floor_dir: opts.config.floor_dir.clone(),
+            solidcraft_cli: crate::pdm::solidcraft_cli(&opts.config),
+        };
+        loop {
+            let job = match pending.take() {
+                Some(j) => Ok(j),
+                None => inbox.recv_timeout(if activity.any_open() { opts.tick.min(Duration::from_secs(1)) } else { opts.tick }),
+            };
+            let changed = current_fingerprint(&opts) != conn.signed_in;
+            match job {
+                Ok(Job::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+                Ok(Job::Mcp { msg, reply }) if changed => {
+                    log.line("the kept sign-in changed; opening again");
+                    pending = Some(Job::Mcp { msg, reply });
+                    break;
+                }
+                Ok(Job::Action { name, path, reply }) if changed => {
+                    log.line("the kept sign-in changed; opening again");
+                    pending = Some(Job::Action { name, path, reply });
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) if changed => {
+                    log.line("the kept sign-in changed; opening again");
+                    break;
+                }
+                Ok(Job::Mcp { msg, reply }) => {
+                    if let Some(r) = tools.workspace.renew_leases_if_due(opts.renew_every) {
+                        log_renewals(&r, status, log);
+                    }
+                    with(status, |s| {
+                        s.busy = true;
+                        s.requests += 1;
+                    });
+                    let answer = pdm_agent_mcp_lite::server::handle(&mut tools, &msg);
+                    with(status, |s| s.busy = false);
+                    let _ = reply.send(answer);
+                    publish(&mut activity, tools.workspace.state(), Vec::new(), status, log);
+                }
+                Ok(Job::Action { name, path, reply }) => {
+                    if let Some(r) = tools.workspace.renew_leases_if_due(opts.renew_every) {
+                        log_renewals(&r, status, log);
+                    }
+                    with(status, |s| {
+                        s.busy = true;
+                        s.requests += 1;
+                        s.doing = Some(crate::actions::doing(&name, path.as_deref()));
+                    });
+                    let outcome = crate::actions::run(&mut tools, &settings, &name, path.as_deref());
+                    with(status, |s| {
+                        s.busy = false;
+                        s.doing = None;
+                    });
+                    if outcome.ok {
+                        log.line(&format!("action {name}: done"));
+                        notify(status, Note { warning: false, title: outcome.title.clone(), text: outcome.text.clone() });
+                    } else {
+                        log.line(&format!("action {name}: failed: {}", outcome.text));
+                    }
+                    let delivered = reply.send(outcome.json()).is_ok();
+                    if !outcome.ok && !delivered {
+                        // Nobody is waiting for the answer any more: the tray must say why.
+                        notify(status, Note { warning: true, title: outcome.title.clone(), text: outcome.text.clone() });
+                    }
+                    publish(&mut activity, tools.workspace.state(), Vec::new(), status, log);
+                }
+                Ok(Job::Folder(events)) => {
+                    let notes = activity.on_events(tools.workspace.state(), &events, &utc_now());
+                    publish(&mut activity, tools.workspace.state(), notes, status, log);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    // Files changed with no event (a missed one) show up here at the latest.
+                    publish(&mut activity, tools.workspace.state(), Vec::new(), status, log);
+                }
+            }
+            if monitor.step(&mut activity, tools.registry) {
+                publish(&mut activity, tools.workspace.state(), Vec::new(), status, log);
+            }
+            // Duties when due, whatever woke the worker: the server check, then renewal.
+            if last_check.elapsed() >= opts.tick {
+                last_check = Instant::now();
+                // Floor edits are logged whether or not the server answers; only sending waits.
+                log_floor_edits(tools.workspace, floor_settle(opts.tick), log);
+                match tools.workspace.server().check() {
+                    Ok(()) => {
+                        with(status, |s| {
+                            s.last_check = Some(utc_now());
+                            s.role = tools.workspace.server().role();
+                        });
+                        states.set(status, log, "ready".into(), Some(user.clone()));
+                        send_waiting_cam_records(tools.workspace, log);
+                        warn_withdrawn(tools.workspace, &mut warned_withdrawn, status, log);
+                    }
+                    Err(ServerError::SignInRefused) => {
+                        log.line("the server refused the sign-in; opening again");
+                        break;
+                    }
+                    Err(e) => states.set(status, log, e.to_string(), Some(user.clone())),
+                }
+            }
+            if let Some(r) = tools.workspace.renew_leases_if_due(opts.renew_every) {
+                log_renewals(&r, status, log);
+            }
+        }
+    }
+}
+
+/// Ask the running agent one control request (`status`, `stop`).
+pub fn control(ep: &Endpoint, what: &str) -> Result<Value, String> {
+    let mut s = match pipe::connect(ep, Duration::from_secs(5)) {
+        Ok(s) => s,
+        Err(ConnectError::NotRunning) => return Err("the PDM agent isn't running".into()),
+        Err(ConnectError::Io(e)) => return Err(format!("the PDM agent's pipe: {e}")),
+    };
+    let token = ep.read_token().map_err(|e| format!("the PDM agent's token file: {e}"))?;
+    pipe::client_handshake(&mut s, &token, Mode::Control)?;
+    s.write_json(&json!({ "control": what })).map_err(|e| e.to_string())?;
+    let line = s.read_line_by(Instant::now() + Duration::from_secs(10), 64 * 1024).map_err(|e| e.to_string())?;
+    serde_json::from_str(&line).map_err(|e| e.to_string())
+}
+
+/// Why a user action could not be asked of the running agent.
+#[derive(Debug)]
+pub enum ActionError {
+    /// No agent is running on this computer.
+    NotRunning,
+    /// The agent could not be reached or did not answer; the text says why.
+    Failed(String),
+}
+
+/// Ask the running agent to do one user action, and wait up to `wait` for its answer.
+pub fn action(ep: &Endpoint, name: &str, path: Option<&str>, wait: Duration) -> Result<Value, ActionError> {
+    let mut s = match pipe::connect(ep, Duration::from_secs(5)) {
+        Ok(s) => s,
+        Err(ConnectError::NotRunning) => return Err(ActionError::NotRunning),
+        Err(ConnectError::Io(e)) => return Err(ActionError::Failed(format!("the PDM agent's pipe: {e}"))),
+    };
+    let token = ep.read_token().map_err(|e| ActionError::Failed(format!("the PDM agent's token file: {e}")))?;
+    pipe::client_handshake(&mut s, &token, Mode::Control).map_err(ActionError::Failed)?;
+    s.write_json(&json!({ "control": "action", "action": name, "path": path })).map_err(|e| ActionError::Failed(e.to_string()))?;
+    let deadline = Instant::now() + wait + Duration::from_secs(30);
+    let line = s.read_line_by(deadline, 64 * 1024).map_err(|e| ActionError::Failed(e.to_string()))?;
+    serde_json::from_str(&line).map_err(|e| ActionError::Failed(e.to_string()))
+}
+
+/// `pdm-agent mcp`: the bridge between an MCP client on stdio and the running agent. It never
+/// opens the workspace. When the agent can't be reached it still answers `initialize` and
+/// `tools/list`, and each tool call says why it can't run; it tries again on the next message.
+pub fn bridge(ep: &Endpoint) -> Result<(), Failure> {
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let mut out = std::io::stdout().lock();
+    let mut link: Option<(BufReader<PipeStream>, PipeStream)> = None;
+    loop {
+        let line = match pipe::read_line(&mut input, pipe::MAX_LINE) {
+            Ok(Some(l)) => l,
+            Ok(None) => return Ok(()),
+            Err(e) => return Err(Failure::Other(format!("stdin: {e}"))),
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(Value::Array(_)) => Some(rpc_error(Value::Null, -32600, "batches aren't supported")),
+            Ok(msg) => forward(ep, &mut link, &msg),
+            Err(e) => Some(rpc_error(Value::Null, -32700, &format!("not JSON: {e}"))),
+        };
+        if let Some(r) = reply {
+            let mut bytes = serde_json::to_vec(&r).map_err(|e| Failure::Other(e.to_string()))?;
+            bytes.push(b'\n');
+            out.write_all(&bytes).and_then(|()| out.flush()).map_err(|e| Failure::Other(format!("stdout: {e}")))?;
+        }
+    }
+}
+
+fn open_link(ep: &Endpoint) -> Result<(BufReader<PipeStream>, PipeStream), String> {
+    let mut s = match pipe::connect(ep, Duration::from_secs(5)) {
+        Ok(s) => s,
+        Err(ConnectError::NotRunning) => {
+            return Err("the PDM agent isn't running on this computer; start it with `pdm-agent serve`".into());
+        }
+        Err(ConnectError::Io(e)) => return Err(format!("the PDM agent's pipe: {e}")),
+    };
+    let token = ep.read_token().map_err(|e| format!("the PDM agent's token file: {e}"))?;
+    pipe::client_handshake(&mut s, &token, Mode::Mcp)?;
+    let reader = BufReader::new(s.try_clone().map_err(|e| e.to_string())?);
+    Ok((reader, s))
+}
+
+/// Send one message to the agent and bring back its answer (`None` for a notification).
+fn forward(ep: &Endpoint, link: &mut Option<(BufReader<PipeStream>, PipeStream)>, msg: &Value) -> Option<Value> {
+    let expects_reply = msg.get("id").is_some();
+    // A broken link found on writing delivered nothing, so one fresh try is safe.
+    for _ in 0..2 {
+        if link.is_none() {
+            match open_link(ep) {
+                Ok(l) => *link = Some(l),
+                Err(why) => return pdm_agent_mcp_lite::server::handle(&mut NotReady { why }, msg),
+            }
+        }
+        let Some((reader, writer)) = link.as_mut() else { continue };
+        if writer.write_json(msg).is_err() {
+            *link = None;
+            continue;
+        }
+        if !expects_reply {
+            return None;
+        }
+        return match pipe::read_line(reader, u64::MAX) {
+            Ok(Some(line)) => serde_json::from_str(&line).ok().or_else(|| Some(rpc_error(msg["id"].clone(), -32603, "the agent's answer isn't JSON"))),
+            _ => {
+                // It may have acted before it went away: say so rather than send it again.
+                *link = None;
+                let why = "the PDM agent stopped while answering; it may have done it already. Check with pdm_status".to_string();
+                pdm_agent_mcp_lite::server::handle(&mut NotReady { why }, msg)
+            }
+        };
+    }
+    pdm_agent_mcp_lite::server::handle(&mut NotReady { why: "couldn't reach the PDM agent".into() }, msg)
+}
+
+
+/// How long a pulled copy must be left alone before its change is logged: the tick, at most 5 s.
+fn floor_settle(tick: Duration) -> Duration {
+    tick.min(Duration::from_secs(5))
+}
+
+/// Decided 2026-11-25: log a floor edit of a pulled program (the agent's log, and a record for the
+/// PE on the server); the edited program is never sent.
+fn log_floor_edits(ws: &Workspace, settle: Duration, log: &Log) {
+    match pdm_agent_core::cam::log_floor_edits(ws, settle) {
+        Ok(found) => {
+            for f in found {
+                log.line(&f.log_line(&ws.holder().host));
+            }
+        }
+        Err(e) => log.line(&format!("couldn't check the pulled programs for floor edits: {e}")),
+    }
+}
+
+/// Decided 2026-11-25: when a program pulled to this PC is withdrawn, warn at once (a tray notice
+/// and the log), while its copy is still here; once per withdrawal. Checked when the agent opens
+/// and on every tick the server answers (one listing of the programs). A program released again
+/// and withdrawn later is warned about again. The copy is left where it is.
+fn warn_withdrawn(ws: &Workspace, warned: &mut std::collections::HashSet<String>, status: &Shared, log: &Log) {
+    let Ok(now) = pdm_agent_core::cam::withdrawn_pulls(ws) else { return };
+    let ids: std::collections::HashSet<String> = now.iter().map(|(p, _)| p.record.clone()).collect();
+    warned.retain(|id| ids.contains(id));
+    for (p, state) in now {
+        if warned.insert(p.record.clone()) {
+            let name = std::path::Path::new(&p.file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.program.clone());
+            log.line(&format!("program {state} on the server, still on this PC: {} (record {})", p.file, p.record));
+            notify(
+                status,
+                Note {
+                    warning: true,
+                    title: "Program withdrawn".into(),
+                    text: format!(
+                        "{name} ({}) is {state} on the server, but the copy pulled to this PC is still at {}. Check with the PE before running it.",
+                        p.job, p.file
+                    ),
+                },
+            );
+        }
+    }
+}
+
+/// On the tick, with the server answering: send CAM records left waiting, and log what happened.
+fn send_waiting_cam_records(ws: &Workspace, log: &Log) {
+    let waiting = pdm_agent_core::cam::CamRecords::load(ws.root()).map(|r| r.waiting()).unwrap_or(0);
+    if waiting == 0 {
+        return;
+    }
+    match pdm_agent_core::cam::send_cam_records(ws) {
+        Ok(sent) => {
+            if let Some(line) = sent.summary() {
+                log.line(&line);
+            }
+        }
+        Err(e) => log.line(&format!("the CAM records couldn't be read: {e}")),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use pdm_agent_http::tokens::{MemoryTokenStore, StoredToken};
+
+    #[test]
+    fn utc_now_looks_right() {
+        let now = utc_now();
+        assert_eq!(now.len(), 20, "{now}");
+        assert!(now.starts_with("20") && now.ends_with('Z') && now.as_bytes()[10] == b'T', "{now}");
+    }
+
+    /// Allows everything, and remembers each question.
+    struct AllowAll(Arc<Mutex<Vec<String>>>);
+
+    impl Approver for AllowAll {
+        fn approve(&self, question: &str) -> bool {
+            self.0.lock().unwrap().push(question.to_string());
+            true
+        }
+    }
+
+    fn options(root: &std::path::Path, source: Source, store: Arc<dyn TokenStore + Send + Sync>, asked: &Arc<Mutex<Vec<String>>>) -> Options {
+        let asked = Arc::clone(asked);
+        Options {
+            config: AgentConfig::default(),
+            root: root.to_path_buf(),
+            source,
+            renew_every: Duration::from_secs(3600),
+            tick: Duration::from_millis(200),
+            store,
+            approver: Box::new(move || -> Box<dyn Approver> { Box::new(AllowAll(Arc::clone(&asked))) }),
+        }
+    }
+
+    fn start(ep: &Endpoint, opts: Options) -> std::thread::JoinHandle<bool> {
+        let theirs = ep.clone();
+        let h = std::thread::spawn(move || matches!(serve(&theirs, opts), Ok(None)));
+        let until = Instant::now() + Duration::from_secs(10);
+        while control(ep, "status").is_err() {
+            assert!(Instant::now() < until, "the agent didn't start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        h
+    }
+
+    /// Wait until the agent's state matches.
+    fn state_becomes(ep: &Endpoint, want: impl Fn(&str) -> bool) -> Value {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let s = control(ep, "status").unwrap();
+            if want(s["state"].as_str().unwrap_or_default()) {
+                return s;
+            }
+            assert!(Instant::now() < until, "state stayed {}", s["state"]);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn ask(link: &mut (BufReader<PipeStream>, PipeStream), msg: Value) -> Value {
+        link.1.write_json(&msg).unwrap();
+        serde_json::from_str(&pipe::read_line(&mut link.0, pipe::MAX_LINE).unwrap().unwrap()).unwrap()
+    }
+
+    fn call(id: u64, tool: &str, args: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": tool, "arguments": args } })
+    }
+
+    fn stop_and_wait(ep: &Endpoint, h: std::thread::JoinHandle<bool>) {
+        assert_eq!(control(ep, "stop").unwrap()["stopping"], true);
+        let until = Instant::now() + Duration::from_secs(10);
+        while !h.is_finished() {
+            assert!(Instant::now() < until, "the agent didn't stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(h.join().unwrap(), "serve ended cleanly");
+    }
+
+    /// Through the real pipe: the agent starts, answers MCP, asks before a change, refuses a
+    /// client without the token, refuses a second start, and stops.
+    #[test]
+    fn the_agent_serves_mcp_through_its_pipe_and_stops() {
+        let (data, root, server_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let hinge = ProjectPath::new("Asm/Hinge.sc").unwrap();
+        {
+            let s = MemoryServer::open_dir(server_dir.path()).unwrap();
+            s.add(&hinge, b"hinge", &Holder { user: "designer".into(), host: "PC1".into() }, &[]).unwrap();
+        }
+        let ep = Endpoint::in_dir(data.path()).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let store = Arc::new(MemoryTokenStore::default());
+        let h = start(&ep, options(root.path(), Source::Dev(server_dir.path().to_path_buf()), store.clone(), &asked));
+        let s = state_becomes(&ep, |s| s == "ready");
+        assert_eq!(s["user"], Holder::this_computer().user);
+        assert!(s["role"].is_null(), "a development server has no role: {s}");
+
+        // A second start finds this one.
+        let again = serve(&ep, options(root.path(), Source::Dev(server_dir.path().to_path_buf()), store.clone(), &asked));
+        assert!(matches!(again, Ok(Some(Started::AlreadyRunning(_)))));
+
+        let mut link = open_link(&ep).unwrap();
+        let init = ask(&mut link, json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }));
+        assert_eq!(init["result"]["serverInfo"]["name"], "pdm-agent");
+        let out = ask(&mut link, call(2, "pdm_check_out", json!({ "path": "Asm/Hinge.sc" })));
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        assert!(asked.lock().unwrap()[0].contains("Check out Asm/Hinge.sc"), "{:?}", asked.lock().unwrap());
+        assert!(MemoryServer::open_dir(server_dir.path()).unwrap().find(&hinge).unwrap().unwrap().lease.is_some());
+
+        // A client that can't prove it holds the token is refused, and learns nothing.
+        let mut raw = pipe::connect(&ep, Duration::from_secs(2)).unwrap();
+        raw.write_json(&json!({ "pdm_agent": 1, "nonce": "0".repeat(32) })).unwrap();
+        let first = raw.read_line_by(Instant::now() + Duration::from_secs(3), 4096).unwrap();
+        assert!(!first.contains(&ep.read_token().unwrap()));
+        raw.write_json(&json!({ "proof": "0".repeat(64), "mode": "mcp" })).unwrap();
+        let refused: Value = serde_json::from_str(&raw.read_line_by(Instant::now() + Duration::from_secs(3), 4096).unwrap()).unwrap();
+        assert_eq!(refused["ok"], false, "{refused}");
+
+        let s = control(&ep, "status").unwrap();
+        assert_eq!(s["requests"], 2);
+        drop(link);
+        stop_and_wait(&ep, h);
+        assert!(!ep.token_file().exists(), "the token file goes with the agent");
+        let log = std::fs::read_to_string(ep.log_file()).unwrap();
+        assert!(log.contains("started") && log.contains("state: ready") && log.contains("refused a connection") && log.contains("stopped"), "{log}");
+        let e = open_link(&ep).err().unwrap();
+        assert!(e.contains("isn't running"), "{e}");
+    }
+
+    /// Something holding the agent's pipe name without the token is refused before anything but
+    /// a random nonce goes to it.
+    #[test]
+    fn an_impostor_on_the_pipe_name_learns_nothing() {
+        let data = tempfile::tempdir().unwrap();
+        let ep = Endpoint::in_dir(data.path()).unwrap();
+        let token = "a".repeat(64);
+        std::fs::write(ep.token_file(), &token).unwrap();
+        let mut impostor = Listener::create(&ep).ok().unwrap();
+        let heard = std::thread::spawn(move || {
+            let mut s = impostor.accept().unwrap();
+            let mut lines = vec![s.read_line_by(Instant::now() + Duration::from_secs(3), 4096).unwrap()];
+            s.write_json(&json!({ "nonce": "1".repeat(32), "proof": "2".repeat(64) })).unwrap();
+            if let Ok(more) = s.read_line_by(Instant::now() + Duration::from_secs(2), 4096) {
+                lines.push(more);
+            }
+            lines
+        });
+        let e = open_link(&ep).err().unwrap();
+        assert!(e.contains("couldn't prove it is the agent"), "{e}");
+        let lines = heard.join().unwrap();
+        assert_eq!(lines.len(), 1, "the bridge sent nothing after the failed proof: {lines:?}");
+        assert!(!lines[0].contains(&token), "{lines:?}");
+    }
+
+    /// Not signed in, then signed in to a server that can't be reached: the agent notices the
+    /// kept sign-in change on the next request, with no restart.
+    #[test]
+    fn a_changed_sign_in_is_noticed_without_a_restart() {
+        let (data, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ep = Endpoint::in_dir(data.path()).unwrap();
+        let url = "http://127.0.0.1:9";
+        let store = Arc::new(MemoryTokenStore::default());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let source = Source::Http { url: url.into(), timeout: Duration::from_secs(2) };
+        let h = start(&ep, options(root.path(), source, store.clone(), &asked));
+        state_becomes(&ep, |s| s.contains("not signed in"));
+        let mut link = open_link(&ep).unwrap();
+        let out = ask(&mut link, call(1, "pdm_status", json!({})));
+        assert_eq!(out["result"]["isError"], true);
+        assert!(out["result"]["content"][0]["text"].as_str().unwrap().contains("pdm-agent sign-in"), "{out}");
+        let listed = ask(&mut link, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
+        assert!(listed["result"]["tools"].as_array().unwrap().len() > 10, "tools are listed even when not ready");
+
+        store.put(url, &StoredToken { token: "pdm_test".into(), user: "me@scratch.test".into(), expires_at: None }).unwrap();
+        let out = ask(&mut link, call(3, "pdm_status", json!({})));
+        let text = out["result"]["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(!text.contains("not signed in") && text.contains(url), "{text}");
+        let s = state_becomes(&ep, |s| !s.contains("not signed in"));
+        assert!(s["state"].as_str().unwrap().contains(url), "{s}");
+        assert!(asked.lock().unwrap().is_empty());
+        drop(link);
+        stop_and_wait(&ep, h);
+    }
+
+    /// Allows, but only once the test opens the gate; says when it was asked.
+    #[derive(Clone)]
+    struct Gate {
+        asked: Arc<AtomicBool>,
+        open: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl Approver for Gate {
+        fn approve(&self, _question: &str) -> bool {
+            self.asked.store(true, Ordering::SeqCst);
+            let (lock, cv) = &*self.open;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            true
+        }
+    }
+
+    fn dev_bed() -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir, Endpoint) {
+        let (data, root, server_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let s = MemoryServer::open_dir(server_dir.path()).unwrap();
+        s.add(&ProjectPath::new("Asm/Hinge.sc").unwrap(), b"hinge", &Holder { user: "designer".into(), host: "PC1".into() }, &[]).unwrap();
+        let ep = Endpoint::in_dir(data.path()).unwrap();
+        (data, root, server_dir, ep)
+    }
+
+    /// While an Allow prompt is open (the worker waits on it), `agent-status` shows it busy and
+    /// `stop` is answered; the request finishes when the prompt is answered, then the agent stops.
+    #[test]
+    fn status_and_stop_answer_while_a_prompt_is_open() {
+        let (_data, root, server_dir, ep) = dev_bed();
+        let gate = Gate { asked: Arc::new(AtomicBool::new(false)), open: Arc::new((Mutex::new(false), std::sync::Condvar::new())) };
+        let mut opts = options(root.path(), Source::Dev(server_dir.path().to_path_buf()), Arc::new(MemoryTokenStore::default()), &Arc::new(Mutex::new(Vec::new())));
+        let g = gate.clone();
+        opts.approver = Box::new(move || -> Box<dyn Approver> { Box::new(g.clone()) });
+        let h = start(&ep, opts);
+        state_becomes(&ep, |s| s == "ready");
+
+        let client_ep = ep.clone();
+        let checkout = std::thread::spawn(move || {
+            let mut link = open_link(&client_ep).unwrap();
+            ask(&mut link, call(1, "pdm_check_out", json!({ "path": "Asm/Hinge.sc" })))
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        while !gate.asked.load(Ordering::SeqCst) {
+            assert!(Instant::now() < until, "the prompt wasn't raised");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(control(&ep, "status").unwrap()["busy"], true);
+        assert_eq!(control(&ep, "stop").unwrap()["stopping"], true);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!h.is_finished(), "the agent waits for the request in progress");
+
+        let (lock, cv) = &*gate.open;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+        let out = checkout.join().unwrap();
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        let until = Instant::now() + Duration::from_secs(10);
+        while !h.is_finished() {
+            assert!(Instant::now() < until, "the agent didn't stop after the request");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(h.join().unwrap());
+        let lease = MemoryServer::open_dir(server_dir.path()).unwrap().find(&ProjectPath::new("Asm/Hinge.sc").unwrap()).unwrap().unwrap().lease;
+        assert!(lease.is_some(), "the check-out that was allowed went through");
+    }
+
+    /// At most 16 MCP clients at once; the 17th is told why; control requests still get in.
+    #[test]
+    fn mcp_sessions_are_capped_but_control_gets_in() {
+        let (_data, root, server_dir, ep) = dev_bed();
+        let h = start(&ep, options(root.path(), Source::Dev(server_dir.path().to_path_buf()), Arc::new(MemoryTokenStore::default()), &Arc::new(Mutex::new(Vec::new()))));
+        let mut links: Vec<_> = (0..MAX_MCP).map(|_| open_link(&ep).unwrap()).collect();
+        let e = open_link(&ep).err().unwrap();
+        assert!(e.contains("too many MCP clients"), "{e}");
+        assert_eq!(control(&ep, "status").unwrap()["state"], "ready");
+        links.pop();
+        // The freed session is counted down when its connection ends.
+        let until = Instant::now() + Duration::from_secs(5);
+        let again = loop {
+            match open_link(&ep) {
+                Ok(l) => break l,
+                Err(e) => assert!(Instant::now() < until, "{e}"),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        drop((links, again));
+        stop_and_wait(&ep, h);
+        let log = std::fs::read_to_string(ep.log_file()).unwrap();
+        assert!(!log.contains("closed the pipe"), "probes and wake-ups aren't logged as refusals: {log}");
+    }
+
+    fn status_until(ep: &Endpoint, what: &str, want: impl Fn(&Value) -> bool) -> Value {
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            let s = control(ep, "status").unwrap();
+            if want(&s) {
+                return s;
+            }
+            assert!(Instant::now() < until, "timed out waiting for {what}: {s}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn has(list: &Value, text: &str) -> bool {
+        list.as_array().into_iter().flatten().any(|v| v.to_string().contains(text))
+    }
+
+    /// The watched root, through the real agent: a checked-out file edited, a file changed without
+    /// a check-out (warned once), a new file, a CAM job folder; the agent's own get isn't an edit.
+    #[test]
+    fn the_agent_follows_saves_in_its_root() {
+        let (_data, root, server_dir, ep) = dev_bed();
+        {
+            let s = MemoryServer::open_dir(server_dir.path()).unwrap();
+            s.add(&ProjectPath::new("Asm/Plate.sc").unwrap(), b"plate", &Holder { user: "designer".into(), host: "PC1".into() }, &[]).unwrap();
+        }
+        let mut opts = options(root.path(), Source::Dev(server_dir.path().to_path_buf()), Arc::new(MemoryTokenStore::default()), &Arc::new(Mutex::new(Vec::new())));
+        opts.config = AgentConfig::default_config();
+        opts.config.cam_jobs_dir = Some("CAM".into());
+        let h = start(&ep, opts);
+        state_becomes(&ep, |s| s == "ready");
+        let mut link = open_link(&ep).unwrap();
+        let out = ask(&mut link, call(1, "pdm_check_out", json!({ "path": "Asm/Hinge.sc" })));
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        let out = ask(&mut link, call(2, "pdm_get_latest", json!({ "path": "Asm/Plate.sc" })));
+        assert_eq!(out["result"]["isError"], false, "{out}");
+        status_until(&ep, "the check-out to show", |s| s["local"]["checked_out"][0]["state"] == "unchanged");
+        // Long enough for the watcher to have reported the agent's own writes.
+        std::thread::sleep(Duration::from_millis(1500));
+        let s = control(&ep, "status").unwrap();
+        assert_eq!(s["local"]["checked_out"][0]["path"], "Asm/Hinge.sc");
+        assert!(s["local"]["changed_not_checked_out"].as_array().unwrap().is_empty(), "the agent's own get is no edit: {s}");
+
+        // Edited while checked out: waiting to be checked in, and no warning.
+        std::fs::write(root.path().join("Asm").join("Hinge.sc"), b"hinge, edited").unwrap();
+        status_until(&ep, "the edit to show", |s| s["local"]["checked_out"][0]["state"] == "changed");
+
+        // Written over without a check-out (the read-only attribute cleared first).
+        let plate = root.path().join("Asm").join("Plate.sc");
+        let mut perm = std::fs::metadata(&plate).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&plate, perm).unwrap();
+        std::fs::write(&plate, b"plate, edited without a check-out").unwrap();
+        let s = status_until(&ep, "the change without a check-out", |s| has(&s["local"]["changed_not_checked_out"], "Asm/Plate.sc (changed)"));
+        assert!(has(&s["notices"], "Changed without a check-out"), "{s}");
+        assert!(has(&s["warnings"], "Asm/Plate.sc was changed here"), "{s}");
+
+        // A new design, and a posted program in a CAM job folder.
+        std::fs::write(root.path().join("Asm").join("New.sc"), b"new").unwrap();
+        std::fs::create_dir_all(root.path().join("CAM").join("Asm").join("Plate")).unwrap();
+        std::fs::write(root.path().join("CAM").join("Asm").join("Plate").join("Plate.sbp"), b"program").unwrap();
+        let s = status_until(&ep, "the new file and the CAM program", |s| {
+            has(&s["local"]["not_in_pdm"], "Asm/New.sc") && has(&s["local"]["cam"], "CAM/Asm/Plate/Plate.sbp saved")
+        });
+        let warned = s["notices"].as_array().unwrap().iter().filter(|n| n["title"] == "Changed without a check-out").count();
+        assert_eq!(warned, 1, "warned once: {s}");
+        let text = crate::view::status_text(&s);
+        assert!(text.contains("changed, not checked in yet") && text.contains("Saved here, not in the PDM (1)"), "{text}");
+        drop(link);
+        stop_and_wait(&ep, h);
+    }
+
+    /// A server that answers `/me` as `mode` says: `ok`, `down` (503) or `revoked` (401).
+    fn fake_me(mode: Arc<Mutex<&'static str>>) -> String {
+        use std::io::{Read, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let (status, body) = match *mode.lock().unwrap() {
+                    "ok" => ("200 OK", r#"{"user":{"id":"u1","email":"me@scratch.test"}}"#),
+                    "revoked" => ("401 Unauthorized", r#"{"error":{"message":"invalid token"}}"#),
+                    _ => ("503 Service Unavailable", r#"{"error":{"message":"down for a moment"}}"#),
+                };
+                let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        url
+    }
+
+    /// The periodic check: an outage shows in the state (the root stays open) and is noticed;
+    /// back again is noticed; a revoked sign-in reopens and shows "refused".
+    #[test]
+    fn the_periodic_check_follows_the_server() {
+        let (data, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ep = Endpoint::in_dir(data.path()).unwrap();
+        let mode = Arc::new(Mutex::new("ok"));
+        let url = fake_me(Arc::clone(&mode));
+        let store = Arc::new(MemoryTokenStore::default());
+        store.put(&url, &StoredToken { token: "pdm_test".into(), user: "me@scratch.test".into(), expires_at: None }).unwrap();
+        let source = Source::Http { url: url.clone(), timeout: Duration::from_secs(2) };
+        let h = start(&ep, options(root.path(), source, store, &Arc::new(Mutex::new(Vec::new()))));
+        let s = state_becomes(&ep, |s| s == "ready");
+        assert_eq!(s["user"], "me@scratch.test");
+        assert!(s["last_check"].as_str().unwrap().starts_with("20"), "{s}");
+
+        *mode.lock().unwrap() = "down";
+        let s = state_becomes(&ep, |s| s.contains("can't be reached"));
+        assert!(s["state"].as_str().unwrap().contains("503"), "{s}");
+        assert_eq!(s["user"], "me@scratch.test", "still open while the server is away: {s}");
+        assert!(has(&s["notices"], "can't work now"), "{s}");
+
+        *mode.lock().unwrap() = "ok";
+        let s = state_becomes(&ep, |s| s == "ready");
+        assert!(has(&s["notices"], "Ready again"), "{s}");
+
+        *mode.lock().unwrap() = "revoked";
+        let s = state_becomes(&ep, |s| s.contains("refused the sign-in"));
+        assert!(s["state"].as_str().unwrap().contains("pdm-agent sign-in"), "{s}");
+        assert_eq!(s["user"], Value::Null, "{s}");
+
+        *mode.lock().unwrap() = "ok";
+        state_becomes(&ep, |s| s == "ready");
+        stop_and_wait(&ep, h);
+        let log = std::fs::read_to_string(ep.log_file()).unwrap();
+        assert!(log.contains("the server refused the sign-in; opening again"), "{log}");
+    }
+
+    fn notices_titled(ep: &Endpoint, title: &str) -> Vec<Value> {
+        let s = control(ep, "status").unwrap();
+        s["notices"].as_array().into_iter().flatten().filter(|n| n["title"] == title).cloned().collect()
+    }
+
+    fn wait_for_notice(ep: &Endpoint, title: &str) -> Vec<Value> {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let found = notices_titled(ep, title);
+            if !found.is_empty() {
+                return found;
+            }
+            assert!(Instant::now() < until, "no notice {title:?}: {}", control(ep, "status").unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A floor edit of a pulled copy is logged by the always-running agent on its tick, once, and
+    /// its record reaches the (development) server; the program there is unchanged.
+    #[test]
+    fn the_agent_logs_a_floor_edit_on_its_tick() {
+        use pdm_agent_core::server::{CamEvent, CamRecord};
+        let (data, root, server_dir, floor) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = floor.path().join("Cube.sbp");
+        let id = CamRecord::new_id();
+        {
+            let server = MemoryServer::open_dir(server_dir.path()).unwrap();
+            let bytes = b"G0 X0\nMS,2.0\n";
+            let record = CamRecord {
+                id: id.clone(),
+                event: CamEvent::Posted { program: "CAM/A/Cube/Cube.sbp".into(), sha256: pdm_agent_core::hash::sha256_bytes(bytes), size: bytes.len() as u64 },
+                job: ProjectPath::new("CAM/A/Cube/Cube.camproj").unwrap(),
+                piece: None,
+                posts: Vec::new(),
+                machines: Vec::new(),
+                connector: "camcraft".into(),
+                connector_version: String::new(),
+                shop_checked: true,
+                warnings: Vec::new(),
+                workstation: "PE-PC".into(),
+                at: 1_795_600_000,
+            };
+            server.record_cam(&record, Some(bytes)).unwrap();
+            server.set_released(&id, true).unwrap();
+            let ws = Workspace::open(root.path(), &server, Holder { user: "floor".into(), host: "ROUTER-PC".into() }).unwrap();
+            pdm_agent_core::cam::pull_program(&ws, &id, &file, false).unwrap();
+        }
+        let ep = Endpoint::in_dir(data.path()).unwrap();
+        let h = start(&ep, options(root.path(), Source::Dev(server_dir.path().to_path_buf()), Arc::new(MemoryTokenStore::default()), &Arc::new(Mutex::new(Vec::new()))));
+        state_becomes(&ep, |s| s == "ready");
+        pdm_agent_core::fsutil::set_read_only(&file, false).unwrap();
+        std::fs::write(&file, b"G0 X0\nMS,1.5\n").unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let log = loop {
+            let log = std::fs::read_to_string(ep.log_file()).unwrap_or_default();
+            if log.contains("floor edit:") {
+                break log;
+            }
+            assert!(Instant::now() < until, "not logged: {log}");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(log.contains("+1 -1 lines") && log.contains(&file.display().to_string()), "{log}");
+        std::thread::sleep(Duration::from_millis(800));
+        stop_and_wait(&ep, h);
+        let log = std::fs::read_to_string(ep.log_file()).unwrap();
+        assert_eq!(log.matches("floor edit:").count(), 1, "logged once: {log}");
+        let server = MemoryServer::open_dir(server_dir.path()).unwrap();
+        assert!(server.cam_records().iter().any(|r| matches!(&r.event, CamEvent::FloorEdit { program_record, .. } if *program_record == id)), "recorded for the PE");
+        assert_eq!(server.cam_program_bytes(&id).unwrap(), b"G0 X0\nMS,2.0\n");
+    }
+
+    /// A program pulled to this PC and withdrawn since: warned about when the agent opens, once
+    /// (decided 2026-11-25: warn at once).
+    #[test]
+    fn a_withdrawn_program_still_on_this_pc_is_warned_about_once() {
+        use pdm_agent_core::server::{CamEvent, CamRecord};
+        let (data, root, server_dir, floor) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = floor.path().join("Cube.sbp");
+        {
+            let server = MemoryServer::open_dir(server_dir.path()).unwrap();
+            let bytes = b"G0 X0";
+            let id = CamRecord::new_id();
+            let record = CamRecord {
+                id: id.clone(),
+                event: CamEvent::Posted { program: "CAM/A/Cube/Cube.sbp".into(), sha256: pdm_agent_core::hash::sha256_bytes(bytes), size: 5 },
+                job: ProjectPath::new("CAM/A/Cube/Cube.camproj").unwrap(),
+                piece: None,
+                posts: Vec::new(),
+                machines: Vec::new(),
+                connector: "camcraft".into(),
+                connector_version: String::new(),
+                shop_checked: true,
+                warnings: Vec::new(),
+                workstation: "PE-PC".into(),
+                at: 1_795_600_000,
+            };
+            server.record_cam(&record, Some(bytes)).unwrap();
+            server.set_released(&id, true).unwrap();
+            let ws = Workspace::open(root.path(), &server, Holder { user: "floor".into(), host: "ROUTER-PC".into() }).unwrap();
+            pdm_agent_core::cam::pull_program(&ws, &id, &file, false).unwrap();
+            drop(ws);
+            server.set_released(&id, false).unwrap();
+        }
+        let ep = Endpoint::in_dir(data.path()).unwrap();
+        let h = start(&ep, options(root.path(), Source::Dev(server_dir.path().to_path_buf()), Arc::new(MemoryTokenStore::default()), &Arc::new(Mutex::new(Vec::new()))));
+        state_becomes(&ep, |s| s == "ready");
+        let found = wait_for_notice(&ep, "Program withdrawn");
+        let text = found[0]["text"].as_str().unwrap();
+        assert!(text.contains("Cube.sbp") && text.contains("withdrawn") && text.contains(&file.display().to_string()), "{text}");
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(notices_titled(&ep, "Program withdrawn").len(), 1, "warned about once, not on every tick");
+        stop_and_wait(&ep, h);
+        assert!(file.exists(), "the copy is left where it is");
+        assert!(std::fs::read_to_string(ep.log_file()).unwrap().contains("still on this PC"));
+    }
+
+    /// Against the PDM server when `PDM_LIVE_SERVER`, `PDM_LIVE_TOKEN_PE` (an editor),
+    /// `PDM_LIVE_TOKEN_FLOOR` (a viewer) and `PDM_LIVE_ITEM` (an item on the server with a checked-in
+    /// version) are set; otherwise "skipped". The PE records and releases a
+    /// program, the floor pulls it, the always-running floor agent runs, the PE withdraws it: the
+    /// agent warns within its tick. The kept sign-in is a memory store, never Credential Manager.
+    #[test]
+    fn live_a_program_withdrawn_while_the_floor_agent_runs_is_warned_about_at_once() {
+        use pdm_agent_core::server::Server;
+        let var = |n: &str| std::env::var(n).ok().filter(|v| !v.trim().is_empty());
+        let (Some(url), Some(pe), Some(floor_token), Some(item)) = (var("PDM_LIVE_SERVER"), var("PDM_LIVE_TOKEN_PE"), var("PDM_LIVE_TOKEN_FLOOR"), var("PDM_LIVE_ITEM")) else {
+            eprintln!("skipped live withdrawal: set PDM_LIVE_SERVER, PDM_LIVE_TOKEN_PE, PDM_LIVE_TOKEN_FLOOR and PDM_LIVE_ITEM");
+            return;
+        };
+        let base = url.trim_end_matches('/').to_string();
+        let call = |method: &str, path: &str, body: Value| {
+            ureq::request(method, &format!("{base}{path}"))
+                .set("Authorization", &format!("Bearer {pe}"))
+                .set("Content-Type", "application/json")
+                .send_string(&body.to_string())
+                .unwrap_or_else(|e| panic!("{method} {path}: {e}"))
+        };
+        let bytes = format!("G0 X0 ; live withdrawal {}", pdm_agent_core::server::CamRecord::new_id());
+        let sha = pdm_agent_core::hash::sha256_bytes(bytes.as_bytes());
+        let id = pdm_agent_core::server::CamRecord::new_id();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let pe_server = pdm_agent_http::HttpServer::connect(&url, &pe, Duration::from_secs(30)).unwrap();
+        let piece = pe_server.item(&item).unwrap();
+        let record = pdm_agent_core::server::CamRecord {
+            id: id.clone(),
+            event: pdm_agent_core::server::CamEvent::Posted { program: "CAM/Live/Withdraw/Job.sbp".into(), sha256: sha.clone(), size: bytes.len() as u64 },
+            job: pdm_agent_core::paths::ProjectPath::new("CAM/Live/Withdraw/Job.camproj").unwrap(),
+            piece: Some(pdm_agent_core::server::CamPieceRef { item: piece.id.clone(), version: piece.current.id.clone(), sha256: piece.current.sha256.clone() }),
+            posts: Vec::new(),
+            machines: Vec::new(),
+            connector: "camcraft".into(),
+            connector_version: String::new(),
+            shop_checked: true,
+            warnings: Vec::new(),
+            workstation: "PE-PC".into(),
+            at: now,
+        };
+        pe_server.record_cam(&record, Some(bytes.as_bytes())).unwrap();
+        call("POST", &format!("/nc-programs/{id}/release"), json!({ "note": "live test", "acknowledge": true }));
+
+        let (data, root, floor) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = floor.path().join("Job.sbp");
+        {
+            let server = pdm_agent_http::HttpServer::connect(&url, &floor_token, Duration::from_secs(30)).unwrap();
+            assert_eq!(server.role().as_deref(), Some("viewer"), "the floor token is a viewer's");
+            let holder = server.holder("ROUTER-PC");
+            let ws = Workspace::open(root.path(), &server, holder).unwrap();
+            pdm_agent_core::cam::pull_program(&ws, &id, &file, false).unwrap();
+        }
+        let ep = Endpoint::in_dir(data.path()).unwrap();
+        let store = Arc::new(MemoryTokenStore::default());
+        store.put(&url, &StoredToken { token: floor_token.clone(), user: String::new(), expires_at: None }).unwrap();
+        let h = start(&ep, options(root.path(), Source::Http { url: url.clone(), timeout: Duration::from_secs(30) }, store, &Arc::new(Mutex::new(Vec::new()))));
+        state_becomes(&ep, |s| s == "ready");
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(notices_titled(&ep, "Program withdrawn").is_empty(), "released: no warning");
+
+        let withdrawn_at = Instant::now();
+        call("POST", &format!("/nc-programs/{id}/withdraw"), json!({ "note": "live test" }));
+        let found = wait_for_notice(&ep, "Program withdrawn");
+        let took = withdrawn_at.elapsed();
+        assert!(found[0]["text"].as_str().unwrap().contains("Job.sbp"), "{found:?}");
+        eprintln!("warned {} ms after the withdrawal (tick {} ms)", took.as_millis(), 200);
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(notices_titled(&ep, "Program withdrawn").len(), 1, "once");
+        stop_and_wait(&ep, h);
+    }
+
+    /// Against the PDM server when `PDM_LIVE_SERVER`, `PDM_LIVE_TOKEN_PE` (an editor),
+    /// `PDM_LIVE_TOKEN_FLOOR` (a viewer) and `PDM_LIVE_ITEM` (an item on the server with a checked-in
+    /// version) are set; otherwise "skipped". The PE records and releases a
+    /// program, the floor pulls it, the always-running floor agent runs, the floor edits the copy:
+    /// the agent logs it and the PE reads it on the server, with the lines; the program there is
+    /// unchanged. With `PDM_LIVE_COMPOSE` (the scratch stack's compose file) too, the server is
+    /// stopped, the copy edited again (logged at once), and the record arrives once it is back.
+    #[test]
+    fn live_a_floor_edit_is_logged_and_reaches_the_pe() {
+        let var = |n: &str| std::env::var(n).ok().filter(|v| !v.trim().is_empty());
+        use pdm_agent_core::server::Server;
+        let (Some(url), Some(pe), Some(floor_token), Some(item)) = (var("PDM_LIVE_SERVER"), var("PDM_LIVE_TOKEN_PE"), var("PDM_LIVE_TOKEN_FLOOR"), var("PDM_LIVE_ITEM")) else {
+            eprintln!("skipped live floor edit: set PDM_LIVE_SERVER, PDM_LIVE_TOKEN_PE, PDM_LIVE_TOKEN_FLOOR and PDM_LIVE_ITEM");
+            return;
+        };
+        let base = url.trim_end_matches('/').to_string();
+        let post = |path: &str, body: Value| {
+            ureq::post(&format!("{base}{path}"))
+                .set("Authorization", &format!("Bearer {pe}"))
+                .set("Content-Type", "application/json")
+                .send_string(&body.to_string())
+                .unwrap_or_else(|e| panic!("POST {path}: {e}"))
+        };
+        let edits_of = |id: &str| -> Vec<Value> {
+            match ureq::get(&format!("{base}/nc-programs/{id}/floor-edits")).set("Authorization", &format!("Bearer {pe}")).call() {
+                Ok(r) => serde_json::from_str::<Value>(&r.into_string().unwrap()).unwrap()["floor_edits"].as_array().cloned().unwrap_or_default(),
+                Err(_) => Vec::new(),
+            }
+        };
+        let program = "G0 X0 Y0\nMS,2.0,0.5\nJ2,10,10\n";
+        let sha = pdm_agent_core::hash::sha256_bytes(program.as_bytes());
+        let id = pdm_agent_core::server::CamRecord::new_id();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let pe_server = pdm_agent_http::HttpServer::connect(&url, &pe, Duration::from_secs(30)).unwrap();
+        let piece = pe_server.item(&item).unwrap();
+        let record = pdm_agent_core::server::CamRecord {
+            id: id.clone(),
+            event: pdm_agent_core::server::CamEvent::Posted { program: "CAM/Live/Edit/Job.sbp".into(), sha256: sha.clone(), size: program.len() as u64 },
+            job: pdm_agent_core::paths::ProjectPath::new("CAM/Live/Edit/Job.camproj").unwrap(),
+            piece: Some(pdm_agent_core::server::CamPieceRef { item: piece.id.clone(), version: piece.current.id.clone(), sha256: piece.current.sha256.clone() }),
+            posts: Vec::new(),
+            machines: Vec::new(),
+            connector: "camcraft".into(),
+            connector_version: String::new(),
+            shop_checked: true,
+            warnings: Vec::new(),
+            workstation: "PE-PC".into(),
+            at: now,
+        };
+        pe_server.record_cam(&record, Some(program.as_bytes())).unwrap();
+        post(&format!("/nc-programs/{id}/release"), json!({ "note": "live test", "acknowledge": true }));
+
+        let (data, root, floor) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = floor.path().join("Job.sbp");
+        {
+            let server = pdm_agent_http::HttpServer::connect(&url, &floor_token, Duration::from_secs(30)).unwrap();
+            let ws = Workspace::open(root.path(), &server, server.holder("ROUTER-PC")).unwrap();
+            pdm_agent_core::cam::pull_program(&ws, &id, &file, false).unwrap();
+        }
+        let ep = Endpoint::in_dir(data.path()).unwrap();
+        let store = Arc::new(MemoryTokenStore::default());
+        store.put(&url, &StoredToken { token: floor_token.clone(), user: String::new(), expires_at: None }).unwrap();
+        let h = start(&ep, options(root.path(), Source::Http { url: url.clone(), timeout: Duration::from_secs(30) }, store, &Arc::new(Mutex::new(Vec::new()))));
+        state_becomes(&ep, |s| s == "ready");
+
+        let edit = |text: &str| {
+            pdm_agent_core::fsutil::set_read_only(&file, false).unwrap();
+            std::fs::write(&file, text).unwrap();
+        };
+        let logged = |n: usize| {
+            let until = Instant::now() + Duration::from_secs(15);
+            loop {
+                let log = std::fs::read_to_string(ep.log_file()).unwrap_or_default();
+                if log.matches("floor edit:").count() >= n {
+                    return log;
+                }
+                assert!(Instant::now() < until, "floor edit {n} not logged: {log}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let on_server = |n: usize, within: Duration| {
+            let until = Instant::now() + within;
+            loop {
+                let found = edits_of(&id);
+                if found.len() >= n {
+                    return found;
+                }
+                assert!(Instant::now() < until, "floor edit {n} didn't reach the server");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        };
+        edit("G0 X0 Y0\nMS,1.5,0.5\nJ2,10,10\n");
+        let log = logged(1);
+        assert!(log.contains("+1 -1 lines") && log.contains("the program isn't sent"), "{log}");
+        let found = on_server(1, Duration::from_secs(15));
+        let lines: Vec<String> = found[0]["lines"].as_array().unwrap().iter().map(|l| format!("{}{} {}", l["op"].as_str().unwrap(), l["at"], l["text"].as_str().unwrap())).collect();
+        assert_eq!(lines, ["-2 MS,2.0,0.5", "+2 MS,1.5,0.5"], "{found:?}");
+        // The always-running agent names this PC (its own holder), not the label used for the pull.
+        if let Some(w) = found[0]["workstation"].as_str() {
+            assert_eq!(w, pdm_agent_core::server::Holder::this_computer().host.as_str());
+        }
+        let program_now = ureq::get(&format!("{base}/nc-programs/{id}/file")).set("Authorization", &format!("Bearer {pe}")).call().unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut program_now.into_reader(), &mut bytes).unwrap();
+        assert_eq!(bytes, program.as_bytes(), "the program on the server is unchanged");
+
+        if let Some(compose) = var("PDM_LIVE_COMPOSE") {
+            let docker = |what: &str| {
+                let ok = std::process::Command::new("docker").args(["compose", "-f", &compose, what, "pdm"]).status().unwrap().success();
+                assert!(ok, "docker compose {what}");
+            };
+            docker("stop");
+            edit("G0 X0 Y0\nMS,1.0,0.5\nJ2,10,10\n");
+            logged(2);
+            docker("start");
+            let found = on_server(2, Duration::from_secs(90));
+            assert!(found[0]["lines"].to_string().contains("MS,1.0,0.5"), "{found:?}");
+            eprintln!("the edit made while the server was down arrived after it came back");
+        }
+        stop_and_wait(&ep, h);
+    }
+
+    /// Against the PDM server when `PDM_LIVE_SERVER`, `PDM_LIVE_TOKEN_A` and `PDM_LIVE_TOKEN_A2`
+    /// (two tokens of the same user) are set; otherwise "skipped". The kept sign-in is a memory
+    /// store, never the Windows Credential Manager.
+    #[test]
+    fn live_the_agent_follows_the_kept_sign_in() {
+        let var = |n: &str| std::env::var(n).ok().filter(|v| !v.trim().is_empty());
+        let (Some(url), Some(first), Some(second)) = (var("PDM_LIVE_SERVER"), var("PDM_LIVE_TOKEN_A"), var("PDM_LIVE_TOKEN_A2")) else {
+            eprintln!("skipped live agent: set PDM_LIVE_SERVER, PDM_LIVE_TOKEN_A and PDM_LIVE_TOKEN_A2");
+            return;
+        };
+        let (data, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ep = Endpoint::in_dir(data.path()).unwrap();
+        let store = Arc::new(MemoryTokenStore::default());
+        let keep = |t: &str| StoredToken { token: t.into(), user: String::new(), expires_at: None };
+        store.put(&url, &keep(&first)).unwrap();
+        let source = Source::Http { url: url.clone(), timeout: Duration::from_secs(30) };
+        let h = start(&ep, options(root.path(), source, store.clone(), &Arc::new(Mutex::new(Vec::new()))));
+        let s = state_becomes(&ep, |s| s == "ready");
+        let who = s["user"].as_str().unwrap().to_string();
+        assert!(who.contains('@'), "{s}");
+        let mut link = open_link(&ep).unwrap();
+        let ok = |out: &Value| out["result"]["isError"] == false;
+        let out = ask(&mut link, call(1, "pdm_search", json!({ "query": "" })));
+        assert!(ok(&out), "{out}");
+
+        // Signed in again elsewhere (the second token kept, the first revoked): no restart.
+        store.put(&url, &keep(&second)).unwrap();
+        pdm_agent_http::sign_out(&url, &first, Duration::from_secs(30)).unwrap();
+        // The real server's answer to a revoked token is the distinct "refused" error.
+        let refused = pdm_agent_http::HttpServer::connect(&url, &first, Duration::from_secs(30)).err();
+        assert_eq!(refused, Some(pdm_agent_core::server::ServerError::SignInRefused), "{refused:?}");
+        let out = ask(&mut link, call(2, "pdm_search", json!({ "query": "" })));
+        assert!(ok(&out), "{out}");
+        assert_eq!(control(&ep, "status").unwrap()["user"], who.as_str());
+
+        // Signed out: every call says so, and the state shows it.
+        store.delete(&url).unwrap();
+        let out = ask(&mut link, call(3, "pdm_search", json!({ "query": "" })));
+        assert!(!ok(&out) && out["result"]["content"][0]["text"].as_str().unwrap().contains("not signed in"), "{out}");
+        state_becomes(&ep, |s| s.contains("not signed in"));
+        drop(link);
+        stop_and_wait(&ep, h);
+        let log = std::fs::read_to_string(ep.log_file()).unwrap();
+        assert!(log.contains("the kept sign-in changed"), "{log}");
+
+        // The periodic check against the real server: fine, then refused once the token is
+        // revoked (the second token, revoked here at the end).
+        let server = pdm_agent_http::HttpServer::connect(&url, &second, Duration::from_secs(30)).unwrap();
+        server.check().unwrap();
+        pdm_agent_http::sign_out(&url, &second, Duration::from_secs(30)).unwrap();
+        assert_eq!(server.check(), Err(pdm_agent_core::server::ServerError::SignInRefused));
+    }
+
+    /// Answers in turn (Yes when none is left), and keeps each question.
+    struct Answers {
+        answers: Arc<Mutex<Vec<bool>>>,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Approver for Answers {
+        fn approve(&self, question: &str) -> bool {
+            self.asked.lock().unwrap().push(question.to_string());
+            let mut answers = self.answers.lock().unwrap();
+            if answers.is_empty() { true } else { answers.remove(0) }
+        }
+    }
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    /// A user's click needs no Allow prompt; the MCP client's call still asks.
+    #[test]
+    fn a_user_action_needs_no_allow_prompt_but_mcp_still_asks() {
+        let (_data, root, server_dir, ep) = dev_bed();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let opts = options(root.path(), Source::Dev(server_dir.path().to_path_buf()), Arc::new(MemoryTokenStore::default()), &asked);
+        let h = start(&ep, opts);
+        state_becomes(&ep, |s| s == "ready");
+
+        let got = action(&ep, "get", Some("Asm/Hinge.sc"), WAIT).unwrap();
+        assert_eq!(got["ok"], true, "{got}");
+        let out = action(&ep, "checkout", Some("Asm/Hinge.sc"), WAIT).unwrap();
+        assert_eq!(out["ok"], true, "{out}");
+        let local = root.path().join("Asm").join("Hinge.sc");
+        assert!(!std::fs::metadata(&local).unwrap().permissions().readonly(), "checked out: writable");
+        assert!(asked.lock().unwrap().is_empty(), "a user's click asks nothing: {:?}", asked.lock().unwrap());
+        assert_eq!(notices_titled(&ep, "Checked out").len(), 1, "the result is a notice");
+
+        let mut link = open_link(&ep).unwrap();
+        let undone = ask(&mut link, call(1, "pdm_undo_check_out", json!({ "path": "Asm/Hinge.sc" })));
+        assert_eq!(undone["result"]["isError"], false, "{undone}");
+        assert_eq!(asked.lock().unwrap().len(), 1, "an MCP client's undo asks once");
+
+        let again = action(&ep, "checkin", Some("Asm/Hinge.sc"), WAIT).unwrap();
+        assert_eq!(again["ok"], false, "{again}");
+        assert!(again["text"].as_str().unwrap().contains("isn't checked out"), "{again}");
+        drop(link);
+        stop_and_wait(&ep, h);
+    }
+
+    /// A changed copy is kept until the user says Yes to discarding it.
+    #[test]
+    fn undo_check_out_asks_before_it_discards() {
+        let (_data, root, server_dir, ep) = dev_bed();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let mut opts = options(root.path(), Source::Dev(server_dir.path().to_path_buf()), Arc::new(MemoryTokenStore::default()), &asked);
+        let answers = Arc::new(Mutex::new(vec![false, true]));
+        let (a, q) = (Arc::clone(&answers), Arc::clone(&asked));
+        opts.approver = Box::new(move || -> Box<dyn Approver> { Box::new(Answers { answers: Arc::clone(&a), asked: Arc::clone(&q) }) });
+        let h = start(&ep, opts);
+        state_becomes(&ep, |s| s == "ready");
+        assert_eq!(action(&ep, "get", Some("Asm/Hinge.sc"), WAIT).unwrap()["ok"], true);
+        assert_eq!(action(&ep, "checkout", Some("Asm/Hinge.sc"), WAIT).unwrap()["ok"], true);
+        let local = root.path().join("Asm").join("Hinge.sc");
+        std::fs::write(&local, b"hinge, changed here").unwrap();
+
+        let first = action(&ep, "undo-checkout", Some("Asm/Hinge.sc"), WAIT).unwrap();
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(first["title"], "Undo check-out canceled", "{first}");
+        assert_eq!(std::fs::read(&local).unwrap(), b"hinge, changed here", "the changed file is kept");
+
+        let second = action(&ep, "undo-checkout", Some("Asm/Hinge.sc"), WAIT).unwrap();
+        assert_eq!(second["ok"], true, "{second}");
+        assert_eq!(second["title"], "Check-out undone", "{second}");
+        assert!(second["text"].as_str().unwrap().contains("Your changed file is in"), "{second}");
+
+        let questions = asked.lock().unwrap();
+        assert_eq!(questions.len(), 2, "{questions:?}");
+        assert!(questions.iter().all(|q| q.starts_with("Discard your changes to")), "{questions:?}");
+        drop(questions);
+        stop_and_wait(&ep, h);
+    }
+
+    /// Not signed in: an action is answered with the reason, and nothing is done.
+    #[test]
+    fn actions_wait_while_the_agent_cannot_work() {
+        let (data, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ep = Endpoint::in_dir(data.path()).unwrap();
+        let url = "http://127.0.0.1:9";
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let source = Source::Http { url: url.into(), timeout: Duration::from_secs(2) };
+        let h = start(&ep, options(root.path(), source, Arc::new(MemoryTokenStore::default()), &asked));
+        state_becomes(&ep, |s| s.contains("not signed in"));
+        let out = action(&ep, "get", Some("A/B.sc"), WAIT).unwrap();
+        assert_eq!(out["ok"], false, "{out}");
+        assert!(out["text"].as_str().unwrap().contains("not signed in"), "{out}");
+        stop_and_wait(&ep, h);
+    }
+
+    /// An unknown action and a file action with no file are refused.
+    #[test]
+    fn unknown_actions_and_missing_files_are_refused() {
+        let (_data, root, server_dir, ep) = dev_bed();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let h = start(&ep, options(root.path(), Source::Dev(server_dir.path().to_path_buf()), Arc::new(MemoryTokenStore::default()), &asked));
+        state_becomes(&ep, |s| s == "ready");
+        let unknown = action(&ep, "format-disk", None, WAIT).unwrap();
+        assert_eq!(unknown["ok"], false, "{unknown}");
+        assert_eq!(unknown["title"], "Unknown action", "{unknown}");
+        let no_file = action(&ep, "checkout", None, WAIT).unwrap();
+        assert_eq!(no_file["ok"], false, "{no_file}");
+        assert!(no_file["text"].as_str().unwrap().contains("needs a file"), "{no_file}");
+        stop_and_wait(&ep, h);
+    }
+
+    /// A queued action, when the agent stops, is answered "stopped" and nothing is changed.
+    #[test]
+    fn a_queued_action_gets_an_answer_when_the_agent_stops() {
+        let (_data, root, server_dir, ep) = dev_bed();
+        let gate = Gate { asked: Arc::new(AtomicBool::new(false)), open: Arc::new((Mutex::new(false), std::sync::Condvar::new())) };
+        let mut opts = options(root.path(), Source::Dev(server_dir.path().to_path_buf()), Arc::new(MemoryTokenStore::default()), &Arc::new(Mutex::new(Vec::new())));
+        let g = gate.clone();
+        opts.approver = Box::new(move || -> Box<dyn Approver> { Box::new(g.clone()) });
+        let h = start(&ep, opts);
+        state_becomes(&ep, |s| s == "ready");
+        assert_eq!(action(&ep, "get", Some("Asm/Hinge.sc"), WAIT).unwrap()["ok"], true);
+        assert_eq!(action(&ep, "checkout", Some("Asm/Hinge.sc"), WAIT).unwrap()["ok"], true);
+        std::fs::write(root.path().join("Asm").join("Hinge.sc"), b"changed here").unwrap();
+
+        let first_ep = ep.clone();
+        let first = std::thread::spawn(move || action(&first_ep, "undo-checkout", Some("Asm/Hinge.sc"), WAIT).unwrap());
+        let until = Instant::now() + Duration::from_secs(10);
+        while !gate.asked.load(Ordering::SeqCst) {
+            assert!(Instant::now() < until, "the question wasn't asked");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(control(&ep, "stop").unwrap()["stopping"], true);
+        let second_ep = ep.clone();
+        let second = std::thread::spawn(move || action(&second_ep, "get", Some("Asm/Hinge.sc"), WAIT).unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        {
+            let (lock, cv) = &*gate.open;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let first = first.join().unwrap();
+        assert_eq!(first["ok"], true, "{first}");
+        let second = second.join().unwrap();
+        assert_eq!(second["title"], "The PDM agent stopped", "{second}");
+        assert!(h.join().unwrap(), "serve ended cleanly");
+    }
+}

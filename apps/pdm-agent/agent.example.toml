@@ -1,0 +1,187 @@
+# Example configuration for the PDM agent (working name pdm-agent).
+# Use it with:  pdm-agent --config agent.example.toml connectors
+# or set PDM_AGENT_CONFIG. Without a configuration, the agent uses SolidCraft only.
+#
+# Every [[connector]] is a program the agent works with. A connector says which file types it
+# handles and which operations it can do right now; the agent uses only those. The agent doesn't
+# watch or open a file type that no connector handles; add a "files" connector for it.
+
+# The folder local copies go under. Use the same path on every PC.
+# local_root = "C:/PDM"
+
+# The project folder CAM jobs go in: <cam_jobs_dir>/<piece path>/<piece>.camproj, with the pinned
+# model in model/. Pushing to CAM needs it. The always-running agent
+# reports every file written under it (a posted program's type depends on the post), and warns when
+# a pinned model isn't the version it pins; cam-post refuses such a job until cam-refresh.
+# cam_jobs_dir = "CAM"
+
+# The project folder the shop files are kept in, as PDM items: CAM templates, machines (.mch),
+# posts (.cps), tool libraries. Choose its name, and who may check in a post
+# (the server can't limit that per project yet). With it set, cam-push builds only from a template
+# there, and cam-post posts only when every post the job reads (its own and each setup's) is a
+# file there that is its checked-in version and the newest one; a post from CamCraft's own folder,
+# or a job with no machine, is refused. Each program posted is recorded with the post versions
+# that wrote it (cam-jobs shows them). The template's post must be picked from this folder in
+# CamCraft. Without shop_dir nothing about shop files is checked, and cam-push and cam-post say so.
+# shop_dir = "Shop"
+
+# On a shop-floor PC: the folder released CAM programs are pulled into (cam-pull, pdm_cam_pull),
+# a full path; it needn't be in the local root. Floor staff (viewers) pull the programs the PE
+# released; a pulled copy changed here (a floor edit) is logged here and recorded for the PE with
+# the lines changed, never sent as the program, and never overwritten without --replace.
+# Set it to the folder that the machine control software reads.
+# floor_dir = "C:/CNC/Programs"
+
+# The folder the Post program menu item writes programs into, a full path. Default: the CAM job's
+# own folder.
+# post_dir = "C:/CNC/Posted"
+# The file type of a posted program for the Post program menu item, such as sbp. No default: the
+# item refuses without it.
+# program_extension = "sbp"
+
+# The metadata key (reverse-DNS) under which the agent stamps each SolidCraft design it adds with a
+# random design id, so a check-in can refuse another design copied over a checked-out file.
+# Use a key of your own organization. Without it nothing is stamped or checked. `checkin
+# --other-design` takes a file that is a different design on purpose.
+design_stamp_key = "org.example.pdm"
+
+# The PDM server (FoundryPDM). Without this, the PDM commands need --dev-server DIR.
+# - url: https://..., or http:// on this computer only (a scratch server).
+# - Sign in with `pdm-agent sign-in`: it shows a code, opens the portal, and once the code is
+#   approved there keeps the token in the Windows Credential Manager (one per server address).
+#   The token is never written here or in any file. `pdm-agent whoami` and `sign-out`.
+# - TLS trusts the Windows certificate store; there is no switch to skip verification.
+# - Local paths map to the server as <project>/<folders>/<file>: the first folder under local_root
+#   is a project, which must already exist on the server.
+# [server]
+# url = "https://pdm.example.invalid"
+# timeout_secs = 60
+
+# Built in: SolidCraft's control channel when it is on ("Let AI agents connect"),
+# launching `solidcraft <file>` when it is off, and SolidCraft's lock files.
+[[connector]]
+id = "solidcraft"
+kind = "solidcraft"
+# extensions = ["sc", "solidcraft"]       # the default
+# program = "C:/Program Files/SolidCraft/solidcraft.exe"
+# control_dir = "..."                      # only when SOLIDCRAFT_CONTROL_DIR is used
+
+# Built in: CamCraft job scripts and camcraft-cli with no window, and windows started with
+# --mcp-port so the agent can read them. Finds the per-user install by itself.
+[[connector]]
+id = "camcraft"
+kind = "camcraft"
+# cli = "C:/Users/<you>/AppData/Local/Programs/camcraft/camcraft-cli.exe"
+# program = ".../camcraft-ui.exe"           # the default is the one beside the CLI
+# [connector.settings]
+# template = "C:/PDM/Shop/Router.camproj"   # machine, post, numbered tools
+# pinned_version = "0.26.0"                  # refuse any other installed build
+# build_steps = [                            # shop steps after the import, as cam.call tools.
+#   { tool = "fit_stock", args = { margin = 0 } },   # the shop's own values
+# ]
+# build_seconds = 300                        # time limits for a build, a status read, a post
+# report_seconds = 120
+# post_seconds = 600
+# Sheet jobs from a nested sheet DXF (pdm_cam_sheet_features, pdm_cam_sheet_job). Depths come from
+# the model's layers: OUTLINE and THROUGH = through, DEPTH_<mm> = blind. No value has a default.
+# [connector.settings.sheet]
+# template = "C:/PDM/Shop/Router Sheet.camproj"    # machine, post, tools; else `template`
+# zero = { x = "max", y = "min", z = "min" }        # the stock corner that is the work zero
+# units = "in"                                     # lengths below without _mm; "mm" when absent
+# through_allowance_mm = 0.5                       # default depth below the sheet on a through cut.
+#                                                  # A plan may set its own for holes or a
+#                                                  # cut-out, 0 to 5 mm. (through_allowance: in `units`)
+# coolant = "off"                                  # off, flood, mist, air, through-tool
+# pockets = "auto"                                 # auto (pocket on CamCraft 0.29.0+), pocket, or circular
+#   a CamCraft built from main after PR #5029 still says 0.28, so set "pocket" for it
+# [connector.settings.sheet.hold]                 # example values: set them for your shop
+# tabs = { width = 0.25, height = 0.15 }           # in `units`
+# by_size = [ { up_to = 6, tabs = 4 }, { tabs = 6 } ]   # longest side: up to 6 in 4 tabs, over 6 in 6
+# vacuum_when = { longer_than = 18, wider_than = 6 }    # longest over 18 in and shorter side over 6 in:
+#                                                  # vacuum alone, no tabs
+#   Cut-outs go smallest part first; inside cut-outs before any part is freed. A plan may set one
+#   hold for all parts of a cut-out. Without bands: default = "vacuum" | "tabs" (with tabs.count) |
+#   "onion_skin" (with onion_skin or onion_skin_mm).
+# [connector.settings.sheet.cut_out]              # how cut-outs enter
+# ramp_angle = 3                                   # degrees; the default.
+# ramp_feed = 100                                  # in `units` per minute (ramp_feed_mm: mm/min);
+#                                                  # absent: the ramp runs at the cut feed.
+# ramps = [                                        # by material, by bit, or both: the rule naming
+#   { material = "mdf", angle = 3 },               # both wins, then the bit's, then the material's.
+#   { tool = "T2 3/8 Compression", angle = 2.5, ramp_feed = 100 },
+# ]                                                # example values: set them for your shop
+#   A cut-out always ramps in along the cut, with no lead: the bit never leaves its own path, so the
+#   gap the nest left between parts (its record in the sheet DXF) is all it needs. CamCraft's own
+#   default, an 8 mm straight lead-in, can run past a part into the next one.
+#   Feeds and stepdowns per material stay in CamCraft's tool library (each tool's cutting_data
+#   rows, in the sheet template); the agent sets them on each op, as CamCraft itself falls back to
+#   1200 mm/min. A plan's `material` picks them, and picks the ramp and plunge rules. The spindle
+#   speed is the row's for the material where the tool has one, else the tool's own.
+#   `material` takes only CamCraft's words: mdf, plywood, hardwood, softwood, acrylic, hdpe,
+#   plastics_pom, aluminium_6061, mild_steel, stainless_304, grey_cast_iron, brass (none for
+#   particleboard, melamine or HPL). A tool with no row for the material cuts at its default row
+#   (`unknown`); a tool with neither is refused, as CamCraft would cut it at 1200 mm/min.
+# [connector.settings.sheet.plunge]               # straight plunges: into holes and pockets, and
+#                                                  # back down after a tab
+#   `feed` (in `units` per minute, or feed_mm in mm/min) is the default for any bit no rule names;
+#   set it for your shop. Absent: CamCraft's own, 300 mm/min.
+# rules = [                                        # by material, by bit, or both, as the ramps.
+#   { tool = "T2 3/8 Compression", feed = 100 },
+#   { tool = "T2 3/8 Compression", material = "mdf", feed = 200 },
+#   { tool = "T4 1/4 Compression", feed = 55 },
+#   { tool = "T4 1/4 Compression", material = "mdf", feed = 110 },
+# ]                                                # example values: take them from your bit maker's chart
+#   A plunge faster than the bit's cut feed is refused.
+
+# Any other file type: opened with its default program, watched and hashed, nothing driven.
+[[connector]]
+id = "drawings"
+kind = "files"
+extensions = ["pdf", "dxf", "dwg"]
+# program = "C:/Tools/viewer.exe"           # instead of the default program
+
+# A program's own MCP server on this computer, mapped to PDM operations.
+# url takes http:// (Streamable HTTP; no https, which a server on this computer doesn't need) or tcp:// (newline JSON over a socket, as CamCraft's
+# window serves with --mcp-port); command starts a stdio server (camcraft-cli mcp, solidcraft-cli mcp --headless).
+# To write a mapping, list the server's tools:  pdm-agent --config <this file> mcp-tools <id>
+# Fusion's desktop MCP server: turn it on in Fusion, Preferences > General > API >
+# "Fusion MCP Server". It listens on http://127.0.0.1:27182/mcp (no token).
+# Autodesk publishes no tool list and says it may change between releases, so the tool names
+# below must be read from the server's own tools/list (pdm-agent mcp-tools fusion, with Fusion running and its
+# server turned on). Disabled until then.
+[[connector]]
+id = "fusion"
+kind = "mcp"
+enabled = false
+url = "http://127.0.0.1:27182/mcp"
+extensions = ["f3d"]
+
+[connector.operations.open_documents]
+tool = "TOOL-FROM-FUSION-TOOLS-LIST"
+# result = "/documents"                    # a JSON pointer into the tool's result, if needed
+
+# [connector.operations.export]
+# tool = "TOOL-FROM-FUSION-TOOLS-LIST"
+# arguments = { path = "{target}", format = "{format}" }
+
+# A PDM plugin: any MCP server, in any language, that serves the PDM operations itself as
+# tools named pdm_connector_<operation> (pdm_connector_open, pdm_connector_open_read_only,
+# pdm_connector_open_documents, pdm_connector_export, ...). No mapping needed. HTTP endpoints must be on this
+# computer; a stdio server is started by the agent.
+# [[connector]]
+# id = "router-cam"
+# kind = "mcp"
+# profile = "plugin"
+# command = ["C:/Tools/router-pdm-plugin.exe", "--stdio"]
+# extensions = ["crv"]
+#
+# A reference plugin to start from is built with the agent: pdm-example-plugin (crates/pdm-agent-mcp-connector).
+
+# CamCraft's own MCP, headless, mapped (works today; the built-in camcraft connector is M3):
+# [[connector]]
+# id = "camcraft-mcp"
+# kind = "mcp"
+# extensions = ["camproj"]
+# command = ["C:/Users/<you>/AppData/Local/Programs/camcraft/camcraft-cli.exe", "mcp"]
+# [connector.operations.cam_job_status]
+# tool = "get_job"
