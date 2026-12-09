@@ -29,6 +29,12 @@ successful result becomes a content-addressed native download alongside the
 source. The button changes to **Download SolidCraft**. Read-only users can
 download an already created artifact.
 
+Each conversion is a background task. The Tasks menu names a Dutchman run
+**Dutchman conversion** (other SolidCraft CLI runs stay **SolidCraft
+conversion**) and shows the worker's stages as they happen: checking the
+Dutchman release, decoding, and storing the design. Dutchman itself reports
+only when it finishes, so the bar holds at the decoding stage until then.
+
 Conversion does not replace the original blob, create an item head, change the
 part number, or rewrite history. A STEP or other format without a readable
 feature tree becomes a native design containing its imported geometry; conversion

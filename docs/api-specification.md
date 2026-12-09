@@ -100,10 +100,25 @@ These routes check the rules: `POST /projects`, `PATCH /projects/{id}`, `POST /p
 Data from before the rules can break a rule. Such a row keeps no name key, and the upgrade does not stop. `GET /paths/problems` lists these rows. An admin renames them.
 
 ### Projects / folders / items
-- `GET /projects` → `{ projects: [ {id, name, description, external_ids, ...} ] }`. `external_ids` maps each system name to its ID value (`{}` when there is none).
+- `GET /projects` → `{ projects: [ {id, name, description, external_ids, has_image, cover_item_ids, ...} ] }`.
+  `external_ids` maps each system name to its ID value (`{}` when there is none).
+  `has_image` is true when a cover is stored. The cover bytes are not in this response.
+  `cover_item_ids` lists up to four live items whose head version has a thumbnail (newest first)
+  when the project has no main assembly and no cover, and is `[]` otherwise. The portal loads
+  each thumbnail on its own; the ids are not image bytes.
 - `GET /projects/{id}` → `{ project }`, with the same `external_ids` field. `404` for an unknown project or one of another organization.
 - `GET /projects/item-counts` → `{ item_counts: { "<project id>": n } }`: the item count of every project of the
   caller's organization in one request. Archived items count. A project with no items has 0.
+- `GET /projects/{id}/cover` — the cover image (auth-gated; 404 when none). JPEG after a save.
+  `Cache-Control: private, no-cache` with an `ETag` (`If-None-Match` → 304), `nosniff`, and a
+  sandbox CSP. A stored image that is still large, or not a JPEG, is fitted on this read and
+  saved back.
+- `PATCH /projects/{id}` `{ name, description?, image_data? }` — rename and, when `image_data` is
+  sent, set the cover. `image_data` is a `data:image/(png|jpeg|webp|gif);base64,...` URL (at most
+  about 6 million characters) or `""` to clear it; omit it to leave the cover. The server fits
+  the image inside 800×200 pixels (the project card at 2×) without upscaling, flattens
+  transparency onto white, and stores a JPEG. SVG and anything it cannot read return **400**.
+  The response `project` includes `has_image` and does not include `image_data`.
 - `POST /projects` `{ name, description?, external_ids? }` → `{ project, created }`. Needs the editor role. `external_ids` maps system names to ID values. When an ID value already names a project, the reply returns that project with `created: false` and changes nothing. A name already in use gets `409` with reason `name_taken`. A bad name gets `400` with reason `bad_name`. See Name rules.
 - `GET /projects/{id}/items` → `{ items: [ItemSummary] }`. **ItemSummary** includes
   `part_number`, `description`, `classification`, `lifecycle_state`, `doc_id`, `head_version_seq`,
@@ -114,8 +129,11 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
 - `POST /projects/{id}/items` `{ part_number?, description?, classification?, folder_id? }` → `{ item }`.
 - `GET /projects/{id}/folders` → `{ folders: [...] }`. `POST /projects/{id}/folders` `{ name, parent_id? }` → `{ folder }`.
 - `PUT /projects/{id}/main-assembly` `{ item_id? }` → `{ project }` — set a project's **main assembly** (the
-  item the BOM is built off); `item_id: null` clears it. The item must belong to the project. The
-  project's cover image is this item's thumbnail; `Project` responses now include `main_assembly_id`.
+  item the BOM is built off); `item_id: null` clears it. The item must belong to the project. When a
+  main assembly is set, the portal shows that item's thumbnail as the project cover; otherwise it
+  shows the uploaded cover. With neither, it shows a collage of the thumbnails named by
+  `cover_item_ids`. `Project` responses include `main_assembly_id`, `has_image`, and
+  `cover_item_ids`.
 - `GET /items/{id}` — item detail (incl. head version). `path` is the item's project path, the stored names
   joined with `/`, or null when the item has no path (no file record, or a name with no key).
 - `GET /items/by-path?path=Project/folder/file` (any signed-in staff user) → the answer of `GET /items/{id}`, with its

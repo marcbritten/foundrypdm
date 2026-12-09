@@ -1,5 +1,5 @@
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
@@ -306,8 +306,13 @@ async fn require_project_and_folder(
     project_id: Uuid,
     folder_id: Option<Uuid>,
 ) -> Result<(), AppError> {
-    if pdm_db::get_project(&state.pool, project_id, org).await?.is_none() {
-        return Err(AppError(PdmError::NotFound(format!("project {project_id}"))));
+    if pdm_db::get_project(&state.pool, project_id, org)
+        .await?
+        .is_none()
+    {
+        return Err(AppError(PdmError::NotFound(format!(
+            "project {project_id}"
+        ))));
     }
     if let Some(folder_id) = folder_id
         && !pdm_db::folder_in_project(&state.pool, folder_id, org, project_id).await?
@@ -1600,18 +1605,15 @@ pub async fn get_solidcraft_web(
 /// `editors/<app>` when it ships them, otherwise the source-tree copies for a
 /// dev checkout, so the panel can still show what is installed).
 fn artcraft_editor_dirs() -> Vec<(String, std::path::PathBuf)> {
-    pdm_update::craft_editor_dirs()
-        .unwrap_or_else(|| {
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("static")
-                .join("editors");
-            pdm_update::CRAFT_APPS
-                .iter()
-                .map(|(app, _)| {
-                    (app.to_string(), root.join(app))
-                })
-                .collect()
-        })
+    pdm_update::craft_editor_dirs().unwrap_or_else(|| {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("static")
+            .join("editors");
+        pdm_update::CRAFT_APPS
+            .iter()
+            .map(|(app, _)| (app.to_string(), root.join(app)))
+            .collect()
+    })
 }
 
 /// GET /settings/artcraft — the bundled ArtCraft editors (PdfCraft / CadCraft)
@@ -1686,7 +1688,9 @@ pub async fn update_artcraft(
         }
     }
     if installed.is_empty() {
-        return Err(AppError(PdmError::Internal("no ArtCraft editor updated".into())));
+        return Err(AppError(PdmError::Internal(
+            "no ArtCraft editor updated".into(),
+        )));
     }
     Ok(serde_json::json!({ "ok": true, "installed": installed, "failed": failed }).into())
 }
@@ -1713,7 +1717,7 @@ pub async fn save_auto_update(
         _ => {
             return Err(AppError(PdmError::BadRequest(
                 "unknown auto-update target".into(),
-            )))
+            )));
         }
     };
     pdm_db::set_host_auto_update(&state.pool, target, body.enabled).await?;
@@ -2172,26 +2176,88 @@ pub async fn start_folder_sync(
     if !settings.folder_sync_enabled {
         return Err(PdmError::BadRequest("Onshape folder sync is disabled".into()).into());
     }
-    let folder: Option<String> = sqlx::query_scalar("UPDATE onshape_folder_sync SET status='running',cancel_requested=false,result='{}'::jsonb,updated_at=now() WHERE project_id=$1 AND org_id=$2 AND status <> 'running' RETURNING folder_id")
-        .bind(project).bind(org).fetch_optional(&state.pool).await.map_err(PdmError::Db)?;
-    let folder = folder.ok_or_else(|| {
+    let mut tx = state.pool.begin().await.map_err(PdmError::Db)?;
+    let folder: Option<(String, String)> = sqlx::query_as(
+        "UPDATE onshape_folder_sync SET status='running', cancel_requested=false, result='{}'::jsonb, updated_at=now()
+         WHERE project_id=$1 AND org_id=$2 AND status <> 'running'
+         RETURNING folder_id, folder_name",
+    )
+    .bind(project)
+    .bind(org)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let (folder, name) = folder.ok_or_else(|| {
         PdmError::BadRequest("Link a folder first, or wait for the current sync".into())
     })?;
+    let job_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO jobs (org_id, kind, payload, status, attempts, max_attempts, progress_note)
+         VALUES ($1, 'onshape.folder-sync', $2, 'running', 1, 1, 'Listing Onshape documents')
+         RETURNING id",
+    )
+    .bind(org)
+    .bind(serde_json::json!({"project_id": project, "name": name}))
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+
     tokio::spawn(async move {
-        let outcome = crate::onshape::sync_folder(&state, org, user, project, &folder).await;
-        let (status, result) = match outcome {
-            Ok(v) => {
-                // An ended sync stops between documents; what was imported stands.
-                let ended = v.get("ended").and_then(serde_json::Value::as_bool).unwrap_or(false);
-                let status: &str = if ended { "cancelled" } else { "completed" };
-                (status, v)
-            }
-            Err(e) => ("failed", serde_json::json!({"error":e.to_string()})),
+        let outcome = crate::onshape::sync_folder(&state, org, user, project, &folder, job_id).await;
+        let (status, result, note, error) = match outcome {
+            // An ended sync stops between documents; what was imported stands.
+            Ok(summary) if summary.ended => (
+                "cancelled",
+                serde_json::json!(summary),
+                "Ended".to_string(),
+                String::new(),
+            ),
+            Ok(summary) => (
+                if summary.error.is_some() { "failed" } else { "completed" },
+                serde_json::json!(summary),
+                format!(
+                    "Imported or updated {} from {} documents · {} conflicts · {} errors",
+                    summary.imported,
+                    summary.documents,
+                    summary.conflicts.len(),
+                    summary.errors.len(),
+                ),
+                summary.error.unwrap_or_default(),
+            ),
+            Err(e) => (
+                "failed",
+                serde_json::json!({"error": e.to_string()}),
+                String::new(),
+                e.to_string(),
+            ),
         };
-        if let Err(e) = sqlx::query("UPDATE onshape_folder_sync SET status=$1,cancel_requested=false,result=$2,updated_at=now() WHERE project_id=$3 AND org_id=$4")
-            .bind(status).bind(result).bind(project).bind(org).execute(&state.pool).await { tracing::error!("Onshape sync status: {e}"); }
+        if let Err(e) = sqlx::query(
+            "WITH updated_link AS (
+                 UPDATE onshape_folder_sync SET status=$1, cancel_requested=false, result=$2, updated_at=now()
+                 WHERE project_id=$3 AND org_id=$4
+             )
+             UPDATE jobs SET status=CASE WHEN $1='completed' THEN 'done'
+                                         WHEN $1='cancelled' THEN 'cancelled' ELSE 'failed' END,
+                 cancel_requested=false,
+                 progress=CASE WHEN $1='completed' THEN 100 WHEN $1='cancelled' THEN NULL ELSE progress END,
+                 progress_note=CASE WHEN $5 <> '' THEN $5 ELSE progress_note END,
+                 last_error=$6, updated_at=now()
+             WHERE id=$7",
+        )
+        .bind(status)
+        .bind(result)
+        .bind(project)
+        .bind(org)
+        .bind(note)
+        .bind(error)
+        .bind(job_id)
+        .execute(&state.pool)
+        .await
+        {
+            tracing::error!(%job_id, "Onshape sync status: {e}");
+        }
     });
-    Ok(serde_json::json!({"status":"running"}).into())
+    Ok(serde_json::json!({"status":"running", "job_id":job_id}).into())
 }
 
 /// POST /projects/{project_id}/onshape-folder/sync/end — end a running folder
@@ -2206,6 +2272,11 @@ pub async fn end_folder_sync(
     let n = sqlx::query("UPDATE onshape_folder_sync SET cancel_requested=true,updated_at=now() WHERE project_id=$1 AND org_id=$2 AND status='running' AND cancel_requested=false")
         .bind(project).bind(org).execute(&state.pool).await.map_err(PdmError::Db)?
         .rows_affected();
+    if n > 0 {
+        // The sync's job shows that it is ending, as an End from the job list does.
+        sqlx::query("UPDATE jobs SET cancel_requested=true, progress_note='Ending…', updated_at=now() WHERE org_id=$1 AND kind='onshape.folder-sync' AND status='running' AND payload->>'project_id'=$2::text")
+            .bind(org).bind(project).execute(&state.pool).await.map_err(PdmError::Db)?;
+    }
     if n == 0 {
         let status: Option<String> = sqlx::query_scalar("SELECT status FROM onshape_folder_sync WHERE project_id=$1 AND org_id=$2")
             .bind(project).bind(org).fetch_optional(&state.pool).await.map_err(PdmError::Db)?;
@@ -2240,7 +2311,51 @@ pub async fn delete_project(
     Ok(serde_json::json!({ "ok": true, "project_id": project_id }).into())
 }
 
+/// GET /projects/{project_id}/cover — the project's cover image.
+///
+/// Separate from `GET /projects` so the project list stays a list of names. A stored
+/// image that is still large, or not a JPEG, is fitted to the card once and saved back.
+pub async fn download_project_cover(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(project_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let org = require_org(&authed);
+    let stored = pdm_db::project_image_data(&state.pool, org, project_id).await?;
+    let Some(stored) = stored else {
+        return Err(AppError(PdmError::NotFound(format!(
+            "project {project_id}"
+        ))));
+    };
+    let Some(mut data) = stored.filter(|s| !s.is_empty()) else {
+        return Err(AppError(PdmError::NotFound(
+            "this project has no cover image".into(),
+        )));
+    };
+    if crate::project_image::should_refit(&data) {
+        match crate::project_image::fit_project_image(&data) {
+            Ok(fitted) => {
+                if fitted != data {
+                    if let Err(e) =
+                        pdm_db::set_project_image(&state.pool, org, project_id, &fitted).await
+                    {
+                        tracing::warn!("could not store the fitted cover for {project_id}: {e}");
+                    }
+                    data = fitted;
+                }
+            }
+            Err(e) => {
+                tracing::warn!("could not fit the stored cover for {project_id}: {e}");
+            }
+        }
+    }
+    let (mime, bytes) = crate::project_image::decode_stored_cover(&data)?;
+    crate::project_image::cover_response(&headers, mime, bytes)
+}
+
 /// PATCH /projects/{project_id} — rename, description, cover image.
+/// A cover is fitted to the project card before it is stored.
 pub async fn update_project(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -2255,13 +2370,18 @@ pub async fn update_project(
         pdm_core::check_name("Project", &body.name)?;
     }
     let desc = body.description.unwrap_or_default();
+    let image = match body.image_data.as_deref() {
+        None => None,
+        Some("") => Some(String::new()),
+        Some(raw) => Some(crate::project_image::fit_project_image(raw)?),
+    };
     let project = pdm_db::update_project(
         &state.pool,
         org,
         project_id,
         &body.name,
         &desc,
-        body.image_data.as_deref(),
+        image.as_deref(),
     )
     .await?;
     pdm_db::record_audit(
@@ -10439,6 +10559,7 @@ pub fn api_router() -> Router<AppState> {
             "/projects/{project_id}/onshape-folder/sync",
             post(start_folder_sync),
         )
+        .route("/projects/{project_id}/cover", get(download_project_cover))
         .route(
             "/projects/{project_id}/onshape-folder/sync/end",
             post(end_folder_sync),

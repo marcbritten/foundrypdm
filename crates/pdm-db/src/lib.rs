@@ -775,13 +775,12 @@ impl AutoUpdateTarget {
 }
 
 async fn get_host_setting_bool(pool: &PgPool, key: &str) -> Result<Option<bool>, PdmError> {
-    let v: Option<bool> = sqlx::query_scalar(
-        "SELECT value = 'true'::jsonb FROM host_settings WHERE key = $1",
-    )
-    .bind(key)
-    .fetch_optional(pool)
-    .await
-    .map_err(PdmError::Db)?;
+    let v: Option<bool> =
+        sqlx::query_scalar("SELECT value = 'true'::jsonb FROM host_settings WHERE key = $1")
+            .bind(key)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
     Ok(v)
 }
 
@@ -2053,23 +2052,52 @@ pub async fn collect_device_login(
 
 // ── Projects ─────────────────────────────────────────────────────────────
 
+/// Columns for [`Project`]. `image_data` is selected as NULL so listing projects does not
+/// read the cover (a fitted JPEG, still large enough to slow the page if every row sent it).
+/// `cover_item_ids` is up to four live items whose head version has a thumbnail, newest
+/// first, and only when the project has no main assembly and no uploaded cover. The
+/// thumbnail bytes stay on `GET /items/{id}/thumbnail`.
+const PROJECT_COLS: &str = "id, org_id, name, description, created_at, archived_at, \
+     NULL::text AS image_data, (projects.image_data IS NOT NULL) AS has_image, main_assembly_id, \
+     CASE WHEN projects.image_data IS NOT NULL OR projects.main_assembly_id IS NOT NULL \
+          THEN '{}'::uuid[] \
+          ELSE ARRAY( \
+              SELECT i.id \
+              FROM items i \
+              JOIN files f ON f.item_id = i.id \
+              JOIN LATERAL ( \
+                  SELECT v.thumbnail_sha256 \
+                  FROM file_versions v \
+                  WHERE v.file_id = f.id \
+                  ORDER BY v.seq DESC \
+                  LIMIT 1 \
+              ) hv ON hv.thumbnail_sha256 IS NOT NULL AND hv.thumbnail_sha256 <> '' \
+              WHERE i.project_id = projects.id \
+                AND i.org_id = projects.org_id \
+                AND i.archived_at IS NULL \
+              ORDER BY i.updated_at DESC, i.part_number \
+              LIMIT 4 \
+          ) \
+     END AS cover_item_ids";
+
 pub async fn create_project(
     pool: &PgPool,
     org_id: Uuid,
     name: &str,
     description: &str,
 ) -> Result<Project, PdmError> {
-    sqlx::query_as::<_, Project>(
+    let sql = format!(
         "INSERT INTO projects (org_id, name, description)
          VALUES ($1, $2, $3)
-         RETURNING id, org_id, name, description, created_at, archived_at, image_data, main_assembly_id",
-    )
-    .bind(org_id)
-    .bind(name)
-    .bind(description)
-    .fetch_one(pool)
-    .await
-    .map_err(PdmError::Db)
+         RETURNING {PROJECT_COLS}"
+    );
+    sqlx::query_as::<_, Project>(&sql)
+        .bind(org_id)
+        .bind(name)
+        .bind(description)
+        .fetch_one(pool)
+        .await
+        .map_err(PdmError::Db)
 }
 
 /// List a project for an org. Archived projects are hidden unless
@@ -2085,7 +2113,7 @@ pub async fn list_projects(
         "AND archived_at IS NULL"
     };
     let sql = format!(
-        "SELECT id, org_id, name, description, created_at, archived_at, image_data, main_assembly_id
+        "SELECT {PROJECT_COLS}
              FROM projects WHERE org_id = $1 {archived} ORDER BY created_at"
     );
     sqlx::query_as::<_, Project>(&sql)
@@ -2100,17 +2128,16 @@ pub async fn get_project(
     id: Uuid,
     org_id: Uuid,
 ) -> Result<Option<Project>, PdmError> {
-    sqlx::query_as::<_, Project>(
-        "SELECT id, org_id, name, description, created_at, archived_at, image_data, main_assembly_id
-             FROM projects WHERE id = $1 AND org_id = $2",
-    )
-    .bind(id)
-    .bind(org_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(PdmError::Db)
+    let sql = format!("SELECT {PROJECT_COLS} FROM projects WHERE id = $1 AND org_id = $2");
+    sqlx::query_as::<_, Project>(&sql)
+        .bind(id)
+        .bind(org_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
 }
 
+/// Backstop for a cover that skipped fitting. The API stores a much smaller JPEG.
 const MAX_PROJECT_IMAGE: usize = 400_000;
 
 fn check_project_image(image_data: Option<&str>) -> Result<(), PdmError> {
@@ -2173,6 +2200,45 @@ pub async fn update_project(
     get_project(pool, id, org_id)
         .await?
         .ok_or_else(|| PdmError::NotFound(format!("project {id}")))
+}
+
+/// The cover `data:` URL for one project.
+/// `Ok(None)` means no such project. `Ok(Some(None))` means the project has no cover.
+/// List and get leave the bytes out; this is the read that loads them.
+pub async fn project_image_data(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<Option<String>>, PdmError> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT image_data FROM projects WHERE id = $1 AND org_id = $2",
+    )
+    .bind(id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Store a cover that has already been fitted. Does not change the project's name.
+pub async fn set_project_image(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+    image_data: &str,
+) -> Result<(), PdmError> {
+    check_project_image(Some(image_data))?;
+    let res = sqlx::query("UPDATE projects SET image_data = $3 WHERE id = $1 AND org_id = $2")
+        .bind(id)
+        .bind(org_id)
+        .bind(image_data)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    if res.rows_affected() == 0 {
+        return Err(PdmError::NotFound(format!("project {id}")));
+    }
+    Ok(())
 }
 
 /// Set (or clear) a project's main assembly — the root item the bill of
@@ -4748,7 +4814,12 @@ pub async fn queue_solidcraft_conversion(
     let active: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM jobs WHERE org_id = $1 AND kind = 'cad.solidcraft' AND payload->>'version_id' = $2 AND status IN ('queued', 'running'))")
         .bind(org).bind(version_id.to_string()).fetch_one(&mut *tx).await.map_err(PdmError::Db)?;
     if ready.is_none() && !active {
-        let payload = serde_json::json!({"version_id":version_id,"item_id":source.item_id,"filename":source.filename});
+        // The converter is recorded so the Tasks menu can name a Dutchman run as such.
+        let converter = match pdm_core::sc_converter(&source.filename) {
+            Some(pdm_core::ScConverter::Dutchman) => "dutchman",
+            _ => "solidcraft-cli",
+        };
+        let payload = serde_json::json!({"version_id":version_id,"item_id":source.item_id,"filename":source.filename,"converter":converter});
         let job_id: Uuid = sqlx::query_scalar("INSERT INTO jobs (org_id, kind, payload, max_attempts) VALUES ($1, 'cad.solidcraft', $2, 2) RETURNING id")
             .bind(org).bind(payload).fetch_one(&mut *tx).await.map_err(PdmError::Db)?;
         sqlx::query("UPDATE file_versions SET derived_solidcraft_job_id = $2, derived_solidcraft_error = NULL WHERE id = $1")
@@ -5542,10 +5613,13 @@ pub async fn claim_jobs(
         .execute(&mut *tx)
         .await
         .map_err(PdmError::Db)?;
-    let running: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE status = 'running'")
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(PdmError::Db)?;
+    // Folder sync runs in the API and does not occupy a worker slot.
+    let running: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE status = 'running' AND kind <> 'onshape.folder-sync'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
     let room = (max_running - running).max(0).min(limit.max(0));
     if room == 0 {
         tx.commit().await.map_err(PdmError::Db)?;
@@ -6093,7 +6167,9 @@ pub async fn update_item(
         .await
         .map_err(PdmError::Db)?;
         if !in_project {
-            return Err(PdmError::Validation("the folder is not in this item's project".into()));
+            return Err(PdmError::Validation(
+                "the folder is not in this item's project".into(),
+            ));
         }
     }
     if let Some(Some(oid)) = owner_id {
@@ -6105,7 +6181,9 @@ pub async fn update_item(
                 .await
                 .map_err(PdmError::Db)?;
         if !in_org {
-            return Err(PdmError::Validation("the owner is not in this organization".into()));
+            return Err(PdmError::Validation(
+                "the owner is not in this organization".into(),
+            ));
         }
     }
     let sets = item_update_sets(description.is_some(), folder_id, owner_id);
@@ -6149,15 +6227,29 @@ mod item_update_tests {
         let f = Some(Uuid::nil());
         assert_eq!(
             item_update_sets(true, Some(f), Some(f)),
-            vec!["updated_at = now()", "description = $3", "folder_id = $4", "owner_id = $5"]
+            vec![
+                "updated_at = now()",
+                "description = $3",
+                "folder_id = $4",
+                "owner_id = $5"
+            ]
         );
-        assert_eq!(item_update_sets(false, Some(f), None), vec!["updated_at = now()", "folder_id = $3"]);
+        assert_eq!(
+            item_update_sets(false, Some(f), None),
+            vec!["updated_at = now()", "folder_id = $3"]
+        );
         assert_eq!(
             item_update_sets(false, Some(None), Some(f)),
             vec!["updated_at = now()", "folder_id = NULL", "owner_id = $3"]
         );
-        assert_eq!(item_update_sets(true, None, Some(None)), vec!["updated_at = now()", "description = $3", "owner_id = NULL"]);
-        assert_eq!(item_update_sets(false, None, None), vec!["updated_at = now()"]);
+        assert_eq!(
+            item_update_sets(true, None, Some(None)),
+            vec!["updated_at = now()", "description = $3", "owner_id = NULL"]
+        );
+        assert_eq!(
+            item_update_sets(false, None, None),
+            vec!["updated_at = now()"]
+        );
     }
 }
 
@@ -10689,8 +10781,15 @@ mod tests {
         // Another org's user, a deactivated user and an unknown id get the same refusal.
         let mut refusals = Vec::new();
         for id in [user_b.id, gone.id, Uuid::new_v4()] {
-            match create_approval_request(&pool, a.id, item.id, Some(editor.id), &[editor.id, id], None)
-                .await
+            match create_approval_request(
+                &pool,
+                a.id,
+                item.id,
+                Some(editor.id),
+                &[editor.id, id],
+                None,
+            )
+            .await
             {
                 Err(PdmError::BadRequest(m)) => refusals.push(m.replace(&id.to_string(), "<id>")),
                 other => return Err(format!("assignee {id} was not refused: {other:?}").into()),
@@ -10703,8 +10802,8 @@ mod tests {
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(stored, 0, "a refused request was stored");
-        let ok =
-            create_approval_request(&pool, a.id, item.id, Some(editor.id), &[viewer.id], None).await?;
+        let ok = create_approval_request(&pool, a.id, item.id, Some(editor.id), &[viewer.id], None)
+            .await?;
         assert_eq!(ok.assignees, vec![viewer.id]);
 
         // A request an older server stored with another org's user as requester and assignee

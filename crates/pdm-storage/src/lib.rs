@@ -1,7 +1,7 @@
 //! PDM object storage: content-addressed blob storage with SHA-256 integrity.
 //!
 //! Supports local filesystem (dev) and S3/MinIO (production) backends.
-//! Phase 1 uses whole-object put/get; multipart upload is a follow-up.
+//! Large file transfers use bounded buffers.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -11,7 +11,8 @@
     clippy::unreachable
 )]
 
-use std::path::PathBuf;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use futures::TryStreamExt;
@@ -21,6 +22,7 @@ use object_store::local::LocalFileSystem;
 use object_store::path::Path as OsPath;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 #[derive(Error, Debug)]
 pub enum StorageError {
@@ -140,6 +142,82 @@ impl BlobStore {
         Ok((sha, data.len() as u64))
     }
 
+    /// Store a file without retaining the whole object in memory.
+    pub async fn put_file_content_addressed(
+        &self,
+        source: &Path,
+    ) -> Result<(String, u64), StorageError> {
+        const PART_BYTES: usize = 8 * 1024 * 1024;
+        let mut file = tokio::fs::File::open(source).await?;
+        let mut buffer = vec![0; PART_BYTES];
+        let mut hasher = Sha256::new();
+        let mut size = 0;
+        loop {
+            let count = file.read(&mut buffer).await?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+            size += count as u64;
+        }
+        let sha = hex::encode(hasher.finalize_reset());
+        let key = Self::key_for(&sha);
+        if self.inner.head(&key).await.is_ok() {
+            return Ok((sha, size));
+        }
+
+        file.seek(SeekFrom::Start(0)).await?;
+        if size <= PART_BYTES as u64 {
+            let data = &mut buffer[..size as usize];
+            file.read_exact(data).await?;
+            if hex::encode(Sha256::digest(&*data)) != sha {
+                return Err(StorageError::Validation(
+                    "source file changed during upload".into(),
+                ));
+            }
+            self.inner
+                .put(&key, Bytes::copy_from_slice(data).into())
+                .await?;
+            return Ok((sha, size));
+        }
+
+        let mut upload = self.inner.put_multipart(&key).await?;
+        let result = async {
+            let mut remaining = size;
+            while remaining > 0 {
+                let count = remaining.min(PART_BYTES as u64) as usize;
+                let part = &mut buffer[..count];
+                file.read_exact(part).await?;
+                hasher.update(&*part);
+                upload.put_part(Bytes::copy_from_slice(part).into()).await?;
+                remaining -= count as u64;
+            }
+            if hex::encode(hasher.finalize()) != sha {
+                return Err(StorageError::Validation(
+                    "source file changed during upload".into(),
+                ));
+            }
+            upload.complete().await?;
+            Ok((sha, size))
+        }
+        .await;
+        if result.is_err() {
+            let _ = upload.abort().await;
+        }
+        result
+    }
+
+    /// Download an object into a file using bounded buffers.
+    pub async fn download_by_sha(&self, sha: &str, dest: &Path) -> Result<(), StorageError> {
+        let mut chunks = self.inner.get(&Self::key_for(sha)).await?.into_stream();
+        let mut file = tokio::fs::File::create(dest).await?;
+        while let Some(chunk) = chunks.try_next().await? {
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        Ok(())
+    }
+
     /// Read object bytes by SHA-256 hex.
     pub async fn get_by_sha(&self, sha: &str) -> Result<Vec<u8>, StorageError> {
         let path = Self::key_for(sha);
@@ -223,6 +301,29 @@ mod tests {
         let got = store.get_by_sha(&sha).await?;
         assert_eq!(got, data);
         let _ = std::fs::remove_dir_all("/tmp/pdm-test-storage");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_transfer_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let blob_dir = dir.join("blobs");
+        tokio::fs::create_dir_all(&blob_dir).await?;
+        let store = BlobStore::create(&Backend::Local(blob_dir)).await?;
+        let source = dir.join("source");
+        let dest = dir.join("download");
+
+        for data in [vec![42; 128], vec![37; 8 * 1024 * 1024 + 123]] {
+            tokio::fs::write(&source, &data).await?;
+            let expected = (hex::encode(sha256_bytes(&data)), data.len() as u64);
+            let result = store.put_file_content_addressed(&source).await?;
+            assert_eq!(result, expected);
+            assert_eq!(store.put_file_content_addressed(&source).await?, expected);
+            store.download_by_sha(&result.0, &dest).await?;
+            assert_eq!(tokio::fs::read(&dest).await?, data);
+        }
+
+        tokio::fs::remove_dir_all(dir).await?;
         Ok(())
     }
 

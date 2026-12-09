@@ -2093,10 +2093,6 @@ async fn convert_to_solidcraft(
     let blob = pdm_db::get_blob_by_id(pool, version.blob_id)
         .await?
         .ok_or_else(|| PdmError::NotFound("source blob".into()))?;
-    let data = store
-        .get_by_sha(&blob.sha256)
-        .await
-        .map_err(|e| PdmError::Storage(e.to_string()))?;
     let work = tempfile::Builder::new()
         .prefix("pdm-native-")
         .tempdir()
@@ -2109,7 +2105,8 @@ async fn convert_to_solidcraft(
         ))
         .with_extension(&file.ext);
     let output = work.path().join("converted.sc");
-    tokio::fs::write(&input, data)
+    store
+        .download_by_sha(&blob.sha256, &input)
         .await
         .map_err(|e| PdmError::Storage(e.to_string()))?;
 
@@ -2127,6 +2124,7 @@ async fn convert_to_solidcraft(
             let updates_enabled = !pdm_update::dutchman_update_disabled()
                 && pdm_db::host_auto_update_enabled(pool, pdm_db::AutoUpdateTarget::Dutchman)
                     .await?;
+            let _ = pdm_db::set_job_progress(pool, job.id, 20, "Checking Dutchman release").await;
             if updates_enabled {
                 match pdm_update::ensure_dutchman_for(
                     std::path::Path::new(&dutchman),
@@ -2145,6 +2143,7 @@ async fn convert_to_solidcraft(
                 if cancel.is_set() {
                     return Err(PdmError::Cancelled);
                 }
+                let _ = pdm_db::set_job_progress(pool, job.id, 30, "Decoding with Dutchman").await;
                 run_dutchman(cfg, &dutchman, &input, &output, &settings, cancel).await?;
             } else if let Some(cli) = cfg.solve_cli.as_deref()
                 && pdm_core::CAD_CONVERT_EXTS.contains(&file.ext.as_str())
@@ -2170,6 +2169,7 @@ async fn convert_to_solidcraft(
         }
     }
 
+    let _ = pdm_db::set_job_progress(pool, job.id, 85, "Storing design").await;
     let size = tokio::fs::metadata(&output)
         .await
         .map_err(|e| PdmError::Storage(e.to_string()))?
@@ -2426,18 +2426,20 @@ async fn onshape_import(
         )));
     }
 
-    let size = std::fs::metadata(&bundle)
+    // Match the maximum compressed input size supported by Dutchman.
+    const MAX_BUNDLE_BYTES: u64 = 1 << 30;
+    let size = tokio::fs::metadata(&bundle)
+        .await
         .map_err(|e| PdmError::Storage(e.to_string()))?
         .len();
-    if size == 0 || size > 512 * 1024 * 1024 {
+    if size == 0 || size > MAX_BUNDLE_BYTES {
         return Err(PdmError::Validation(
-            "Onshape bundle is empty or exceeds 512 MiB".into(),
+            "Onshape bundle is empty or exceeds 1 GiB".into(),
         ));
     }
-    let data = std::fs::read(&bundle).map_err(|e| PdmError::Storage(e.to_string()))?;
 
     let (sha, size) = store
-        .put_content_addressed(&data)
+        .put_file_content_addressed(&bundle)
         .await
         .map_err(|e| PdmError::Storage(e.to_string()))?;
     let size =

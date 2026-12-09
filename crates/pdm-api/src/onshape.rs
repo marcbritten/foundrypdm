@@ -145,21 +145,103 @@ fn translation_url(
     format!("{base}/api/{kind}/d/{doc}/{context}/{context_id}/e/{element}/translations")
 }
 
+struct OnshapeClient<'a> {
+    http: reqwest::Client,
+    task: Option<(&'a AppState, Uuid, Uuid)>,
+    max_retry_delay: u64,
+}
+
+impl OnshapeClient<'_> {
+    fn new(seconds: u64) -> Result<Self, PdmError> {
+        Ok(Self {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(seconds))
+                .build()
+                .map_err(http_err)?,
+            task: None,
+            max_retry_delay: 0,
+        })
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response, PdmError> {
+        // Onshape returns Retry-After in seconds for an endpoint's rate window.
+        // Only retry explicit rejections, including when starting a translation.
+        for fallback in [15, 30, 60] {
+            let response = request
+                .try_clone()
+                .ok_or_else(|| {
+                    PdmError::Internal("an Onshape request with a streaming body can't be retried".into())
+                })?
+                .send()
+                .await
+                .map_err(http_err)?;
+            if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Ok(response);
+            }
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            let seconds = retry_after.unwrap_or(fallback);
+            if self.max_retry_delay == 0 || seconds > self.max_retry_delay {
+                let message = match retry_after {
+                    Some(seconds) => format!("Onshape rate limit reached. Retry in {seconds}s."),
+                    None => "Onshape rate limit reached. Try again later.".into(),
+                };
+                return Err(PdmError::RateLimited(message));
+            }
+            drop(response);
+            let seconds = seconds.max(1);
+            let progress = if let Some((state, org, job_id)) = self.task {
+                pdm_db::get_job(&state.pool, job_id, org)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            if let (Some((state, _, job_id)), Some(job)) = (self.task, &progress) {
+                folder_sync_progress(
+                    state,
+                    job_id,
+                    job.progress.unwrap_or(0),
+                    &format!("Onshape rate limit: retrying in {seconds}s"),
+                )
+                .await;
+            }
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            if let (Some((state, _, job_id)), Some(job)) = (self.task, progress) {
+                folder_sync_progress(state, job_id, job.progress.unwrap_or(0), &job.progress_note)
+                    .await;
+            }
+        }
+        let response = request.send().await.map_err(http_err)?;
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(PdmError::RateLimited(
+                "Onshape is still rate limiting requests after retries.".into(),
+            ));
+        }
+        Ok(response)
+    }
+}
+
 async fn onshape_json(
-    client: &reqwest::Client,
+    client: &OnshapeClient<'_>,
     settings: &OnshapeSettings,
     method: reqwest::Method,
     url: &str,
     body: Option<&Value>,
 ) -> Result<Value, PdmError> {
     let mut req = client
+        .http
         .request(method, url)
         .basic_auth(&settings.access_key, Some(&settings.secret))
         .header(reqwest::header::ACCEPT, "application/json");
     if let Some(b) = body {
         req = req.json(b);
     }
-    let res = req.send().await.map_err(http_err)?;
+    let res = client.send(req).await?;
     let status = res.status();
     let text = res.text().await.map_err(http_err)?;
     if !status.is_success() {
@@ -242,10 +324,7 @@ pub async fn preview(state: &AppState, org: Uuid, query: &PreviewQuery) -> Resul
             query.append_pair("configuration", configuration);
         }
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| PdmError::Internal(format!("http client: {e}")))?;
+    let client = OnshapeClient::new(30)?;
     let result = onshape_json(&client, &settings, reqwest::Method::GET, url.as_str(), None).await?;
     let image = result
         .get("images")
@@ -257,7 +336,7 @@ pub async fn preview(state: &AppState, org: Uuid, query: &PreviewQuery) -> Resul
 }
 
 async fn export_bytes(
-    client: &reqwest::Client,
+    client: &OnshapeClient<'_>,
     settings: &OnshapeSettings,
     req: &SendReq,
     format: &str,
@@ -296,15 +375,16 @@ async fn export_bytes(
     {
         body["configuration"] = json!(configuration);
     }
-    let start = onshape_json(client, settings, reqwest::Method::POST, &url, Some(&body)).await?;
-    let tid = start
+    let mut result =
+        onshape_json(client, settings, reqwest::Method::POST, &url, Some(&body)).await?;
+    let tid = result
         .get("id")
         .and_then(Value::as_str)
-        .ok_or_else(|| PdmError::Internal("onshape translation had no id".into()))?
-        .to_string();
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
 
-    let mut result = start;
-    for _ in 0..45 {
+    for poll in 0..=45 {
         let state = result
             .get("requestState")
             .and_then(Value::as_str)
@@ -319,6 +399,12 @@ async fn export_bytes(
                 .unwrap_or("translation failed");
             return Err(PdmError::Internal(format!("onshape export: {msg}")));
         }
+        if poll == 45 {
+            return Err(PdmError::Internal("Onshape translation timed out".into()));
+        }
+        let tid = tid.as_deref().ok_or_else(|| {
+            PdmError::Internal("Onshape did not provide a translation ID for this export".into())
+        })?;
         tokio::time::sleep(Duration::from_secs(2)).await;
         result = onshape_json(
             client,
@@ -335,15 +421,16 @@ async fn export_bytes(
         .and_then(|a| a.first())
         .and_then(Value::as_str)
         .ok_or_else(|| PdmError::Internal("onshape export produced no file".into()))?;
-    let bytes = client
+    let download = client
+        .http
         .get(format!(
             "{}/api/documents/d/{}/externaldata/{fid}",
             settings.base_url, export_doc
         ))
-        .basic_auth(&settings.access_key, Some(&settings.secret))
-        .send()
-        .await
-        .map_err(http_err)?
+        .basic_auth(&settings.access_key, Some(&settings.secret));
+    let bytes = client
+        .send(download)
+        .await?
         .error_for_status()
         .map_err(http_err)?
         .bytes()
@@ -372,13 +459,20 @@ pub async fn picker(
             "Onshape API keys are not configured — set them in Settings".into(),
         ));
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| PdmError::Internal(format!("http client: {e}")))?;
+    let client = OnshapeClient::new(30)?;
+    picker_elements(&client, &settings, document_id, workspace_id, true).await
+}
+
+async fn picker_elements(
+    client: &OnshapeClient<'_>,
+    settings: &OnshapeSettings,
+    document_id: &str,
+    workspace_id: &str,
+    include_bom: bool,
+) -> Result<Value, PdmError> {
     let elements = onshape_json(
-        &client,
-        &settings,
+        client,
+        settings,
         reqwest::Method::GET,
         &format!(
             "{}/api/documents/d/{}/w/{}/elements",
@@ -412,8 +506,8 @@ pub async fn picker(
         let mut parts = Vec::new();
         if etype == "partstudio" && !id.is_empty() {
             let ps = onshape_json(
-                &client,
-                &settings,
+                client,
+                settings,
                 reqwest::Method::GET,
                 &format!(
                     "{}/api/parts/d/{}/w/{}/e/{}",
@@ -438,11 +532,12 @@ pub async fn picker(
             }
         }
         let mut subassemblies = Vec::new();
-        if etype == "assembly"
+        if include_bom
+            && etype == "assembly"
             && !id.is_empty()
             && let Ok(bom) = onshape_json(
-                &client,
-                &settings,
+                client,
+                settings,
                 reqwest::Method::GET,
                 &format!(
                     "{}/api/assemblies/d/{}/w/{}/e/{}/bom",
@@ -505,15 +600,22 @@ pub async fn picker(
 }
 
 pub async fn folder_name(settings: &OnshapeSettings, folder: &str) -> Result<String, PdmError> {
+    get_folder_name(&OnshapeClient::new(30)?, settings, folder).await
+}
+
+async fn get_folder_name(
+    client: &OnshapeClient<'_>,
+    settings: &OnshapeSettings,
+    folder: &str,
+) -> Result<String, PdmError> {
     if !settings.configured() || folder.is_empty() || !folder.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err(PdmError::Validation(
             "Configure Onshape and enter a valid folder ID".into(),
         ));
     }
-    let client = reqwest::Client::new();
     let data = onshape_json(
-        &client,
+        client,
         settings,
         reqwest::Method::GET,
         &format!("{}/api/folders/{folder}", settings.base_url),
@@ -532,15 +634,34 @@ fn is_direct_folder_document(document: &Value, folder: &str) -> bool {
         && document.get("parentId").and_then(Value::as_str) == Some(folder)
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct FolderSyncSummary {
+    pub documents: usize,
+    pub imported: usize,
+    pub conflicts: Vec<String>,
+    pub errors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The org ended the sync; what was imported before stands.
+    pub ended: bool,
+}
+
+async fn folder_sync_progress(state: &AppState, job_id: Uuid, progress: i16, note: &str) {
+    if let Err(e) = pdm_db::set_job_progress(&state.pool, job_id, progress, note).await {
+        tracing::warn!(%job_id, "Onshape sync progress: {e}");
+    }
+}
+
 /// Import direct child documents; a document's parentId is checked explicitly
 /// because Onshape's search can include unrelated results.
-pub async fn sync_folder(
+pub(crate) async fn sync_folder(
     state: &AppState,
     org: Uuid,
     user: Uuid,
     project: Uuid,
     folder: &str,
-) -> Result<Value, PdmError> {
+    job_id: Uuid,
+) -> Result<FolderSyncSummary, PdmError> {
     let settings =
         OnshapeSettings::from_json(&pdm_db::get_onshape_settings(&state.pool, org).await?);
     if !settings.folder_sync_enabled {
@@ -548,11 +669,10 @@ pub async fn sync_folder(
             "Onshape folder sync is disabled".into(),
         ));
     }
-    folder_name(&settings, folder).await?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(http_err)?;
+    let mut client = OnshapeClient::new(120)?;
+    client.task = Some((state, org, job_id));
+    client.max_retry_delay = 900;
+    get_folder_name(&client, &settings, folder).await?;
     let mut documents = Vec::new();
     let mut offset = 0;
     loop {
@@ -589,17 +709,28 @@ pub async fn sync_folder(
     let mut imported = 0usize;
     let mut errors = Vec::new();
     let mut conflicts = Vec::new();
+    let mut error = None;
     let mut ended = false;
-    for doc in &documents {
+    'documents: for (index, doc) in documents.iter().enumerate() {
         // An end request stops the sync between documents: whatever has been
         // imported so far stands, the rest is not touched.
-        if folder_sync_end_requested(state, org, project).await? {
+        if folder_sync_end_requested(state, org, project, job_id).await? {
             ended = true;
             break;
         }
         let Some(did) = doc.get("id").and_then(Value::as_str) else {
             continue;
         };
+        let document = doc.get("name").and_then(Value::as_str).unwrap_or(did);
+        let position = format!("Document {}/{}", index + 1, documents.len());
+        let progress = (index * 100 / documents.len()) as i16;
+        folder_sync_progress(
+            state,
+            job_id,
+            progress,
+            &format!("{position}: reading {document}"),
+        )
+        .await;
         let full = match onshape_json(
             &client,
             &settings,
@@ -610,6 +741,10 @@ pub async fn sync_folder(
         .await
         {
             Ok(v) => v,
+            Err(e @ PdmError::RateLimited(_)) => {
+                error = Some(format!("{position} ({document}): {e}"));
+                break;
+            }
             Err(e) => {
                 errors.push(format!("{did}: {e}"));
                 continue;
@@ -623,8 +758,12 @@ pub async fn sync_folder(
             errors.push(format!("{did}: no default workspace"));
             continue;
         };
-        let entries = match picker(state, org, did, wid).await {
+        let entries = match picker_elements(&client, &settings, did, wid, false).await {
             Ok(v) => v,
+            Err(e @ PdmError::RateLimited(_)) => {
+                error = Some(format!("{position} ({document}): {e}"));
+                break;
+            }
             Err(e) => {
                 errors.push(format!("{did}: {e}"));
                 continue;
@@ -698,39 +837,78 @@ pub async fn sync_folder(
                     source_workspace_type: None,
                     source_configuration: None,
                 };
-                match send_to_pdm(state, org, user, &settings, request).await {
+                let kind = if part.is_some() { "part" } else { "assembly" };
+                folder_sync_progress(
+                    state,
+                    job_id,
+                    progress,
+                    &format!("{position}: importing {kind} {name} as STEP"),
+                )
+                .await;
+                match import_to_pdm(&client, state, org, user, &settings, request).await {
                     Ok(_) => imported += 1,
+                    Err(e @ PdmError::RateLimited(_)) => {
+                        error = Some(format!("{position} ({name}): {e}"));
+                        break 'documents;
+                    }
                     Err(e) => errors.push(format!("{name}: {e}")),
                 }
             }
         }
     }
-    Ok(json!({
-        "documents": documents.len(), "imported": imported,
-        "conflicts": conflicts, "errors": errors, "ended": ended,
-    }))
+    Ok(FolderSyncSummary {
+        documents: documents.len(),
+        imported,
+        conflicts,
+        errors,
+        error,
+        ended,
+    })
 }
 
-/// Whether the org asked to end the project's running folder sync (checked
-/// between documents by [`sync_folder`]).
+/// Whether the org asked to end the project's running folder sync, from the
+/// folder sync's End or from the job's End (checked between documents by
+/// [`sync_folder`]).
 async fn folder_sync_end_requested(
     state: &AppState,
     org: Uuid,
     project: Uuid,
+    job_id: Uuid,
 ) -> Result<bool, PdmError> {
     Ok(sqlx::query_scalar(
-        "SELECT cancel_requested FROM onshape_folder_sync WHERE project_id=$1 AND org_id=$2",
+        "SELECT EXISTS (SELECT 1 FROM onshape_folder_sync
+                         WHERE project_id=$1 AND org_id=$2 AND cancel_requested)
+             OR EXISTS (SELECT 1 FROM jobs WHERE id=$3 AND org_id=$2 AND cancel_requested)",
     )
     .bind(project)
     .bind(org)
-    .fetch_optional(&state.pool)
+    .bind(job_id)
+    .fetch_one(&state.pool)
     .await
-    .map_err(PdmError::Db)?
-    .unwrap_or(false))
+    .map_err(PdmError::Db)?)
 }
 
 /// Export the Onshape element and check it in as a PDM version.
 pub async fn send_to_pdm(
+    state: &AppState,
+    org: Uuid,
+    user_id: Uuid,
+    settings: &OnshapeSettings,
+    req: SendReq,
+) -> Result<Value, PdmError> {
+    import_to_pdm(
+        &OnshapeClient::new(120)?,
+        state,
+        org,
+        user_id,
+        settings,
+        req,
+    )
+    .await
+}
+
+async fn import_to_pdm(
+    client: &OnshapeClient<'_>,
     state: &AppState,
     org: Uuid,
     user_id: Uuid,
@@ -753,16 +931,12 @@ pub async fn send_to_pdm(
             "Onshape API keys are not configured — set them in Settings".into(),
         ));
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|e| PdmError::Internal(format!("http client: {e}")))?;
     let format = if req.format.trim().is_empty() {
         "STEP"
     } else {
         req.format.trim()
     };
-    let (bytes, ext) = export_bytes(&client, settings, &req, format).await?;
+    let (bytes, ext) = export_bytes(client, settings, &req, format).await?;
     if bytes.is_empty() {
         return Err(PdmError::Internal("onshape export was empty".into()));
     }
@@ -920,8 +1094,53 @@ pub async fn send_to_pdm(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_direct_folder_document, translation_url};
+    use super::{OnshapeClient, is_direct_folder_document, translation_url};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn retries_rejected_translation_request_with_the_same_body() {
+        use axum::{Router, http::StatusCode, routing::post};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/translations",
+            post({
+                let calls = calls.clone();
+                move |body: String| {
+                    let calls = calls.clone();
+                    async move {
+                        assert_eq!(body, r#"{"formatName":"STEP"}"#);
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")])
+                        } else {
+                            (StatusCode::ACCEPTED, [("retry-after", "0")])
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut client = OnshapeClient::new(5).unwrap();
+        client.max_retry_delay = 900;
+        let started = tokio::time::Instant::now();
+        let response = client
+            .send(
+                client
+                    .http
+                    .post(format!("http://{address}/translations"))
+                    .json(&json!({"formatName":"STEP"})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+        server.abort();
+    }
 
     #[test]
     fn folder_membership_excludes_unrelated_documents_and_folders() {

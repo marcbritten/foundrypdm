@@ -606,7 +606,7 @@ pub async fn fetch_cad_cli_latest() -> Result<Release, Error> {
     parse_release(&body)
 }
 
-/// Linux tarball for this CPU that contains `bin/solidcraft-cli`.
+/// Standalone CLI tarball for this CPU.
 pub fn cad_cli_linux_tarball(rel: &Release) -> Option<&Asset> {
     let arch = match std::env::consts::ARCH {
         "aarch64" | "arm64" => "aarch64",
@@ -615,7 +615,8 @@ pub fn cad_cli_linux_tarball(rel: &Release) -> Option<&Asset> {
     };
     rel.assets.iter().find(|a| {
         let n = a.name.to_ascii_lowercase();
-        n.starts_with("solidcraft-")
+        // The desktop bundle's CLI is a launcher that needs SolidCraft beside it.
+        n.starts_with("solidcraft-cli-")
             && n.contains("linux")
             && n.contains(arch)
             && n.ends_with(".tar.gz")
@@ -671,18 +672,22 @@ pub fn extract_cad_cli(bytes: &[u8], dest: &Path) -> Result<std::path::PathBuf, 
 }
 
 fn install_file(from: &Path, to: &Path) -> Result<(), Error> {
-    if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| Error::Parse(format!("mkdir {parent:?}: {e}")))?;
-    }
-    let tmp = to.with_extension("new");
-    std::fs::copy(from, &tmp).map_err(|e| Error::Parse(format!("copy {from:?}: {e}")))?;
+    let parent = to
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| Error::Parse(format!("mkdir {parent:?}: {e}")))?;
+    let tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| Error::Parse(format!("stage {to:?}: {e}")))?;
+    std::fs::copy(from, tmp.path()).map_err(|e| Error::Parse(format!("copy {from:?}: {e}")))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| Error::Parse(format!("set executable permissions for {to:?}: {e}")))?;
     }
-    std::fs::rename(&tmp, to).map_err(|e| Error::Parse(format!("install {to:?}: {e}")))?;
+    tmp.persist(to)
+        .map_err(|e| Error::Parse(format!("install {to:?}: {e}")))?;
     Ok(())
 }
 
@@ -691,7 +696,9 @@ fn install_file(from: &Path, to: &Path) -> Result<(), Error> {
 pub async fn apply_cad_cli(dest: &Path) -> Result<String, Error> {
     let rel = fetch_cad_cli_latest().await?;
     let asset = cad_cli_linux_tarball(&rel).ok_or_else(|| {
-        Error::Parse("no linux tar.gz for this architecture in the SolidCraft release".into())
+        Error::Parse(
+            "no standalone Linux CLI tar.gz for this architecture in the SolidCraft release".into(),
+        )
     })?;
     let url = asset
         .download_url()
@@ -702,16 +709,31 @@ pub async fn apply_cad_cli(dest: &Path) -> Result<String, Error> {
         ));
     }
     let bytes = download(url, CAD_CLI_MAX_DOWNLOAD_BYTES).await?;
-    let dir = std::env::temp_dir().join(format!("pdm-cad-cli-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let extracted = extract_cad_cli(&bytes, &dir)?;
+    let dir = tempfile::tempdir()
+        .map_err(|e| Error::Parse(format!("create CLI staging directory: {e}")))?;
+    let extracted = extract_cad_cli(&bytes, dir.path())?;
+    let version = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        tokio::process::Command::new(&extracted)
+            .arg("--version")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| Error::Parse("staged SolidCraft CLI version check timed out".into()))?
+    .map_err(|e| Error::Parse(format!("run staged SolidCraft CLI: {e}")))?;
+    if !version.status.success() {
+        return Err(Error::Parse(format!(
+            "staged SolidCraft CLI failed its version check: {}",
+            String::from_utf8_lossy(&version.stderr).trim()
+        )));
+    }
     install_file(&extracted, dest)?;
     let alias = dest.parent().unwrap_or(dest).join("solvecraft-cli");
-    let alias_src = dir.join("solvecraft-cli");
-    if alias_src.is_file() {
+    let alias_src = dir.path().join("solvecraft-cli");
+    if alias != dest && alias_src.is_file() {
         let _ = install_file(&alias_src, &alias);
     }
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(rel.tag_name)
 }
 
@@ -2103,6 +2125,31 @@ mod tests {
             zw.finish().unwrap();
         }
         buf
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn picks_the_standalone_cli_tarball() {
+        let arch = std::env::consts::ARCH;
+        let cli_name = format!("solidcraft-cli-0.54.1-linux-{arch}.tar.gz");
+        let mut rel = Release {
+            assets: vec![Asset {
+                name: format!("solidcraft-0.54.1-linux-{arch}.tar.gz"),
+                browser_download_url: None,
+                url: None,
+                size: None,
+            }],
+            ..Default::default()
+        };
+        assert!(cad_cli_linux_tarball(&rel).is_none());
+
+        rel.assets.push(Asset {
+            name: cli_name.clone(),
+            browser_download_url: None,
+            url: None,
+            size: None,
+        });
+        assert_eq!(cad_cli_linux_tarball(&rel).unwrap().name, cli_name);
     }
 
     #[test]

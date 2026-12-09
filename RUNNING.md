@@ -240,9 +240,10 @@ interval — no reboot, no image rebuild:
   (`dutchman onshape fetch`, keys passed as `ONSHAPE_ACCESS_KEY` /
   `ONSHAPE_SECRET_KEY`), checks the `.onshape-bundle` in as a version, and
   enqueues the `cad.solidcraft` conversion. The referenced Dutchman build must
-  carry the Onshape reader (Onshape-preview or nightly channel); large Part
-  Studios (over the reader's 256 MiB expanded-bundle limit) fail with a clear
-  report.
+  carry the Onshape reader. The worker accepts ZIP bundles up to 1 GiB.
+  Large imports require a Dutchman build that supports up to 2 GiB expanded
+  and 32,768 members. Older builds can apply lower limits during fetch or
+  conversion.
 - **SolidCraft web** — the server downloads the newest
   `solidcraft-web-<version>.zip` from
   [tangency-labs/solidcraft](https://github.com/tangency-labs/solidcraft)
