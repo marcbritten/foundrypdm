@@ -176,14 +176,17 @@ async fn e2e_item_paths_lookup_add_and_list() {
     assert!(head["author_name"].is_string(), "{row}");
     assert!(row["lock"].is_null(), "the check-in ended the lease: {row}");
 
-    // The row head is the same object as head_version in GET /items/{id}. Background jobs can fill
-    // the thumbnail and derived fields between the two reads, so those fields are not compared.
+    // The row head is the same object as head_version in GET /items/{id}, without measurements.
+    // Background jobs can fill the thumbnail and derived fields between the two reads, so those
+    // fields are not compared.
+    assert!(head.get("measurements").is_none(), "{row}");
     let (s, item) = send(&c, &admin, Method::GET, &format!("/items/{item_id}"), None).await;
     assert_eq!(s, StatusCode::OK, "get item: {item}");
     let head_version = &item["head_version"];
-    assert_eq!(sorted_keys(head), sorted_keys(head_version), "{row}");
+    let head_keys: Vec<String> = sorted_keys(head_version).into_iter().filter(|k| k != "measurements").collect();
+    assert_eq!(sorted_keys(head), head_keys, "{row}");
     for (key, value) in head_version.as_object().expect("head_version object") {
-        if key.starts_with("thumbnail_") || key.starts_with("derived_") {
+        if key == "measurements" || key.starts_with("thumbnail_") || key.starts_with("derived_") {
             continue;
         }
         assert_eq!(&head[key], value, "head field {key}");

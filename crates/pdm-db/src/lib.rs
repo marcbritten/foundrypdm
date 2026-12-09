@@ -4427,6 +4427,7 @@ pub async fn list_versions(pool: &PgPool, file_id: Uuid) -> Result<Vec<FileVersi
 
 /// The columns of a [`pdm_core::VersionDetail`]. `v` is the version, `b` its blob, `f` its file and
 /// `au` its author, as [`VERSION_DETAIL_JOINS`] names them.
+/// It has no `measurements`: the per-item queries add `v.measurements`, and `GET /items/paths` stays small.
 const VERSION_DETAIL_COLUMNS: &str = "v.id, v.file_id, v.seq, v.version, v.revision, v.blob_id, v.author_id,
                 v.committed_at, v.commit_message, v.base_version_id, v.native_format,
                 b.sha256, b.size_bytes, v.thumbnail_sha256,
@@ -4453,7 +4454,7 @@ pub async fn list_version_details(
     file_id: Uuid,
 ) -> Result<Vec<pdm_core::VersionDetail>, PdmError> {
     let mut versions = sqlx::query_as::<_, pdm_core::VersionDetail>(&format!(
-        "SELECT {VERSION_DETAIL_COLUMNS} {VERSION_DETAIL_JOINS} WHERE v.file_id = $1 ORDER BY v.seq DESC"
+        "SELECT {VERSION_DETAIL_COLUMNS}, v.measurements {VERSION_DETAIL_JOINS} WHERE v.file_id = $1 ORDER BY v.seq DESC"
     ))
     .bind(file_id)
     .fetch_all(pool)
@@ -4472,7 +4473,7 @@ pub async fn get_version_detail(
     version_id: Uuid,
 ) -> Result<Option<pdm_core::VersionDetail>, PdmError> {
     let found = sqlx::query_as::<_, pdm_core::VersionDetail>(&format!(
-        "SELECT {VERSION_DETAIL_COLUMNS} {VERSION_DETAIL_JOINS}
+        "SELECT {VERSION_DETAIL_COLUMNS}, v.measurements {VERSION_DETAIL_JOINS}
          JOIN items i ON i.id = f.item_id
          WHERE v.id = $1 AND i.org_id = $2"
     ))
@@ -12639,6 +12640,7 @@ pub struct ItemHeadVersion {
 }
 
 /// The head version of each of the given items. An item with no version has no row.
+/// The heads have no `measurements`.
 pub async fn head_version_details(pool: &PgPool, item_ids: &[Uuid]) -> Result<Vec<ItemHeadVersion>, PdmError> {
     let mut heads = sqlx::query_as::<_, ItemHeadVersion>(&format!(
         "SELECT DISTINCT ON (f.item_id) f.item_id, {VERSION_DETAIL_COLUMNS} {VERSION_DETAIL_JOINS}
