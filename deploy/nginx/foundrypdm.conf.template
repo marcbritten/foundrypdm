@@ -1,0 +1,74 @@
+# HTTPS front end for the FoundryPDM server.
+# The nginx image fills in ${PDM_HOSTNAME}, ${PDM_MAX_UPLOAD_BYTES} and ${NGINX_LOCAL_RESOLVERS}
+# from the environment when it starts. nginx's own $variables are left alone.
+
+# Docker's DNS, so the server's address is looked up again when its container is recreated.
+resolver ${NGINX_LOCAL_RESOLVERS} valid=10s ipv6=off;
+
+# Plain HTTP: only a redirect to HTTPS, and a health check for the container itself.
+server {
+    listen 80 default_server;
+    server_name _;
+
+    location = /nginx-health {
+        allow 127.0.0.1;
+        deny all;
+        access_log off;
+        return 200 "ok\n";
+    }
+
+    # Assumes HTTPS on port 443. Change the redirect if you publish HTTPS on another port.
+    location / {
+        return 301 https://${PDM_HOSTNAME}$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl default_server;
+    http2 on;
+    server_name ${PDM_HOSTNAME};
+
+    # The certificate (with its chain) and key, from ./certs on the host (DEPLOY.md, step 4).
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:foundrypdm_tls:10m;
+    ssl_session_timeout 1d;
+
+    # Files up to the server's own limit. They stream to the server as they arrive, and nothing is
+    # stored here first. The timeouts allow a slow link for a large upload.
+    client_max_body_size ${PDM_MAX_UPLOAD_BYTES};
+    proxy_request_buffering off;
+    proxy_read_timeout 600s;
+    proxy_send_timeout 600s;
+    send_timeout 600s;
+
+    # Live updates: the portal keeps GET /events/stream open. The server sends each event as it
+    # happens, with a heartbeat every 25 s. Nothing is held back here. The server also sends
+    # X-Accel-Buffering: no.
+    location = /events/stream {
+        set $pdm_upstream http://pdm:8080;
+        proxy_pass $pdm_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        gzip off;
+    }
+
+    location / {
+        set $pdm_upstream http://pdm:8080;
+        proxy_pass $pdm_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        # The client's address only. Anything the client sent in X-Forwarded-For is dropped. The
+        # server (PDM_TRUST_PROXY) counts failed sign-ins per this address.
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Connection "";
+    }
+}
