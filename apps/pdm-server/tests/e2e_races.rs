@@ -16,6 +16,11 @@
 //!      lease. The other answers 409 `held_elsewhere`.
 //!   4. Eight collects of one approved device sign-in at once: exactly one token. The others
 //!      answer 404 `expired`. A user turned off after approval gets 403 and no token.
+//!   5. Eight `POST /items/by-path` for one path in eight cases, at once: exactly one item. The
+//!      others answer 409 `path_taken`. The project then has one folder and one path row.
+//!   6. Six `POST /items/by-path` at once into one folder chain, with the folder names in mixed
+//!      case: all answer 2xx. There is one folder per level, and all six items are in the one
+//!      `Chain` folder.
 
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
@@ -408,4 +413,181 @@ async fn e2e_races_device_collect_at_once() {
     let (s, b) = device_collect(&c, &device_code2).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "a turned-off user is refused: {b}");
     assert!(b.get("token").is_none(), "a turned-off user gets no token: {b}");
+}
+
+/// POST /items/by-path with one path. Returns the status and JSON.
+async fn add_by_path(c: &Client, token: &str, path: &str) -> (StatusCode, Value) {
+    let r = c
+        .post(format!("{}/items/by-path", base()))
+        .bearer_auth(token)
+        .json(&json!({ "path": path }))
+        .send()
+        .await
+        .expect("POST /items/by-path");
+    let status = r.status();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+/// Start one `POST /items/by-path` per path at the same moment. Returns every answer.
+async fn add_all_at_once(c: &Client, token: &str, paths: Vec<String>) -> Vec<(StatusCode, Value)> {
+    let tasks: Vec<_> = paths
+        .into_iter()
+        .map(|path| {
+            let (c, token) = (c.clone(), token.to_string());
+            tokio::spawn(async move { add_by_path(&c, &token, &path).await })
+        })
+        .collect();
+    let mut answers = Vec::new();
+    for t in tasks {
+        answers.push(t.await.expect("add task"));
+    }
+    answers
+}
+
+/// GET with a path and query. Returns the status and JSON.
+async fn get_json(c: &Client, token: &str, path_and_query: &str) -> (StatusCode, Value) {
+    let r = c
+        .get(format!("{}{path_and_query}", base()))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("GET");
+    let status = r.status();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+/// POST /projects with a name, as the admin. Returns the project id.
+async fn new_project(c: &Client, name: &str) -> String {
+    let r = c
+        .post(format!("{}/projects", base()))
+        .bearer_auth(admin_token())
+        .json(&json!({ "name": name }))
+        .send()
+        .await
+        .expect("POST /projects");
+    assert!(r.status().is_success(), "POST /projects: {}", r.status());
+    r.json::<Value>().await.unwrap()["project"]["id"].as_str().unwrap().to_string()
+}
+
+/// The folders of a project, from `GET /projects/{id}/folders`.
+async fn folders_of(c: &Client, token: &str, project_id: &str) -> Vec<Value> {
+    let (s, v) = get_json(c, token, &format!("/projects/{project_id}/folders")).await;
+    assert_eq!(s, StatusCode::OK, "list folders: {v}");
+    v["folders"].as_array().cloned().unwrap_or_default()
+}
+
+/// Whether a folder row has this name, compared without case.
+fn name_is(folder: &Value, name: &str) -> bool {
+    folder["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// The rows of `GET /items/paths` whose path starts with `prefix`, compared without case. Pages
+/// through the whole list.
+async fn path_rows_with_prefix(c: &Client, token: &str, prefix: &str) -> Vec<Value> {
+    let want = prefix.to_lowercase();
+    let mut found = Vec::new();
+    let mut offset: i64 = 0;
+    loop {
+        let (s, v) = get_json(c, token, &format!("/items/paths?limit=2000&offset={offset}")).await;
+        assert_eq!(s, StatusCode::OK, "list paths: {v}");
+        let rows = v["items"].as_array().cloned().unwrap_or_default();
+        found.extend(
+            rows.iter()
+                .filter(|r| r["path"].as_str().is_some_and(|p| p.to_lowercase().starts_with(&want)))
+                .cloned(),
+        );
+        if rows.is_empty() || offset + rows.len() as i64 >= v["total"].as_i64().unwrap_or(0) {
+            return found;
+        }
+        offset += rows.len() as i64;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn e2e_races_same_path_in_other_case_added_at_once() {
+    if std::env::var("PDM_E2E").ok().as_deref() != Some("1") {
+        eprintln!("PDM_E2E not set; skipping");
+        return;
+    }
+    let c = client();
+    let admin = admin_token();
+    let sfx = suffix();
+    let project = format!("PathRace-{sfx}");
+    let project_id = new_project(&c, &project).await;
+
+    // 1. Eight adds of one path in eight cases, at once. Exactly one makes the item.
+    let cases = [
+        "Race/Same.sc",
+        "race/same.SC",
+        "RACE/SAME.SC",
+        "rAcE/sAmE.sc",
+        "Race/same.sc",
+        "RACE/Same.sc",
+        "race/SAME.sc",
+        "RaCe/SaMe.Sc",
+    ];
+    let answers = add_all_at_once(&c, &admin, cases.iter().map(|p| format!("{project}/{p}")).collect()).await;
+    assert_eq!(answers.len(), 8, "8 adds ran");
+    let won: Vec<&Value> = answers.iter().filter(|(s, _)| s.is_success()).map(|(_, b)| b).collect();
+    assert_eq!(won.len(), 1, "exactly one add makes the item: {answers:?}");
+    let item_id = won[0]["item"]["id"].as_str().expect("item id").to_string();
+    for (s, b) in &answers {
+        if !s.is_success() {
+            assert!(!s.is_server_error(), "no add answers a 5xx: {s} {b}");
+            assert_eq!(*s, StatusCode::CONFLICT, "the other adds are refused with 409: {b}");
+            assert_eq!(reason(b), "path_taken", "the refusal names the taken path: {b}");
+        }
+    }
+
+    // 2. Every case finds the same item.
+    for case in cases {
+        let (s, v) = get_json(&c, &admin, &format!("/items/by-path?path={project}/{case}")).await;
+        assert_eq!(s, StatusCode::OK, "lookup {case}: {v}");
+        assert_eq!(v["item"]["id"], json!(item_id), "lookup {case} finds the item: {v}");
+    }
+
+    // 3. The project has one folder, Race in any case, and one path row for the path.
+    let folders = folders_of(&c, &admin, &project_id).await;
+    assert_eq!(folders.len(), 1, "one folder in the project: {folders:?}");
+    assert!(name_is(&folders[0], "Race"), "the folder is named Race: {folders:?}");
+    let rows = path_rows_with_prefix(&c, &admin, &format!("{project}/")).await;
+    assert_eq!(rows.len(), 1, "one path row for the path: {rows:?}");
+    assert_eq!(rows[0]["item_id"], json!(item_id), "{rows:?}");
+    assert_eq!(
+        rows[0]["path"].as_str().unwrap_or("").to_lowercase(),
+        format!("{project}/race/same.sc").to_lowercase(),
+        "{rows:?}"
+    );
+
+    // 4. Six adds at once into one folder chain, with the folder names in mixed case.
+    let files = [
+        "New/Chain/f0.sc",
+        "new/chain/f1.sc",
+        "NEW/CHAIN/f2.sc",
+        "New/chain/f3.sc",
+        "new/Chain/f4.sc",
+        "NEW/Chain/f5.sc",
+    ];
+    let answers = add_all_at_once(&c, &admin, files.iter().map(|p| format!("{project}/{p}")).collect()).await;
+    for (s, b) in &answers {
+        assert!(s.is_success(), "a parallel add answered {s}: {b}");
+    }
+
+    // One folder per level: Race, New at the top, and Chain under New.
+    let folders = folders_of(&c, &admin, &project_id).await;
+    assert_eq!(folders.len(), 3, "Race, New and Chain, one folder each: {folders:?}");
+    let new_folder = folders
+        .iter()
+        .find(|f| f["parent_id"].is_null() && name_is(f, "New"))
+        .expect("one New folder at the top");
+    let chain = folders
+        .iter()
+        .find(|f| f["parent_id"] == new_folder["id"] && name_is(f, "Chain"))
+        .expect("one Chain folder under New");
+    for (s, b) in &answers {
+        assert_eq!(b["item"]["folder_id"], chain["id"], "the item is in the Chain folder ({s}): {b}");
+    }
+    let rows = path_rows_with_prefix(&c, &admin, &format!("{project}/new/chain/")).await;
+    assert_eq!(rows.len(), 6, "six path rows under the chain: {rows:?}");
 }
