@@ -3979,6 +3979,21 @@ pub async fn list_item_versions(
     Ok(serde_json::json!({ "versions": versions }).into())
 }
 
+/// GET /versions/{version_id}: one version, in the same shape as a row of
+/// `GET /items/{item_id}/versions`. It also gives the workstation that checked it in. 404 for an
+/// unknown version and for another organization's version.
+pub async fn get_version(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(version_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let version = pdm_db::get_version_detail(&state.pool, org, version_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("version {version_id}"))))?;
+    Ok(serde_json::json!({ "version": version }).into())
+}
+
 // ── Search ──────────────────────────────────────────────────────────────
 
 /// GET /search?q=... — full-text + server-side filters + pagination.
@@ -10339,6 +10354,7 @@ pub fn api_router() -> Router<AppState> {
             get(list_comments).post(add_comment),
         )
         .route("/blobs", put(upload_blob))
+        .route("/versions/{version_id}", get(get_version))
         .route("/versions/{version_id}/blob", get(download_version_blob))
         .route(
             "/versions/{version_id}/derived-step",

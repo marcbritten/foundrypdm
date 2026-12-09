@@ -4312,8 +4312,8 @@ pub async fn checkin_version(
         Some(h) => (h.seq + 1, h.version, h.revision + 1),
     };
     let version = sqlx::query_as::<_, FileVersion>(
-        "INSERT INTO file_versions (file_id, seq, version, revision, blob_id, author_id, commit_message, base_version_id, native_format)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        "INSERT INTO file_versions (file_id, seq, version, revision, blob_id, author_id, commit_message, base_version_id, native_format, workstation)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING id, file_id, seq, version, revision, blob_id, author_id, committed_at, commit_message,
                     base_version_id, native_format, measurements,
                     thumbnail_sha256, thumbnail_size_bytes,
@@ -4328,6 +4328,7 @@ pub async fn checkin_version(
     .bind(commit_message)
     .bind(previous_head.as_ref().map(|v| v.id))
     .bind(native_format)
+    .bind(lease.workstation)
     .fetch_one(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
@@ -4398,7 +4399,7 @@ const VERSION_DETAIL_COLUMNS: &str = "v.id, v.file_id, v.seq, v.version, v.revis
                 v.derived_step_sha256, v.derived_step_size_bytes,
                 v.derived_solidcraft_sha256, v.derived_solidcraft_size_bytes,
                 v.derived_solidcraft_error, v.derived_solidcraft_job_id,
-                f.mime_type, f.filename,
+                f.mime_type, f.filename, v.workstation,
                 COALESCE(NULLIF(au.display_name, ''), au.email) AS author_name";
 
 /// The tables of [`VERSION_DETAIL_COLUMNS`].
@@ -4423,6 +4424,28 @@ pub async fn list_version_details(
         version.filename = pdm_core::version_filename(&version.filename, &version.native_format);
     }
     Ok(versions)
+}
+
+/// One version in the detail shape of [`list_version_details`], if it exists in `org_id`.
+pub async fn get_version_detail(
+    pool: &PgPool,
+    org_id: Uuid,
+    version_id: Uuid,
+) -> Result<Option<pdm_core::VersionDetail>, PdmError> {
+    let found = sqlx::query_as::<_, pdm_core::VersionDetail>(&format!(
+        "SELECT {VERSION_DETAIL_COLUMNS} {VERSION_DETAIL_JOINS}
+         JOIN items i ON i.id = f.item_id
+         WHERE v.id = $1 AND i.org_id = $2"
+    ))
+    .bind(version_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(found.map(|mut version| {
+        version.filename = pdm_core::version_filename(&version.filename, &version.native_format);
+        version
+    }))
 }
 
 pub async fn get_version(pool: &PgPool, id: Uuid) -> Result<Option<FileVersion>, PdmError> {
