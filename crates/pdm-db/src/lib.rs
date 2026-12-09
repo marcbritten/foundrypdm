@@ -1012,8 +1012,12 @@ pub async fn find_password_link(pool: &PgPool, token_hash: &str) -> Result<Optio
 
 /// The outcome of [`use_password_link`].
 pub enum PasswordLinkUse {
-    /// The link was used and the password is set.
-    Done(PasswordLink),
+    /// The link was used and the password is set. `web_sessions_ended` counts the web sign-ins
+    /// the new password ended.
+    Done {
+        link: PasswordLink,
+        web_sessions_ended: u64,
+    },
     /// The link can't be used: unknown, used, expired, or its account is inactive.
     Unusable,
     /// The account is on the company sign-in. The link is marked used, and no password is set.
@@ -1102,13 +1106,17 @@ pub async fn use_password_link(
         .execute(&mut *tx)
         .await
         .map_err(PdmError::Db)?;
-    sqlx::query("DELETE FROM api_tokens WHERE user_id = $1 AND kind = 'web'")
+    let web_sessions_ended = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1 AND kind = 'web'")
         .bind(link.user_id)
         .execute(&mut *tx)
         .await
-        .map_err(PdmError::Db)?;
+        .map_err(PdmError::Db)?
+        .rows_affected();
     tx.commit().await.map_err(PdmError::Db)?;
-    Ok(PasswordLinkUse::Done(link))
+    Ok(PasswordLinkUse::Done {
+        link,
+        web_sessions_ended,
+    })
 }
 
 /// Moves a staff account to the company sign-in, in one transaction: sets `sign_in = 'sso'`,
@@ -1835,6 +1843,20 @@ pub struct OwnToken {
 
 /// The caller's tokens, oldest first. This includes the portal sign-in sessions the caller has
 /// open (`kind` is `web`), so a user can also end a session on another computer.
+/// Delete the account's web sign-ins (`kind = 'web'`), except the one `keep` names. API tokens and
+/// device tokens stay. Returns how many were deleted.
+pub async fn delete_web_sessions(pool: &PgPool, user_id: Uuid, keep: Option<Uuid>) -> Result<u64, PdmError> {
+    let done = sqlx::query(
+        "DELETE FROM api_tokens WHERE user_id = $1 AND kind = 'web' AND ($2::uuid IS NULL OR id <> $2)",
+    )
+    .bind(user_id)
+    .bind(keep)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected())
+}
+
 pub async fn list_own_tokens(pool: &PgPool, user_id: Uuid) -> Result<Vec<OwnToken>, PdmError> {
     sqlx::query_as::<_, OwnToken>(
         "SELECT id, name, kind, created_at, last_used_at, expires_at FROM api_tokens

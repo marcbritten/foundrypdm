@@ -19,7 +19,7 @@ Base URL in the dev image: `http://<host>:8080`.
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
   that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
   `events_stream`, `item_paths`, `laser_nests`, `lease_holders` and `nc_programs`. A client keeps its old behavior for a feature that is not in the list.
-- `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org }`. The token is a web
+- `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org, password_min_length }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
   `session_expired` and the token is deleted, so later ones get 401 `auth_failed`. Tokens from
@@ -28,14 +28,14 @@ Base URL in the dev image: `http://<host>:8080`.
   - `GET /auth/oidc/config` → `{ enabled, button?, public_url? }`.
   - `POST /auth/oidc/start` takes `{ browser_hash, return_path }`. `browser_hash` is 64 lower-case hex characters, and `return_path` starts with one `/`. It returns `{ url }`, the provider's sign-in address. Over the flow limits: 429.
   - `GET /auth/oidc/callback?code&state` is the provider's redirect. It always answers 303 to `<PDM_PUBLIC_URL>/#sso=<hand-off>` or `#sso_error=<reason>`. The reasons are listed in `docs/company-sign-in.md`.
-  - `POST /auth/oidc/collect` takes `{ handoff, browser_secret }` and returns `{ token, user, org, return_path }`, the same shape as `POST /auth/login`. Any failure gives 400 with `error.reason` `sso_handoff_invalid`. The audit action is `user.sign_in_sso`.
+  - `POST /auth/oidc/collect` takes `{ handoff, browser_secret }` and returns `{ token, user, org, return_path, password_min_length }`, the same shape as `POST /auth/login`. Any failure gives 400 with `error.reason` `sso_handoff_invalid`. The audit action is `user.sign_in_sso`.
 - `POST /auth/password-link/check`: public. Body `{ token }`. For a usable link it returns
-  `{ email, purpose }`, where `purpose` is `invite` or `reset`, and nothing else. Any other case
+  `{ email, purpose, password_min_length }`, where `purpose` is `invite` or `reset`, and nothing else. Any other case
   gets 400 with code `link_unusable`: an unknown, used, expired or replaced link, or an account
   that is off. Failed tries count against the client address on a link counter of their own,
   apart from the sign-in counter. It uses the same limits (`PDM_LOGIN_IP_FAILURES`).
 - `POST /auth/password-link`: public. Body `{ token, password }`. Sets the password and uses the
-  link, which works once. The password needs at least 4 characters and at most 1024. A refused
+  link, which works once. The password needs at least `PDM_PASSWORD_MIN_LENGTH` characters (default 4) and at most 1024. A refused
   password leaves the link usable. Using the link clears the account's sign-in wait and hold, and
   ends its web sign-ins. Returns `{ ok, email }`. It does not sign in. An unusable link gets 400
   `link_unusable`.
@@ -69,7 +69,7 @@ Base URL in the dev image: `http://<host>:8080`.
   values.
 - `DELETE /me/tokens/{token_id}`: signed in. Revokes one of the caller's own tokens. Answers 404
   when the token is not theirs or does not exist. The audit action is `auth.token_revoked`.
-- `GET /me` — the signed-in identity; `host_admin: true` for a host admin.
+- `GET /me` — the signed-in identity; `host_admin: true` for a host admin. It also gives `password_min_length`, the least number of characters in a new password.
 - `GET /system-info` — the System page. Everyone signed in: `pdm` (build, release check),
   `solidcraft_cli` `{ present, version }`, `gpu` `{ policy }` and their own organization's
   `counts` (projects, items, files, revisions). Host admins also get `postgres`, `storage`,
@@ -352,6 +352,7 @@ An outside account is a designer or customer from outside the company. Its `user
 member of. Staff accounts see every project.
 
 - `PUT /users/{id}/sign-in` `{ sign_in: "sso" }` (admin). Moves a staff account to the company sign-in in one transaction: it clears the password, marks unused password links used, ends its web sessions (agent and API tokens stay) and clears its failed sign-ins. The answer gives `sessions_ended`. `password` is refused: only `pdm-cli set-sign-in` moves an account back. 409 when company sign-in is off, the account is an outside account, the move would leave no admin with a password, or the admin moves their own account.
+- New passwords follow the password rules in `PDM_PASSWORD_MIN_LENGTH`, `PDM_PASSWORD_REFUSE_COMMON` and `PDM_PASSWORD_ENDS_SESSIONS` (see `docs/docker-server.md`). They apply to `POST /me/password`, `POST /users`, `POST /users/{id}/password`, `POST /auth/password-link` and `pdm-cli`. A refused password gets 422 `validation` with the reason. With `PDM_PASSWORD_ENDS_SESSIONS` on, the answers of `POST /me/password` and `POST /users/{id}/password`, and the audit detail, carry `web_sessions_ended`, the count of web sign-ins that ended. `POST /me/password` keeps the caller's session, and `POST /users/{id}/password` keeps the admin's session. A password link ends the account's web sign-ins, with or without the setting. Its answer carries `web_sessions_ended` only with the setting on.
 - Password routes refuse a company sign-in account with 409 `sso_account`: `/me/password`, `POST /users/{id}/password`, `POST /users/{id}/password-link`, and the use of a password link. `POST /users` refuses a password for a staff account while company sign-in is on (409 `sso_account_no_password`). `POST /auth/login` answers a company sign-in account with the same 401 as a wrong password.
 - `POST /users/{id}/sso-link/confirm` (admin). Confirms a pending company link. An admin cannot confirm their own link.
 - `DELETE /users/{id}/sso-link` (admin). Removes the company link of the account. 404 when there is none.

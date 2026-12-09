@@ -539,7 +539,7 @@ $("account").onclick = e => {
 async function changePassword(){
   const f = await openModal("Change password",
     [ {id:"current", label:"Current password", type:"password", required:true},
-      {id:"new", label:"New password", type:"password", required:true, placeholder:"minimum 4 characters"},
+      {id:"new", label:"New password", type:"password", required:true},
       {id:"confirm", label:"Confirm new password", type:"password", required:true} ],
     "Change password");
   if (!f) return;
@@ -600,7 +600,7 @@ async function manageMembers(){
       };
       tr.querySelector(".mm-reset").onclick = async () => {
         const f = await openModal("Reset password — " + name,
-          [ {id:"new", label:"New password", type:"password", required:true, placeholder:"minimum 4 characters"},
+          [ {id:"new", label:"New password", type:"password", required:true},
             {id:"confirm", label:"Confirm new password", type:"password", required:true} ],
           "Reset password");
         if (!f) return;

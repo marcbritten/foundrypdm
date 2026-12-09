@@ -207,6 +207,16 @@ async fn main() -> ExitCode {
     }
 }
 
+/// The password settings from the environment, the same as the server reads them. A setting that
+/// is not usable is logged and the default is used.
+fn password_settings() -> pdm_core::PasswordSettings {
+    let (settings, warning) = pdm_core::PasswordSettings::from_env();
+    if let Some(warning) = warning {
+        warn!("{warning}");
+    }
+    settings
+}
+
 async fn run_db_command(command: &Command, pool: &sqlx::PgPool) -> Result<(), pdm_core::PdmError> {
     match command {
         Command::Migrate => {
@@ -238,7 +248,13 @@ async fn run_db_command(command: &Command, pool: &sqlx::PgPool) -> Result<(), pd
                 ));
             }
             let hash = match password {
-                Some(pw) => Some(pdm_db::hash_password(pw)?),
+                Some(pw) => {
+                    let settings = password_settings();
+                    if let Some(problem) = pdm_core::password_problem(pw, &settings.rules, email) {
+                        return Err(pdm_core::PdmError::Validation(problem));
+                    }
+                    Some(pdm_db::hash_password(pw)?)
+                }
                 None => None,
             };
             let u =
@@ -306,6 +322,10 @@ async fn run_db_command(command: &Command, pool: &sqlx::PgPool) -> Result<(), pd
                     "a password has at most 1024 characters".into(),
                 ));
             }
+            let settings = password_settings();
+            if let Some(problem) = pdm_core::password_problem(password, &settings.rules, &user_row.email) {
+                return Err(pdm_core::PdmError::Validation(problem));
+            }
             let hash = pdm_db::hash_password(password)?;
             // The database writes nothing for an account on the company sign-in.
             if !pdm_db::set_user_password(pool, user_row.id, &hash).await? {
@@ -319,10 +339,20 @@ async fn run_db_command(command: &Command, pool: &sqlx::PgPool) -> Result<(), pd
             // The new password ends a sign-in wait or hold, the way the portal's set-password does.
             let cleared =
                 pdm_db::clear_sign_in_failures_for_user(pool, org_row.id, &user_row.email).await?;
+            // The new password ends the user's portal sessions when the setting is on. API and
+            // device tokens stay.
+            let web_ended = if settings.ends_sessions {
+                Some(pdm_db::delete_web_sessions(pool, user_row.id, None).await?)
+            } else {
+                None
+            };
             info!(email = %email, "password updated");
             println!("password set for {email}");
             if cleared {
                 println!("sign-in unlocked for {email} (failed sign-ins and any hold cleared)");
+            }
+            if let Some(n) = web_ended {
+                println!("portal sign-ins ended for {email}: {n}");
             }
         }
 

@@ -1085,7 +1085,7 @@ async function signin(){
     }
     TOKEN = d.token; localStorage.setItem("pdm_token", TOKEN);
     $("login_password").value = "";
-    ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full" };
+    ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", password_min_length: d.password_min_length };
     enterWorkspace();
     deviceSignInFromAddress();
   } catch(e){ authBusy(false); toast("Sign in failed: " + e.message, "err"); }
@@ -1257,7 +1257,7 @@ async function ssoCollect(handoff){
   // The sign-in method comes from the server: the hand-off's user, else GET /me, before the password controls render.
   let signIn = d.user.sign_in || d.sign_in;
   if (!signIn){ try { signIn = (await api("GET", "/me")).sign_in; } catch(e){ signIn = undefined; } }
-  ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", sign_in: signIn };
+  ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", sign_in: signIn, password_min_length: d.password_min_length };
   try { history.replaceState(null, "", ssoSafeReturnPath(d.return_path)); } catch(e){}
   enterWorkspace();
   deviceSignInFromAddress();
@@ -6999,6 +6999,9 @@ function roleOptions(){
     { value:"admin", label:"Admin: also manages users and settings" }
   ];
 }
+// The least password length the server takes (`password_min_length` from /me, /auth/login or
+// /auth/password-link/check). 4 until the server says otherwise.
+function pwMin(){ return (ME && ME.password_min_length) || 4; }
 async function addUser(){
   // With SSO on, a new staff account signs in with the company account: the form has no password field.
   const fields = [
@@ -7007,7 +7010,7 @@ async function addUser(){
     { id:"role", label:"Role", type:"select",
       options:roleOptions(), value:"editor" }
   ];
-  if (!SSO_ON) fields.push({ id:"password", label:"Password (min 4 characters)", required:true, type:"password" });
+  if (!SSO_ON) fields.push({ id:"password", label:"Password (at least " + pwMin() + " characters)", required:true, type:"password" });
   const f = await openModal("Add user", fields, { label:"Add user", busyLabel:"Adding…", onSubmit: async f => {
     const body = { email: f.email, display_name: f.display_name || null, role: f.role };
     if (!SSO_ON) body.password = f.password;
@@ -7164,7 +7167,7 @@ async function changePassword(){
   if (!ME.user) return;
   const f = await openModal("Change password: " + myName(), [
     { id:"current", label:"Current password", required:true, type:"password" },
-    { id:"new", label:"New password (min 4 characters)", required:true, type:"password" },
+    { id:"new", label:"New password (at least " + pwMin() + " characters)", required:true, type:"password" },
     { id:"confirm", label:"Confirm new password", required:true, type:"password" }
   ], { label:"Change password", busyLabel:"Changing…", onSubmit: async f => {
     if (f.new !== f.confirm)
@@ -7238,7 +7241,7 @@ async function resetPassword(u){
       await api("POST", "/users/" + u.id + "/password", { password: pw });
       return { pw };
     } },
-    secretFieldHTML("rp-new", "New password (at least 4 characters)", genPassword(), true) +
+    secretFieldHTML("rp-new", "New password (at least " + pwMin() + " characters)", genPassword(), true) +
     "<p class='dim'>A password was generated for you. You can type your own instead.</p>");
   field = $("rp-new");
   wireSecretField(field, $("rp-new-show"), $("rp-new-copy"));
@@ -7278,7 +7281,7 @@ async function passwordLinkPage(token){
   catch(e){ toast(e.message, "err", 12000); return "unusable"; }
   for (;;){
     const f = await openModal((info.purpose === "invite" ? "Welcome: choose your password" : "Choose a new password") + " for " + info.email, [
-      { id:"new", label:"New password (at least 4 characters)", required:true, type:"password" },
+      { id:"new", label:"New password (at least " + (info.password_min_length || 4) + " characters)", required:true, type:"password" },
       { id:"confirm", label:"Confirm new password", required:true, type:"password" }
     ], "Set password");
     if (!f) return "cancelled";

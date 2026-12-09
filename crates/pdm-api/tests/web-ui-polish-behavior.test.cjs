@@ -78,7 +78,7 @@ test("every dialog that used to close before its request now keeps it open (onSu
 
 test("Add user: a refused email stays in the dialog with every typed value, and the retry goes through", async () => {
   const log = newLog(), sent = [], notices = [];
-  const ctx = loadFunctions(["roleOptions", "addUser"], {
+  const ctx = loadFunctions(["pwMin", "roleOptions", "addUser"], {ME: null,
     openModal: fakeModal([
       { email: "taken@example.test", display_name: "Ann", role: "editor", password: "secret1" },
       { email: "ann@example.test", display_name: "Ann", role: "editor", password: "secret1" },
@@ -114,7 +114,7 @@ test("Edit user and Create API token keep the dialog open on a refusal", async (
 
 test("Change password: a mismatch marks the confirm field, a wrong current password stays in the dialog, no sign-in prompt", async () => {
   const log = newLog(), posts = [], notices = [];
-  const ctx = loadFunctions(["changePassword"], {
+  const ctx = loadFunctions(["pwMin", "changePassword"], {
     ME: { user: {} }, myName: () => "Ann", TOKEN: "t", JSON,
     api: () => assert.fail("api() would treat the 401 as an ended session"),
     fetch: async (url, o) => { posts.push(JSON.parse(o.body));
