@@ -4256,6 +4256,7 @@ pub async fn checkin_version(
     new_version: bool,
     lease: &CheckinLease<'_>,
     references: &[pdm_core::VersionReference],
+    unresolved: &[pdm_core::UnresolvedReference],
 ) -> Result<CheckinResult, PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     let lock = sqlx::query_as::<_, FileLock>(&format!(
@@ -4345,6 +4346,23 @@ pub async fn checkin_version(
         .await
         .map_err(PdmError::Db)?;
     }
+    // The unresolved references are written in the same transaction, as the references are.
+    if !unresolved.is_empty() {
+        let names: Vec<String> = unresolved.iter().map(|r| r.name.clone()).collect();
+        let kinds: Vec<String> = unresolved.iter().map(|r| r.kind.clone()).collect();
+        let occurrences: Vec<i32> = unresolved.iter().map(|r| r.occurrences).collect();
+        sqlx::query(
+            "INSERT INTO version_unresolved_references (from_version_id, name, kind, occurrences)
+             SELECT $1, t.name, t.k, t.n FROM unnest($2::text[], $3::text[], $4::int4[]) AS t(name, k, n)",
+        )
+        .bind(version.id)
+        .bind(&names)
+        .bind(&kinds)
+        .bind(&occurrences)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    }
     // The lease is the one this check-in read (by its row id), so a lease that someone else took
     // meanwhile is never touched.
     let kept = if lease.keep {
@@ -4417,6 +4435,8 @@ const VERSION_DETAIL_COLUMNS: &str = "v.id, v.file_id, v.seq, v.version, v.revis
                    JOIN file_versions uv ON uv.id = r.to_version_id
                    JOIN files uf ON uf.id = uv.file_id
                   WHERE r.from_version_id = v.id) AS reference_items,
+                (SELECT COUNT(*) FROM version_unresolved_references u
+                  WHERE u.from_version_id = v.id) AS unresolved_references,
                 COALESCE(NULLIF(au.display_name, ''), au.email) AS author_name";
 
 /// The tables of [`VERSION_DETAIL_COLUMNS`].
@@ -4536,6 +4556,55 @@ pub async fn version_reference_page(
           ORDER BY i.part_number, i.id, v.seq, r.{other}
           OFFSET $3 LIMIT $4"
     ))
+    .bind(version_id)
+    .bind(org_id)
+    .bind(offset)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok((rows, total))
+}
+
+/// One file that a version uses and the PDM does not hold, as a page of them returns it.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct UnresolvedRefRow {
+    pub name: String,
+    pub kind: String,
+    pub occurrences: i32,
+}
+
+/// One page of the unresolved references of `version_id`, sorted by name, with the total. A
+/// version of another organization gives no rows, so the route checks the version first.
+pub async fn version_unresolved_page(
+    pool: &PgPool,
+    org_id: Uuid,
+    version_id: Uuid,
+    offset: i64,
+    limit: i64,
+) -> Result<(Vec<UnresolvedRefRow>, i64), PdmError> {
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM version_unresolved_references u
+           JOIN file_versions v ON v.id = u.from_version_id
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+          WHERE u.from_version_id = $1 AND i.org_id = $2",
+    )
+    .bind(version_id)
+    .bind(org_id)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let rows = sqlx::query_as::<_, UnresolvedRefRow>(
+        "SELECT u.name, u.kind, u.occurrences
+           FROM version_unresolved_references u
+           JOIN file_versions v ON v.id = u.from_version_id
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+          WHERE u.from_version_id = $1 AND i.org_id = $2
+          ORDER BY u.name
+          OFFSET $3 LIMIT $4",
+    )
     .bind(version_id)
     .bind(org_id)
     .bind(offset)

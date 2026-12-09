@@ -651,6 +651,9 @@ pub struct VersionDetail {
     /// How many items this version uses (distinct items, from its references).
     #[serde(default)]
     pub reference_items: i64,
+    /// How many files this version uses that the PDM does not hold (its unresolved references).
+    #[serde(default)]
+    pub unresolved_references: i64,
 }
 
 /// The most versions one check-in may list as used.
@@ -699,6 +702,78 @@ pub fn validate_version_references(references: &[VersionReference]) -> Result<()
                 r.version_id
             )));
         }
+    }
+    Ok(())
+}
+
+/// One file that a check-in uses but the PDM does not hold (`unresolved_references`). `name` is
+/// the reference as the file holds it, `occurrences` and `kind` as for [`VersionReference`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UnresolvedReference {
+    pub name: String,
+    #[serde(default = "default_occurrences")]
+    pub occurrences: i32,
+    #[serde(default = "default_reference_kind")]
+    pub kind: String,
+}
+
+fn default_occurrences() -> i32 {
+    1
+}
+
+fn default_reference_kind() -> String {
+    "model".to_string()
+}
+
+/// The most characters in one unresolved reference name.
+pub const MAX_UNRESOLVED_REFERENCE_NAME: usize = 1024;
+
+/// Checks the unresolved references of one check-in before anything is written. Each name is 1 to
+/// [`MAX_UNRESOLVED_REFERENCE_NAME`] characters, with no control character, and a name is given
+/// once. Each count and kind follow the rules of [`validate_version_references`].
+pub fn validate_unresolved_references(references: &[UnresolvedReference]) -> Result<(), PdmError> {
+    let mut seen = std::collections::HashSet::new();
+    for r in references {
+        let len = r.name.chars().count();
+        if !(1..=MAX_UNRESOLVED_REFERENCE_NAME).contains(&len) {
+            return Err(PdmError::Validation(format!(
+                "an unresolved reference name must be from 1 to {MAX_UNRESOLVED_REFERENCE_NAME} characters"
+            )));
+        }
+        if r.name.chars().any(char::is_control) {
+            return Err(PdmError::Validation(
+                "an unresolved reference name has a control character".into(),
+            ));
+        }
+        if !(1..=MAX_REFERENCE_OCCURRENCES).contains(&r.occurrences) {
+            return Err(PdmError::Validation(format!(
+                "unresolved reference {}: occurrences must be from 1 to {MAX_REFERENCE_OCCURRENCES}",
+                r.name
+            )));
+        }
+        if !VERSION_REFERENCE_KINDS.contains(&r.kind.as_str()) {
+            return Err(PdmError::Validation(format!(
+                "unresolved reference {}: kind must be model, assembly or drawing",
+                r.name
+            )));
+        }
+        if !seen.insert(r.name.as_str()) {
+            return Err(PdmError::Validation(format!(
+                "unresolved reference {} is given twice; give it once with its occurrences",
+                r.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that the references and the unresolved references of one check-in are at most
+/// [`MAX_VERSION_REFERENCES`] together.
+pub fn check_reference_total(references: usize, unresolved: usize) -> Result<(), PdmError> {
+    if references + unresolved > MAX_VERSION_REFERENCES {
+        return Err(PdmError::Validation(format!(
+            "a version can use at most {MAX_VERSION_REFERENCES} references and unresolved references together"
+        )));
     }
     Ok(())
 }
@@ -2359,3 +2434,77 @@ mod version_reference_tests {
     }
 }
 
+#[cfg(test)]
+mod unresolved_reference_tests {
+    use super::*;
+
+    fn unresolved(name: &str, occurrences: i32, kind: &str) -> UnresolvedReference {
+        UnresolvedReference { name: name.to_string(), occurrences, kind: kind.to_string() }
+    }
+
+    #[test]
+    fn a_list_of_distinct_names_with_counts_and_kinds_passes() {
+        let refs = vec![
+            unresolved("bracket.step", 2, "model"),
+            unresolved("sub/plate.dxf", 1, "drawing"),
+            unresolved("é".repeat(MAX_UNRESOLVED_REFERENCE_NAME).as_str(), 1, "assembly"),
+        ];
+        assert!(validate_unresolved_references(&refs).is_ok());
+        assert!(validate_unresolved_references(&[]).is_ok());
+    }
+
+    #[test]
+    fn an_empty_name_is_refused() {
+        let refs = vec![unresolved("", 1, "model")];
+        assert!(matches!(validate_unresolved_references(&refs), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn a_name_of_more_than_1024_characters_is_refused() {
+        let long = "a".repeat(MAX_UNRESOLVED_REFERENCE_NAME + 1);
+        let refs = vec![unresolved(&long, 1, "model")];
+        assert!(matches!(validate_unresolved_references(&refs), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn a_control_character_in_a_name_is_refused() {
+        for name in ["a\tb", "a\nb", "a\u{0}b"] {
+            let refs = vec![unresolved(name, 1, "model")];
+            assert!(matches!(validate_unresolved_references(&refs), Err(PdmError::Validation(_))), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_name_is_refused() {
+        let refs = vec![unresolved("plate.step", 1, "model"), unresolved("plate.step", 2, "model")];
+        assert!(matches!(validate_unresolved_references(&refs), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn a_count_outside_one_to_a_million_is_refused() {
+        for n in [0, -1, MAX_REFERENCE_OCCURRENCES + 1] {
+            let refs = vec![unresolved("plate.step", n, "model")];
+            assert!(matches!(validate_unresolved_references(&refs), Err(PdmError::Validation(_))), "{n}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_kind_is_refused() {
+        let refs = vec![unresolved("plate.step", 1, "sketch")];
+        assert!(matches!(validate_unresolved_references(&refs), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn the_references_and_the_unresolved_ones_share_the_five_thousand_limit() {
+        assert!(check_reference_total(MAX_VERSION_REFERENCES, 0).is_ok());
+        assert!(check_reference_total(4000, 1000).is_ok());
+        assert!(matches!(check_reference_total(4000, 1001), Err(PdmError::Validation(_))));
+        assert!(matches!(check_reference_total(0, MAX_VERSION_REFERENCES + 1), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn missing_count_and_kind_take_the_defaults() {
+        let parsed = serde_json::from_str::<UnresolvedReference>(r#"{"name":"plate.step"}"#);
+        assert!(parsed.is_ok_and(|r| r == unresolved("plate.step", 1, "model")), "the defaults apply");
+    }
+}

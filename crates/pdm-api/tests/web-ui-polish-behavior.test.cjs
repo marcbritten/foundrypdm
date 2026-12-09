@@ -154,7 +154,7 @@ test("Cutting data: a refused row stays in the dialog, and the table gets the ro
 test("Release: a refused label stays in the dialog with the note, and the retry releases", async () => {
   const log = newLog(), notices = [], posts = [], reloads = [];
   const head = { id: "v3", seq: 3, author_name: "Ana", committed_at: "2026-11-20T14:05:00Z" };
-  const ctx = loadFunctions(["releaseItem", "releaseItemNow", "lockSummary", "clockTime"], {
+  const ctx = loadFunctions(["releaseItem", "releaseItemNow", "unresolvedWarningHTML", "lockSummary", "clockTime"], {
     DETAIL: { id: "item", revs: [{}], data: { head_version: head, lock: null } },
     openModal: fakeModal([{ label: "A", note: "first article" }, { label: "B", note: "first article" }], log),
     api: async (m, url, body) => {
