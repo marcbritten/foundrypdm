@@ -117,8 +117,9 @@ and every 6 h (`PDM_WEB_UPDATE_HOURS`), verifies the zip against the release's
 `SHA256SUMS.txt`, and swaps it into the portal's `editors/solidcraft/` in
 place (opt out: `PDM_WEB_UPDATE=0`; manual: System › “Check / reinstall web
 editor”). Open editors pick up a new build on the next open. The installed and
-latest tags are reported on `GET /settings/solidcraft-web` and in the System
-panel.
+latest tags, and the repository the builds come from, are reported on
+`GET /settings/solidcraft-web` and in the System panel (as for the CAD CLI,
+Dutchman and the ArtCraft editors).
 
 The GPU web lab (`solidcraft-web-lab`) mirrors and smoke-tests the same
 upstream builds; when PDM's runtime update lands on a release, the lab's

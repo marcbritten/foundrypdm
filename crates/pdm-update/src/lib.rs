@@ -1490,6 +1490,16 @@ pub const CRAFT_UPDATE_ENV: &str = "PDM_CRAFT_UPDATE";
 /// The bundled Craft web editors: (directory / repo name, display name).
 pub const CRAFT_APPS: [(&str, &str); 2] = [("pdfcraft", "PdfCraft"), ("cadcraft", "CadCraft")];
 
+/// The release repo of one Craft editor (`owner/repo`).
+pub fn craft_repo(app: &str) -> String {
+    format!("{CRAFT_GITHUB}/{app}")
+}
+
+/// The GitHub releases page of an `owner/repo` release repo.
+pub fn github_releases_url(repo: &str) -> String {
+    format!("https://github.com/{repo}/releases/latest")
+}
+
 pub fn craft_update_disabled() -> bool {
     std::env::var(CRAFT_UPDATE_ENV).is_ok_and(|v| v == "0")
 }

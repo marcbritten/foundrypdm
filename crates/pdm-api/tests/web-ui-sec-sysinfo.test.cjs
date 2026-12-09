@@ -46,9 +46,16 @@ async function renderSystem(kind, meHost){
     api:async (method, url) => {
       if (url === "/system-info") return answers[kind];
       if (url === "/settings/dutchman") return kind === "host"
-        ? { path:"/opt/bin/dm", settings:{ channel:"latest" }, channels:[{ value:"latest", label:"Latest" }] }
-        : { path:null, settings:{ channel:"latest" }, channels:[{ value:"latest", label:"latest" }] };
-      if (url === "/settings/cad-cli") return kind === "host" ? { path:"/opt/bin/cad-cli", latest:"cli 9" } : { path:null, latest:null };
+        ? { path:"/opt/bin/dm", settings:{ channel:"latest" }, channels:[{ value:"latest", label:"Latest" }], repo:"dutchman-cad/dutchman" }
+        : { path:null, settings:{ channel:"latest" }, channels:[{ value:"latest", label:"latest" }], repo:"dutchman-cad/dutchman" };
+      if (url === "/settings/cad-cli") return kind === "host"
+        ? { path:"/opt/bin/cad-cli", latest:"cli 9", repo:"tangency-labs/solidcraft" }
+        : { path:null, latest:null, repo:"tangency-labs/solidcraft" };
+      if (url === "/settings/solidcraft-web") return { repo:"tangency-labs/solidcraft" };
+      if (url === "/settings/artcraft") return { editors:[
+        { name:"PdfCraft", repo:"storytold/pdfcraft" },
+        { name:"CadCraft", repo:"storytold/cadcraft" },
+      ] };
       return {};
     },
   });
@@ -66,6 +73,13 @@ test("an org admin, editor or viewer sees the build and own counts, not the serv
     assert.ok(!html.includes(hidden), "hides " + hidden);
   assert.ok(html.includes("available 9.9.10"), "says an update exists, without the link");
   assert.ok(html.includes("Not installed. The server gets it when a job needs it."), "Dutchman state without the path");
+  // Where the bundled tools come from: the release repos are public, so everyone sees them.
+  assert.ok(html.includes("Repository"), "shows the Repository rows");
+  for (const shown of ["github.com/tangency-labs/solidcraft", "github.com/dutchman-cad/dutchman",
+                       "github.com/storytold/pdfcraft", "github.com/storytold/cadcraft"])
+    assert.ok(html.includes(shown), "shows " + shown);
+  assert.doesNotMatch(html, /Repository<\/td><td class='mono'><a href='https:\/\/updates/,
+    "no PDM release-host row without the host admin's releases_url");
   assert.match(html, /Infrastructure<\/h2><p class='dim host-only'>Only a host admin can see this\.<\/p>/);
   assert.match(html, /Only a host admin can see which hardware the renderer uses\./);
   assert.match(html, /Only a host admin can see the server-wide counts\./);
@@ -74,7 +88,9 @@ test("an org admin, editor or viewer sees the build and own counts, not the serv
 test("a host admin sees everything and no 'can see' notes", async () => {
   const html = await renderSystem("host");
   for (const shown of ["PostgreSQL 16", "Object storage", "Organizations", ">12<", "Uptime", "Binary path", "/opt/bin/cad-cli",
-                       "/opt/bin/dm", "Test adapter", "GitHub latest", "<a href='https://updates.example/rel'"])
+                       "/opt/bin/dm", "Test adapter", "GitHub latest", "<a href='https://updates.example/rel'",
+                       "github.com/tangency-labs/solidcraft", "github.com/dutchman-cad/dutchman",
+                       "github.com/storytold/pdfcraft", "github.com/storytold/cadcraft"])
     assert.ok(html.includes(shown), "shows " + shown);
   assert.doesNotMatch(html, /id='(cli-upd|dm-upd|scweb-upd)' class='primary' disabled/);
   assert.doesNotMatch(html, /Only a host admin can see/);
