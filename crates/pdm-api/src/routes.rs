@@ -6784,6 +6784,9 @@ pub struct CreateNcProgramReq {
     /// The input versions the program was made from.
     #[serde(default)]
     pub inputs: Vec<pdm_db::NcProgramInputIn>,
+    /// The checks the client ran on the program. A failed check needs an acknowledge to release.
+    #[serde(default)]
+    pub checks: Vec<pdm_db::NcCheckIn>,
 }
 
 #[derive(Deserialize)]
@@ -6941,9 +6944,12 @@ fn sees_unreleased(authed: &Authed) -> bool {
 }
 
 /// The optional query of `GET /nc-programs`. `released=true` gives released programs only.
+/// `item_id` and `cam_project_id` keep the programs of one item or one CAM project.
 #[derive(Deserialize, Default)]
 pub struct NcListQuery {
     pub released: Option<bool>,
+    pub item_id: Option<Uuid>,
+    pub cam_project_id: Option<Uuid>,
 }
 
 /// GET /nc-programs
@@ -6953,11 +6959,32 @@ pub async fn list_nc_programs(
     Query(query): Query<NcListQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
-    let mut programs = pdm_db::list_nc_programs(&state.pool, org).await?;
+    let mut programs = pdm_db::list_nc_programs_filtered(
+        &state.pool,
+        org,
+        query.item_id,
+        query.cam_project_id,
+    )
+    .await?;
     if query.released == Some(true) || !sees_unreleased(&authed) {
         programs.retain(|p| p.released);
     }
     Ok(serde_json::json!({ "nc_programs": programs }).into())
+}
+
+/// GET /nc-programs/{id}: one NC program. Below the editor role only a released program is shown.
+/// An unreleased one gets the 404 of an unknown id.
+pub async fn get_nc_program(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let program = pdm_db::get_nc_program(&state.pool, org, id)
+        .await?
+        .filter(|p| p.released || sees_unreleased(&authed))
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("NC program {id}"))))?;
+    Ok(serde_json::json!({ "nc_program": program }).into())
 }
 
 /// POST /nc-programs
@@ -6974,6 +7001,7 @@ pub async fn create_nc_program(
         generator_version: body.generator_version,
         warnings: body.warnings,
         inputs: body.inputs,
+        checks: body.checks,
     };
     let (n, duplicate) = pdm_db::create_nc_program(
         &state.pool,
@@ -7054,6 +7082,7 @@ pub async fn release_nc_program(
             "note": note,
             "acknowledged": req.acknowledge && n.outdated,
             "warnings": n.warnings.len(),
+            "failed_checks": n.failed_checks,
         })),
     )
     .await?;
@@ -10405,6 +10434,7 @@ pub fn api_router() -> Router<AppState> {
             "/nc-programs",
             get(list_nc_programs).post(create_nc_program),
         )
+        .route("/nc-programs/{id}", get(get_nc_program))
         .route("/nc-programs/{id}/release", post(release_nc_program))
         .route("/nc-programs/{id}/withdraw", post(withdraw_nc_program))
         .route("/nc-programs/{id}/releases", get(list_nc_program_releases))

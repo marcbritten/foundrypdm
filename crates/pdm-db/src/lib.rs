@@ -7182,6 +7182,7 @@ pub fn check_cam_project_event(
         generator_version: None,
         warnings: input.warnings.clone(),
         inputs: input.inputs.clone(),
+        checks: Vec::new(),
     })
 }
 
@@ -7336,10 +7337,27 @@ pub async fn list_cam_project_events(
 }
 
 pub async fn list_nc_programs(pool: &PgPool, org_id: Uuid) -> Result<Vec<NcProgram>, PdmError> {
+    list_nc_programs_filtered(pool, org_id, None, None).await
+}
+
+/// The NC programs of the organization, newest first. `item_id` and `cam_project_id` keep only
+/// the programs of that item or CAM project. None keeps every program.
+pub async fn list_nc_programs_filtered(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Option<Uuid>,
+    cam_project_id: Option<Uuid>,
+) -> Result<Vec<NcProgram>, PdmError> {
     sqlx::query_as::<_, NcProgram>(
-        "SELECT * FROM nc_programs WHERE org_id = $1 ORDER BY created_at DESC",
+        "SELECT * FROM nc_programs
+          WHERE org_id = $1
+            AND ($2::uuid IS NULL OR item_id = $2)
+            AND ($3::uuid IS NULL OR cam_project_id = $3)
+          ORDER BY created_at DESC",
     )
     .bind(org_id)
+    .bind(item_id)
+    .bind(cam_project_id)
     .fetch_all(pool)
     .await
     .map_err(PdmError::Db)
@@ -7475,6 +7493,82 @@ pub struct NcProgramProvenance {
     pub generator_version: Option<String>,
     pub warnings: Vec<String>,
     pub inputs: Vec<NcProgramInputIn>,
+    /// The checks the client ran on the program. Empty when none.
+    pub checks: Vec<NcCheckIn>,
+}
+
+/// One check that the CAM client ran on an NC program, as the client sends it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NcCheckIn {
+    /// The check name: 1 to 64 characters of a-z, 0-9 and underscore.
+    pub name: String,
+    pub passed: bool,
+    /// What the check found. Optional.
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// One check as a program stores it. `detail` is empty when none was given.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NcCheck {
+    pub name: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+/// The most checks one program holds.
+pub const NC_CHECKS_MAX: usize = 50;
+/// The longest check name, in characters.
+pub const NC_CHECK_NAME_MAX_CHARS: usize = 64;
+/// The longest check detail, in characters.
+pub const NC_CHECK_DETAIL_MAX_CHARS: usize = 2000;
+
+/// Check the checks of one NC program and return them as stored. The names are unique in the
+/// program. A detail keeps its line breaks and loses its outer spaces.
+pub fn check_nc_checks(checks: &[NcCheckIn]) -> Result<Vec<NcCheck>, PdmError> {
+    if checks.len() > NC_CHECKS_MAX {
+        return Err(PdmError::Validation(format!(
+            "a program holds at most {NC_CHECKS_MAX} checks"
+        )));
+    }
+    let mut stored: Vec<NcCheck> = Vec::with_capacity(checks.len());
+    for (n, check) in checks.iter().enumerate() {
+        let no = n + 1;
+        let name = check.name.as_str();
+        let name_len = name.chars().count();
+        if name_len == 0
+            || name_len > NC_CHECK_NAME_MAX_CHARS
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Err(PdmError::Validation(format!(
+                "check {no}: the name must hold 1 to {NC_CHECK_NAME_MAX_CHARS} characters of a-z, 0-9 and underscore"
+            )));
+        }
+        if stored.iter().any(|other| other.name == name) {
+            return Err(PdmError::Validation(format!(
+                "check {no}: the name is already a check of this program"
+            )));
+        }
+        let detail = check.detail.as_deref().unwrap_or("").trim();
+        if detail.chars().count() > NC_CHECK_DETAIL_MAX_CHARS {
+            return Err(PdmError::Validation(format!(
+                "check {no}: the detail may hold at most {NC_CHECK_DETAIL_MAX_CHARS} characters"
+            )));
+        }
+        if detail.chars().any(|c| c.is_control() && c != '\n' && c != '\r') {
+            return Err(PdmError::Validation(format!(
+                "check {no}: the detail may not hold control characters except line breaks"
+            )));
+        }
+        stored.push(NcCheck {
+            name: name.to_string(),
+            passed: check.passed,
+            detail: detail.to_string(),
+        });
+    }
+    Ok(stored)
 }
 
 /// One input version that a program was made from, as the client sends it.
@@ -7565,12 +7659,17 @@ pub fn check_nc_provenance(prov: &NcProgramProvenance) -> Result<NcProgramProven
             sha256: sha,
         });
     }
+    let checks = check_nc_checks(&prov.checks)?
+        .into_iter()
+        .map(|c| NcCheckIn { name: c.name, passed: c.passed, detail: Some(c.detail) })
+        .collect();
     Ok(NcProgramProvenance {
         id: prov.id,
         generator,
         generator_version,
         warnings,
         inputs,
+        checks,
     })
 }
 
@@ -7629,11 +7728,15 @@ pub async fn create_nc_program(
     refs.extend(machine_id.map(OrgRef::Machine));
     refs.extend(post_processor_id.map(OrgRef::PostProcessor));
     require_org_refs(&mut tx, org_id, &refs).await?;
+    let checks = check_nc_checks(&prov.checks)?;
+    let checks_json =
+        serde_json::to_value(&checks).map_err(|e| PdmError::Internal(e.to_string()))?;
+    let failed_checks = checks.iter().filter(|c| !c.passed).count() as i32;
     let inserted = sqlx::query_as::<_, NcProgram>(
         "INSERT INTO nc_programs (id, org_id, item_id, file_version_id, mfg_setup_id, cam_project_id,
             machine_id, post_processor_id, post_processor_version, gcode_sha256, file_name,
-            generator, generator_version, warnings, created_by)
-         VALUES (COALESCE($1::uuid, gen_random_uuid()), $2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+            generator, generator_version, warnings, created_by, checks, failed_checks)
+         VALUES (COALESCE($1::uuid, gen_random_uuid()), $2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
          ON CONFLICT (id) DO NOTHING RETURNING *",
     )
     .bind(prov.id)
@@ -7651,6 +7754,8 @@ pub async fn create_nc_program(
     .bind(&prov.generator_version)
     .bind(&prov.warnings)
     .bind(by_user)
+    .bind(checks_json)
+    .bind(failed_checks)
     .fetch_optional(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
@@ -7933,6 +8038,18 @@ pub struct NcFloorEditIn {
     pub note: String,
     /// When the client noticed the change, Unix seconds.
     pub noticed_at: i64,
+    /// The computer that made the edit. Optional.
+    #[serde(default)]
+    pub workstation: Option<String>,
+    /// The user on that computer. Optional.
+    #[serde(default)]
+    pub os_user: Option<String>,
+    /// The name of the edited file, not its path. Optional.
+    #[serde(default)]
+    pub file_name: Option<String>,
+    /// When the edited file was last changed, as an RFC 3339 time. Optional.
+    #[serde(default)]
+    pub file_modified_at: Option<DateTime<Utc>>,
 }
 
 /// A floor edit as stored. `recorded_by_name` is NULL when the user no longer exists.
@@ -7951,6 +8068,34 @@ pub struct NcProgramFloorEdit {
     pub recorded_by: Option<Uuid>,
     pub recorded_by_name: Option<String>,
     pub received_at: DateTime<Utc>,
+    /// The computer that made the edit. Empty when not given.
+    pub workstation: String,
+    /// The user on that computer. Empty when not given.
+    pub os_user: String,
+    /// The name of the edited file. Empty when not given.
+    pub file_name: String,
+    /// When the edited file was last changed. NULL when not given.
+    pub file_modified_at: Option<DateTime<Utc>>,
+}
+
+/// Check the computer, the user and the file name of a floor edit. Returns them trimmed, as
+/// (workstation, os_user, file_name). The text checks are the lease checks. An empty file name
+/// is allowed.
+pub fn check_nc_floor_edit_origin(input: &NcFloorEditIn) -> Result<(String, String, String), PdmError> {
+    let workstation = lease_text(input.workstation.as_deref(), "the workstation")?;
+    let os_user = lease_text(input.os_user.as_deref(), "the OS user")?;
+    let file_name = input.file_name.as_deref().unwrap_or("").trim().to_string();
+    if file_name.chars().count() > NC_FILE_NAME_MAX_CHARS {
+        return Err(PdmError::Validation(format!(
+            "the file name may hold at most {NC_FILE_NAME_MAX_CHARS} characters"
+        )));
+    }
+    if file_name.chars().any(|c| c == '/' || c == '\\' || c.is_control()) {
+        return Err(PdmError::Validation(
+            "the file name may not hold a slash, a backslash or a control character".into(),
+        ));
+    }
+    Ok((workstation, os_user, file_name))
 }
 
 /// Check a floor edit that needs no database. Returns the trimmed note. `now` is the server time.
@@ -7999,7 +8144,8 @@ pub fn check_nc_floor_edit(input: &NcFloorEditIn, now: DateTime<Utc>) -> Result<
 
 const NC_FLOOR_EDIT_SELECT: &str = "SELECT f.id, f.nc_program_id, f.sha256_before, f.sha256_after,
         f.size_after, f.lines, f.lines_added, f.lines_removed, f.note, f.noticed_at, f.recorded_by,
-        u.display_name AS recorded_by_name, f.received_at
+        u.display_name AS recorded_by_name, f.received_at, f.workstation, f.os_user, f.file_name,
+        f.file_modified_at
    FROM nc_program_floor_edits f
    LEFT JOIN users u ON u.id = f.recorded_by AND u.org_id = f.org_id";
 
@@ -8030,6 +8176,7 @@ pub async fn record_nc_program_floor_edit(
     input: &NcFloorEditIn,
 ) -> Result<(NcProgramFloorEdit, bool), PdmError> {
     let note = check_nc_floor_edit(input, Utc::now())?;
+    let (workstation, os_user, file_name) = check_nc_floor_edit_origin(input)?;
     let noticed_at = DateTime::<Utc>::from_timestamp(input.noticed_at, 0)
         .ok_or_else(|| PdmError::Validation("noticed_at isn't a time".into()))?;
     let exists: Option<Uuid> =
@@ -8071,8 +8218,9 @@ pub async fn record_nc_program_floor_edit(
     };
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO nc_program_floor_edits (id, org_id, nc_program_id, sha256_before, sha256_after,
-            size_after, lines, lines_added, lines_removed, note, noticed_at, recorded_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            size_after, lines, lines_added, lines_removed, note, noticed_at, recorded_by,
+            workstation, os_user, file_name, file_modified_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
          ON CONFLICT (id) DO NOTHING RETURNING id",
     )
     .bind(input.id)
@@ -8087,6 +8235,10 @@ pub async fn record_nc_program_floor_edit(
     .bind(&note)
     .bind(noticed_at)
     .bind(by_user)
+    .bind(workstation)
+    .bind(os_user)
+    .bind(file_name)
+    .bind(input.file_modified_at)
     .fetch_optional(pool)
     .await
     .map_err(PdmError::Db)?;
@@ -8150,6 +8302,10 @@ mod nc_floor_edit_tests {
             lines_removed: Some(1),
             note: "  fixed the lead-in\n".into(),
             noticed_at: Utc::now().timestamp(),
+            workstation: None,
+            os_user: None,
+            file_name: None,
+            file_modified_at: None,
         }
     }
 
@@ -8279,6 +8435,110 @@ mod nc_file_name_tests {
     }
 }
 
+#[cfg(test)]
+mod nc_checks_tests {
+    use super::*;
+
+    fn check(name: &str, passed: bool, detail: Option<&str>) -> NcCheckIn {
+        NcCheckIn { name: name.into(), passed, detail: detail.map(str::to_string) }
+    }
+
+    #[test]
+    fn a_check_name_holds_lower_case_letters_digits_and_underscore() {
+        assert!(check_nc_checks(&[check("bore_depth_2", true, None)]).is_ok());
+        assert!(matches!(check_nc_checks(&[check("", true, None)]), Err(PdmError::Validation(_))));
+        assert!(matches!(check_nc_checks(&[check("Bore", true, None)]), Err(PdmError::Validation(_))));
+        assert!(matches!(check_nc_checks(&[check("bore-depth", true, None)]), Err(PdmError::Validation(_))));
+        assert!(matches!(check_nc_checks(&[check("bore depth", true, None)]), Err(PdmError::Validation(_))));
+        assert!(matches!(check_nc_checks(&[check("bore.depth", true, None)]), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn a_check_name_holds_at_most_64_characters() {
+        assert!(check_nc_checks(&[check(&"a".repeat(64), true, None)]).is_ok());
+        assert!(matches!(
+            check_nc_checks(&[check(&"a".repeat(65), true, None)]),
+            Err(PdmError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn check_names_are_unique_in_one_program() {
+        let twice = [check("tab_depth", true, None), check("tab_depth", false, None)];
+        assert!(matches!(check_nc_checks(&twice), Err(PdmError::Validation(_))));
+        let two = [check("tab_depth", true, None), check("tab_width", true, None)];
+        assert!(check_nc_checks(&two).is_ok());
+    }
+
+    #[test]
+    fn a_program_holds_at_most_50_checks() {
+        let fifty: Vec<NcCheckIn> = (0..50).map(|n| check(&format!("c{n}"), true, None)).collect();
+        assert!(check_nc_checks(&fifty).is_ok());
+        let mut more = fifty;
+        more.push(check("extra", true, None));
+        assert!(matches!(check_nc_checks(&more), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn a_detail_holds_at_most_2000_characters_and_no_control_character() {
+        assert!(check_nc_checks(&[check("a", false, Some(&"x".repeat(2000)))]).is_ok());
+        assert!(matches!(
+            check_nc_checks(&[check("a", false, Some(&"x".repeat(2001)))]),
+            Err(PdmError::Validation(_))
+        ));
+        assert!(matches!(
+            check_nc_checks(&[check("a", false, Some("bad\u{7}"))]),
+            Err(PdmError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn a_detail_keeps_line_breaks_and_loses_outer_spaces() {
+        let stored = check_nc_checks(&[check("a", false, Some("  line 1\nline 2 \n"))]).ok();
+        assert_eq!(stored.and_then(|s| s.first().map(|c| c.detail.clone())).as_deref(), Some("line 1\nline 2"));
+        let none = check_nc_checks(&[check("a", true, None)]).ok();
+        assert_eq!(none.and_then(|s| s.first().map(|c| c.detail.clone())).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_floor_edit_origin_is_checked_and_trimmed() {
+        let mut input = NcFloorEditIn {
+            id: Uuid::nil(),
+            sha256_before: "a".repeat(64),
+            sha256_after: "b".repeat(64),
+            size_after: 1,
+            lines: None,
+            lines_added: None,
+            lines_removed: None,
+            note: String::new(),
+            noticed_at: Utc::now().timestamp(),
+            workstation: Some(" PC-3 ".into()),
+            os_user: Some("shop".into()),
+            file_name: Some(" bracket.nc ".into()),
+            file_modified_at: None,
+        };
+        let origin = check_nc_floor_edit_origin(&input).ok();
+        assert_eq!(
+            origin.as_ref().map(|(ws, user, file)| (ws.as_str(), user.as_str(), file.as_str())),
+            Some(("PC-3", "shop", "bracket.nc"))
+        );
+        input.workstation = Some("PC\u{7}3".into());
+        assert!(matches!(check_nc_floor_edit_origin(&input), Err(PdmError::Validation(_))));
+        input.workstation = Some("x".repeat(201));
+        assert!(matches!(check_nc_floor_edit_origin(&input), Err(PdmError::Validation(_))));
+        input.workstation = None;
+        input.os_user = Some("a\nb".into());
+        assert!(matches!(check_nc_floor_edit_origin(&input), Err(PdmError::Validation(_))));
+        input.os_user = None;
+        input.file_name = Some("dir/bracket.nc".into());
+        assert!(matches!(check_nc_floor_edit_origin(&input), Err(PdmError::Validation(_))));
+        input.file_name = Some("x".repeat(256));
+        assert!(matches!(check_nc_floor_edit_origin(&input), Err(PdmError::Validation(_))));
+        input.file_name = None;
+        assert_eq!(check_nc_floor_edit_origin(&input).ok().map(|t| t.2).as_deref(), Some(""));
+    }
+}
+
 /// The longest release or withdrawal note, in characters.
 pub const NC_RELEASE_NOTE_MAX_CHARS: usize = 2000;
 
@@ -8329,8 +8589,8 @@ async fn lock_nc_program(
     .ok_or_else(|| PdmError::NotFound(format!("NC program {id}")))
 }
 
-/// Release an NC program. An outdated program or one with warnings needs `acknowledge`. The release and its log row
-/// are one transaction.
+/// Release an NC program. An outdated program, one with warnings or one with a failed check needs
+/// `acknowledge`. The release and its log row are one transaction.
 pub async fn release_nc_program(
     pool: &PgPool,
     org_id: Uuid,
@@ -8348,7 +8608,8 @@ pub async fn release_nc_program(
             "this program is released already",
         ));
     }
-    if (current.outdated || !current.warnings.is_empty()) && !acknowledge {
+    let failed = current.failed_checks.max(0);
+    if (current.outdated || !current.warnings.is_empty() || failed > 0) && !acknowledge {
         let mut causes = Vec::new();
         if current.outdated {
             causes.push("the source or an input has a newer version".to_string());
@@ -8357,6 +8618,10 @@ pub async fn release_nc_program(
         if warnings > 0 {
             let noun = if warnings == 1 { "warning" } else { "warnings" };
             causes.push(format!("the program has {warnings} {noun}"));
+        }
+        if failed > 0 {
+            let noun = if failed == 1 { "check" } else { "checks" };
+            causes.push(format!("the program has {failed} failed {noun}"));
         }
         return Err(PdmError::conflict_because(
             "needs_acknowledge",
