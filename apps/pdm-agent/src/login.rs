@@ -186,6 +186,7 @@ fn status() -> Result<(), Failure> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn the_command_is_quoted_absolute_and_short_enough() {
         let cmd = command_line(Path::new(r"C:\Program Files\PDM\pdm-agent-login.exe"), Path::new(r"C:\PDM\agent.toml")).unwrap();
@@ -200,6 +201,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn build_folders_and_task_manager_flags() {
         assert!(in_build_folder(Path::new(r"C:\src\pdm-agent\target\debug\pdm-agent-login.exe")));
@@ -210,6 +212,7 @@ mod tests {
         assert!(approved_text(None).contains("Windows starts it"));
     }
 
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn a_configuration_that_couldnt_start_the_agent_is_refused() {
         let dir = tempfile::tempdir().unwrap();

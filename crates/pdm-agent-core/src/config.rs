@@ -541,6 +541,7 @@ command = ["C:/Tools/router-pdm-plugin.exe", "--stdio"]
 extensions = ["crv"]
 "#;
 
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn a_full_shop_configuration_reads() {
         let c = AgentConfig::from_toml(SHOP).unwrap();
@@ -574,6 +575,7 @@ extensions = ["crv"]
         AgentConfig::from_toml(text).unwrap_err().problems
     }
 
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn a_tilde_is_the_users_own_folder() {
         let home = Path::new(r"C:\Users\pe");

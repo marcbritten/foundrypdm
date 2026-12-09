@@ -1044,6 +1044,7 @@ mod tests {
 
     /// Through the real pipe: the agent starts, answers MCP, asks before a change, refuses a
     /// client without the token, refuses a second start, and stops.
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn the_agent_serves_mcp_through_its_pipe_and_stops() {
         let (data, root, server_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1094,6 +1095,7 @@ mod tests {
 
     /// Something holding the agent's pipe name without the token is refused before anything but
     /// a random nonce goes to it.
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn an_impostor_on_the_pipe_name_learns_nothing() {
         let data = tempfile::tempdir().unwrap();
@@ -1119,6 +1121,7 @@ mod tests {
 
     /// Not signed in, then signed in to a server that can't be reached: the agent notices the
     /// kept sign-in change on the next request, with no restart.
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn a_changed_sign_in_is_noticed_without_a_restart() {
         let (data, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1176,6 +1179,7 @@ mod tests {
 
     /// While an Allow prompt is open (the worker waits on it), `agent-status` shows it busy and
     /// `stop` is answered; the request finishes when the prompt is answered, then the agent stops.
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn status_and_stop_answer_while_a_prompt_is_open() {
         let (_data, root, server_dir, ep) = dev_bed();
@@ -1217,6 +1221,7 @@ mod tests {
     }
 
     /// At most 16 MCP clients at once; the 17th is told why; control requests still get in.
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn mcp_sessions_are_capped_but_control_gets_in() {
         let (_data, root, server_dir, ep) = dev_bed();
@@ -1259,6 +1264,7 @@ mod tests {
 
     /// The watched root, through the real agent: a checked-out file edited, a file changed without
     /// a check-out (warned once), a new file, a CAM job folder; the agent's own get isn't an edit.
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn the_agent_follows_saves_in_its_root() {
         let (_data, root, server_dir, ep) = dev_bed();
@@ -1340,6 +1346,7 @@ mod tests {
 
     /// The periodic check: an outage shows in the state (the root stays open) and is noticed;
     /// back again is noticed; a revoked sign-in reopens and shows "refused".
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn the_periodic_check_follows_the_server() {
         let (data, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1395,6 +1402,7 @@ mod tests {
 
     /// A floor edit of a pulled copy is logged by the always-running agent on its tick, once, and
     /// its record reaches the (development) server; the program there is unchanged.
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn the_agent_logs_a_floor_edit_on_its_tick() {
         use pdm_agent_core::server::{CamEvent, CamRecord};
@@ -1449,6 +1457,7 @@ mod tests {
 
     /// A program pulled to this PC and withdrawn since: warned about when the agent opens, once
     /// (decided 2026-11-25: warn at once).
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn a_withdrawn_program_still_on_this_pc_is_warned_about_once() {
         use pdm_agent_core::server::{CamEvent, CamRecord};
@@ -1756,6 +1765,7 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(30);
 
     /// A user's click needs no Allow prompt; the MCP client's call still asks.
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn a_user_action_needs_no_allow_prompt_but_mcp_still_asks() {
         let (_data, root, server_dir, ep) = dev_bed();
@@ -1786,6 +1796,7 @@ mod tests {
     }
 
     /// A changed copy is kept until the user says Yes to discarding it.
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn undo_check_out_asks_before_it_discards() {
         let (_data, root, server_dir, ep) = dev_bed();
@@ -1819,6 +1830,7 @@ mod tests {
     }
 
     /// Not signed in: an action is answered with the reason, and nothing is done.
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn actions_wait_while_the_agent_cannot_work() {
         let (data, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1835,6 +1847,7 @@ mod tests {
     }
 
     /// An unknown action and a file action with no file are refused.
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn unknown_actions_and_missing_files_are_refused() {
         let (_data, root, server_dir, ep) = dev_bed();
@@ -1851,6 +1864,7 @@ mod tests {
     }
 
     /// A queued action, when the agent stops, is answered "stopped" and nothing is changed.
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn a_queued_action_gets_an_answer_when_the_agent_stops() {
         let (_data, root, server_dir, ep) = dev_bed();

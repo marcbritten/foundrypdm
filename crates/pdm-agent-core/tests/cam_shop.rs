@@ -491,6 +491,7 @@ fn a_post_other_than_the_one_allowed_is_refused_even_when_current() {
 
 /// Each job built, program posted and job re-pinned reaches the server as a record, the program
 /// with its exact bytes; nothing waits afterwards and the program copies are gone.
+#[cfg(windows)] // Windows paths and the Windows-only agent pipe
 #[test]
 fn records_reach_the_server_with_the_program_as_posted() {
     let bed = Bed::new();
