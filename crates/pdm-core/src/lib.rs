@@ -2585,4 +2585,3 @@ mod version_reference_tests {
         assert!(validate_version_references(&refs[..MAX_VERSION_REFERENCES]).is_ok());
     }
 }
-
