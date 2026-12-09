@@ -220,7 +220,7 @@ test("the upload dialog starts in the folder on screen, shows folder paths and c
 test("release names the version, and stops if a newer one arrived after the page loaded", async () => {
   const calls = [], notices = [];
   let note, current = { id: "v3", seq: 3 };
-  const ctx = loadFunctions(["releaseItem", "releaseItemNow", "lockSummary", "clockTime"], {
+  const ctx = loadFunctions(["releaseItem", "releaseItemNow", "unresolvedWarningHTML", "lockSummary", "clockTime"], {
     DETAIL: { id: "item", revs: [], data: { head_version: { id: "v3", seq: 3, author_name: "Ana", committed_at: "2026-11-20T14:05:00Z" },
       lock: { user_id: "bob", workstation: "WS-2", acquired_at: "y", lease_expires_at: "2099-01-01T10:00:00Z" } } },
     openModal: async (t, f, opt, extra) => { note = extra; const v = { label: "A", note: "" };

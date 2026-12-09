@@ -18,7 +18,7 @@ Base URL in the dev image: `http://<host>:8080`.
 - `GET /capabilities`: public. `{ api, version, features }`. `api` is the API version, an integer (now `1`).
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
   that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
-  `events_stream`, `item_paths`, `laser_nests`, `lease_holders`, `nc_programs` and `version_references`. A client keeps its old behavior for a feature that is not in the list.
+  `events_stream`, `item_paths`, `laser_nests`, `lease_holders`, `nc_programs`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org, password_min_length }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -255,12 +255,19 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   released: false }`. A release answers `{ ok: true, released: true }`. The audit row `item.undo_checkout`
   has `holder`, `workstation`, `session` and `forced`.
 - `POST /items/{id}/checkin` `{ sha256, commit_message?, base_version?, filename?, mime_type?, new_version?,
-  workstation?, session?, keep_lease?, references? }` → `{ version, lock }`.
+  workstation?, session?, keep_lease?, references?, unresolved_references? }` → `{ version, lock }`.
   `references` lists the versions that the new version uses: `[{ version_id, occurrences?, kind? }]`. `occurrences`
   is from 1 to 1000000 and defaults to 1. `kind` is `model`, `assembly` or `drawing` and defaults to `model`.
   Each `version_id` must be an existing version of the organization, else `422`. A version given twice, a count
   out of range, an unknown kind or more than 5000 references also give `422`. The references are stored with
-  the new version. A check-in that names none stores none. A request with a `workstation` must come from
+  the new version. A check-in that names none stores none.
+  `unresolved_references` lists the files that the new version uses and that the PDM does not hold:
+  `[{ name, occurrences?, kind? }]`. `name` is the reference as the file holds it, from 1 to 1024 characters, with no
+  control character. `occurrences` and `kind` follow the rules of `references`. A name given twice, an empty or
+  too long name, or a control character gives `422`. The names are not matched to versions. The
+  `references` and `unresolved_references` lists have at most 5000 entries together, else `422`. The
+  unresolved references are stored with the new version. The answer gives `unresolved_references` in the
+  version, the number that the check-in stored. A request with a `workstation` must come from
   the holder, else 409 `held_elsewhere` with `lock`. A request with no `workstation` checks the user only. With
   no live lease the answer is 409 `not_checked_out` (message "no active checkout"). A stale `base_version` gives
   409 `stale_base`. `keep_lease: true` keeps the lease, renewed, with the new version as its base, and `lock`
@@ -275,7 +282,8 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   `thumbnail_sha256`/`size`.
 - `GET /items/{id}/versions` → `{ versions: [Version] }` (newest last). Each version has `workstation`, the
   computer that checked it in. It is null for an older version and for a check-in with no `workstation`.
-  Each version also has `reference_items`, the number of distinct items that it uses.
+  Each version also has `reference_items`, the number of distinct items that it uses, and
+  `unresolved_references`, the number of files that it uses and the PDM does not hold.
   A version has `measurements`, the `design.analyze` result, when the worker stored one. It is absent before
   that and for a file that the worker does not measure. `GET /items/{id}` (`head_version` and `versions`) and
   `GET /versions/{id}` give the same field.
@@ -284,6 +292,9 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   `item_number` (the part number of the item), `version_id`, `version` (the `seq` of that version), `kind` and
   `occurrences`. `total` counts every reference, not only the page. An unknown version, and a version of
   another organization, give 404.
+- `GET /versions/{id}/unresolved-references?offset=&limit=` → `{ unresolved_references: [{ name, kind, occurrences }], total }`:
+  the files that this version uses and that the PDM does not hold, sorted by name. Paging, `total` and the `404` rules
+  are the same as for `GET /versions/{id}/references`. Outside accounts cannot call this route.
 - `GET /versions/{id}/used-by?offset=&limit=` → `{ used_by: [Reference], total }`: the versions that use this
   version. It has the same fields and paging as `references`, and the same 404 rules.
 - `GET /versions/{id}` → `{ version: Version }`. The version has the same fields as a row of

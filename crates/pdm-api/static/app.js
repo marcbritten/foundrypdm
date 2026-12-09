@@ -9586,6 +9586,22 @@ function tabWhereUsed(box){
 function usesItemsText(n){
   return n ? "Uses " + n + (n === 1 ? " item" : " items") : "";
 }
+// The count of files a version uses that the PDM does not hold. Empty for a version that has none.
+function unresolvedReferencesText(n){
+  return n ? n + " unresolved " + (n === 1 ? "reference" : "references") : "";
+}
+// The release dialog warning for a version with unresolved references. It names the first five.
+// The release is not refused, so the warning is only text. Empty for a version with none.
+async function unresolvedWarningHTML(version){
+  const n = version.unresolved_references || 0;
+  if (!n) return "";
+  const page = await api("GET", "/versions/" + version.id + "/unresolved-references?offset=0&limit=5").catch(() => null);
+  const names = page && Array.isArray(page.unresolved_references) ? page.unresolved_references.map(r => r.name) : [];
+  return "<div class='modal-note' style='margin-bottom:10px;color:var(--warn)'>This version uses " + n +
+    (n === 1 ? " file that is not in the PDM." : " files that are not in the PDM.") +
+    (names.length ? "<br>First names: " + names.map(esc).join(", ") + (n > names.length ? ", and more." : ".") : "") +
+    "</div>";
+}
 
 // ── sheet metal tab (MFG): spec + flat-pattern DXF attach/download ─────
 async function tabSheetMetal(box){
@@ -10035,7 +10051,8 @@ async function tabVersions(box){
         "<b>v" + vv.seq + "</b>" +
         (versionChangeTag(vv) ? " <span class='dim' style='white-space:nowrap'>" + versionChangeTag(vv) + "</span>" : "") +
         (head && head.id === vv.id ? " <span class='badge'>Current</span>" : "") +
-        (vv.reference_items ? " <span class='dim' style='white-space:nowrap'>" + usesItemsText(vv.reference_items) + "</span>" : "") + "</span></td>" +
+        (vv.reference_items ? " <span class='dim' style='white-space:nowrap'>" + usesItemsText(vv.reference_items) + "</span>" : "") +
+        (vv.unresolved_references ? " <span class='dim' style='white-space:nowrap'>" + unresolvedReferencesText(vv.unresolved_references) + "</span>" : "") + "</span></td>" +
       "<td>" + kindBadge(vv.mime_type, sourceFilename(vv,d) || vv.native_format) + "</td>" +
       "<td class='muted num'>" + bytes(vv.size_bytes) + "</td>" +
       "<td class='mono muted' title='" + esc(vv.sha256 || "") + "'>" + shaShort(vv.sha256) + "</td>" +
@@ -10169,7 +10186,8 @@ async function releaseItemNow(){
   catch(e){}   // an empty label still gets the next label from the server
   // Say exactly which version is released; the server releases the head at that moment.
   const lock = DETAIL.data.lock;
-  const note = "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
+  const unresolved = await unresolvedWarningHTML(head);
+  const note = unresolved + "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
     esc(head.author_name || "someone") + " at " + clockTime(head.committed_at) + "." +
     (lock ? "<br><span style='color:var(--warn)'>This item is " + esc(lockSummary(lock)) +
       ". If a newer version is checked in first, this release stops so you can look at it.</span>" : "") +
