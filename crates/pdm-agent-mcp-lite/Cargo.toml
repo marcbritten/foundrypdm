@@ -1,0 +1,16 @@
+[package]
+name = "pdm-agent-mcp-lite"
+description = "A small synchronous MCP client (stdio, newline JSON over TCP, Streamable HTTP) and stdio server loop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+ureq = { version = "2", default-features = false }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

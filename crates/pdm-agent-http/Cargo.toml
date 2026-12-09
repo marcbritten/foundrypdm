@@ -1,0 +1,30 @@
+[package]
+name = "pdm-agent-http"
+description = "The agent's Server trait over HTTP, against a FoundryPDM server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+pdm-agent-core = { path = "../pdm-agent-core" }
+serde_json = "1"
+# TLS for the PDM server only: rustls, trusting the operating system's certificate store.
+# (Cargo turns these on for pdm-agent-mcp-lite too; it still refuses https:// by address.)
+ureq = { version = "2", default-features = false, features = ["tls", "native-certs"] }
+# The same rustls ureq uses (no features of its own: no second crypto provider), read only to
+# say why a TLS handshake failed (an untrusted, wrong-name or expired certificate).
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
+# The sign-in token's place: the Windows Credential Manager.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Security_Credentials"] }
+
+[dev-dependencies]
+tempfile = "3"
+pdm-agent-solidcraft = { path = "../pdm-agent-solidcraft" }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

@@ -1,0 +1,22 @@
+[package]
+name = "pdm-agent-camcraft"
+description = "The CamCraft connector: job scripts, camcraft-cli, and reading windows over --mcp-port"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+pdm-agent-core = { path = "../pdm-agent-core" }
+pdm-agent-mcp-lite = { path = "../pdm-agent-mcp-lite" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+pdm-agent-solidcraft = { path = "../pdm-agent-solidcraft" }
+tempfile = "3"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

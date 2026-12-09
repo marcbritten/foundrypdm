@@ -1,0 +1,1075 @@
+//! Check-out, check-in, undo check-out, add, get latest and status, for any file type.
+//!
+//! The flows use only the [`Server`] trait and the connectors' operations, never one program:
+//! - **Check-out** takes the lease, brings the local copy up to the current version unless it
+//!   holds changes, makes it writable, and fetches linked files that aren't local yet.
+//! - **Check-in** first makes sure the file is saved. It asks the connector for the file's type
+//!   (`open_documents`), and when no connector can tell, it asks the user to confirm. Then it
+//!   uploads with the version it started from (the server refuses a stale base), and makes the
+//!   file read-only again.
+//! - **Undo check-out** gives the lease back. Local changes are kept unless asked to discard them. A discard first moves the changed file to `.pdm-agent/recovered/<UTC time>/<project path>`.
+//!
+//! The read-only attribute is a hint for the user and the programs. The lock is the server's
+//! lease and its stale-base check.
+
+use crate::connector::{OpenDocument, Operation};
+use crate::fsutil::{replace_file, replace_file_keeping_old, set_read_only};
+use crate::hash::{sha256_bytes, sha256_file};
+use crate::lock::{LockConvention, LockState, now_secs};
+use crate::paths::{ProjectPath, same_file};
+use crate::registry::Registry;
+use crate::server::{Holder, Item, Link, Server, ServerError, Version};
+use crate::stamp::{DesignStamp, StampRead};
+use crate::store::{DesignRecord, LocalFile, State};
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The folder under `.pdm-agent/` that keeps the changed files a discard moved aside.
+pub const RECOVERED_DIR: &str = "recovered";
+
+/// Why a flow stopped. Nothing was changed on the server unless the message says so.
+#[derive(Debug)]
+pub enum WorkspaceError {
+    NotUnderRoot(PathBuf),
+    NotInPdm(ProjectPath),
+    AlreadyInPdm(ProjectPath),
+    NotCheckedOut(ProjectPath),
+    CheckedOut(ProjectPath),
+    /// The local file has changes this step would lose.
+    LocalChanges(ProjectPath),
+    /// The local file differs from its version, and this user doesn't have it checked out.
+    ChangedWithoutCheckOut(ProjectPath),
+    /// A file the agent has no record of is at the item's place, with other content.
+    Untracked(ProjectPath),
+    /// Another agent process is using this local root.
+    Busy(PathBuf),
+    /// The local root's check-outs belong to another account than the one signed in.
+    OtherAccount { recorded: String, now: String },
+    /// A program has the file open (its lock file says so), so it isn't replaced under it.
+    OpenInProgram { path: ProjectPath, by: String },
+    /// A program has it open with unsaved changes.
+    Unsaved { path: ProjectPath, document: String, connector: String },
+    /// No program could tell whether it is saved, and the user didn't confirm it.
+    NotConfirmedSaved { path: ProjectPath, why: String },
+    /// The file isn't the design it was checked out as (its PDM stamp differs or is gone).
+    OtherDesign { path: ProjectPath, why: String },
+    /// The design's stamp couldn't be read, or couldn't be written when adding.
+    Stamp { path: ProjectPath, why: String },
+    Missing(ProjectPath),
+    Server(ServerError),
+    Io(String),
+    /// The undo failed after the changed file was moved aside. The copy is safe at `kept`.
+    KeptCopy { kept: PathBuf, cause: Box<WorkspaceError> },
+}
+
+impl fmt::Display for WorkspaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use WorkspaceError::*;
+        match self {
+            NotUnderRoot(p) => write!(f, "{} isn't under the local root", p.display()),
+            NotInPdm(p) => write!(f, "{p} isn't in the PDM; add it first"),
+            AlreadyInPdm(p) => write!(f, "{p} is already in the PDM"),
+            NotCheckedOut(p) => write!(f, "{p} isn't checked out by you"),
+            CheckedOut(p) => write!(f, "{p} is checked out by you; check it in or undo the check-out first"),
+            LocalChanges(p) => write!(f, "{p} has local changes that this would lose; check it in, or undo the check-out and discard them"),
+            ChangedWithoutCheckOut(p) => write!(
+                f,
+                "{p} was changed on this computer without a check-out; keep a copy of it elsewhere, then get the latest version"
+            ),
+            Busy(root) => write!(
+                f,
+                "another pdm-agent process is using {} (one process per local root); if it is the always-running agent, use its MCP tools or stop it with `pdm-agent stop`",
+                root.display()
+            ),
+            OtherAccount { recorded, now } => write!(
+                f,
+                "this local root's check-outs belong to {recorded}, but the agent is signed in as {now}; sign in as {recorded}, or use another local root"
+            ),
+            Untracked(p) => write!(
+                f,
+                "a file the agent has no record of is already at {p}, with other content; move it elsewhere, then try again"
+            ),
+            OpenInProgram { path, by } => write!(f, "{path} is open ({by}); close it there first"),
+            OtherDesign { path, why } => write!(
+                f,
+                "{path} isn't the design it was checked out as: {why}. Nothing was checked in. If it really is the next version of {path}, check it in with `pdm-agent checkin \"{path}\" --other-design`"
+            ),
+            Stamp { path, why } => write!(f, "{path}: the PDM stamp in the design: {why}"),
+            Unsaved { path, document, connector } => {
+                write!(f, "{path} has unsaved changes in {connector} (\"{document}\"); save it, then check it in")
+            }
+            NotConfirmedSaved { path, why } => write!(f, "can't tell whether {path} is saved ({why}); save it and confirm"),
+            Missing(p) => write!(f, "{p} isn't on this computer"),
+            Server(e) => write!(f, "{e}"),
+            Io(e) => write!(f, "{e}"),
+            KeptCopy { kept, cause } => write!(f, "{cause}. Your changed copy is in {}", kept.display()),
+        }
+    }
+}
+
+impl std::error::Error for WorkspaceError {}
+
+impl From<ServerError> for WorkspaceError {
+    fn from(e: ServerError) -> Self {
+        WorkspaceError::Server(e)
+    }
+}
+
+impl From<std::io::Error> for WorkspaceError {
+    fn from(e: std::io::Error) -> Self {
+        WorkspaceError::Io(e.to_string())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, WorkspaceError>;
+
+/// What a check-out did.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckedOut {
+    pub path: PathBuf,
+    pub number: u32,
+    /// The local file held changes made on version `n`, older than the current one. They were
+    /// kept, and check-in will be refused as a stale base until they are merged.
+    pub kept_changes_from: Option<u32>,
+}
+
+/// What a check-in did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CheckIn {
+    NewVersion(Version),
+    /// The file was the same as its version: no new version, the lease was given back (unless kept).
+    Unchanged,
+}
+
+/// What [`Workspace::put_generated`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Generated {
+    /// A new item, version 1.
+    Added(Item),
+    /// A new version of the item.
+    NewVersion(Version),
+    /// The newest version already has these bytes: nothing was sent.
+    Unchanged(Version),
+}
+
+/// Whether a file is saved, as the connectors can tell.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SavedCheck {
+    /// Not open with unsaved changes in the program that handles it.
+    Saved,
+    Unsaved { document: String, connector: String },
+    CantTell(String),
+}
+
+/// Ask the connector for `file`'s type whether it has the file open with unsaved changes.
+///
+/// A program may list documents without their files (SolidCraft's tabs carry only a name), so a
+/// document with no path matches by name: the file name without its extension. Another open file
+/// of the same name can then make a saved file look unsaved.
+///
+/// The other way round: when no listed document matches but the program's lock file says the
+/// file is open (a second window, a tab under another name), the answer is "can't tell", and the
+/// user is asked. What stays possible: the file open in two windows of one program on this
+/// computer, the listed one saved and the other not.
+///
+/// This function gathers the [`ProgramView`] from the connector and the lock file. [`judge_saved`]
+/// holds the rule.
+pub fn saved_check(registry: &mut Registry, file: &Path) -> SavedCheck {
+    let Some(c) = registry.for_path(file) else {
+        return SavedCheck::CantTell("no connector handles this file type".into());
+    };
+    let id = c.info().id.clone();
+    let lock = c.lock_convention().map(|conv| conv.read(&conv.lock_for(file)));
+    let documents = if c.operations().contains(&Operation::OpenDocuments) {
+        c.open_documents().map_err(|e| format!("{id}: {e}"))
+    } else {
+        Err(format!("{id} can't list its open documents now"))
+    };
+    let lock_live = lock.as_ref().is_some_and(|l| l.is_open(now_secs()));
+    let reachable_pid = c.reachable_pid();
+    // Other windows can start a program, so they are asked only when the lock is not live.
+    let other_windows = if lock_live { None } else { c.other_windows() };
+    let view = ProgramView {
+        connector: &id,
+        lock: lock.as_ref(),
+        documents: documents.as_deref().map_err(|e| e.clone()),
+        reachable_pid,
+        other_windows: other_windows.as_deref(),
+    };
+    judge_saved(file, &view, now_secs())
+}
+
+/// What the agent knows about one file in its program, for [`judge_saved`].
+pub struct ProgramView<'a> {
+    /// The connector's id, for the words.
+    pub connector: &'a str,
+    /// The file's lock now. `None` when the connector has no lock convention.
+    pub lock: Option<&'a LockState>,
+    /// The documents the program lists, or why they could not be read.
+    pub documents: std::result::Result<&'a [OpenDocument], String>,
+    /// The process of the program window that the connector reaches, when it can tell.
+    pub reachable_pid: Option<u32>,
+    /// The program's other windows on this computer, which the connector cannot reach. `None` when it cannot tell.
+    pub other_windows: Option<&'a [u32]>,
+}
+
+/// The one rule for "is this file saved?", for the check-in and the status alike. `now` is Unix seconds.
+///
+/// Pure: it reads no file and calls no connector. The caller gathers the [`ProgramView`].
+pub fn judge_saved(file: &Path, view: &ProgramView<'_>, now: u64) -> SavedCheck {
+    let id = view.connector;
+    let stem = file.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let lock_open = view.lock.is_some_and(|l| l.is_open(now));
+    let lock_pid = match view.lock {
+        Some(LockState::Held(info)) => info.pid,
+        _ => None,
+    };
+    if let (true, Some(p), Some(q)) = (lock_open, lock_pid, view.reachable_pid)
+        && p != q
+    {
+        return SavedCheck::CantTell(format!("it is open in a {id} window that the agent cannot reach (process {p})"));
+    }
+    let docs: &[OpenDocument] = match &view.documents {
+        Ok(docs) => docs,
+        Err(why) => return SavedCheck::CantTell(why.clone()),
+    };
+    // A document with no path matches by name, and only while the file is open in the program.
+    // With a lock convention and no live lock, a tab of the same name is another file.
+    let name_may_match = view.lock.is_none() || lock_open;
+    let matching: Vec<&OpenDocument> = docs
+        .iter()
+        .filter(|d| match &d.path {
+            Some(p) => same_file(p, file),
+            None => name_may_match && d.name.to_lowercase() == stem,
+        })
+        .collect();
+    if let Some(d) = matching.iter().find(|d| d.dirty == Some(true)) {
+        return SavedCheck::Unsaved { document: d.name.clone(), connector: id.to_string() };
+    }
+    if matching.iter().any(|d| d.dirty.is_none()) {
+        return SavedCheck::CantTell(format!("{id} has it open but doesn't say whether it is saved"));
+    }
+    if matching.is_empty() && lock_open {
+        return SavedCheck::CantTell(format!("a lock file says it is open, but no document {id} lists matches it"));
+    }
+    if let (true, Some(list)) = (matching.is_empty(), view.other_windows)
+        && !list.is_empty()
+    {
+        let pids: Vec<String> = list.iter().map(u32::to_string).collect();
+        return SavedCheck::CantTell(format!("{id} windows run that the agent cannot reach (process {})", pids.join(", ")));
+    }
+    SavedCheck::Saved
+}
+
+/// One local copy's state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub path: ProjectPath,
+    pub item: String,
+    pub local: LocalState,
+    pub checked_out: bool,
+    /// The version the local copy started from.
+    pub number: u32,
+    /// The server's current version; `None` when the server couldn't be asked.
+    pub server_number: Option<u32>,
+    /// Someone else holds the lease.
+    pub leased_by: Option<Holder>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalState {
+    Missing,
+    Unchanged,
+    Changed,
+}
+
+/// The local root, its recorded state, and the server.
+pub struct Workspace<'s> {
+    root: PathBuf,
+    server: &'s dyn Server,
+    holder: Holder,
+    state: State,
+    /// The connectors' lock-file conventions: a file a program has open isn't replaced.
+    locks: Vec<Arc<dyn LockConvention>>,
+    /// Held for as long as this workspace is open: one agent process per local root.
+    _guard: std::fs::File,
+    /// When this process last renewed its leases ([`Workspace::renew_leases`]).
+    last_renewal: Option<std::time::Instant>,
+    /// The design stamp key and the connectors' stamp readers and writers ([`crate::stamp`]).
+    stamp_key: Option<String>,
+    stamps: Vec<Arc<dyn DesignStamp>>,
+}
+
+/// How often a long-running agent (the MCP server) renews its leases. The server's leases last
+/// 24 hours by default, so hourly leaves a wide margin.
+pub const RENEW_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// What renewing one of this PC's check-outs found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Renewal {
+    /// Still this PC's: the server moved its expiry on. A lease that had lapsed, and that nobody
+    /// else had taken, is taken back the same way.
+    Renewed(ProjectPath),
+    /// Someone else checked it out after it lapsed. The local copy and its edits are untouched;
+    /// checking it in will be refused until they give it back.
+    Lost { path: ProjectPath, holder: Holder },
+    /// The server couldn't be asked, or refused for another reason.
+    Failed { path: ProjectPath, why: String },
+}
+
+impl<'s> Workspace<'s> {
+    /// The workspace at `root` (made when missing) for `holder`.
+    /// Only one process may have a local root open at a time (its state would be overwritten by
+    /// the other's); a second one is refused with [`WorkspaceError::Busy`].
+    pub fn open(root: &Path, server: &'s dyn Server, holder: Holder) -> Result<Workspace<'s>> {
+        let dir = root.join(crate::store::STATE_DIR);
+        std::fs::create_dir_all(&dir)?;
+        let guard = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("agent.lock"))?;
+        match guard.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(WorkspaceError::Busy(root.to_path_buf())),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let mut state = State::load(root)?;
+        // The records' check-outs are their account's leases: another account would see them all
+        // as lost, so a root with records is refused to anyone else. An empty one takes the new
+        // account.
+        match &state.account {
+            Some(recorded) if *recorded != holder.user && !state.files.is_empty() => {
+                return Err(WorkspaceError::OtherAccount { recorded: recorded.clone(), now: holder.user.clone() });
+            }
+            _ => state.account = Some(holder.user.clone()),
+        }
+        Ok(Workspace {
+            root: root.to_path_buf(),
+            server,
+            holder,
+            state,
+            locks: Vec::new(),
+            _guard: guard,
+            last_renewal: None,
+            stamp_key: None,
+            stamps: Vec::new(),
+        })
+    }
+
+    /// Keep this PC's check-outs alive (decided 2026-11-24): take each lease again, which
+    /// the server treats as its holder renewing it. Leases lapse on the server after a set time
+    /// (24 hours by default), so the agent renews whenever it runs, until the always-running agent
+    /// (M5) does it on a timer.
+    ///
+    /// A lease someone else now holds is reported, never taken back, and local files are never
+    /// touched. Taking back a lapsed lease is safe even if a newer version went in meanwhile: the
+    /// check-in is then refused as a stale base.
+    pub fn renew_leases(&mut self) -> Vec<Renewal> {
+        self.last_renewal = Some(std::time::Instant::now());
+        self.state
+            .files
+            .values()
+            .filter(|lf| lf.checked_out)
+            .map(|lf| match self.server.check_out(&lf.item, &self.holder) {
+                Ok(_) => Renewal::Renewed(lf.path.clone()),
+                Err(ServerError::LeasedByOther(l)) => Renewal::Lost { path: lf.path.clone(), holder: l.holder },
+                Err(e) => Renewal::Failed { path: lf.path.clone(), why: e.to_string() },
+            })
+            .collect()
+    }
+
+    /// [`Workspace::renew_leases`], when it hasn't run in this process for `every` (none ran yet
+    /// counts as due).
+    pub fn renew_leases_if_due(&mut self, every: std::time::Duration) -> Option<Vec<Renewal>> {
+        match self.last_renewal {
+            Some(at) if at.elapsed() < every => None,
+            _ => Some(self.renew_leases()),
+        }
+    }
+
+    /// Use these lock-file conventions (from [`Registry::lock_conventions`]) to keep from
+    /// replacing a file a program has open.
+    pub fn set_lock_conventions(&mut self, locks: Vec<Arc<dyn LockConvention>>) {
+        self.locks = locks;
+    }
+
+    /// Stamp designs under `key` with these readers and writers (from [`Registry::design_stamps`]):
+    /// at add, and compared at check-in. Without a key nothing is stamped or checked.
+    pub fn set_design_stamp(&mut self, key: Option<String>, stamps: Vec<Arc<dyn DesignStamp>>) {
+        self.stamp_key = key;
+        self.stamps = stamps;
+    }
+
+    /// The key and the stamp reader and writer for `path`'s type, when it is stamped.
+    fn stamper(&self, path: &ProjectPath) -> Option<(String, Arc<dyn DesignStamp>)> {
+        let key = self.stamp_key.clone()?;
+        let ext = path.file_name().rsplit_once('.')?.1.to_ascii_lowercase();
+        self.stamps.iter().find(|s| s.extensions().contains(&ext)).map(|s| (key, Arc::clone(s)))
+    }
+
+    /// Whether files like `path` get the PDM's design stamp.
+    pub fn stamps(&self, path: &ProjectPath) -> bool {
+        self.stamper(path).is_some()
+    }
+
+    /// The stamp in the local copy of `path`, as a record.
+    fn design_of_local(&self, path: &ProjectPath) -> DesignRecord {
+        match self.stamper(path) {
+            Some((key, stamp)) => match std::fs::read(self.local_path(path)) {
+                Ok(bytes) => stamp.read(&bytes, &key).into(),
+                Err(_) => DesignRecord::Unknown,
+            },
+            None => DesignRecord::Unknown,
+        }
+    }
+
+    /// Write `id` into the local design and check it reads back.
+    fn stamp_local(&self, path: &ProjectPath, key: &str, stamp: &Arc<dyn DesignStamp>, id: &str) -> Result<()> {
+        self.ensure_not_open(path)?;
+        let local = self.local_path(path);
+        let err = |why: String| WorkspaceError::Stamp { path: path.clone(), why };
+        stamp.write(&local, key, id).map_err(err)?;
+        match stamp.read(&std::fs::read(&local)?, key) {
+            StampRead::Stamped(s) if s == id => Ok(()),
+            other => Err(err(format!("it didn't read back after writing ({other:?})"))),
+        }
+    }
+
+    /// Refuse a check-in of a file that isn't the design its base version is: stamped as another
+    /// design, or with no stamp when the base had one, or with a stamp that doesn't read.
+    fn check_design(&self, path: &ProjectPath, lf: &LocalFile, bytes: &[u8]) -> Result<()> {
+        let Some((key, stamp)) = self.stamper(path) else { return Ok(()) };
+        let base = match &lf.design {
+            // Recorded before stamps were read: read the base version itself.
+            DesignRecord::Unknown => DesignRecord::from(stamp.read(&self.server.download(&lf.version)?, &key)),
+            known => known.clone(),
+        };
+        let other = |id: &str| {
+            self.state
+                .files
+                .values()
+                .find(|f| f.path.key() != path.key() && f.design == DesignRecord::Stamped(id.to_string()))
+                .map(|f| format!("it is stamped as the design of {}", f.path))
+                .unwrap_or_else(|| "it is stamped as another design".into())
+        };
+        let refuse = |why: String| Err(WorkspaceError::OtherDesign { path: path.clone(), why });
+        match (base, stamp.read(bytes, &key)) {
+            (_, StampRead::Unreadable(why)) => Err(WorkspaceError::Stamp { path: path.clone(), why: format!("it doesn't read ({why}), so the file can't be checked") }),
+            (DesignRecord::Stamped(a), StampRead::Stamped(b)) if a == b => Ok(()),
+            (DesignRecord::Stamped(_) | DesignRecord::Unstamped, StampRead::Stamped(b)) => refuse(other(&b)),
+            (DesignRecord::Stamped(_), StampRead::NotStamped) => refuse("it has no PDM stamp, and the version it started from had one".into()),
+            // Added before stamps: nothing to compare with.
+            (DesignRecord::Unstamped, StampRead::NotStamped) => Ok(()),
+            (DesignRecord::Unknown, _) => Err(WorkspaceError::Stamp {
+                path: path.clone(),
+                why: format!("the version it started from (v{}) doesn't read, so the file can't be checked", lf.number),
+            }),
+        }
+    }
+
+    /// For `checkin --other-design`: take the local file as the next version of `path`'s design
+    /// even though its stamp differs, by writing the item's design id into it (a new one when the
+    /// item had none). A person's explicit choice, so never offered to MCP clients.
+    pub fn restamp_as_this_design(&mut self, path: &ProjectPath) -> Result<()> {
+        let lf = self.state.get(path).cloned().ok_or_else(|| WorkspaceError::NotInPdm(path.clone()))?;
+        if !lf.checked_out {
+            return Err(WorkspaceError::NotCheckedOut(path.clone()));
+        }
+        let Some((key, stamp)) = self.stamper(path) else { return Ok(()) };
+        let base = match &lf.design {
+            DesignRecord::Unknown => DesignRecord::from(stamp.read(&self.server.download(&lf.version)?, &key)),
+            known => known.clone(),
+        };
+        let id = match base {
+            DesignRecord::Stamped(id) => id,
+            _ => crate::stamp::new_design_id(),
+        };
+        self.stamp_local(path, &key, &stamp, &id)?;
+        self.state.put(LocalFile { design: DesignRecord::Stamped(id), ..lf });
+        self.save_state()
+    }
+
+    /// Refuse when a program's lock file says the file is open.
+    fn ensure_not_open(&self, path: &ProjectPath) -> Result<()> {
+        let local = self.local_path(path);
+        let now = now_secs();
+        for conv in &self.locks {
+            let state = conv.read(&conv.lock_for(&local));
+            if state.is_open(now) {
+                let by = match state {
+                    LockState::Held(i) => format!("by {} on {}, {}", i.user, i.host, i.app),
+                    _ => "a lock file that doesn't read".into(),
+                };
+                return Err(WorkspaceError::OpenInProgram { path: path.clone(), by });
+            }
+        }
+        Ok(())
+    }
+
+    /// A local file at `path` that the agent has no record of: `Ok(true)` when it is exactly
+    /// `version` (it can be adopted), an error when it holds anything else, `Ok(false)` when
+    /// there is no file.
+    fn check_untracked(&self, path: &ProjectPath, version: &Version) -> Result<bool> {
+        match self.local_sha(path)? {
+            None => Ok(false),
+            Some(sha) if sha == version.sha256 => Ok(true),
+            Some(_) => Err(WorkspaceError::Untracked(path.clone())),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    pub fn holder(&self) -> &Holder {
+        &self.holder
+    }
+
+    pub fn server(&self) -> &'s dyn Server {
+        self.server
+    }
+
+    pub fn local_path(&self, path: &ProjectPath) -> PathBuf {
+        path.to_local(&self.root)
+    }
+
+    /// The project path of a local file (any spelling), or of a project path given as text.
+    pub fn resolve(&self, file_or_project_path: &Path) -> Result<ProjectPath> {
+        if file_or_project_path.is_absolute() || file_or_project_path.has_root() {
+            return ProjectPath::from_local(&self.root, file_or_project_path)
+                .ok_or_else(|| WorkspaceError::NotUnderRoot(file_or_project_path.to_path_buf()));
+        }
+        ProjectPath::new(&file_or_project_path.to_string_lossy()).map_err(WorkspaceError::Io)
+    }
+
+    fn local_sha(&self, path: &ProjectPath) -> Result<Option<String>> {
+        let local = self.local_path(path);
+        if !local.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(sha256_file(&local)?.0))
+    }
+
+    fn save_state(&self) -> Result<()> {
+        Ok(self.state.save(&self.root)?)
+    }
+
+    /// Record the local copy of `path` as `version` (the file is that version now), with the
+    /// design stamp it carries.
+    fn record(&mut self, path: &ProjectPath, version: &Version, checked_out: bool) {
+        let design = self.design_of_local(path);
+        self.state.put(LocalFile {
+            path: path.clone(),
+            item: version.item.clone(),
+            version: version.id.clone(),
+            number: version.number,
+            sha256: version.sha256.clone(),
+            checked_out,
+            design,
+        });
+    }
+
+    /// Put a local file under the PDM as a new item, version 1. It becomes read-only.
+    pub fn add(&mut self, path: &ProjectPath) -> Result<Item> {
+        if self.state.get(path).is_some() || self.server.find(path)?.is_some() {
+            return Err(WorkspaceError::AlreadyInPdm(path.clone()));
+        }
+        let local = self.local_path(path);
+        if !local.is_file() {
+            return Err(WorkspaceError::Missing(path.clone()));
+        }
+        // A new item is a new design: a new stamp, replacing any a Save As copied in. Written
+        // before the upload, so version 1 carries it.
+        if let Some((key, stamp)) = self.stamper(path) {
+            self.stamp_local(path, &key, &stamp, &crate::stamp::new_design_id())?;
+        }
+        let bytes = std::fs::read(&local)?;
+        let item = self.server.add(path, &bytes, &self.holder, &[])?;
+        self.record(path, &item.current, false);
+        set_read_only(&local, true)?;
+        self.save_state()?;
+        Ok(item)
+    }
+
+    /// Put a file that the agent makes (a part of a model split) into the PDM at `path`, with
+    /// `links`, and keep it here read-only.
+    ///
+    /// - Not in the PDM: refused when a local file is at `path`. Else the bytes are written, added
+    ///   as version 1 with the links, and recorded. A failed add removes the written file.
+    /// - In the PDM with the same SHA-256 as its newest version: nothing is sent. The local copy
+    ///   is brought to that version when it is missing or older.
+    /// - In the PDM with other bytes: checked out, checked in with the links (no lease kept), and
+    ///   the local copy becomes the new version. A failed check-in gives the lease back.
+    ///
+    /// Refused, with nothing sent, when the file is checked out here, when it was changed here
+    /// without a check-out, or when a local file is there with no record and other bytes than the
+    /// newest version.
+    pub fn put_generated(&mut self, path: &ProjectPath, bytes: &[u8], links: &[Link]) -> Result<Generated> {
+        let local = self.local_path(path);
+        let Some(item) = self.server.find(path)? else {
+            if self.local_sha(path)?.is_some() {
+                return Err(WorkspaceError::Untracked(path.clone()));
+            }
+            replace_file(&local, bytes, false)?;
+            return match self.server.add(path, bytes, &self.holder, links) {
+                Ok(item) => {
+                    self.record(path, &item.current, false);
+                    set_read_only(&local, true)?;
+                    self.save_state()?;
+                    Ok(Generated::Added(item))
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&local);
+                    Err(e.into())
+                }
+            };
+        };
+
+        let lf = self.state.get(path).cloned();
+        if lf.as_ref().is_some_and(|lf| lf.checked_out) {
+            return Err(WorkspaceError::CheckedOut(path.clone()));
+        }
+        let local_sha = self.local_sha(path)?;
+        match &lf {
+            Some(lf) if local_sha.as_deref().is_some_and(|sha| sha != lf.sha256) => {
+                return Err(WorkspaceError::ChangedWithoutCheckOut(path.clone()));
+            }
+            None => {
+                self.check_untracked(path, &item.current)?;
+            }
+            Some(_) => {}
+        }
+
+        if item.current.sha256 == sha256_bytes(bytes) {
+            if local_sha.as_deref() == Some(item.current.sha256.as_str()) {
+                set_read_only(&local, true)?;
+            } else {
+                self.download_to(path, &item.current, true)?;
+            }
+            // The links point back at the source (the design): they are not fetched here.
+            self.record(path, &item.current, false);
+            self.save_state()?;
+            return Ok(Generated::Unchanged(item.current));
+        }
+
+        if local.exists() {
+            self.ensure_not_open(path)?;
+        }
+        self.server.check_out(&item.id, &self.holder)?;
+        let version = match self.server.check_in(&item.id, &item.current.id, bytes, &self.holder, links, false) {
+            Ok(version) => version,
+            Err(e) => {
+                let _ = self.server.release(&item.id, &self.holder);
+                return Err(e.into());
+            }
+        };
+        replace_file(&local, bytes, true)?;
+        self.record(path, &version, false);
+        self.save_state()?;
+        Ok(Generated::NewVersion(version))
+    }
+
+    /// Bring the local copy to the current version, read-only, with its linked files.
+    pub fn get_latest(&mut self, path: &ProjectPath) -> Result<Version> {
+        let item = self.server.find(path)?.ok_or_else(|| WorkspaceError::NotInPdm(path.clone()))?;
+        match self.state.get(path).cloned() {
+            Some(lf) => {
+                if lf.checked_out {
+                    return Err(WorkspaceError::CheckedOut(path.clone()));
+                }
+                if self.local_sha(path)?.is_some_and(|sha| sha != lf.sha256) {
+                    return Err(WorkspaceError::ChangedWithoutCheckOut(path.clone()));
+                }
+            }
+            // No record (a new computer, or the record was lost): a file already there is adopted
+            // when it is this version, and never replaced when it isn't.
+            None => {
+                self.check_untracked(path, &item.current)?;
+            }
+        }
+        if self.local_sha(path)?.as_deref() == Some(item.current.sha256.as_str()) {
+            set_read_only(&self.local_path(path), true)?;
+        } else {
+            self.download_to(path, &item.current, true)?;
+        }
+        self.record(path, &item.current, false);
+        self.fetch_links(&item.current, &mut BTreeSet::new())?;
+        self.save_state()?;
+        Ok(item.current)
+    }
+
+    /// Take the lease and make the local copy writable at the current version.
+    pub fn check_out(&mut self, path: &ProjectPath) -> Result<CheckedOut> {
+        let item = self.server.find(path)?.ok_or_else(|| WorkspaceError::NotInPdm(path.clone()))?;
+        let existing = self.state.get(path).cloned();
+        let local_sha = self.local_sha(path)?;
+        let changed = matches!((&existing, &local_sha), (Some(lf), Some(sha)) if *sha != lf.sha256);
+        if let Some(lf) = &existing
+            && !lf.checked_out
+            && changed
+        {
+            return Err(WorkspaceError::ChangedWithoutCheckOut(path.clone()));
+        }
+        // No record: adopt a file that is exactly the current version; refuse anything else
+        // before the lease is taken.
+        let adopt = existing.is_none() && self.check_untracked(path, &item.current)?;
+        self.server.check_out(&item.id, &self.holder)?;
+
+        let local = self.local_path(path);
+        let mut kept_changes_from = None;
+        match &existing {
+            // Changes on an older version stay; check-in will say the base is stale.
+            Some(lf) if changed => {
+                if lf.version != item.current.id {
+                    kept_changes_from = Some(lf.number);
+                }
+                set_read_only(&local, false)?;
+                self.state.put(LocalFile { checked_out: true, ..lf.clone() });
+            }
+            Some(lf) if local_sha.is_some() && lf.version == item.current.id => {
+                set_read_only(&local, false)?;
+                self.record(path, &item.current, true);
+            }
+            None if adopt => {
+                set_read_only(&local, false)?;
+                self.record(path, &item.current, true);
+            }
+            _ => {
+                if let Err(e) = self.download_to(path, &item.current, false) {
+                    let _ = self.server.release(&item.id, &self.holder);
+                    return Err(e);
+                }
+                self.record(path, &item.current, true);
+            }
+        }
+        self.fetch_links(&item.current, &mut BTreeSet::new())?;
+        self.save_state()?;
+        Ok(CheckedOut { path: local, number: item.current.number, kept_changes_from })
+    }
+
+    /// Upload the local file as a new version and make it read-only again (unless `keep`).
+    /// `confirm_saved` is asked only when no connector can tell whether the file is saved; it
+    /// gets the file and the reason, and answers whether the user confirms it is saved.
+    pub fn check_in(
+        &mut self,
+        path: &ProjectPath,
+        registry: &mut Registry,
+        confirm_saved: &mut dyn FnMut(&Path, &str) -> bool,
+        keep: bool,
+    ) -> Result<CheckIn> {
+        let lf = self.state.get(path).cloned().ok_or_else(|| WorkspaceError::NotInPdm(path.clone()))?;
+        if !lf.checked_out {
+            return Err(WorkspaceError::NotCheckedOut(path.clone()));
+        }
+        let local = self.local_path(path);
+        if !local.is_file() {
+            return Err(WorkspaceError::Missing(path.clone()));
+        }
+        match saved_check(registry, &local) {
+            SavedCheck::Saved => {}
+            SavedCheck::Unsaved { document, connector } => return Err(WorkspaceError::Unsaved { path: path.clone(), document, connector }),
+            SavedCheck::CantTell(why) => {
+                if !confirm_saved(&local, &why) {
+                    return Err(WorkspaceError::NotConfirmedSaved { path: path.clone(), why });
+                }
+            }
+        }
+        let bytes = std::fs::read(&local)?;
+        if sha256_bytes(&bytes) == lf.sha256 {
+            if !keep {
+                self.server.release(&lf.item, &self.holder)?;
+                set_read_only(&local, true)?;
+            }
+            self.state.put(LocalFile { checked_out: keep, ..lf });
+            self.save_state()?;
+            return Ok(CheckIn::Unchanged);
+        }
+        self.check_design(path, &lf, &bytes)?;
+        let version = self.server.check_in(&lf.item, &lf.version, &bytes, &self.holder, &[], keep)?;
+        self.record(path, &version, keep);
+        if !keep {
+            set_read_only(&local, true)?;
+        }
+        self.save_state()?;
+        Ok(CheckIn::NewVersion(version))
+    }
+
+    /// Give the lease back. Local changes are an error unless `discard`, which puts the version
+    /// back. A discard first moves the changed file to `.pdm-agent/recovered/`, and returns where
+    /// it went (`None` when no changed file was there).
+    pub fn undo_check_out(&mut self, path: &ProjectPath, discard: bool) -> Result<Option<PathBuf>> {
+        let lf = self.state.get(path).cloned().ok_or_else(|| WorkspaceError::NotInPdm(path.clone()))?;
+        if !lf.checked_out {
+            return Err(WorkspaceError::NotCheckedOut(path.clone()));
+        }
+        let kept = match self.local_sha(path)? {
+            Some(sha) if sha == lf.sha256 => {
+                set_read_only(&self.local_path(path), true)?;
+                None
+            }
+            Some(_) if !discard => return Err(WorkspaceError::LocalChanges(path.clone())),
+            Some(_) => {
+                self.ensure_not_open(path)?;
+                let version = self.server.version_of(&lf.item, &lf.version)?;
+                let bytes = self.fetch_checked(&version)?;
+                let keep_to = recovered_path(&self.root, &crate::lock::utc_now().replace(':', ""), path);
+                if let Err(e) = replace_file_keeping_old(&self.local_path(path), &bytes, true, &keep_to) {
+                    // A file at keep_to after any error but AlreadyExists is the user's file, moved aside.
+                    // AlreadyExists means an earlier copy is there and the user's file was not touched.
+                    if e.kind() != std::io::ErrorKind::AlreadyExists && keep_to.try_exists().unwrap_or(true) {
+                        return Err(WorkspaceError::KeptCopy { kept: keep_to, cause: Box::new(e.into()) });
+                    }
+                    return Err(e.into());
+                }
+                Some(keep_to)
+            }
+            None => {
+                let version = self.server.version_of(&lf.item, &lf.version)?;
+                self.download_to(path, &version, true)?;
+                None
+            }
+        };
+        match self.release_and_forget(&lf) {
+            Ok(()) => Ok(kept),
+            Err(cause) => match kept {
+                Some(kept) => Err(WorkspaceError::KeptCopy { kept, cause: Box::new(cause) }),
+                None => Err(cause),
+            },
+        }
+    }
+
+    /// Give the lease back and record the file as not checked out. Saves the state.
+    fn release_and_forget(&mut self, lf: &LocalFile) -> Result<()> {
+        self.server.release(&lf.item, &self.holder)?;
+        self.state.put(LocalFile { checked_out: false, ..lf.clone() });
+        self.save_state()?;
+        Ok(())
+    }
+
+    /// Every local copy, compared with its version and with the server.
+    pub fn status(&self) -> Result<Vec<Status>> {
+        let mut out = Vec::new();
+        for lf in self.state.files.values() {
+            let local = match self.local_sha(&lf.path)? {
+                None => LocalState::Missing,
+                Some(sha) if sha == lf.sha256 => LocalState::Unchanged,
+                Some(_) => LocalState::Changed,
+            };
+            let (server_number, leased_by) = match self.server.item(&lf.item) {
+                Ok(item) => {
+                    let other = item.lease.filter(|l| l.holder != self.holder).map(|l| l.holder);
+                    (Some(item.current.number), other)
+                }
+                Err(_) => (None, None),
+            };
+            out.push(Status {
+                path: lf.path.clone(),
+                item: lf.item.clone(),
+                local,
+                checked_out: lf.checked_out,
+                number: lf.number,
+                server_number,
+                leased_by,
+            });
+        }
+        Ok(out)
+    }
+
+    fn download_to(&self, path: &ProjectPath, version: &Version, read_only: bool) -> Result<()> {
+        if self.local_path(path).exists() {
+            self.ensure_not_open(path)?;
+        }
+        let bytes = self.fetch_checked(version)?;
+        replace_file(&self.local_path(path), &bytes, read_only)?;
+        Ok(())
+    }
+
+    /// The bytes of `version`, checked against its SHA-256.
+    fn fetch_checked(&self, version: &Version) -> Result<Vec<u8>> {
+        let bytes = self.server.download(&version.id)?;
+        let actual = sha256_bytes(&bytes);
+        if actual != version.sha256 {
+            return Err(ServerError::HashMismatch { expected: version.sha256.clone(), actual }.into());
+        }
+        Ok(bytes)
+    }
+
+    /// Fetch the linked versions a version names, when their files aren't local yet. A linked file
+    /// that is already here is left as it is (it may be checked out, or another version).
+    fn fetch_links(&mut self, version: &Version, seen: &mut BTreeSet<String>) -> Result<()> {
+        for link in &version.links {
+            if !seen.insert(link.version.clone()) {
+                continue;
+            }
+            let item = self.server.item(&link.item)?;
+            if self.state.get(&item.path).is_some() || self.local_path(&item.path).exists() {
+                continue;
+            }
+            let linked = self.server.version_of(&link.item, &link.version)?;
+            self.download_to(&item.path, &linked, true)?;
+            self.record(&item.path, &linked, false);
+            self.fetch_links(&linked, seen)?;
+        }
+        Ok(())
+    }
+}
+
+/// Where a discard keeps the changed file: `<root>/.pdm-agent/recovered/<stamp>/<project path>`,
+/// or `<stamp>-2`, `<stamp>-3` and so on when that file exists.
+fn recovered_path(root: &Path, stamp: &str, path: &ProjectPath) -> PathBuf {
+    let recovered = root.join(crate::store::STATE_DIR).join(RECOVERED_DIR);
+    let mut n = 1u32;
+    loop {
+        let folder = if n == 1 { stamp.to_string() } else { format!("{stamp}-{n}") };
+        let kept = path.to_local(&recovered.join(folder));
+        if !kept.exists() {
+            return kept;
+        }
+        n += 1;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_existing_kept_file_gets_a_suffixed_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let bracket = ProjectPath::new("Project A/Bracket.sc").unwrap();
+        let base = root.path().join(crate::store::STATE_DIR).join(RECOVERED_DIR);
+        let first = recovered_path(root.path(), "2026-11-30T171526Z", &bracket);
+        assert_eq!(first, base.join("2026-11-30T171526Z").join("Project A").join("Bracket.sc"));
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        std::fs::write(&first, b"x").unwrap();
+        let second = recovered_path(root.path(), "2026-11-30T171526Z", &bracket);
+        assert_eq!(second, base.join("2026-11-30T171526Z-2").join("Project A").join("Bracket.sc"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod judge_tests {
+    use super::*;
+    use crate::lock::LockInfo;
+
+    const NOW: u64 = 1000;
+    const FILE: &str = "Project A/Bracket.sc";
+
+    fn doc(name: &str, dirty: Option<bool>) -> OpenDocument {
+        OpenDocument { name: name.into(), path: None, dirty, read_only: None, active: true }
+    }
+
+    /// A lock that reads, from a program that wrote `pid`, last refreshed at `refreshed`.
+    fn held(pid: Option<u32>, refreshed: u64) -> LockState {
+        LockState::Held(LockInfo { user: "u".into(), host: "h".into(), app: "SolidCraft".into(), opened: 0, refreshed, stale_after: 180, pid })
+    }
+
+    fn view<'a>(lock: Option<&'a LockState>, docs: &'a [OpenDocument], reachable: Option<u32>, others: Option<&'a [u32]>) -> ProgramView<'a> {
+        ProgramView { connector: "solidcraft", lock, documents: Ok(docs), reachable_pid: reachable, other_windows: others }
+    }
+
+    fn judge(v: &ProgramView<'_>) -> SavedCheck {
+        judge_saved(Path::new(FILE), v, NOW)
+    }
+
+    #[test]
+    fn a_dirty_tab_in_the_reachable_window_is_unsaved() {
+        let lock = held(Some(10), NOW);
+        let docs = [doc("Bracket", Some(true))];
+        let v = view(Some(&lock), &docs, Some(10), None);
+        assert_eq!(judge(&v), SavedCheck::Unsaved { document: "Bracket".into(), connector: "solidcraft".into() });
+    }
+
+    #[test]
+    fn a_clean_tab_in_the_reachable_window_is_saved() {
+        let lock = held(Some(10), NOW);
+        let docs = [doc("Bracket", Some(false))];
+        let v = view(Some(&lock), &docs, Some(10), None);
+        assert_eq!(judge(&v), SavedCheck::Saved);
+    }
+
+    #[test]
+    fn a_lock_from_a_window_the_agent_cannot_reach_is_cant_tell() {
+        let lock = held(Some(11), NOW);
+        let docs = [doc("Bracket", Some(false))];
+        let v = view(Some(&lock), &docs, Some(10), None);
+        let result = judge(&v);
+        assert!(matches!(&result, SavedCheck::CantTell(why) if why.contains("cannot reach (process 11)")), "{result:?}");
+    }
+
+    #[test]
+    fn a_channel_error_is_cant_tell_never_saved() {
+        let lock = held(Some(10), NOW);
+        let v = ProgramView {
+            connector: "solidcraft",
+            lock: Some(&lock),
+            documents: Err("solidcraft: busy".into()),
+            reachable_pid: Some(10),
+            other_windows: None,
+        };
+        assert_eq!(judge(&v), SavedCheck::CantTell("solidcraft: busy".into()));
+    }
+
+    #[test]
+    fn a_lock_convention_with_no_lock_ignores_a_tab_of_the_same_name() {
+        let lock = LockState::Absent;
+        let docs = [doc("Bracket", Some(true))];
+        let v = view(Some(&lock), &docs, None, None);
+        assert_eq!(judge(&v), SavedCheck::Saved);
+    }
+
+    #[test]
+    fn without_a_lock_convention_a_tab_of_the_same_name_counts() {
+        let docs = [doc("Bracket", Some(true))];
+        let v = view(None, &docs, None, None);
+        assert_eq!(judge(&v), SavedCheck::Unsaved { document: "Bracket".into(), connector: "solidcraft".into() });
+    }
+
+    #[test]
+    fn other_windows_that_cannot_be_reached_make_an_unmatched_file_cant_tell() {
+        let lock = LockState::Absent;
+        let docs = [doc("Other", Some(false))];
+        let others = [17560u32];
+        let v = view(Some(&lock), &docs, None, Some(&others[..]));
+        let result = judge(&v);
+        assert!(matches!(&result, SavedCheck::CantTell(why) if why.contains("17560")), "{result:?}");
+    }
+
+    #[test]
+    fn no_other_windows_or_unknown_other_windows_is_saved() {
+        let lock = LockState::Absent;
+        let docs = [doc("Other", Some(false))];
+        let none: &[u32] = &[];
+        assert_eq!(judge(&view(Some(&lock), &docs, None, Some(none))), SavedCheck::Saved);
+        assert_eq!(judge(&view(Some(&lock), &docs, None, None)), SavedCheck::Saved);
+    }
+
+    #[test]
+    fn a_live_lock_with_no_matching_tab_asks_the_user() {
+        let lock = held(None, NOW);
+        let docs: [OpenDocument; 0] = [];
+        let v = view(Some(&lock), &docs, None, None);
+        let result = judge(&v);
+        assert!(matches!(&result, SavedCheck::CantTell(why) if why.contains("lock file")), "{result:?}");
+    }
+
+    #[test]
+    fn a_matching_tab_that_does_not_say_is_cant_tell() {
+        let docs = [doc("Bracket", None)];
+        let v = view(None, &docs, None, None);
+        assert!(matches!(judge(&v), SavedCheck::CantTell(_)));
+    }
+
+    #[test]
+    fn a_stale_lock_counts_as_not_live() {
+        let lock = held(Some(10), 100);
+        let docs = [doc("Bracket", Some(true))];
+        let v = view(Some(&lock), &docs, Some(10), None);
+        assert_eq!(judge(&v), SavedCheck::Saved);
+    }
+}

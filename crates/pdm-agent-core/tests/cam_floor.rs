@@ -1,0 +1,273 @@
+//! The shop floor (decided 2026-11-25): floor staff are viewers; they pull the programs the PE
+//! released; a floor edit stays on the floor (logged with its lines, never sent as the program). With
+//! the development server answering as a viewer:
+//! CAM building and posting are refused before anything happens; only released programs are seen
+//! and pulled, byte for byte and read-only; a pulled copy changed here is noticed and never
+//! overwritten without `replace`; a withdrawn release and a newer release of the job are reported.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use pdm_agent_core::cam::{CamError, CamRecords, PulledState, check_job, post_job, pull_program, pulled_status, push_to_cam, refresh_pinned, withdrawn_pulls};
+use pdm_agent_core::fsutil::set_read_only;
+use pdm_agent_core::hash::sha256_bytes;
+use pdm_agent_core::paths::ProjectPath;
+use pdm_agent_core::registry::Registry;
+use pdm_agent_core::server::{CamEvent, CamRecord, Holder, MemoryServer, Server};
+use pdm_agent_core::workspace::Workspace;
+
+fn p(s: &str) -> ProjectPath {
+    ProjectPath::new(s).unwrap()
+}
+
+fn floor() -> Holder {
+    Holder { user: "floor".into(), host: "ROUTER-PC".into() }
+}
+
+/// A posted program's record on the server, as the PE's agent would have sent it.
+fn posted(server: &MemoryServer, job: &str, name: &str, bytes: &[u8]) -> String {
+    let id = CamRecord::new_id();
+    let record = CamRecord {
+        id: id.clone(),
+        event: CamEvent::Posted { program: format!("{}/{name}", job.rsplit_once('/').unwrap().0), sha256: sha256_bytes(bytes), size: bytes.len() as u64 },
+        job: p(job),
+        piece: None,
+        posts: Vec::new(),
+        machines: vec!["Router.mch".into()],
+        connector: "camcraft".into(),
+        connector_version: "0.26.0".into(),
+        shop_checked: true,
+        warnings: Vec::new(),
+        workstation: "PE-PC".into(),
+        at: 1_795_600_000,
+    };
+    server.record_cam(&record, Some(bytes)).unwrap();
+    id
+}
+
+#[test]
+fn a_viewer_is_refused_cam_work_before_anything_happens() {
+    let (root, server) = (tempfile::tempdir().unwrap(), MemoryServer::new());
+    let ws = Workspace::open(root.path(), &server, floor()).unwrap();
+    let mut reg = Registry::new(Vec::new());
+    server.set_role(Some("viewer"));
+    let refused = |e: CamError| matches!(&e, CamError::NotAllowed(why) if why.contains("for editors (the PE)") && why.contains("cam-pull"));
+    assert!(refused(push_to_cam(&ws, &mut reg, &p("CAM"), &p("A/Cube.obj"), None, None).unwrap_err()));
+    assert!(refused(post_job(&ws, &mut reg, None, &p("CAM/A/Cube/Cube.camproj"), &root.path().join("x.sbp"), None, None).unwrap_err()));
+    assert!(refused(refresh_pinned(&ws, &mut reg, &p("A/Cube.obj")).unwrap_err()));
+    assert!(refused(check_job(&ws, &mut reg, &p("Shop"), &p("CAM/A/Cube/Cube.camproj"), None).unwrap_err()));
+    assert!(!root.path().join("x.sbp").exists());
+    // An editor (the PE) gets past the role check (to the next refusal: no such piece).
+    server.set_role(Some("editor"));
+    assert!(matches!(push_to_cam(&ws, &mut reg, &p("CAM"), &p("A/Cube.obj"), None, None).unwrap_err(), CamError::NotInPdm(_)));
+}
+
+#[test]
+fn the_floor_pulls_released_programs_and_notices_floor_edits_withdrawals_and_newer_releases() {
+    let (root, server, floor_dir) = (tempfile::tempdir().unwrap(), MemoryServer::new(), tempfile::tempdir().unwrap());
+    let ws = Workspace::open(root.path(), &server, floor()).unwrap();
+    let job = "CAM/A/Cube/Cube.camproj";
+    let first = posted(&server, job, "Cube.sbp", b"G0 X0 ; first");
+    let test_post = posted(&server, job, "Cube-test.sbp", b"G0 X9 ; a test post");
+    server.set_role(Some("viewer"));
+    assert!(server.cam_programs(None).unwrap().is_empty(), "nothing released yet: the floor sees nothing");
+    let dest = floor_dir.path().join("Cube.sbp");
+    assert!(pull_program(&ws, &first, &dest, false).is_err(), "an unreleased program isn't pulled");
+    assert!(!dest.exists());
+
+    server.set_released(&first, true).unwrap();
+    assert_eq!(server.cam_programs(None).unwrap().iter().map(|p| p.id.clone()).collect::<Vec<_>>(), std::slice::from_ref(&first), "the test post stays hidden");
+    let pulled = pull_program(&ws, &first, &dest, false).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"G0 X0 ; first");
+    assert!(std::fs::metadata(&dest).unwrap().permissions().readonly(), "pulled read-only");
+    assert_eq!(pulled.record, first);
+    let state = |ws: &Workspace| pulled_status(ws).unwrap()[0].1.clone();
+    assert_eq!(state(&ws), [PulledState::AsReleased]);
+    assert!(pull_program(&ws, &first, &dest, false).is_ok(), "pulling again over its own unchanged copy is fine");
+
+    // A one-time change on the floor: noticed, kept, never overwritten without `replace`.
+    set_read_only(&dest, false).unwrap();
+    std::fs::write(&dest, b"G0 X0 ; feed slowed on the floor").unwrap();
+    assert_eq!(state(&ws), [PulledState::ChangedHere]);
+    let e = pull_program(&ws, &first, &dest, false).unwrap_err();
+    assert!(e.to_string().contains("changed on this PC") && e.to_string().contains("--replace"), "{e}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"G0 X0 ; feed slowed on the floor");
+    pull_program(&ws, &first, &dest, true).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"G0 X0 ; first");
+    assert_eq!(state(&ws), [PulledState::AsReleased]);
+
+    // The PE releases a newer program for the job, then withdraws the first.
+    server.set_released(&test_post, true).unwrap();
+    assert!(matches!(&state(&ws)[..], [PulledState::NewerRelease(p)] if p.id == test_post));
+    server.set_released(&first, false).unwrap();
+    assert!(matches!(&state(&ws)[..], [PulledState::NoLongerReleased(_)]), "{:?}", state(&ws));
+
+    // A file the agent didn't pull isn't overwritten without `replace`.
+    let other = floor_dir.path().join("Cube-test.sbp");
+    std::fs::write(&other, b"someone's own file").unwrap();
+    let e = pull_program(&ws, &test_post, &other, false).unwrap_err();
+    assert!(e.to_string().contains("didn't pull it"), "{e}");
+    pull_program(&ws, &test_post, &other, true).unwrap();
+    assert_eq!(std::fs::read(&other).unwrap(), b"G0 X9 ; a test post");
+    assert_eq!(CamRecords::load(root.path()).unwrap().pulled.len(), 2);
+}
+
+/// What the always-running agent warns about: pulled copies still here whose program was
+/// withdrawn, for a viewer (who can't see it any more) and an editor (who sees it withdrawn);
+/// not a copy that is gone, and nothing while it is released.
+#[test]
+fn withdrawn_programs_with_a_copy_here_are_found() {
+    let (root, server, floor_dir) = (tempfile::tempdir().unwrap(), MemoryServer::new(), tempfile::tempdir().unwrap());
+    let ws = Workspace::open(root.path(), &server, floor()).unwrap();
+    let job = "CAM/A/Cube/Cube.camproj";
+    let (kept, gone) = (posted(&server, job, "Cube.sbp", b"G0 X1"), posted(&server, job, "Cube-2.sbp", b"G0 X2"));
+    server.set_released(&kept, true).unwrap();
+    server.set_released(&gone, true).unwrap();
+    server.set_role(Some("viewer"));
+    pull_program(&ws, &kept, &floor_dir.path().join("Cube.sbp"), false).unwrap();
+    let gone_file = floor_dir.path().join("Cube-2.sbp");
+    pull_program(&ws, &gone, &gone_file, false).unwrap();
+    set_read_only(&gone_file, false).unwrap();
+    std::fs::remove_file(&gone_file).unwrap();
+    assert!(withdrawn_pulls(&ws).unwrap().is_empty(), "both released");
+    server.set_released(&kept, false).unwrap();
+    server.set_released(&gone, false).unwrap();
+    let found = withdrawn_pulls(&ws).unwrap();
+    assert_eq!(found.iter().map(|(p, s)| (p.record.clone(), s.clone())).collect::<Vec<_>>(), [(kept.clone(), "withdrawn".to_string())], "the gone copy isn't warned about");
+    server.set_role(Some("editor"));
+    assert_eq!(withdrawn_pulls(&ws).unwrap()[0].1, "withdrawn", "an editor sees it withdrawn too");
+}
+
+/// The name a record carries (or an MCP client gives) can't point outside the floor folder.
+#[test]
+fn only_plain_file_names_go_in_the_floor_folder() {
+    for good in ["Cube.sbp", " Cube-2.nc ", "plate v2.tap"] {
+        assert!(pdm_agent_core::cam::plain_program_name(good).is_ok(), "{good}");
+    }
+    for bad in ["", "..", ".hidden.sbp", "D:x.sbp", "../x.sbp", "sub/x.sbp", "sub\\x.sbp", "noextension", "x.", "a\u{7}.sbp", &"x".repeat(121)] {
+        assert!(pdm_agent_core::cam::plain_program_name(bad).is_err(), "{bad:?}");
+    }
+}
+
+
+/// The changed lines between two programs: removed lines with their old numbers, added lines with
+/// their new ones; tabs kept, line ends ignored; too many to list gives the counts only.
+#[test]
+fn the_lines_a_floor_edit_changed() {
+    use pdm_agent_core::cam::line_diff;
+    let d = line_diff(b"G0 X0\r\nMS,2.0\r\nJ2,1,1\r\n", b"G0 X0\nMS,1.5\t' slowed\nJ2,1,1\n");
+    let shown: Vec<String> = d.lines.clone().unwrap().iter().map(|l| format!("{}{} {}", l.op, l.at, l.text)).collect();
+    assert_eq!(shown, ["-2 MS,2.0", "+2 MS,1.5\t' slowed"]);
+    assert_eq!((d.added, d.removed), (1, 1));
+    let d = line_diff(b"a\nb\nc\n", b"a\nb\nx\ny\nc\n");
+    assert_eq!(d.lines.unwrap().iter().map(|l| format!("{}{}", l.op, l.at)).collect::<Vec<_>>(), ["+3", "+4"]);
+    let d = line_diff(b"a\nb\nc\nd\n", b"a\nd\n");
+    assert_eq!((d.added, d.removed), (0, 2));
+    assert_eq!(line_diff(b"same\n", b"same\n").lines.unwrap(), []);
+    let big_old: String = (0..3000).map(|i| format!("old {i}\n")).collect();
+    let big_new: String = (0..3000).map(|i| format!("new {i}\n")).collect();
+    let d = line_diff(big_old.as_bytes(), big_new.as_bytes());
+    assert!(d.lines.is_none() && d.note.contains("too large to list") && d.added == 3000 && d.removed == 3000, "{d:?}");
+}
+
+/// A floor edit (decided 2026-11-25): logged once per edited state, after the file settles, with
+/// the lines changed; recorded on the server for the PE, never the edited program; an edit after
+/// a withdrawal is still logged; without the program as pulled, the lines aren't listed.
+#[test]
+fn floor_edits_are_logged_once_each_and_recorded_for_the_pe() {
+    use pdm_agent_core::cam::{log_floor_edits, send_cam_records};
+    use std::time::Duration;
+    let (root, server, floor_dir) = (tempfile::tempdir().unwrap(), MemoryServer::new(), tempfile::tempdir().unwrap());
+    let ws = Workspace::open(root.path(), &server, floor()).unwrap();
+    let id = posted(&server, "CAM/A/Cube/Cube.camproj", "Cube.sbp", b"G0 X0\nMS,2.0\nJ2,1,1\n");
+    server.set_released(&id, true).unwrap();
+    server.set_role(Some("viewer"));
+    let dest = floor_dir.path().join("Cube.sbp");
+    pull_program(&ws, &id, &dest, false).unwrap();
+    assert!(log_floor_edits(&ws, Duration::ZERO).unwrap().is_empty(), "nothing changed");
+
+    set_read_only(&dest, false).unwrap();
+    std::fs::write(&dest, b"G0 X0\nMS,1.5\nJ2,1,1\n").unwrap();
+    assert!(log_floor_edits(&ws, Duration::from_secs(3600)).unwrap().is_empty(), "just saved: not logged until it settles");
+    let found = log_floor_edits(&ws, Duration::ZERO).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].added, found[0].removed, found[0].listed), (Some(1), Some(1), true));
+    let lines = std::fs::read_to_string(&found[0].lines_file).unwrap();
+    assert!(lines.contains("-      2  MS,2.0") && lines.contains("+      2  MS,1.5"), "{lines}");
+    assert!(found[0].log_line("ROUTER-PC").contains("the program isn't sent"));
+    assert!(log_floor_edits(&ws, Duration::ZERO).unwrap().is_empty(), "the same edited state is logged once");
+
+    let sent = send_cam_records(&ws).unwrap();
+    assert_eq!((sent.sent, sent.refused.len()), (1, 0), "{sent:?}");
+    let kept = server.cam_records();
+    match &kept.last().unwrap().event {
+        CamEvent::FloorEdit { program_record, lines, sha256_before, .. } => {
+            assert_eq!(program_record, &id);
+            assert_eq!(sha256_before, &sha256_bytes(b"G0 X0\nMS,2.0\nJ2,1,1\n"));
+            assert_eq!(lines.as_ref().unwrap().len(), 2);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(server.cam_program_bytes(&id).unwrap(), b"G0 X0\nMS,2.0\nJ2,1,1\n", "the program on the server is unchanged");
+
+    // Withdrawn, then edited again: still logged (the copy is still here).
+    server.set_released(&id, false).unwrap();
+    std::fs::write(&dest, b"G0 X0\nMS,1.0\nJ2,1,1\n").unwrap();
+    assert_eq!(log_floor_edits(&ws, Duration::ZERO).unwrap().len(), 1);
+    // Without the program as pulled (and the server no longer showing it): counts unknown, said so.
+    std::fs::remove_dir_all(root.path().join(".pdm-agent").join("cam-pulled")).unwrap();
+    std::fs::write(&dest, b"G0 X0\nMS,0.5\nJ2,1,1\n").unwrap();
+    let found = log_floor_edits(&ws, Duration::ZERO).unwrap();
+    assert!(found[0].added.is_none() && !found[0].listed && found[0].note.contains("wasn't at hand"), "{:?}", found[0]);
+    assert_eq!(send_cam_records(&ws).unwrap().sent, 2, "both later edits recorded");
+}
+
+/// Two jobs can post a program with the same file name. The floor file holds one of them: a pull
+/// of the other job is refused (naming both jobs) unless `replace`, and the refusal changes
+/// nothing: the bytes and the record still belong to the first job.
+#[test]
+fn another_jobs_program_is_refused_on_the_floor_unless_replaced() {
+    let (root, server, floor_dir) = (tempfile::tempdir().unwrap(), MemoryServer::new(), tempfile::tempdir().unwrap());
+    let ws = Workspace::open(root.path(), &server, floor()).unwrap();
+    let (cube, bolt) = (posted(&server, "CAM/A/Cube/Cube.camproj", "Sheet 1.sbp", b"G0 X1 ; cube"), posted(&server, "CAM/A/Bolt/Bolt.camproj", "Sheet 1.sbp", b"G0 X2 ; bolt"));
+    server.set_released(&cube, true).unwrap();
+    server.set_released(&bolt, true).unwrap();
+    server.set_role(Some("viewer"));
+    let dest = floor_dir.path().join("Sheet 1.sbp");
+    pull_program(&ws, &cube, &dest, false).unwrap();
+
+    let e = pull_program(&ws, &bolt, &dest, false).unwrap_err().to_string();
+    assert!(e.contains("CAM/A/Cube/Cube.camproj") && e.contains("CAM/A/Bolt/Bolt.camproj"), "{e}");
+    assert!(e.contains("--replace") && e.contains("another name"), "{e}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"G0 X1 ; cube");
+    let records = CamRecords::load(root.path()).unwrap();
+    assert_eq!(records.pulled.len(), 1);
+    assert_eq!(records.pulled[0].job, "CAM/A/Cube/Cube.camproj");
+
+    let pulled = pull_program(&ws, &bolt, &dest, true).unwrap();
+    assert_eq!(pulled.job, "CAM/A/Bolt/Bolt.camproj");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"G0 X2 ; bolt");
+    let records = CamRecords::load(root.path()).unwrap();
+    assert_eq!(records.pulled.len(), 1);
+    assert_eq!(records.pulled[0].job, "CAM/A/Bolt/Bolt.camproj");
+}
+
+/// A newer release of the same job replaces the copy its earlier release left at the same file,
+/// with no refusal, because the copy is unchanged and of the same job.
+#[test]
+fn a_newer_release_of_the_same_job_replaces_its_own_pull() {
+    let (root, server, floor_dir) = (tempfile::tempdir().unwrap(), MemoryServer::new(), tempfile::tempdir().unwrap());
+    let ws = Workspace::open(root.path(), &server, floor()).unwrap();
+    let job = "CAM/A/Cube/Cube.camproj";
+    let (old, new) = (posted(&server, job, "Cube.sbp", b"G0 X1 ; old"), posted(&server, job, "Cube.sbp", b"G0 X1 ; new"));
+    server.set_released(&old, true).unwrap();
+    server.set_role(Some("viewer"));
+    let dest = floor_dir.path().join("Cube.sbp");
+    pull_program(&ws, &old, &dest, false).unwrap();
+    server.set_released(&new, true).unwrap();
+    let pulled = pull_program(&ws, &new, &dest, false).unwrap();
+    assert_eq!(pulled.record, new);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"G0 X1 ; new");
+    let records = CamRecords::load(root.path()).unwrap();
+    assert_eq!(records.pulled.len(), 1);
+    assert_eq!(records.pulled[0].record, new);
+}

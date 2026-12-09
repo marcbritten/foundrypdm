@@ -1,0 +1,22 @@
+[package]
+name = "pdm-agent-solidcraft"
+description = "The SolidCraft connector: the control channel, SolidCraft's lock files, opening designs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+pdm-agent-core = { path = "../pdm-agent-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Inflating a SolidCraft design's document.json to read the PDM's stamp (pure Rust, small).
+miniz_oxide = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

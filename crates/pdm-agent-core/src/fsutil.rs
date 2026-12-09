@@ -1,0 +1,159 @@
+//! File writes the agent makes: crash-safe replacement and the read-only attribute.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// Write `bytes` to a temp file beside `path`, flush it, and rename it over `path`. A crash at
+/// any moment leaves the old file or the new one. The temp name starts with a dot and ends in
+/// `.tmp`, so the folder watcher ignores it. On failure the temp file is removed.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = temp_beside(path);
+    let result = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Replace the file at `path` with `bytes` (making folders as needed), whether or not it is
+/// read-only now, and leave it read-only or writable as asked.
+pub fn replace_file(path: &Path, bytes: &[u8], read_only_after: bool) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if path.exists() {
+        set_read_only(path, false)?;
+    }
+    write_atomic(path, bytes)?;
+    set_read_only(path, read_only_after)
+}
+
+/// Replace the file at `path` with `bytes`, like [`replace_file`], and keep the file that is
+/// there now at `keep_to`. The folders of `keep_to` are made first. Then the new bytes go to a
+/// temp file beside `path` and are synced. Then the old file moves to `keep_to`. Then the temp
+/// file is renamed onto `path`. If the move fails, the temp file is removed and `path` is
+/// unchanged. If the last rename fails, the old file moves back (best effort) and the error is
+/// returned. `keep_to` must not exist: the function returns `AlreadyExists` before it writes
+/// anything.
+pub fn replace_file_keeping_old(path: &Path, bytes: &[u8], read_only_after: bool, keep_to: &Path) -> std::io::Result<()> {
+    if keep_to.try_exists()? {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    if let Some(parent) = keep_to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = temp_beside(path);
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(path, keep_to) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::rename(keep_to, path);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    set_read_only(path, read_only_after)
+}
+
+fn temp_beside(path: &Path) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    path.with_file_name(format!(".{name}.pdm-agent.{}.{nanos}.tmp", std::process::id()))
+}
+
+/// Set or clear the file's read-only attribute (Windows) or its write bits (elsewhere: the owner's
+/// write bit when cleared, every write bit when set).
+pub fn set_read_only(path: &Path, read_only: bool) -> std::io::Result<()> {
+    let mut perms = std::fs::metadata(path)?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = perms.mode();
+        perms.set_mode(if read_only { mode & !0o222 } else { mode | 0o200 });
+    }
+    #[cfg(not(unix))]
+    {
+        // On Windows this is the file's read-only attribute, nothing wider.
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(read_only);
+    }
+    std::fs::set_permissions(path, perms)
+}
+
+pub fn is_read_only(path: &Path) -> std::io::Result<bool> {
+    Ok(std::fs::metadata(path)?.permissions().readonly())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_works_over_a_read_only_file_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("sub").join("A.sc");
+        replace_file(&f, b"one", true).unwrap();
+        assert!(is_read_only(&f).unwrap());
+        replace_file(&f, b"two", false).unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"two");
+        assert!(!is_read_only(&f).unwrap());
+        let names: Vec<String> = std::fs::read_dir(f.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(names, vec!["A.sc"]);
+    }
+
+    #[test]
+    fn replace_keeping_old_moves_the_old_file_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("A.sc");
+        let kept = dir.path().join("kept").join("2026").join("A.sc");
+        std::fs::write(&f, b"old").unwrap();
+        replace_file_keeping_old(&f, b"new", true, &kept).unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"old");
+        assert_eq!(std::fs::read(&f).unwrap(), b"new");
+        assert!(is_read_only(&f).unwrap());
+    }
+
+    #[test]
+    fn replace_keeping_old_refuses_an_existing_keep_path_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("A.sc");
+        let kept = dir.path().join("A.kept");
+        std::fs::write(&f, b"old").unwrap();
+        std::fs::write(&kept, b"earlier").unwrap();
+        let err = replace_file_keeping_old(&f, b"new", true, &kept).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&f).unwrap(), b"old");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"earlier");
+        let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+    }
+
+    #[test]
+    fn replace_keeping_old_fails_when_its_folders_cannot_be_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("A.sc");
+        std::fs::write(&f, b"old").unwrap();
+        std::fs::write(dir.path().join("blocker"), b"a file").unwrap();
+        let kept = dir.path().join("blocker").join("A.sc");
+        assert!(replace_file_keeping_old(&f, b"new", true, &kept).is_err());
+        assert_eq!(std::fs::read(&f).unwrap(), b"old");
+        let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+    }
+}

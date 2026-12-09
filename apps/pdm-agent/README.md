@@ -1,0 +1,137 @@
+# pdm-agent (working name)
+
+The local PDM agent. There is one for each signed-in user on each PC, and it is the only part of the PDM that talks to the PDM server.
+
+The CAD, CAM and other programs it works with see only local files, their own command-line tools and their own local channels.
+
+This is an independent project. It is not part of, or endorsed by, SolidCraft, CamCraft or Autodesk.
+
+## Connectors: any program, by configuration
+
+The agent works with programs through **connectors**, set up in a TOML file. The example is `agent.example.toml` in this folder (`apps/pdm-agent/agent.example.toml` from the repo root).
+- **What a connector declares:** the file types it handles, and the operations it can do right now: open, open read-only, list open documents, export, item id, CAM job steps and so on.
+- **How the agent uses that:** only what a connector offers. A program with no channel, or with its channel off, narrows what the agent does. It never breaks check-in or check-out.
+
+| Kind | What it is | State |
+|---|---|---|
+| `solidcraft` | Built in. Uses the control channel when on, launches `solidcraft <file>` when off, and reads SolidCraft's lock files | Works |
+| `files` | Any file type, opened with its default program (or a named one). Watched and hashed | Works |
+| `mcp`, profile `mapped` | A program's own MCP server on this computer (Fusion's desktop server over HTTP, CamCraft's `camcraft-cli mcp` over stdio or its window's `--mcp-port` over `tcp://`). The configuration maps each PDM operation to one of its tools | Works. Stdio was run live against CamCraft and SolidCraft; HTTP and TCP only against test servers |
+| `mcp`, profile `plugin` | A **plugin**: any MCP server, in any language, that serves `pdm_connector_<operation>` tools itself. No mapping needed | Works, against the reference plugin `pdm-example-plugin` |
+| `camcraft` | Built in: no-window job builds from a template and a pinned model, status, post (`camcraft-cli`), and windows opened with `--mcp-port` and read by the agent | Works; run live with CamCraft 0.26.0 |
+
+The proposal, built this way but not yet decided, is that MCP is the one plugin mechanism. A plugin is either a program's own server, mapped in the configuration, or a server written for the PDM. `pdm-agent mcp-tools <connector>` lists a server's tools for writing a mapping.
+
+**MCP endpoints:**
+- They must be on this computer (`127.0.0.1`, `localhost`, `[::1]`), or be a stdio program the agent starts.
+- So the agent itself connects only to programs on this computer and to the PDM server.
+- What a plugin or a program does on its own is up to it. Choosing a plugin is a trust decision.
+
+## Crates
+
+- **`crates/pdm-agent-core`:** application-neutral. It holds:
+  - the check-out, check-in, undo, add, get and status flows (`workspace`), against the `Server` trait;
+  - `MemoryServer`, which keeps the server's rules in memory or in a folder, for tests and development (not the PDM server);
+  - project paths and the local state (`<root>/.pdm-agent/state.json`);
+  - the `Connector` trait and its operations;
+  - configuration and its checks;
+  - the registry;
+  - the plain-files connector;
+  - MCP connector settings, argument templates and result pointers;
+  - lock-file conventions;
+  - the folder watcher;
+  - SHA-256.
+- **`crates/pdm-agent-camcraft`:** the CamCraft connector: job scripts, `camcraft-cli` with time limits, `.camproj` header, windows read over `--mcp-port`.
+- **`crates/pdm-agent-mcp-lite`:** a small synchronous MCP client (stdio, `tcp://`, Streamable HTTP) and stdio server loop.
+- **`crates/pdm-agent-mcp-connector`:** the live MCP connector, and `pdm-example-plugin`, a reference plugin to copy.
+- **`crates/pdm-agent-http`:** the `Server` trait over HTTP, against a FoundryPDM server: the browser device sign-in with the token kept in the Windows Credential Manager (`tokens.rs`), https (or http on this computer), refusals by `error.reason`. The flow tests in `crates/pdm-agent-core/tests/workspace_flows.rs` also run against a live server when `PDM_LIVE_SERVER`, `PDM_LIVE_TOKEN_A`, `PDM_LIVE_TOKEN_B` and `PDM_LIVE_PROJECT` are set.
+- **`crates/pdm-agent-solidcraft`:** the SolidCraft connector. It holds:
+  - the control-channel client;
+  - SolidCraft's lock convention;
+  - `SolidCraftConnector`.
+- **`crates/pdm-agent-menu-rule`:** the rule for the PDM submenu in Explorer: which items show for the selected files. No Windows code. The menu DLL and the agent use it.
+- **`apps/pdm-agent-menu`:** `pdm_menu.dll`, the Explorer handler for the PDM submenu items. It reads the agent's state file and hides the items that do not fit the selected files. The agent copies it to `%LOCALAPPDATA%\pdm-agent\menu` and registers it only after it loads there.
+- **`apps/pdm-agent`:** the binary: the CLI, the always-running agent (`serve`, with its per-user pipe in `pipe.rs` and `daemon.rs`; what it sees in the local root in `activity.rs`; its tray icon, status window and Allow prompt in `tray.rs`; the status text and the tray menu items in `view.rs`; the user actions of the tray and Explorer in `actions.rs`; the Explorer menu keys in `shell_menu.rs` and `reg.rs`), the Explorer helper `pdm-agent-shell.exe` (`src/bin/pdm-agent-shell.rs`), the MCP bridge, sign-in, and manual checks.
+
+```
+pdm-agent [--config FILE] connectors | watch <folder> [--seconds N] | open <file> [--read-only] | check-config
+pdm-agent channel-status | follow [--seconds N] | hash <file>
+
+# Sign in to the PDM server (the configuration's [server]): approve the code in the portal;
+# the token is kept in the Windows Credential Manager. Then who you are, and sign out.
+pdm-agent [--config FILE] sign-in [--no-browser] | whoami | sign-out
+# At sign-in and at each serve start the agent reads the server's GET /capabilities (if it has one), keeps it in server-capabilities.json in its data folder, logs it, and status and agent-status show it.
+
+# PDM commands, against the PDM server (signed in as above)
+# or, with --dev-server DIR, a development server in a folder:
+pdm-agent [--config FILE] [--root DIR] [--dev-server DIR] add <file> | checkout <file> | checkin <file> [--keep] [--saved] [--other-design]
+                                                      | undo-checkout <file> [--discard] | get <file> | status | items
+                                                      | mcp --in-process   # the MCP tools in this process (development)
+                                                      | cam-push <piece> | cam-jobs | cam-refresh <piece> | cam-status <job> | cam-post <job> --out FILE
+# undo-checkout --discard moves the changed file to .pdm-agent/recovered/<UTC time>/ before it puts the checked-out version back.
+# With design_stamp_key set, add writes a design id into each SolidCraft design, and checkin refuses
+# a file that is another design (checkin --other-design takes it on purpose).
+# With shop_dir set (agent.example.toml), cam-push and cam-post use only checked-in, current shop
+# files (template; every post the job reads), and each program posted is recorded with them.
+
+# The always-running agent, one per Windows user: it holds the local root, renews check-outs
+# hourly, checks the server every 30 s, watches the local root (edits, files changed without a
+# check-out, files not in the PDM, open documents, CAM job folders, replaced CAM models), and serves
+# the PDM's MCP tools behind a pipe only this user can open. It shows a tray icon (status window,
+# notifications, the Allow prompt; no answer in 5 minutes is No) unless --no-tray. The tray menu
+# shows who is signed in and the role, and has Sign in, Check in all changed files, Get latest for
+# all files, Pull released programs (with floor_dir), Open the portal and Start at Windows sign-in.
+# Notifications are Windows toasts from "PDM agent", and they stay in the Win+N list. The agent writes
+# HKCU\Software\Classes\AppUserModelId\PdmAgent at each start with the tray. A balloon shows only when a toast fails.
+pdm-agent [--config FILE] [--root DIR] [--dev-server DIR] serve [--renew-secs N] [--no-tray]
+pdm-agent agent-status | stop   # agent-status prints what the status window shows
+pdm-agent --config FILE login-start on | off | status
+                     # start it at sign-in: the per-user Run key starts pdm-agent-login.exe (no console
+                     # window), which starts serve with that configuration; failures go to agent.log
+pdm-agent mcp        # the bridge an MCP client starts (stdio <-> the agent); change tools ask in the agent's prompt
+                     # (pdm_cam_post posts a CAM job while the agent runs: shop_dir, checked posts, the prompt names them)
+pdm-agent action <name> [<file>] [--wait-secs N]
+                     # one user action through the running agent, with no Allow prompt (the tray and the
+                     # Explorer menu use it). It prints one JSON line. Exit 0: done. 1: refused. 4: the agent does not run.
+pdm-agent [--config FILE] [--root DIR] shell-menu on | off | status
+                     # the PDM submenu in Explorer for files in the local root (Windows 11: "Show more options").
+                     # The agent writes it at each start with the tray. Each item runs pdm-agent-shell.exe.
+                     # off removes it, and the agent does not write it again until shell-menu on.
+                     # With pdm_menu.dll beside the agent, the menu shows only the items that fit the selected files.
+                     # Post program needs program_extension. post_dir sets its folder (agent.example.toml).
+
+# MCP connectors: list a server's tools (to write a mapping), call one
+pdm-agent [--config FILE] mcp-tools <connector> | mcp-call <connector> <tool> [<json arguments>]
+```
+
+`pdm-agent call <method> [<json params>]` sends one request to SolidCraft's control channel. It can change the open design, so it is only in a build with the `dev-commands` feature: `cargo build -p pdm-agent --features dev-commands`.
+
+## Build and test
+
+```
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+`PDM_AGENT_UI_TESTS=1` adds a test that shows a tray icon and two Allow prompts on the desktop for a few seconds and answers them itself.
+
+## Test samples
+
+The live tests read their sample files from environment variables. A test whose variable is not set skips, and it prints a line that names the variable.
+
+| Variable | What it is |
+|---|---|
+| `PDM_TEST_CAM_TEMPLATE` | A CamCraft job template with a setup and the tool `T1 3/8 Flat`. |
+| `PDM_TEST_SC_DESIGN` | A small single-body SolidCraft design in millimetres, in a format that CamCraft imports. |
+| `PDM_TEST_SC_DESIGN_WIDE` | The same design made wider. |
+| `PDM_TEST_SC_INCH_DESIGN` | A multi-body SolidCraft design in inches. |
+| `PDM_TEST_SC_INCH_PARTS_MAP` | The parts map (JSON) of that inch design. |
+| `PDM_TEST_SPLIT_BODIES_1` | A SolidCraft design with several bodies, the first split sample. |
+| `PDM_TEST_SPLIT_BODIES_2` | The second split sample. |
+| `PDM_TEST_SPLIT_BODIES_3` | The third split sample. |
+| `PDM_TEST_SPLIT_BODIES_4` | The fourth split sample. |
+| `PDM_TEST_SC_STAMP_DESIGN` | A small SolidCraft design with no PDM stamp. |
+
+## License
+
+MIT. See `LICENSE` in the repo root.

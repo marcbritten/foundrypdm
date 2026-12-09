@@ -1,0 +1,135 @@
+[
+ {
+  "name": "shelf",
+  "model": "test-bodies.sc",
+  "body": "Shelf",
+  "thickness_mm": 19.0,
+  "up_face": null
+ },
+ {
+  "name": "shelf_copy",
+  "model": "test-bodies.sc",
+  "body": "Body1",
+  "thickness_mm": 19.0,
+  "up_face": null
+ },
+ {
+  "name": "shelf_turned90",
+  "model": "test-bodies.sc",
+  "body": "Body2",
+  "thickness_mm": 19.0,
+  "up_face": null
+ },
+ {
+  "name": "small",
+  "model": "test-bodies.sc",
+  "body": "Small",
+  "thickness_mm": 19.0,
+  "up_face": null
+ },
+ {
+  "name": "thick",
+  "model": "test-bodies.sc",
+  "body": "Thick",
+  "thickness_mm": 28.575,
+  "up_face": null
+ },
+ {
+  "name": "ell",
+  "model": "test-bodies.sc",
+  "body": "Ell",
+  "thickness_mm": 19.0,
+  "up_face": null
+ },
+ {
+  "name": "ell_mirror",
+  "model": "test-bodies.sc",
+  "body": "Ell (2)",
+  "thickness_mm": 19.0,
+  "up_face": null
+ },
+ {
+  "name": "door",
+  "model": "test-bodies2.sc",
+  "body": "Door",
+  "thickness_mm": 19.0,
+  "up_face": null
+ },
+ {
+  "name": "door_copy",
+  "model": "test-bodies2.sc",
+  "body": "Door (2)",
+  "thickness_mm": 19.0,
+  "up_face": null
+ },
+ {
+  "name": "holed",
+  "model": "test-bodies2.sc",
+  "body": "Holed",
+  "thickness_mm": 19.0,
+  "up_face": null
+ },
+ {
+  "name": "angled30",
+  "model": "test-bodies2.sc",
+  "body": "Angled",
+  "thickness_mm": 19.0,
+  "up_face": null
+ },
+ {
+  "name": "tilted37",
+  "model": "test-bodies2.sc",
+  "body": "Tilted",
+  "thickness_mm": 19.0,
+  "up_face": null
+ },
+ {
+  "name": "top_pocket",
+  "model": "test-bodies3.sc",
+  "body": "TopPocket",
+  "thickness_mm": 19.0,
+  "up_face": "F1:+z"
+ },
+ {
+  "name": "bottom_pocket",
+  "model": "test-bodies3.sc",
+  "body": "BottomPocket",
+  "thickness_mm": 19.0,
+  "up_face": "F3:-z"
+ },
+ {
+  "name": "both_pockets",
+  "model": "test-bodies3.sc",
+  "body": "BothPockets",
+  "thickness_mm": 19.0,
+  "up_face": "both"
+ },
+ {
+  "name": "strip",
+  "model": "test-bodies3.sc",
+  "body": "Strip",
+  "thickness_mm": 20.0,
+  "up_face": null
+ },
+ {
+  "name": "round",
+  "model": "test-bodies4.sc",
+  "body": "Round",
+  "thickness_mm": 19.0,
+  "up_face": "F1:+z"
+ },
+ {
+  "name": "round_turned23",
+  "model": "test-bodies4.sc",
+  "body": "Round (2)",
+  "thickness_mm": 19.0,
+  "up_face": "F1:+z@F5.1"
+ },
+ {
+  "name": "round_mirror",
+  "model": "test-bodies4.sc",
+  "body": "Round (3)",
+  "thickness_mm": 19.0,
+  "up_face": "F1:+z@F7.1"
+ }
+]

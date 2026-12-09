@@ -1,0 +1,940 @@
+//! What the agent needs from the PDM server, whatever server is chosen.
+//!
+//! The server pick is still open, so the agent reaches it only through [`Server`]. The rules the
+//! check-out and check-in flows rely on are the server's to enforce:
+//! - **Leases.** One holder (user and computer) at a time may check an item out.
+//! - **Kept versions.** Every check-in is a new version, stored by its content and never changed.
+//! - **No stale base.** A check-in names the version it started from, and is refused when that
+//!   isn't the current one.
+//!
+//! [`MemoryServer`] keeps those rules in memory, optionally saved to a folder, for tests and
+//! development. It isn't the PDM server.
+
+use crate::hash::sha256_bytes;
+use crate::lock::now_secs;
+use crate::paths::ProjectPath;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+/// Who holds a lease or made a version: a user on a computer.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Holder {
+    pub user: String,
+    pub host: String,
+}
+
+impl Holder {
+    /// The signed-in user on this computer, from the environment.
+    pub fn this_computer() -> Holder {
+        let var = |names: &[&str]| names.iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty())).unwrap_or_default();
+        Holder { user: var(&["USERNAME", "USER", "LOGNAME"]), host: var(&["COMPUTERNAME", "HOSTNAME"]) }
+    }
+}
+
+/// "user on computer", or the user only when the computer name is empty.
+impl fmt::Display for Holder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.host.trim().is_empty() {
+            write!(f, "{}", self.user)
+        } else {
+            write!(f, "{} on {}", self.user, self.host)
+        }
+    }
+}
+
+/// A version of an item another version uses (an assembly's part).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    pub item: String,
+    pub version: String,
+}
+
+/// One kept version of an item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Version {
+    pub id: String,
+    pub item: String,
+    /// 1, 2, 3, ... within the item.
+    pub number: u32,
+    pub sha256: String,
+    pub size: u64,
+    pub by: Holder,
+    /// Unix seconds.
+    pub at: u64,
+    #[serde(default)]
+    pub links: Vec<Link>,
+}
+
+/// Who has an item checked out, since when (Unix seconds).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lease {
+    pub holder: Holder,
+    pub since: u64,
+}
+
+/// An item and its current version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub id: String,
+    pub path: ProjectPath,
+    pub current: Version,
+    pub lease: Option<Lease>,
+}
+
+/// Why the server refused or failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerError {
+    NotFound(String),
+    /// The PDM server has no route for the request (an empty 404 or 405): an older server, or one
+    /// without that feature yet. A CAM record waits for a later send.
+    NoRoute(String),
+    /// Someone else holds the lease.
+    LeasedByOther(Lease),
+    /// A check-in or release by a holder who has no lease.
+    NotLeased,
+    /// The check-in started from `base`, but `current` was checked in meanwhile.
+    StaleBase { base: String, current: Box<Version> },
+    /// The project path is already an item.
+    Exists(ProjectPath),
+    /// What arrived isn't what was stored.
+    HashMismatch { expected: String, actual: String },
+    /// The server can't be reached.
+    Unavailable(String),
+    /// The server refused the sign-in: the token expired or was revoked.
+    SignInRefused,
+    Other(String),
+}
+
+impl fmt::Display for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ServerError::NotFound(what) => write!(f, "not found on the server: {what}"),
+            ServerError::NoRoute(what) => write!(f, "the PDM server has no route for {what}"),
+            ServerError::LeasedByOther(l) => write!(f, "checked out by {} since {}", l.holder, l.since),
+            ServerError::NotLeased => write!(f, "not checked out by you"),
+            ServerError::StaleBase { base, current } => write!(
+                f,
+                "version {} was checked in by {} after the version you started from ({base}); get it and merge your changes",
+                current.number, current.by
+            ),
+            ServerError::Exists(p) => write!(f, "{p} is already in the PDM"),
+            ServerError::HashMismatch { expected, actual } => write!(f, "content check failed: expected {expected}, got {actual}"),
+            ServerError::Unavailable(why) => write!(f, "the PDM server can't be reached: {why}"),
+            ServerError::SignInRefused => write!(f, "the PDM server refused the sign-in (expired or revoked); run `pdm-agent sign-in`"),
+            ServerError::Other(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl std::error::Error for ServerError {}
+
+pub type Result<T> = std::result::Result<T, ServerError>;
+
+/// A shop file a CAM record names: the item's version `number`, whose bytes have this SHA-256.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CamFileRef {
+    pub item: String,
+    pub number: u32,
+    pub sha256: String,
+}
+
+/// The piece a CAM record names: its item, the exact version, and that version's SHA-256.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CamPieceRef {
+    pub item: String,
+    pub version: String,
+    pub sha256: String,
+}
+
+/// A changed line of a floor edit: `-` a line of the program as released (its line number there),
+/// `+` a line of the edited copy (its line number there).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditLine {
+    pub at: u32,
+    pub op: String,
+    pub text: String,
+}
+
+/// What a CAM record is about.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CamEvent {
+    /// The agent built the job from the template.
+    Built { template: Option<CamFileRef> },
+    /// The agent re-pinned the job to a new piece version.
+    Refreshed { template: Option<CamFileRef> },
+    /// The agent posted a program; its bytes go with the record.
+    Posted { program: String, sha256: String, size: u64 },
+    /// A program pulled to the floor was changed on the floor PC (decided 2026-11-25: logged on the
+    /// PC and on the server for the PE; the edited program itself is never sent).
+    FloorEdit {
+        /// The program's record id on the server.
+        program_record: String,
+        file_name: String,
+        sha256_before: String,
+        sha256_after: String,
+        size_after: u64,
+        /// The changed lines; none when too large to list or the program as pulled wasn't at hand.
+        lines: Option<Vec<EditLine>>,
+        added: Option<u32>,
+        removed: Option<u32>,
+        note: String,
+        /// The Windows user on the floor PC (a label).
+        os_user: String,
+        /// The file's modified time, Unix seconds (a label).
+        file_modified: Option<u64>,
+    },
+}
+
+/// A record of CAM work for the server (open question 8, decided 2026-11-24: records
+/// and copies of posted programs). The id is made by the agent, so sending it again is the same
+/// record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CamRecord {
+    pub id: String,
+    pub event: CamEvent,
+    pub job: ProjectPath,
+    /// For a program: the piece version its job pinned, when the agent built the job.
+    pub piece: Option<CamPieceRef>,
+    pub posts: Vec<CamFileRef>,
+    /// Labels only: a CamCraft job holds its own copy of the machine.
+    pub machines: Vec<String>,
+    pub connector: String,
+    pub connector_version: String,
+    pub shop_checked: bool,
+    pub warnings: Vec<String>,
+    pub workstation: String,
+    /// Unix seconds.
+    pub at: u64,
+}
+
+impl CamRecord {
+    /// A new record id (random, UUID-shaped as the server keeps it).
+    pub fn new_id() -> String {
+        // 32 random hex digits (the design stamp's id), laid out as a version 4 UUID.
+        let h = crate::stamp::new_design_id();
+        let variant = ["8", "9", "a", "b"][usize::from(h.as_bytes()[16]) % 4];
+        format!("{}-{}-4{}-{variant}{}-{}", &h[0..8], &h[8..12], &h[13..16], &h[17..20], &h[20..32])
+    }
+}
+
+/// A post a program was written with, as the server lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CamPostRef {
+    pub path: String,
+    pub number: u32,
+}
+
+/// A posted program as the server lists it (fork change, 2026-11-25): the shop floor pulls the
+/// ones the PE released.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CamProgram {
+    /// The record's id.
+    pub id: String,
+    pub job: String,
+    /// Where it was written: a path in the poster's local root, or a file name.
+    pub program: String,
+    pub sha256: String,
+    pub size: u64,
+    pub piece_number: Option<u32>,
+    pub posts: Vec<CamPostRef>,
+    /// `released`, `withdrawn`, or none (never released).
+    pub release_state: Option<String>,
+    pub release_by: Option<String>,
+    pub release_at: Option<String>,
+    pub release_note: Option<String>,
+    /// The piece or a post now has a newer version.
+    pub outdated: bool,
+    pub posted_by: String,
+    pub posted_at: String,
+}
+
+impl CamProgram {
+    pub fn released(&self) -> bool {
+        self.release_state.as_deref() == Some("released")
+    }
+
+    /// The program's file name.
+    pub fn file_name(&self) -> &str {
+        self.program.rsplit(['/', '\\']).next().unwrap_or(&self.program)
+    }
+}
+
+/// A laser nest the PDM keeps, with the sheets that have a DXF.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NestInfo {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub thickness_mm: Option<f64>,
+    pub material: Option<String>,
+    /// The server's 0-based `sheet_index` of each sheet that has a DXF, ascending.
+    pub sheets: Vec<u32>,
+}
+
+/// The PDM server, as the agent uses it.
+pub trait Server: Send + Sync {
+    fn item(&self, id: &str) -> Result<Item>;
+    /// The item at a project path, if there is one.
+    fn find(&self, path: &ProjectPath) -> Result<Option<Item>>;
+    /// A kept version of `item`, by its id. A server with no route for one version finds it in
+    /// the item's versions, so the caller names the item.
+    fn version_of(&self, item: &str, id: &str) -> Result<Version>;
+    /// A version's bytes, checked against its SHA-256.
+    fn download(&self, version: &str) -> Result<Vec<u8>>;
+    /// A new item at `path`, with these bytes as version 1.
+    fn add(&self, path: &ProjectPath, bytes: &[u8], by: &Holder, links: &[Link]) -> Result<Item>;
+    /// Take the lease. Taking it again as its holder is fine.
+    fn check_out(&self, item: &str, holder: &Holder) -> Result<Lease>;
+    /// Give the lease back. Giving back a lease nobody holds is fine.
+    fn release(&self, item: &str, holder: &Holder) -> Result<()>;
+    /// A new version from `base`. Refused when `base` isn't current or `holder` has no lease.
+    /// Bytes equal to the current version make no new version. The lease is kept or released.
+    fn check_in(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool) -> Result<Version>;
+    /// Every item, for listings.
+    fn items(&self) -> Result<Vec<Item>>;
+    /// Every kept version of an item, oldest first.
+    fn versions(&self, item: &str) -> Result<Vec<Version>>;
+    /// Whether the server keeps version links (an assembly's parts). A server without them gives
+    /// every version an empty link list. A server that does not know yet says yes.
+    fn keeps_links(&self) -> bool {
+        true
+    }
+    /// A quick check that the server answers and still takes the sign-in, for an agent that runs
+    /// for days. A server kept in a folder has nothing to check.
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Keep a record of CAM work: a job built or re-pinned, or a program posted (with the
+    /// program's bytes). `Ok(true)` when the server already had this record id.
+    fn record_cam(&self, _record: &CamRecord, _program: Option<&[u8]>) -> Result<bool> {
+        Err(ServerError::Other("this server keeps no CAM records".into()))
+    }
+    /// The signed-in account's role (`viewer`, `editor`, `admin`); `None` where the server has
+    /// no accounts (a development server: nothing is restricted).
+    fn role(&self) -> Option<String> {
+        None
+    }
+    /// The posted programs this account may see, newest first, for one job when given. Below
+    /// editor: released ones only (the shop floor).
+    fn cam_programs(&self, _job: Option<&str>) -> Result<Vec<CamProgram>> {
+        Err(ServerError::Other("this server keeps no CAM records".into()))
+    }
+    /// One posted program's record; not found when this account may not see it.
+    fn cam_program(&self, _id: &str) -> Result<CamProgram> {
+        Err(ServerError::Other("this server keeps no CAM records".into()))
+    }
+    /// A posted program's bytes, exactly as posted.
+    fn cam_program_file(&self, _id: &str) -> Result<Vec<u8>> {
+        Err(ServerError::Other("this server keeps no CAM records".into()))
+    }
+    /// A laser nest: its name, status, thickness and material, and the sheets that have a DXF.
+    fn nest(&self, _id: &str) -> Result<NestInfo> {
+        Err(ServerError::Other("this server keeps no laser nests".into()))
+    }
+    /// One sheet's DXF bytes, by the server's 0-based sheet index.
+    fn nest_sheet_dxf(&self, _id: &str, _sheet_index: u32) -> Result<Vec<u8>> {
+        Err(ServerError::Other("this server keeps no laser nests".into()))
+    }
+    /// Set one property of an item (`PUT /items/{id}/properties/{key}`). The value is any JSON. A
+    /// server that keeps no properties says so.
+    fn set_property(&self, _item: &str, _key: &str, _value: &serde_json::Value) -> Result<()> {
+        Err(ServerError::Other("this PDM server keeps no item properties".into()))
+    }
+    /// Every property of an item, by key. A server that keeps no properties has none.
+    fn properties(&self, _item: &str) -> Result<BTreeMap<String, serde_json::Value>> {
+        Ok(BTreeMap::new())
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Inner {
+    next_id: u64,
+    items: BTreeMap<String, ItemRecord>,
+    #[serde(skip)]
+    blobs: HashMap<String, Vec<u8>>,
+    /// CAM records, as the server keeps them.
+    #[serde(default)]
+    cam: Vec<CamRecord>,
+    /// Posted programs' bytes, by record id (kept in `blobs/<sha256>`).
+    #[serde(skip)]
+    cam_programs: HashMap<String, Vec<u8>>,
+    /// Release events of posted programs, oldest first: (record id, `released` or `withdrawn`).
+    #[serde(default)]
+    cam_releases: Vec<(String, String)>,
+    /// Laser nests held for tests, by id: the info and each sheet's DXF by 0-based sheet index.
+    #[serde(skip)]
+    nests: BTreeMap<String, (NestInfo, BTreeMap<u32, Vec<u8>>)>,
+    /// Item properties, by item id, then by key.
+    #[serde(default)]
+    properties: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    /// The account role this development server answers with (tests); none: no restriction.
+    #[serde(skip)]
+    role: Option<String>,
+    /// Test switch: `add` refuses any path that contains this text.
+    #[serde(skip)]
+    refused_adds: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ItemRecord {
+    id: String,
+    path: ProjectPath,
+    versions: Vec<Version>,
+    lease: Option<Lease>,
+}
+
+impl ItemRecord {
+    fn item(&self) -> Option<Item> {
+        Some(Item { id: self.id.clone(), path: self.path.clone(), current: self.versions.last()?.clone(), lease: self.lease.clone() })
+    }
+}
+
+/// The server's rules in memory, for tests and development. With a folder, everything is saved
+/// there after each change (`state.json` and `blobs/<sha256>`) and read back on open.
+pub struct MemoryServer {
+    inner: Mutex<Inner>,
+    dir: Option<PathBuf>,
+}
+
+impl Default for MemoryServer {
+    fn default() -> Self {
+        MemoryServer::new()
+    }
+}
+
+impl MemoryServer {
+    pub fn new() -> MemoryServer {
+        MemoryServer { inner: Mutex::new(Inner::default()), dir: None }
+    }
+
+    /// Any kept version, by id, from any item.
+    fn find_version(&self, id: &str) -> Result<Version> {
+        self.lock()?
+            .items
+            .values()
+            .flat_map(|i| &i.versions)
+            .find(|v| v.id == id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound(format!("version {id}")))
+    }
+
+    /// A server kept in `dir` (made when missing).
+    pub fn open_dir(dir: &Path) -> std::io::Result<MemoryServer> {
+        std::fs::create_dir_all(dir.join("blobs"))?;
+        let state = dir.join("state.json");
+        let mut inner: Inner = match std::fs::read(&state) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Inner::default(),
+            Err(e) => return Err(e),
+        };
+        for v in inner.items.values().flat_map(|i| &i.versions) {
+            if !inner.blobs.contains_key(&v.sha256) {
+                let bytes = std::fs::read(dir.join("blobs").join(&v.sha256))?;
+                inner.blobs.insert(v.sha256.clone(), bytes);
+            }
+        }
+        let programs: Vec<(String, String)> = inner
+            .cam
+            .iter()
+            .filter_map(|r| match &r.event {
+                CamEvent::Posted { sha256, .. } => Some((r.id.clone(), sha256.clone())),
+                _ => None,
+            })
+            .collect();
+        for (id, sha) in programs {
+            inner.cam_programs.insert(id, std::fs::read(dir.join("blobs").join(sha))?);
+        }
+        Ok(MemoryServer { inner: Mutex::new(inner), dir: Some(dir.to_path_buf()) })
+    }
+
+    /// The CAM records kept, oldest first.
+    pub fn cam_records(&self) -> Vec<CamRecord> {
+        self.inner.lock().map(|i| i.cam.clone()).unwrap_or_default()
+    }
+
+    /// A posted program's bytes, by its record id.
+    pub fn cam_program_bytes(&self, record: &str) -> Option<Vec<u8>> {
+        self.inner.lock().ok().and_then(|i| i.cam_programs.get(record).cloned())
+    }
+
+    /// Hold a nest for tests: its info, and each sheet's DXF bytes by 0-based sheet index.
+    pub fn add_nest(&self, info: NestInfo, sheets: Vec<(u32, Vec<u8>)>) {
+        if let Ok(mut i) = self.inner.lock() {
+            i.nests.insert(info.id.clone(), (info, sheets.into_iter().collect()));
+        }
+    }
+
+    /// Test switch: `add` refuses any path that contains `text`, as a server might refuse one.
+    pub fn refuse_adds_containing(&self, text: &str) {
+        if let Ok(mut i) = self.inner.lock() {
+            i.refused_adds = Some(text.to_string());
+        }
+    }
+
+    /// Answer as an account with this role (tests of what viewers may do); none: no restriction.
+    pub fn set_role(&self, role: Option<&str>) {
+        if let Ok(mut i) = self.inner.lock() {
+            i.role = role.map(str::to_string);
+        }
+    }
+
+    /// Release a posted program to the floor, or withdraw its release (the PE, in the portal).
+    pub fn set_released(&self, record: &str, released: bool) -> Result<()> {
+        let mut inner = self.lock()?;
+        if !inner.cam.iter().any(|r| r.id == record && matches!(r.event, CamEvent::Posted { .. })) {
+            return Err(ServerError::NotFound(format!("CAM program record {record}")));
+        }
+        inner.cam_releases.push((record.to_string(), if released { "released" } else { "withdrawn" }.to_string()));
+        self.persist(&inner, None)
+    }
+
+    fn sees_unreleased(inner: &Inner) -> bool {
+        inner.role.as_deref().is_none_or(|r| matches!(r, "editor" | "admin"))
+    }
+
+    fn program_view(inner: &Inner, r: &CamRecord) -> Option<CamProgram> {
+        let CamEvent::Posted { program, sha256, size } = &r.event else { return None };
+        let current = |item: &str| inner.items.get(item).and_then(|i| i.versions.last()).map(|v| v.number);
+        let piece_number = r
+            .piece
+            .as_ref()
+            .and_then(|p| inner.items.get(&p.item).and_then(|i| i.versions.iter().find(|v| v.id == p.version)).map(|v| v.number));
+        let piece_newer = r.piece.as_ref().is_some_and(|p| matches!((current(&p.item), piece_number), (Some(c), Some(n)) if c > n));
+        let post_newer = r.posts.iter().any(|f| current(&f.item).is_some_and(|n| n > f.number));
+        Some(CamProgram {
+            id: r.id.clone(),
+            job: r.job.to_string(),
+            program: program.clone(),
+            sha256: sha256.clone(),
+            size: *size,
+            piece_number,
+            posts: r
+                .posts
+                .iter()
+                .map(|f| CamPostRef { path: inner.items.get(&f.item).map(|i| i.path.to_string()).unwrap_or_else(|| f.item.clone()), number: f.number })
+                .collect(),
+            release_state: inner.cam_releases.iter().rev().find(|(id, _)| *id == r.id).map(|(_, a)| a.clone()),
+            release_by: None,
+            release_at: None,
+            release_note: None,
+            outdated: piece_newer || post_newer,
+            posted_by: r.workstation.clone(),
+            posted_at: r.at.to_string(),
+        })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Inner>> {
+        self.inner.lock().map_err(|_| ServerError::Other("the development server's state is poisoned".into()))
+    }
+
+    fn persist(&self, inner: &Inner, new_blob: Option<(&str, &[u8])>) -> Result<()> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        let io = |e: std::io::Error| ServerError::Other(format!("development server folder: {e}"));
+        if let Some((sha, bytes)) = new_blob {
+            let path = dir.join("blobs").join(sha);
+            if !path.exists() {
+                crate::fsutil::write_atomic(&path, bytes).map_err(io)?;
+            }
+        }
+        let json = serde_json::to_vec_pretty(inner).map_err(|e| ServerError::Other(e.to_string()))?;
+        crate::fsutil::write_atomic(&dir.join("state.json"), &json).map_err(io)
+    }
+
+    fn new_version(inner: &mut Inner, item: &str, number: u32, bytes: &[u8], by: &Holder, links: &[Link]) -> Version {
+        inner.next_id += 1;
+        let sha256 = sha256_bytes(bytes);
+        inner.blobs.entry(sha256.clone()).or_insert_with(|| bytes.to_vec());
+        Version {
+            id: format!("v{}", inner.next_id),
+            item: item.to_string(),
+            number,
+            sha256,
+            size: bytes.len() as u64,
+            by: by.clone(),
+            at: now_secs(),
+            links: links.to_vec(),
+        }
+    }
+}
+
+impl Server for MemoryServer {
+    fn record_cam(&self, record: &CamRecord, program: Option<&[u8]>) -> Result<bool> {
+        let mut inner = self.lock()?;
+        if inner.cam.iter().any(|r| r.id == record.id) {
+            return Ok(true);
+        }
+        // The same checks as the server: the piece version is the item's, with the hash; each shop
+        // file is the item's numbered version, with the hash; a program comes with its bytes.
+        let find = |item: &str, pick: &dyn Fn(&Version) -> bool| inner.items.get(item).and_then(|i| i.versions.iter().find(|v| pick(v)).cloned());
+        match (&record.piece, &record.event) {
+            (Some(p), _) => {
+                let v = find(&p.item, &|v| v.id == p.version).ok_or_else(|| ServerError::NotFound(format!("version {} of item {}", p.version, p.item)))?;
+                if v.sha256 != p.sha256 {
+                    return Err(ServerError::HashMismatch { expected: p.sha256.clone(), actual: v.sha256 });
+                }
+            }
+            (None, CamEvent::Posted { .. } | CamEvent::FloorEdit { .. }) => {}
+            (None, _) => return Err(ServerError::Other("a CAM job record names its piece".into())),
+        }
+        if let CamEvent::FloorEdit { program_record, sha256_before, .. } = &record.event {
+            // The program is a posted one here, and the copy started as its bytes.
+            match inner.cam.iter().find(|r| r.id == *program_record).map(|r| &r.event) {
+                Some(CamEvent::Posted { sha256, .. }) if sha256 == sha256_before => {}
+                Some(CamEvent::Posted { sha256, .. }) => {
+                    return Err(ServerError::HashMismatch { expected: sha256_before.clone(), actual: sha256.clone() });
+                }
+                _ => return Err(ServerError::NotFound(format!("CAM program record {program_record}"))),
+            }
+        }
+        let template = match &record.event {
+            CamEvent::Built { template } | CamEvent::Refreshed { template } => template.as_ref(),
+            CamEvent::Posted { .. } | CamEvent::FloorEdit { .. } => None,
+        };
+        for f in template.into_iter().chain(&record.posts) {
+            let v = find(&f.item, &|v| v.number == f.number).ok_or_else(|| ServerError::NotFound(format!("item {} version {}", f.item, f.number)))?;
+            if v.sha256 != f.sha256 {
+                return Err(ServerError::HashMismatch { expected: f.sha256.clone(), actual: v.sha256 });
+            }
+        }
+        let mut blob = None;
+        if let CamEvent::Posted { sha256, .. } = &record.event {
+            let bytes = program.ok_or_else(|| ServerError::Other("a posted program's record comes with the program".into()))?;
+            let actual = sha256_bytes(bytes);
+            if &actual != sha256 {
+                return Err(ServerError::HashMismatch { expected: sha256.clone(), actual });
+            }
+            inner.cam_programs.insert(record.id.clone(), bytes.to_vec());
+            blob = Some((actual, bytes.to_vec()));
+        }
+        inner.cam.push(record.clone());
+        self.persist(&inner, blob.as_ref().map(|(s, b)| (s.as_str(), b.as_slice())))?;
+        Ok(false)
+    }
+
+    fn role(&self) -> Option<String> {
+        self.lock().ok().and_then(|i| i.role.clone())
+    }
+
+    fn cam_programs(&self, job: Option<&str>) -> Result<Vec<CamProgram>> {
+        let inner = self.lock()?;
+        let all = Self::sees_unreleased(&inner);
+        Ok(inner
+            .cam
+            .iter()
+            .rev()
+            .filter(|r| job.is_none_or(|j| r.job.as_str() == j))
+            .filter_map(|r| Self::program_view(&inner, r))
+            .filter(|p| all || p.released())
+            .collect())
+    }
+
+    fn cam_program(&self, id: &str) -> Result<CamProgram> {
+        let inner = self.lock()?;
+        let all = Self::sees_unreleased(&inner);
+        inner
+            .cam
+            .iter()
+            .find(|r| r.id == id)
+            .and_then(|r| Self::program_view(&inner, r))
+            .filter(|p| all || p.released())
+            .ok_or_else(|| ServerError::NotFound(format!("CAM program record {id}")))
+    }
+
+    fn cam_program_file(&self, id: &str) -> Result<Vec<u8>> {
+        self.cam_program(id)?;
+        self.lock()?.cam_programs.get(id).cloned().ok_or_else(|| ServerError::NotFound(format!("CAM program record {id}")))
+    }
+
+    fn nest(&self, id: &str) -> Result<NestInfo> {
+        self.lock()?.nests.get(id).map(|(info, _)| info.clone()).ok_or_else(|| ServerError::NotFound(format!("laser nest {id}")))
+    }
+
+    fn nest_sheet_dxf(&self, id: &str, sheet_index: u32) -> Result<Vec<u8>> {
+        let inner = self.lock()?;
+        let (_, sheets) = inner.nests.get(id).ok_or_else(|| ServerError::NotFound(format!("laser nest {id}")))?;
+        sheets.get(&sheet_index).cloned().ok_or_else(|| ServerError::NotFound(format!("sheet {sheet_index} of laser nest {id}")))
+    }
+
+    fn set_property(&self, item: &str, key: &str, value: &serde_json::Value) -> Result<()> {
+        let mut inner = self.lock()?;
+        if !inner.items.contains_key(item) {
+            return Err(ServerError::NotFound(format!("item {item}")));
+        }
+        inner.properties.entry(item.to_string()).or_default().insert(key.to_string(), value.clone());
+        self.persist(&inner, None)
+    }
+
+    fn properties(&self, item: &str) -> Result<BTreeMap<String, serde_json::Value>> {
+        let inner = self.lock()?;
+        if !inner.items.contains_key(item) {
+            return Err(ServerError::NotFound(format!("item {item}")));
+        }
+        Ok(inner.properties.get(item).cloned().unwrap_or_default())
+    }
+
+    fn item(&self, id: &str) -> Result<Item> {
+        self.lock()?.items.get(id).and_then(ItemRecord::item).ok_or_else(|| ServerError::NotFound(format!("item {id}")))
+    }
+
+    fn find(&self, path: &ProjectPath) -> Result<Option<Item>> {
+        Ok(self.lock()?.items.values().find(|i| i.path.key() == path.key()).and_then(ItemRecord::item))
+    }
+
+    fn version_of(&self, _item: &str, id: &str) -> Result<Version> {
+        self.find_version(id)
+    }
+
+    fn download(&self, version: &str) -> Result<Vec<u8>> {
+        let v = self.find_version(version)?;
+        let inner = self.lock()?;
+        let bytes = inner.blobs.get(&v.sha256).cloned().ok_or_else(|| ServerError::NotFound(format!("the content of {version}")))?;
+        let actual = sha256_bytes(&bytes);
+        if actual != v.sha256 {
+            return Err(ServerError::HashMismatch { expected: v.sha256, actual });
+        }
+        Ok(bytes)
+    }
+
+    fn add(&self, path: &ProjectPath, bytes: &[u8], by: &Holder, links: &[Link]) -> Result<Item> {
+        let mut inner = self.lock()?;
+        if inner.items.values().any(|i| i.path.key() == path.key()) {
+            return Err(ServerError::Exists(path.clone()));
+        }
+        if inner.refused_adds.as_deref().is_some_and(|text| path.as_str().contains(text)) {
+            return Err(ServerError::Other(format!("the test server refuses {path}")));
+        }
+        inner.next_id += 1;
+        let id = format!("i{}", inner.next_id);
+        let v = MemoryServer::new_version(&mut inner, &id, 1, bytes, by, links);
+        let record = ItemRecord { id: id.clone(), path: path.clone(), versions: vec![v.clone()], lease: None };
+        let item = record.item().ok_or_else(|| ServerError::Other("an item with no version".into()))?;
+        inner.items.insert(id, record);
+        self.persist(&inner, Some((&v.sha256, bytes)))?;
+        Ok(item)
+    }
+
+    fn check_out(&self, item: &str, holder: &Holder) -> Result<Lease> {
+        let mut inner = self.lock()?;
+        let record = inner.items.get_mut(item).ok_or_else(|| ServerError::NotFound(format!("item {item}")))?;
+        match &record.lease {
+            Some(l) if &l.holder == holder => return Ok(l.clone()),
+            Some(l) => return Err(ServerError::LeasedByOther(l.clone())),
+            None => {}
+        }
+        let lease = Lease { holder: holder.clone(), since: now_secs() };
+        record.lease = Some(lease.clone());
+        self.persist(&inner, None)?;
+        Ok(lease)
+    }
+
+    fn release(&self, item: &str, holder: &Holder) -> Result<()> {
+        let mut inner = self.lock()?;
+        let record = inner.items.get_mut(item).ok_or_else(|| ServerError::NotFound(format!("item {item}")))?;
+        match &record.lease {
+            Some(l) if &l.holder != holder => Err(ServerError::LeasedByOther(l.clone())),
+            Some(_) => {
+                record.lease = None;
+                self.persist(&inner, None)
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn check_in(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool) -> Result<Version> {
+        let mut inner = self.lock()?;
+        let record = inner.items.get(item).ok_or_else(|| ServerError::NotFound(format!("item {item}")))?;
+        match &record.lease {
+            Some(l) if &l.holder == holder => {}
+            Some(l) => return Err(ServerError::LeasedByOther(l.clone())),
+            None => return Err(ServerError::NotLeased),
+        }
+        let current = record.versions.last().cloned().ok_or_else(|| ServerError::Other("an item with no version".into()))?;
+        if current.id != base {
+            return Err(ServerError::StaleBase { base: base.to_string(), current: Box::new(current) });
+        }
+        let sha = sha256_bytes(bytes);
+        let version = if sha == current.sha256 {
+            current
+        } else {
+            let v = MemoryServer::new_version(&mut inner, item, current.number + 1, bytes, holder, links);
+            if let Some(r) = inner.items.get_mut(item) {
+                r.versions.push(v.clone());
+            }
+            v
+        };
+        if !keep_lease && let Some(r) = inner.items.get_mut(item) {
+            r.lease = None;
+        }
+        self.persist(&inner, Some((&version.sha256, bytes)))?;
+        Ok(version)
+    }
+
+    fn items(&self) -> Result<Vec<Item>> {
+        Ok(self.lock()?.items.values().filter_map(ItemRecord::item).collect())
+    }
+
+    fn versions(&self, item: &str) -> Result<Vec<Version>> {
+        self.lock()?.items.get(item).map(|i| i.versions.clone()).ok_or_else(|| ServerError::NotFound(format!("item {item}")))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn me() -> Holder {
+        Holder { user: "designer".into(), host: "PC1".into() }
+    }
+    fn other() -> Holder {
+        Holder { user: "engineer".into(), host: "PC2".into() }
+    }
+    fn p(s: &str) -> ProjectPath {
+        ProjectPath::new(s).unwrap()
+    }
+
+    #[test]
+    fn leases_versions_and_stale_bases() {
+        let s = MemoryServer::new();
+        let item = s.add(&p("A/Bracket.sc"), b"one", &me(), &[]).unwrap();
+        assert_eq!(item.current.number, 1);
+        assert!(matches!(s.add(&p("a/bracket.SC"), b"x", &me(), &[]), Err(ServerError::Exists(_))) == cfg!(any(windows, target_os = "macos")));
+        assert_eq!(s.find(&p("A/Bracket.sc")).unwrap().unwrap().id, item.id);
+
+        // No lease, no check-in.
+        assert_eq!(s.check_in(&item.id, &item.current.id, b"two", &me(), &[], false), Err(ServerError::NotLeased));
+        s.check_out(&item.id, &me()).unwrap();
+        s.check_out(&item.id, &me()).unwrap();
+        assert!(matches!(s.check_out(&item.id, &other()), Err(ServerError::LeasedByOther(l)) if l.holder == me()));
+
+        let v2 = s.check_in(&item.id, &item.current.id, b"two", &me(), &[], true).unwrap();
+        assert_eq!(v2.number, 2);
+        // Starting again from version 1 is a stale base.
+        match s.check_in(&item.id, &item.current.id, b"three", &me(), &[], false) {
+            Err(ServerError::StaleBase { current, .. }) => assert_eq!(current.number, 2),
+            other => panic!("{other:?}"),
+        }
+        // Same bytes: no new version; the lease goes back.
+        let same = s.check_in(&item.id, &v2.id, b"two", &me(), &[], false).unwrap();
+        assert_eq!(same.id, v2.id);
+        assert!(s.item(&item.id).unwrap().lease.is_none());
+        // Every version is kept.
+        assert_eq!(s.download(&item.current.id).unwrap(), b"one");
+        assert_eq!(s.download(&v2.id).unwrap(), b"two");
+    }
+
+    #[test]
+    fn release_rules() {
+        let s = MemoryServer::new();
+        let item = s.add(&p("A.sc"), b"x", &me(), &[]).unwrap();
+        s.release(&item.id, &me()).unwrap();
+        s.check_out(&item.id, &other()).unwrap();
+        assert!(matches!(s.release(&item.id, &me()), Err(ServerError::LeasedByOther(_))));
+        s.release(&item.id, &other()).unwrap();
+    }
+
+    #[test]
+    fn a_folder_server_comes_back_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = {
+            let s = MemoryServer::open_dir(dir.path()).unwrap();
+            let item = s.add(&p("A/B.sc"), b"one", &me(), &[]).unwrap();
+            s.check_out(&item.id, &me()).unwrap();
+            s.check_in(&item.id, &item.current.id, b"two", &me(), &[], true).unwrap();
+            item.id
+        };
+        let s = MemoryServer::open_dir(dir.path()).unwrap();
+        let item = s.item(&id).unwrap();
+        assert_eq!(item.current.number, 2);
+        assert_eq!(item.lease.map(|l| l.holder), Some(me()));
+        assert_eq!(s.download(&item.current.id).unwrap(), b"two");
+        let next = s.add(&p("C.sc"), b"c", &me(), &[]).unwrap();
+        assert_ne!(next.id, id, "ids keep counting after a reopen");
+    }
+
+    fn a_nest(id: &str, status: &str, sheets: Vec<u32>) -> NestInfo {
+        NestInfo { id: id.into(), name: "Panel A".into(), status: status.into(), thickness_mm: Some(18.0), material: Some("Birch ply".into()), sheets }
+    }
+
+    #[test]
+    fn a_test_server_serves_an_added_nest() {
+        let s = MemoryServer::new();
+        let info = a_nest("n1", "completed", vec![0, 2]);
+        s.add_nest(info.clone(), vec![(0, b"sheet one".to_vec()), (2, b"sheet three".to_vec())]);
+        assert_eq!(s.nest("n1").unwrap(), info);
+        assert_eq!(s.nest_sheet_dxf("n1", 0).unwrap(), b"sheet one");
+        assert_eq!(s.nest_sheet_dxf("n1", 2).unwrap(), b"sheet three");
+    }
+
+    #[test]
+    fn an_unknown_nest_or_sheet_is_an_error() {
+        let s = MemoryServer::new();
+        s.add_nest(a_nest("n1", "completed", vec![0]), vec![(0, b"one".to_vec())]);
+        assert!(s.nest("nope").is_err());
+        assert!(s.nest_sheet_dxf("nope", 0).is_err());
+        assert!(s.nest_sheet_dxf("n1", 1).is_err(), "sheet 1 has no DXF on this nest");
+    }
+
+    #[test]
+    fn a_property_is_set_and_read_and_a_second_set_replaces_it() {
+        let s = MemoryServer::new();
+        let item = s.add(&p("Parts/Pin.sc"), b"pin", &me(), &[]).unwrap();
+        assert!(s.properties(&item.id).unwrap().is_empty());
+        s.set_property(&item.id, "split.count", &serde_json::json!(2)).unwrap();
+        s.set_property(&item.id, "split.note", &serde_json::json!("first")).unwrap();
+        s.set_property(&item.id, "split.note", &serde_json::json!("second")).unwrap();
+        let got = s.properties(&item.id).unwrap();
+        assert_eq!(got.get("split.count"), Some(&serde_json::json!(2)));
+        assert_eq!(got.get("split.note"), Some(&serde_json::json!("second")));
+        assert_eq!(got.len(), 2);
+    }
+
+    #[test]
+    fn an_unknown_item_has_no_properties() {
+        let s = MemoryServer::new();
+        assert!(matches!(s.set_property("nope", "k", &serde_json::json!(1)), Err(ServerError::NotFound(_))));
+        assert!(matches!(s.properties("nope"), Err(ServerError::NotFound(_))));
+    }
+
+    #[test]
+    fn a_folder_server_keeps_a_property_after_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = {
+            let s = MemoryServer::open_dir(dir.path()).unwrap();
+            let item = s.add(&p("Parts/Pin.sc"), b"pin", &me(), &[]).unwrap();
+            s.set_property(&item.id, "split.count", &serde_json::json!(3)).unwrap();
+            item.id
+        };
+        let s = MemoryServer::open_dir(dir.path()).unwrap();
+        assert_eq!(s.properties(&id).unwrap().get("split.count"), Some(&serde_json::json!(3)));
+    }
+
+    #[test]
+    fn a_holder_with_no_computer_name_shows_the_user_only() {
+        assert_eq!(me().to_string(), "designer on PC1");
+        assert_eq!(Holder { user: "Me Myself".into(), host: String::new() }.to_string(), "Me Myself");
+        assert_eq!(Holder { user: "Me Myself".into(), host: "  ".into() }.to_string(), "Me Myself");
+    }
+
+    #[test]
+    fn a_stale_base_names_the_author_with_and_without_a_computer_name() {
+        for (by, shown) in [(other(), "engineer on PC2"), (Holder { user: "engineer".into(), host: String::new() }, "engineer")] {
+            let s = MemoryServer::new();
+            let item = s.add(&p("A/Bracket.sc"), b"one", &me(), &[]).unwrap();
+            let v1 = item.current.id.clone();
+            s.check_out(&item.id, &by).unwrap();
+            s.check_in(&item.id, &v1, b"two", &by, &[], false).unwrap();
+            s.check_out(&item.id, &me()).unwrap();
+            let e = s.check_in(&item.id, &v1, b"three", &me(), &[], false).unwrap_err();
+            assert!(matches!(e, ServerError::StaleBase { .. }), "{e:?}");
+            assert_eq!(
+                e.to_string(),
+                format!("version 2 was checked in by {shown} after the version you started from ({v1}); get it and merge your changes")
+            );
+        }
+    }
+}

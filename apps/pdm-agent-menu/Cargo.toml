@@ -1,0 +1,43 @@
+[package]
+name = "pdm-agent-menu"
+description = "The Explorer handler for the PDM submenu: it hides the items that do not fit the selected files"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[lib]
+# The DLL keeps its installed file name, pdm_menu.dll.
+name = "pdm_menu"
+# cdylib: the DLL that Explorer loads (pdm_menu.dll). rlib: so that the tests can use it.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pdm-agent-core = { path = "../../crates/pdm-agent-core" }
+pdm-agent-menu-rule = { path = "../../crates/pdm-agent-menu-rule" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", default-features = false, features = [
+    "std",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_Security",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Com_Urlmon",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+# The COM handler of the Explorer menu (pdm-agent-menu): the implement macro.
+windows-core = "0.101"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
