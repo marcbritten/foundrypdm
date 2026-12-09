@@ -880,6 +880,7 @@ pub async fn put_mail_settings(
         body.password.as_deref(),
         &current.password,
         &current.password_sealed,
+        state.settings_key_required,
     )?;
     let (jmap_token, jmap_token_sealed) = crate::mail::secret_for_save(
         &state.settings_key,
@@ -888,6 +889,7 @@ pub async fn put_mail_settings(
         body.jmap_token.as_deref(),
         &current.jmap_token,
         &current.jmap_token_sealed,
+        state.settings_key_required,
     )?;
     let oauth_client_secret_sealed = crate::mail::oauth_client_secret_for_save(
         &state.settings_key,
