@@ -103,6 +103,22 @@ async fn e2e_system_info_server_wide_parts_for_host_admins_only() {
         assert!(v[field].is_string(), "host admin gets {path} {field}: {v}");
     }
 
+    // Where the bundled tools come from: every settings endpoint reports its release repo.
+    for path in ["/settings/cad-cli", "/settings/dutchman", "/settings/solidcraft-web"] {
+        let (s, v) = send(&c, Method::GET, path, &host, None).await;
+        assert_eq!(s, StatusCode::OK, "{path}");
+        assert!(v["repo"].is_string(), "host admin gets {path} repo: {v}");
+        assert!(v["source"].is_string(), "host admin gets {path} source: {v}");
+    }
+    let (s, v) = send(&c, Method::GET, "/settings/artcraft", &host, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let editors = v["editors"].as_array().expect("artcraft editors");
+    assert!(!editors.is_empty());
+    for e in editors {
+        assert!(e["repo"].is_string(), "host admin gets artcraft editor repo: {e}");
+        assert!(e["source"].is_string(), "host admin gets artcraft editor source: {e}");
+    }
+
     // Everyone else: the build, CLI version, GPU policy and own-org counts; nothing server-wide.
     let mut others = vec![
         ("viewer", user_with_role(&c, &key, "viewer").await),
@@ -150,6 +166,19 @@ async fn e2e_system_info_server_wide_parts_for_host_admins_only() {
                 );
                 assert_eq!(channels[0]["value"], v["settings"]["channel"]);
             }
+        }
+        // The release repos are public, so everyone sees where the bundled tools come from.
+        for path in ["/settings/cad-cli", "/settings/dutchman", "/settings/solidcraft-web"] {
+            let (s, v) = send(&c, Method::GET, path, token, None).await;
+            assert_eq!(s, StatusCode::OK, "{who} {path}");
+            assert!(v["repo"].is_string(), "{who} sees {path} repo: {v}");
+        }
+        let (s, v) = send(&c, Method::GET, "/settings/artcraft", token, None).await;
+        assert_eq!(s, StatusCode::OK, "{who} /settings/artcraft");
+        let editors = v["editors"].as_array().expect("artcraft editors");
+        assert!(!editors.is_empty());
+        for e in editors {
+            assert!(e["repo"].is_string(), "{who} sees artcraft editor repo: {e}");
         }
     }
 }

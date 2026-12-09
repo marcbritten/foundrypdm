@@ -105,6 +105,21 @@ pub struct CheckinReq {
     /// The versions this version uses. Each one must be an existing version of the organization.
     #[serde(default)]
     pub references: Option<Vec<ReferenceReq>>,
+    /// The files this version uses that the PDM does not hold. Their names are not checked against
+    /// the PDM.
+    #[serde(default)]
+    pub unresolved_references: Option<Vec<UnresolvedReferenceReq>>,
+}
+
+/// One file that a check-in uses but the PDM does not hold (`unresolved_references`).
+#[derive(Deserialize)]
+pub struct UnresolvedReferenceReq {
+    /// The reference as the file holds it, 1 to 1024 characters.
+    pub name: String,
+    /// How many times the file is used. Default 1, at most 1000000.
+    pub occurrences: Option<i32>,
+    /// `model` (the default), `assembly` or `drawing`.
+    pub kind: Option<String>,
 }
 
 /// One version that a check-in uses (`references`).
@@ -416,6 +431,7 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "laser_nests",
         "lease_holders",
         "nc_programs",
+        "unresolved_references",
         "version_references",
     ];
     if company_sign_in {
@@ -1344,7 +1360,8 @@ pub async fn get_cad_cli(
         "auto_update": !env_off && setting,
         "auto_update_env_off": env_off,
         "auto_update_setting": setting,
-        "source": "https://github.com/tangency-labs/solidcraft/releases/latest",
+        "repo": pdm_update::CAD_CLI_GITHUB,
+        "source": pdm_update::github_releases_url(pdm_update::CAD_CLI_GITHUB),
     })
     .into())
 }
@@ -1425,7 +1442,7 @@ pub async fn get_dutchman(
         "auto_update_env_off": env_off,
         "auto_update_setting": setting,
         "repo": pdm_update::dutchman_repo(),
-        "source": format!("https://github.com/{}/releases/latest", pdm_update::dutchman_repo()),
+        "source": pdm_update::github_releases_url(&pdm_update::dutchman_repo()),
     })
     .into())
 }
@@ -1573,7 +1590,8 @@ pub async fn get_solidcraft_web(
         "auto_update": !env_off && setting,
         "auto_update_env_off": env_off,
         "auto_update_setting": setting,
-        "source": "https://github.com/tangency-labs/solidcraft/releases/latest",
+        "repo": pdm_update::CAD_CLI_GITHUB,
+        "source": pdm_update::github_releases_url(pdm_update::CAD_CLI_GITHUB),
     })
     .into())
 }
@@ -1624,6 +1642,7 @@ pub async fn get_artcraft(
             (Some(_), None) => true,
             _ => false,
         };
+        let repo = pdm_update::craft_repo(app);
         editors.push(serde_json::json!({
             "app": app,
             "name": name,
@@ -1631,6 +1650,8 @@ pub async fn get_artcraft(
             "installed": installed,
             "latest": latest,
             "update_available": update_available,
+            "repo": repo,
+            "source": pdm_update::github_releases_url(&repo),
         }));
     }
     let env_off = pdm_update::craft_update_disabled();
@@ -3195,6 +3216,18 @@ pub async fn checkin(
         })
         .collect();
     pdm_core::validate_version_references(&references)?;
+    let unresolved: Vec<pdm_core::UnresolvedReference> = body
+        .unresolved_references
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| pdm_core::UnresolvedReference {
+            name: r.name,
+            occurrences: r.occurrences.unwrap_or(1),
+            kind: r.kind.unwrap_or_else(|| "model".to_string()),
+        })
+        .collect();
+    pdm_core::validate_unresolved_references(&unresolved)?;
+    pdm_core::check_reference_total(references.len(), unresolved.len())?;
     let ids: Vec<Uuid> = references.iter().map(|r| r.version_id).collect();
     if !ids.is_empty() {
         let found = pdm_db::version_ids_in_org(&state.pool, org, &ids).await?;
@@ -3267,6 +3300,7 @@ pub async fn checkin(
         new_version,
         &lease,
         &references,
+        &unresolved,
     )
     .await?
     {
@@ -3334,7 +3368,11 @@ pub async fn checkin(
     )
     .await?;
 
-    Ok(Json(serde_json::json!({ "version": version, "lock": kept_lock })).into_response())
+    // The new version holds the unresolved references that this check-in wrote, so their count is
+    // the length of the list.
+    let mut version_json = serde_json::to_value(&version).map_err(|e| PdmError::Internal(e.to_string()))?;
+    version_json["unresolved_references"] = serde_json::json!(unresolved.len());
+    Ok(Json(serde_json::json!({ "version": version_json, "lock": kept_lock })).into_response())
 }
 
 // ── Blob upload / download ──────────────────────────────────────────────
@@ -4067,6 +4105,23 @@ pub async fn get_version_references(
     let (references, total) =
         pdm_db::version_reference_page(&state.pool, org, version_id, true, offset, limit).await?;
     Ok(serde_json::json!({ "references": references, "total": total }).into())
+}
+
+/// GET /versions/{version_id}/unresolved-references?offset=&limit=: the files this version uses
+/// that the PDM does not hold, sorted by name. `total` counts all of them. 404 for an unknown
+/// version and for another organization's version.
+pub async fn get_version_unresolved_references(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(version_id): Path<Uuid>,
+    Query(query): Query<ReferencePageQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let (offset, limit) = reference_page(&query)?;
+    require_version_in_org(&state, org, version_id).await?;
+    let (unresolved_references, total) =
+        pdm_db::version_unresolved_page(&state.pool, org, version_id, offset, limit).await?;
+    Ok(serde_json::json!({ "unresolved_references": unresolved_references, "total": total }).into())
 }
 
 /// GET /versions/{version_id}/used-by?offset=&limit=: the versions that use this version, in the
@@ -10463,6 +10518,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/versions/{version_id}", get(get_version))
         .route("/versions/{version_id}/references", get(get_version_references))
         .route("/versions/{version_id}/used-by", get(get_version_used_by))
+        .route("/versions/{version_id}/unresolved-references", get(get_version_unresolved_references))
         .route("/versions/{version_id}/blob", get(download_version_blob))
         .route(
             "/versions/{version_id}/derived-step",
@@ -10722,6 +10778,13 @@ mod tests {
     fn capability_features_lists_version_references() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"version_references"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_unresolved_references() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"unresolved_references"));
         }
     }
 

@@ -26,7 +26,7 @@ function loadFunctions(names, globals){
 function harness(revs, nextAnswer, opts){
   const o = opts || {}, calls = [], notices = [];
   let fields = null, dialogs = 0;
-  const ctx = loadFunctions(["releaseItem", "releaseItemNow", "lockSummary", "clockTime"], {
+  const ctx = loadFunctions(["releaseItem", "releaseItemNow", "unresolvedWarningHTML", "lockSummary", "clockTime"], {
     DETAIL: { id: "item", revs, data: { head_version: { id: "v27", seq: 27, author_name: "Ana", committed_at: "2026-11-20T14:05:00Z" }, lock: null } },
     openModal: async (t, f, opt) => {
       dialogs++; fields = f;

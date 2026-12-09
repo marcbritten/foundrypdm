@@ -7371,6 +7371,14 @@ function viewSystem(v){
       const row = (k, val) =>
         "<tr><td class='dim'>" + k + "</td><td class='mono'>" +
         (val == null ? "—" : esc(String(val))) + "</td></tr>";
+      // The GitHub repo a component is downloaded from, linked (System › "… comes from").
+      const repoRow = (k, repo) =>
+        "<tr><td class='dim'>" + k + "</td><td class='mono'>" +
+        (repo
+          ? "<a href='https://github.com/" + esc(String(repo)) + "' target='_blank' rel='noreferrer'>" +
+            esc(String(repo)) + "</a>"
+          : "—") +
+        "</td></tr>";
       // The server's answer decides, so a stale role in this browser shows nothing extra.
       const host = d.host_details === true;
       const hostDis = host ? "" : " disabled";
@@ -7398,6 +7406,11 @@ function viewSystem(v){
           "<tr><td class='dim'>Product</td><td>Foundry PDM</td></tr>" +
           row("Package version", pdm.version) +
           row("Build", pdm.build) +
+          // The PDM's own release host (private): host admins only, so the row appears for them only.
+          (pdm.releases_url
+            ? "<tr><td class='dim'>Repository</td><td class='mono'><a href='" + esc(pdm.releases_url) +
+              "' target='_blank' rel='noopener'>" + esc(pdm.releases_url) + "</a></td></tr>"
+            : "") +
           "<tr><td class='dim'>Update</td><td class='mono'>" +
             (pdm.update_available
               ? (pdm.releases_url
@@ -7410,12 +7423,12 @@ function viewSystem(v){
           (host ? row("Uptime", fmtUptime(d.uptime_seconds)) : "") + "</table></div>" +
         "<div class='card'><h2 class='sec'>SolidCraft CAD CLI</h2><table>" +
           "<tr><td class='dim'>Version</td><td class='mono'>" + cliLine + "</td></tr>" +
+          repoRow("Repository", cad.repo || "tangency-labs/solidcraft") +
           (host ? row("Binary path", cli.path) : "") +
           (host ? row("GitHub latest", cad.latest || "—") : "") +
           "</table>" +
           (cli.error ? "<p class='dim errtext'>" + esc(cli.error) + "</p>" : "") +
-          "<p class='dim'>Re-checks " + (cad.auto_update ? "every 6 h" : "manually") +
-          " · <a href='https://github.com/tangency-labs/solidcraft/releases/latest' target='_blank' rel='noreferrer'>tangency-labs/solidcraft</a></p>" +
+          "<p class='dim'>Re-checks " + (cad.auto_update ? "every 6 h" : "manually") + "</p>" +
           autoRow("cli-auto", cad) +
           "<div class='row'><button id='cli-upd' class='primary'" + hostDis + ">" +
             (cad.update_available ? "Update CLI" : "Check / reinstall CLI") + "</button></div>" + hostOnlyNote(host) +
@@ -7423,11 +7436,11 @@ function viewSystem(v){
         "<div class='card'><h2 class='sec'>Dutchman (feature-tree converter)</h2><table>" +
           "<tr><td class='dim'>Installed</td><td class='mono'>" +
             (dm.installed
-              ? esc(String(dm.installed)) + (dm.info && dm.info.tag ? " · " + esc(String(dm.info.channel)) : "") + (dm.repo ? " · " + esc(String(dm.repo)) : "")
+              ? esc(String(dm.installed)) + (dm.info && dm.info.tag ? " · " + esc(String(dm.info.channel)) : "")
               : "<span class='dim'>" + (dm.settings ? "Not installed. The server gets it when a job needs it." : "—") + "</span>") +
           "</td></tr>" +
+          repoRow("Repository", dm.repo || "dutchman-cad/dutchman") +
           (host ? row("Binary path", dm.path) : "") +
-          (host && dm.repo ? row("Release repo", "<a href='https://github.com/" + esc(String(dm.repo)) + "/releases' target='_blank' rel='noreferrer'>" + esc(String(dm.repo)) + "</a>") : "") +
           "</table>" +
           (dm.error ? "<p class='dim errtext'>" + esc(dm.error) + "</p>" : "") +
           "<p class='dim'>Decodes native CAD (Fusion, Inventor, SolidWorks, FreeCAD, CATIA, Rhino, " +
@@ -7435,7 +7448,7 @@ function viewSystem(v){
             (dm.auto_update
               ? "Follows the selected release channel automatically, at start and every hour. Set PDM_DUTCHMAN_UPDATE=0 to turn this off."
               : "Auto-update is off (PDM_DUTCHMAN_UPDATE=0).") +
-           " <a href='https://github.com/" + esc(String(dm.repo || "dutchman-cad/dutchman")) + "/releases' target='_blank' rel='noreferrer'>" + esc(String(dm.repo || "dutchman-cad/dutchman")) + " releases</a></p>" +
+            "</p>" +
            autoRow("dm-auto", dm) +
            "<div class='row'><label for='dm-channel'>Release channel</label>" +
           "<select id='dm-channel'" + hostDis + ">" +
@@ -7470,6 +7483,7 @@ function viewSystem(v){
           "<tr><td class='dim'>Installed</td><td class='mono'>" +
             (scweb.installed ? esc(String(scweb.installed)) : "<span class='dim'>not bundled</span>") +
           "</td></tr>" +
+          repoRow("Repository", scweb.repo || "tangency-labs/solidcraft") +
           (host ? row("GitHub latest", scweb.latest) : "") +
           "</table>" +
           (scweb.error ? "<p class='dim errtext'>" + esc(scweb.error) + "</p>" : "") +
@@ -7484,7 +7498,11 @@ function viewSystem(v){
            "</div>" +
          "<div class='card'><h2 class='sec'>ArtCraft editors (PdfCraft / CadCraft)</h2><table>" +
            (ac.editors || []).map(e =>
-             "<tr><td class='dim'>" + esc(String(e.name || e.app)) + "</td><td class='mono'>" +
+             "<tr><td class='dim'>" + esc(String(e.name || e.app)) +
+             // Each editor comes from its own repo under the Craft org.
+             (e.repo ? " <a class='dim' href='https://github.com/" + esc(e.repo) +
+               "' target='_blank' rel='noreferrer'>" + esc(e.repo) + "</a>" : "") +
+             "</td><td class='mono'>" +
              (e.installed
                ? esc(String(e.installed)) + (e.update_available ? " · <span style='color:var(--ok)'>update available</span>" : "")
                : "<span class='dim'>unmarked (image pin)</span>") +
@@ -9586,6 +9604,22 @@ function tabWhereUsed(box){
 function usesItemsText(n){
   return n ? "Uses " + n + (n === 1 ? " item" : " items") : "";
 }
+// The count of files a version uses that the PDM does not hold. Empty for a version that has none.
+function unresolvedReferencesText(n){
+  return n ? n + " unresolved " + (n === 1 ? "reference" : "references") : "";
+}
+// The release dialog warning for a version with unresolved references. It names the first five.
+// The release is not refused, so the warning is only text. Empty for a version with none.
+async function unresolvedWarningHTML(version){
+  const n = version.unresolved_references || 0;
+  if (!n) return "";
+  const page = await api("GET", "/versions/" + version.id + "/unresolved-references?offset=0&limit=5").catch(() => null);
+  const names = page && Array.isArray(page.unresolved_references) ? page.unresolved_references.map(r => r.name) : [];
+  return "<div class='modal-note' style='margin-bottom:10px;color:var(--warn)'>This version uses " + n +
+    (n === 1 ? " file that is not in the PDM." : " files that are not in the PDM.") +
+    (names.length ? "<br>First names: " + names.map(esc).join(", ") + (n > names.length ? ", and more." : ".") : "") +
+    "</div>";
+}
 
 // ── sheet metal tab (MFG): spec + flat-pattern DXF attach/download ─────
 async function tabSheetMetal(box){
@@ -10035,7 +10069,8 @@ async function tabVersions(box){
         "<b>v" + vv.seq + "</b>" +
         (versionChangeTag(vv) ? " <span class='dim' style='white-space:nowrap'>" + versionChangeTag(vv) + "</span>" : "") +
         (head && head.id === vv.id ? " <span class='badge'>Current</span>" : "") +
-        (vv.reference_items ? " <span class='dim' style='white-space:nowrap'>" + usesItemsText(vv.reference_items) + "</span>" : "") + "</span></td>" +
+        (vv.reference_items ? " <span class='dim' style='white-space:nowrap'>" + usesItemsText(vv.reference_items) + "</span>" : "") +
+        (vv.unresolved_references ? " <span class='dim' style='white-space:nowrap'>" + unresolvedReferencesText(vv.unresolved_references) + "</span>" : "") + "</span></td>" +
       "<td>" + kindBadge(vv.mime_type, sourceFilename(vv,d) || vv.native_format) + "</td>" +
       "<td class='muted num'>" + bytes(vv.size_bytes) + "</td>" +
       "<td class='mono muted' title='" + esc(vv.sha256 || "") + "'>" + shaShort(vv.sha256) + "</td>" +
@@ -10169,7 +10204,8 @@ async function releaseItemNow(){
   catch(e){}   // an empty label still gets the next label from the server
   // Say exactly which version is released; the server releases the head at that moment.
   const lock = DETAIL.data.lock;
-  const note = "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
+  const unresolved = await unresolvedWarningHTML(head);
+  const note = unresolved + "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
     esc(head.author_name || "someone") + " at " + clockTime(head.committed_at) + "." +
     (lock ? "<br><span style='color:var(--warn)'>This item is " + esc(lockSummary(lock)) +
       ". If a newer version is checked in first, this release stops so you can look at it.</span>" : "") +

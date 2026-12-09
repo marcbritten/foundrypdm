@@ -312,11 +312,17 @@ enum Winner {
 /// through here so an ended job releases its CPU at the next process boundary.
 /// The command must keep `kill_on_drop(true)`: when the race ends on the
 /// budget or end side, the wait future drops its child and the kill follows.
+/// The child gets the same pipes as `Command::output()`: no stdin, and stdout
+/// and stderr captured. `spawn()` alone lets the child write into the server's
+/// own stdout and stderr, and the output that a job reads is then empty.
 async fn run_process(
     cmd: &mut tokio::process::Command,
     budget: Option<Duration>,
     cancel: &mut Cancel,
 ) -> Result<ProcessRun, PdmError> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     let child = cmd
         .spawn()
         .map_err(|e| PdmError::Internal(format!("starting the task process: {e}")))?;
@@ -2614,6 +2620,35 @@ exit 4
             started.elapsed() < Duration::from_secs(5),
             "kill was not prompt"
         );
+    }
+
+    /// `run_process` returns what the child writes to stdout and stderr, as
+    /// `Command::output()` did. A job reads its CLI answer from there
+    /// (`design.analyze` parses the JSON of `eval` on stdout). The child gets no
+    /// stdin, so a read from stdin ends at once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_process_returns_the_child_output() {
+        let (_tx, rx) = watch::channel(false);
+        let mut cancel = Cancel {
+            rx,
+            flag: Arc::new(AtomicBool::new(false)),
+        };
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("cat; printf '{\"ok\":true}'; printf 'a warning' >&2")
+            .kill_on_drop(true);
+        let out = run_process(&mut cmd, Some(Duration::from_secs(20)), &mut cancel).await;
+        assert!(
+            matches!(out, Ok(ProcessRun::Output(_))),
+            "expected the child's output, got {out:#?}"
+        );
+        let Ok(ProcessRun::Output(out)) = out else {
+            return;
+        };
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"{\"ok\":true}");
+        assert_eq!(out.stderr, b"a warning");
     }
 
     fn job_with(kind: &str, payload: serde_json::Value) -> Job {
