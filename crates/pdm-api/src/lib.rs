@@ -38,6 +38,7 @@ pub mod public_url;
 mod reading_font;
 mod release_approval;
 mod roles;
+pub use roles::parse_hard_delete_role;
 mod routes;
 pub mod scim;
 pub mod secrets;

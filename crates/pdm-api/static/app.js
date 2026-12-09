@@ -36,7 +36,6 @@ function myId(){ return ME && ME.user ? ME.user.id : null; }
 function myName(){ return ME && ME.user ? (ME.user.display_name || ME.user.email) : ""; }
 function isRole(min){ const r = ME && ME.user ? ME.user.role : "viewer";
   const L = {viewer:0, operator:1, editor:2, admin:3}; return (L[r]??0) >= (L[min]??0); }
-
 // ── state ────────────────────────────────────────────────────────────────
 let TOKEN = localStorage.getItem("pdm_token") || "";
 let ME = null;
@@ -2848,6 +2847,8 @@ function cachedItem(id){
 async function menuItem(id){
   return cachedItem(id) || (await api("GET", "/items/" + id)).item;
 }
+// Hard delete of a project or an item needs the role the server names (PDM_HARD_DELETE_ROLE).
+function canHardDelete(){ return isRole((ME && ME.hard_delete_role) || "editor"); }
 // Filtered by role (viewers browse and download; editors change) and by state. On the item's own
 // page the header already offers opening, uploading and releasing.
 function itemMenuEntries(it){
@@ -2878,7 +2879,7 @@ function itemMenuEntries(it){
     entries.push({ label:"Mark obsolete…", act: () => doLifecycle(it.id, "obsolete", it) });
   entries.push("sep");
   entries.push({ label: it.archived_at ? "Unarchive" : "Archive", act: () => doArchiveItem(it.id, it) });
-  entries.push({ label:"Delete…", danger:true, act: () => doDeleteItem(it.id, it) });
+  if (canHardDelete()) entries.push({ label:"Delete…", danger:true, act: () => doDeleteItem(it.id, it) });
   return entries;
 }
 // Menu items are buttons: arrow keys move, Escape closes and returns focus to what opened the menu.
@@ -2951,7 +2952,7 @@ async function openKebabMenu(ev, id, kind){
       { label: "Edit", act: () => doEditProject(id) },
       { label: p && p.archived_at ? "Unarchive" : "Archive", act: () => doArchiveProject(id) },
       "sep",
-      { label: "Delete…", danger: true, act: () => doDeleteProject(id) },
+      ...(canHardDelete() ? [{ label: "Delete…", danger: true, act: () => doDeleteProject(id) }] : []),
     ];
   } else {
     const seq = MENU_SEQ.n;

@@ -128,6 +128,7 @@ the desktop build.
 - Data: Postgres in the `pgdata` volume; blobs in MinIO's `pdm` bucket
   (`miniodata` volume). Back up both volumes for a consistent restore.
 - Settings key: `PDM_SETTINGS_KEY_REQUIRED=1` or `true` refuses a new mail password or token while no key is set (409, `settings_key_not_set`). The default is off.
+- Hard deletes: `PDM_HARD_DELETE_ROLE` names the role that may hard-delete a project or an item, `editor` or `admin`. The default is `editor`.
 - Desktop client sign-in: `PDM_DEVICE_TOKEN_DAYS` sets how long a token from a desktop sign-in
   lasts (default 90, from 1 to 3650 days). The desktop app signs in again after that.
 - E2E acceptance test (PDM side): `bash solidcraft-pdm/e2e.sh` — boots a clean

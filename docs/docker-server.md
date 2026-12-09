@@ -90,6 +90,7 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_WORKER` | `0` on API, `1` on worker | Whether this process claims jobs |
 | `PDM_WORKER_CONCURRENCY` | `4` | Parallel jobs on the worker |
 | `PDM_LOCK_LEASE_HOURS` | `24` | Check-out lease |
+| `PDM_HARD_DELETE_ROLE` | `editor` | The role that may hard-delete a project or an item: `editor` or `admin`. Another value keeps `editor` and logs a warning. |
 | `PDM_SESSION_IDLE_MINUTES` | `120` | A web sign-in ends after this many minutes without a request (`0` = never); see [Sign-in sessions](#sign-in-sessions) |
 | `PDM_SESSION_LIFETIME_MINUTES` | `720` | A web sign-in ends this many minutes after it was made, however busy (`0` = no limit) |
 | `PDM_PASSWORD_MIN_LENGTH` | `4` | The least number of characters in a new password, from `4` to `1024`. A value outside that range, or not a whole number, keeps `4` and logs a warning. |
