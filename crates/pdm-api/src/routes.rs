@@ -1255,7 +1255,8 @@ pub async fn get_cad_cli(
         "auto_update": !env_off && setting,
         "auto_update_env_off": env_off,
         "auto_update_setting": setting,
-        "source": "https://github.com/tangency-labs/solidcraft/releases/latest",
+        "repo": pdm_update::CAD_CLI_GITHUB,
+        "source": pdm_update::github_releases_url(pdm_update::CAD_CLI_GITHUB),
     })
     .into())
 }
@@ -1336,7 +1337,7 @@ pub async fn get_dutchman(
         "auto_update_env_off": env_off,
         "auto_update_setting": setting,
         "repo": pdm_update::dutchman_repo(),
-        "source": format!("https://github.com/{}/releases/latest", pdm_update::dutchman_repo()),
+        "source": pdm_update::github_releases_url(&pdm_update::dutchman_repo()),
     })
     .into())
 }
@@ -1484,7 +1485,8 @@ pub async fn get_solidcraft_web(
         "auto_update": !env_off && setting,
         "auto_update_env_off": env_off,
         "auto_update_setting": setting,
-        "source": "https://github.com/tangency-labs/solidcraft/releases/latest",
+        "repo": pdm_update::CAD_CLI_GITHUB,
+        "source": pdm_update::github_releases_url(pdm_update::CAD_CLI_GITHUB),
     })
     .into())
 }
@@ -1535,6 +1537,7 @@ pub async fn get_artcraft(
             (Some(_), None) => true,
             _ => false,
         };
+        let repo = pdm_update::craft_repo(app);
         editors.push(serde_json::json!({
             "app": app,
             "name": name,
@@ -1542,6 +1545,8 @@ pub async fn get_artcraft(
             "installed": installed,
             "latest": latest,
             "update_available": update_available,
+            "repo": repo,
+            "source": pdm_update::github_releases_url(&repo),
         }));
     }
     let env_off = pdm_update::craft_update_disabled();

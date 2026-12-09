@@ -5,6 +5,12 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Added
+- **System: where the bundled tools come from.** The System panel's cards for the PDM server,
+  the SolidCraft CAD CLI, Dutchman, the SolidCraft web editor and the ArtCraft editors (PdfCraft /
+  CadCraft) now show the repository each one is downloaded from, as a link (the PDM's own release
+  host, being private, is shown to host admins only). `GET /settings/cad-cli`,
+  `GET /settings/solidcraft-web` and `GET /settings/dutchman` report the `owner/repo` in `repo`
+  and the releases page in `source`; `GET /settings/artcraft` reports them per editor.
 - **Mail modes** (Settings, Mail server). Invites and password links can go through the Gmail API
   or a JMAP server, as well as SMTP. The Gmail API mode uses a Google Workspace service account with
   domain-wide delegation of `gmail.send`. Its key file is named by `PDM_GMAIL_SERVICE_ACCOUNT_FILE`.

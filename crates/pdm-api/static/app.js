@@ -6907,6 +6907,14 @@ function viewSystem(v){
       const row = (k, val) =>
         "<tr><td class='dim'>" + k + "</td><td class='mono'>" +
         (val == null ? "—" : esc(String(val))) + "</td></tr>";
+      // The GitHub repo a component is downloaded from, linked (System › "… comes from").
+      const repoRow = (k, repo) =>
+        "<tr><td class='dim'>" + k + "</td><td class='mono'>" +
+        (repo
+          ? "<a href='https://github.com/" + esc(String(repo)) + "' target='_blank' rel='noreferrer'>" +
+            esc(String(repo)) + "</a>"
+          : "—") +
+        "</td></tr>";
       // The server's answer decides, so a stale role in this browser shows nothing extra.
       const host = d.host_details === true;
       const hostDis = host ? "" : " disabled";
@@ -6934,6 +6942,11 @@ function viewSystem(v){
           "<tr><td class='dim'>Product</td><td>Foundry PDM</td></tr>" +
           row("Package version", pdm.version) +
           row("Build", pdm.build) +
+          // The PDM's own release host (private): host admins only, so the row appears for them only.
+          (pdm.releases_url
+            ? "<tr><td class='dim'>Repository</td><td class='mono'><a href='" + esc(pdm.releases_url) +
+              "' target='_blank' rel='noopener'>" + esc(pdm.releases_url) + "</a></td></tr>"
+            : "") +
           "<tr><td class='dim'>Update</td><td class='mono'>" +
             (pdm.update_available
               ? (pdm.releases_url
@@ -6946,12 +6959,12 @@ function viewSystem(v){
           (host ? row("Uptime", fmtUptime(d.uptime_seconds)) : "") + "</table></div>" +
         "<div class='card'><h2 class='sec'>SolidCraft CAD CLI</h2><table>" +
           "<tr><td class='dim'>Version</td><td class='mono'>" + cliLine + "</td></tr>" +
+          repoRow("Repository", cad.repo || "tangency-labs/solidcraft") +
           (host ? row("Binary path", cli.path) : "") +
           (host ? row("GitHub latest", cad.latest || "—") : "") +
           "</table>" +
           (cli.error ? "<p class='dim errtext'>" + esc(cli.error) + "</p>" : "") +
-          "<p class='dim'>Re-checks " + (cad.auto_update ? "every 6 h" : "manually") +
-          " · <a href='https://github.com/tangency-labs/solidcraft/releases/latest' target='_blank' rel='noreferrer'>tangency-labs/solidcraft</a></p>" +
+          "<p class='dim'>Re-checks " + (cad.auto_update ? "every 6 h" : "manually") + "</p>" +
           autoRow("cli-auto", cad) +
           "<div class='row'><button id='cli-upd' class='primary'" + hostDis + ">" +
             (cad.update_available ? "Update CLI" : "Check / reinstall CLI") + "</button></div>" + hostOnlyNote(host) +
@@ -6959,11 +6972,11 @@ function viewSystem(v){
         "<div class='card'><h2 class='sec'>Dutchman (feature-tree converter)</h2><table>" +
           "<tr><td class='dim'>Installed</td><td class='mono'>" +
             (dm.installed
-              ? esc(String(dm.installed)) + (dm.info && dm.info.tag ? " · " + esc(String(dm.info.channel)) : "") + (dm.repo ? " · " + esc(String(dm.repo)) : "")
+              ? esc(String(dm.installed)) + (dm.info && dm.info.tag ? " · " + esc(String(dm.info.channel)) : "")
               : "<span class='dim'>" + (dm.settings ? "Not installed. The server gets it when a job needs it." : "—") + "</span>") +
           "</td></tr>" +
+          repoRow("Repository", dm.repo || "dutchman-cad/dutchman") +
           (host ? row("Binary path", dm.path) : "") +
-          (host && dm.repo ? row("Release repo", "<a href='https://github.com/" + esc(String(dm.repo)) + "/releases' target='_blank' rel='noreferrer'>" + esc(String(dm.repo)) + "</a>") : "") +
           "</table>" +
           (dm.error ? "<p class='dim errtext'>" + esc(dm.error) + "</p>" : "") +
           "<p class='dim'>Decodes native CAD (Fusion, Inventor, SolidWorks, FreeCAD, CATIA, Rhino, " +
@@ -6971,7 +6984,7 @@ function viewSystem(v){
             (dm.auto_update
               ? "Follows the selected release channel automatically, at start and every hour. Set PDM_DUTCHMAN_UPDATE=0 to turn this off."
               : "Auto-update is off (PDM_DUTCHMAN_UPDATE=0).") +
-           " <a href='https://github.com/" + esc(String(dm.repo || "dutchman-cad/dutchman")) + "/releases' target='_blank' rel='noreferrer'>" + esc(String(dm.repo || "dutchman-cad/dutchman")) + " releases</a></p>" +
+            "</p>" +
            autoRow("dm-auto", dm) +
            "<div class='row'><label for='dm-channel'>Release channel</label>" +
           "<select id='dm-channel'" + hostDis + ">" +
@@ -7006,6 +7019,7 @@ function viewSystem(v){
           "<tr><td class='dim'>Installed</td><td class='mono'>" +
             (scweb.installed ? esc(String(scweb.installed)) : "<span class='dim'>not bundled</span>") +
           "</td></tr>" +
+          repoRow("Repository", scweb.repo || "tangency-labs/solidcraft") +
           (host ? row("GitHub latest", scweb.latest) : "") +
           "</table>" +
           (scweb.error ? "<p class='dim errtext'>" + esc(scweb.error) + "</p>" : "") +
@@ -7020,7 +7034,11 @@ function viewSystem(v){
            "</div>" +
          "<div class='card'><h2 class='sec'>ArtCraft editors (PdfCraft / CadCraft)</h2><table>" +
            (ac.editors || []).map(e =>
-             "<tr><td class='dim'>" + esc(String(e.name || e.app)) + "</td><td class='mono'>" +
+             "<tr><td class='dim'>" + esc(String(e.name || e.app)) +
+             // Each editor comes from its own repo under the Craft org.
+             (e.repo ? " <a class='dim' href='https://github.com/" + esc(e.repo) +
+               "' target='_blank' rel='noreferrer'>" + esc(e.repo) + "</a>" : "") +
+             "</td><td class='mono'>" +
              (e.installed
                ? esc(String(e.installed)) + (e.update_available ? " · <span style='color:var(--ok)'>update available</span>" : "")
                : "<span class='dim'>unmarked (image pin)</span>") +
