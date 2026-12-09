@@ -1,0 +1,19 @@
+[package]
+name = "pdm-agent-menu-rule"
+description = "The rule for the PDM submenu in Explorer: which items show for the selected files"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+pdm-agent-core = { path = "../pdm-agent-core" }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

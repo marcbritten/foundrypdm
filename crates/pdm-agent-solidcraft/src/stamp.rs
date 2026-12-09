@@ -1,0 +1,380 @@
+//! The PDM's design stamp in a SolidCraft design (`.sc`): see `pdm_agent_core::stamp`.
+//!
+//! Checked against SolidCraft's source (0.47.0, commit `27e60854b`) and the installed 0.48.1:
+//! - **Where:** a `.sc` is a ZIP holding `document.json` (Deflate) and `container.json`; a `.sc` may
+//!   also be plain JSON. The design's own metadata is the top-level `metadata` object; a tool's
+//!   key is reverse-DNS and holds an object, here `{"design": "<id>"}`. Components and links carry
+//!   their own designs' metadata (`components[].metadata`, `links[].inherited_metadata`), which is
+//!   never read as this design's [code: solidcraft crates/doc/src/metadata.rs:122-166, 338-352;
+//!   cmd/metadata.rs:23-129; component_link.rs:875-904].
+//! - **Reading** is done here, from the bytes: the ZIP's central directory, then `document.json`
+//!   inflated (at most [`MAX_DOCUMENT`] bytes) and parsed. No SolidCraft needed.
+//! - **Writing** runs `solidcraft-cli run <script> --in <file> --save <file> --quiet
+//!   --allow-errors` with `document.metadata.set` [run: 0.48.1, 2026-11-24]:
+//!   - only `metadata` changes in `document.json`; features that fail stay as they were
+//!     (`--allow-errors` writes anyway; without it a design with a failing feature isn't written);
+//!   - in place, because a save under another name renames the design inside;
+//!   - the CLI keeps the old file as `<file>.bak`, replacing any `.bak` already there, so a `.bak`
+//!     of the user's is moved aside first and put back after, and the CLI's own is removed;
+//!   - the CLI writes even while SolidCraft has the file open: the agent refuses before that
+//!     (lock file), never here;
+//!   - within [`WRITE_LIMIT`], the design being re-evaluated.
+
+use pdm_agent_core::stamp::{DesignStamp, StampRead};
+use serde_json::Value;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// The largest `document.json` read (inflated).
+pub const MAX_DOCUMENT: usize = 256 * 1024 * 1024;
+/// How long a stamp write may take.
+pub const WRITE_LIMIT: Duration = Duration::from_secs(300);
+
+pub struct SolidCraftStamp {
+    cli: PathBuf,
+    extensions: Vec<String>,
+}
+
+impl SolidCraftStamp {
+    pub fn new(cli: PathBuf, extensions: Vec<String>) -> SolidCraftStamp {
+        SolidCraftStamp { cli, extensions }
+    }
+}
+
+fn u16_at(b: &[u8], at: usize) -> Option<usize> {
+    b.get(at..at + 2).map(|s| usize::from(u16::from_le_bytes([s[0], s[1]])))
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<usize> {
+    b.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
+}
+
+/// One file of a ZIP, by name, through the central directory. Stored and Deflate entries only;
+/// no ZIP64.
+pub fn zip_entry(zip: &[u8], name: &str, max: usize) -> Result<Vec<u8>, String> {
+    const EOCD: usize = 0x0605_4b50;
+    const CENTRAL: usize = 0x0201_4b50;
+    const LOCAL: usize = 0x0403_4b50;
+    let bad = |what: &str| format!("not a readable ZIP: {what}");
+    // The end record sits in the last 22 bytes plus at most a 65535-byte comment.
+    let earliest = zip.len().saturating_sub(22 + 65_535);
+    let eocd = (earliest..zip.len().saturating_sub(21)).rev().find(|&i| u32_at(zip, i) == Some(EOCD)).ok_or_else(|| bad("no end record"))?;
+    let count = u16_at(zip, eocd + 10).ok_or_else(|| bad("end record"))?;
+    let mut at = u32_at(zip, eocd + 16).ok_or_else(|| bad("end record"))?;
+    for _ in 0..count {
+        if u32_at(zip, at) != Some(CENTRAL) {
+            return Err(bad("central directory"));
+        }
+        let field = |off: usize, wide: bool| if wide { u32_at(zip, at + off) } else { u16_at(zip, at + off) };
+        let (method, csize, usize_, nlen, xlen, clen, local) = (
+            field(10, false),
+            field(20, true),
+            field(24, true),
+            field(28, false),
+            field(30, false),
+            field(32, false),
+            field(42, true),
+        );
+        let (Some(method), Some(csize), Some(usize_), Some(nlen), Some(xlen), Some(clen), Some(local)) =
+            (method, csize, usize_, nlen, xlen, clen, local)
+        else {
+            return Err(bad("central directory entry"));
+        };
+        let entry_name = zip.get(at + 46..at + 46 + nlen).ok_or_else(|| bad("entry name"))?;
+        if entry_name == name.as_bytes() {
+            if csize == 0xFFFF_FFFF || usize_ == 0xFFFF_FFFF || local == 0xFFFF_FFFF {
+                return Err(bad("ZIP64 isn't read"));
+            }
+            if usize_ > max {
+                return Err(format!("{name} is {usize_} bytes, over the {max} read"));
+            }
+            if u32_at(zip, local) != Some(LOCAL) {
+                return Err(bad("local header"));
+            }
+            let (ln, lx) = (u16_at(zip, local + 26), u16_at(zip, local + 28));
+            let (Some(ln), Some(lx)) = (ln, lx) else { return Err(bad("local header")) };
+            let start = local + 30 + ln + lx;
+            let data = zip.get(start..start + csize).ok_or_else(|| bad("entry data"))?;
+            let out = match method {
+                0 => data.to_vec(),
+                8 => miniz_oxide::inflate::decompress_to_vec_with_limit(data, max).map_err(|e| format!("{name} doesn't inflate: {e:?}"))?,
+                m => return Err(format!("{name} is compressed with method {m}, which isn't read")),
+            };
+            if out.len() != usize_ {
+                return Err(format!("{name} inflated to {} bytes, not {usize_}", out.len()));
+            }
+            return Ok(out);
+        }
+        at += 46 + nlen + xlen + clen;
+    }
+    Err(format!("no {name} in it"))
+}
+
+/// The design's `document.json`: from the ZIP container, or the file itself when it is plain JSON.
+pub fn document_json(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if bytes.starts_with(b"PK\x03\x04") {
+        return zip_entry(bytes, "document.json", MAX_DOCUMENT);
+    }
+    match bytes.iter().find(|b| !b.is_ascii_whitespace()) {
+        Some(b'{') => Ok(bytes.to_vec()),
+        _ => Err("not a SolidCraft design (neither a container nor JSON)".into()),
+    }
+}
+
+/// The stamp under `key` in a design's own metadata.
+pub fn read_stamp(bytes: &[u8], key: &str) -> StampRead {
+    let doc = match document_json(bytes) {
+        Ok(d) => d,
+        Err(e) => return StampRead::Unreadable(e),
+    };
+    let v: Value = match serde_json::from_slice(&doc) {
+        Ok(v) => v,
+        Err(e) => return StampRead::Unreadable(format!("document.json doesn't parse: {e}")),
+    };
+    match v.get("metadata").and_then(|m| m.get(key)) {
+        None | Some(Value::Null) => StampRead::NotStamped,
+        Some(entry) => match entry.get("design").and_then(Value::as_str) {
+            Some(id) if !id.is_empty() => StampRead::Stamped(id.to_string()),
+            _ => StampRead::Unreadable(format!("its {key} entry has no design id")),
+        },
+    }
+}
+
+/// Run `cmd` for at most `limit`, its output kept apart; `(exit code, end of stderr, timed out)`.
+pub(crate) fn run_limited(mut cmd: Command, limit: Duration) -> std::io::Result<(Option<i32>, String, bool)> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn()?;
+    let mut stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(e) = stderr.as_mut() {
+            let _ = e.read_to_string(&mut text);
+        }
+        text
+    });
+    let until = Instant::now() + limit;
+    let (code, timed_out) = loop {
+        if let Some(status) = child.try_wait()? {
+            break (status.code(), false);
+        }
+        if Instant::now() >= until {
+            // Only the child this started.
+            let _ = child.kill();
+            let _ = child.wait();
+            break (None, true);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let text = reader.join().unwrap_or_default();
+    let tail: String = text.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
+    Ok((code, tail, timed_out))
+}
+
+impl DesignStamp for SolidCraftStamp {
+    fn extensions(&self) -> Vec<String> {
+        self.extensions.clone()
+    }
+
+    fn read(&self, bytes: &[u8], key: &str) -> StampRead {
+        read_stamp(bytes, key)
+    }
+
+    fn write(&self, file: &Path, key: &str, id: &str) -> Result<(), String> {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let script = std::env::temp_dir().join(format!("pdm-agent-stamp-{}-{nanos}.json", std::process::id()));
+        let body = serde_json::json!({"commands": [{"command": "document.metadata.set", "params": {"key": key, "value": {"design": id}}}]});
+        std::fs::write(&script, body.to_string()).map_err(|e| format!("{}: {e}", script.display()))?;
+        // The CLI writes `<file>.bak` over whatever is there: a user's own goes aside first.
+        let bak = PathBuf::from(format!("{}.bak", file.display()));
+        let kept = if bak.exists() {
+            let aside = PathBuf::from(format!("{}.pdm-keep-{nanos}", bak.display()));
+            std::fs::rename(&bak, &aside).map_err(|e| format!("couldn't move {} aside: {e}", bak.display()))?;
+            Some(aside)
+        } else {
+            None
+        };
+        let mut cmd = Command::new(&self.cli);
+        cmd.arg("run").arg(&script).arg("--in").arg(file).arg("--save").arg(file).arg("--quiet").arg("--allow-errors");
+        let ran = run_limited(cmd, WRITE_LIMIT);
+        let _ = std::fs::remove_file(&script);
+        // The CLI's backup of the unstamped design goes; the user's comes back.
+        let _ = std::fs::remove_file(&bak);
+        if let Some(aside) = kept
+            && let Err(e) = std::fs::rename(&aside, &bak)
+        {
+            return Err(format!("couldn't put {} back from {}: {e}", bak.display(), aside.display()));
+        }
+        match ran {
+            Err(e) => Err(format!("couldn't run {}: {e}", self.cli.display())),
+            Ok((_, _, true)) => Err(format!("{} was stopped after {} s", self.cli.display(), WRITE_LIMIT.as_secs())),
+            Ok((Some(0), _, false)) => Ok(()),
+            Ok((code, tail, false)) => Err(format!("{} failed (exit {code:?}): {tail}", self.cli.display())),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A ZIP with these entries, Deflate or stored, as SolidCraft writes them.
+    fn zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        let (mut out, mut central) = (Vec::new(), Vec::new());
+        for (name, data, deflate) in entries {
+            let packed = if *deflate { miniz_oxide::deflate::compress_to_vec(data, 6) } else { data.to_vec() };
+            let method: u16 = if *deflate { 8 } else { 0 };
+            let offset = out.len() as u32;
+            let le16 = |v: u16| v.to_le_bytes();
+            let le32 = |v: u32| v.to_le_bytes();
+            out.extend(le32(0x0403_4b50));
+            out.extend(le16(20));
+            out.extend(le16(0));
+            out.extend(le16(method));
+            out.extend([0; 8]);
+            out.extend(le32(packed.len() as u32));
+            out.extend(le32(data.len() as u32));
+            out.extend(le16(name.len() as u16));
+            out.extend(le16(0));
+            out.extend(name.as_bytes());
+            out.extend(&packed);
+            central.extend(le32(0x0201_4b50));
+            central.extend(le16(20));
+            central.extend(le16(20));
+            central.extend(le16(0));
+            central.extend(le16(method));
+            central.extend([0; 8]);
+            central.extend(le32(packed.len() as u32));
+            central.extend(le32(data.len() as u32));
+            central.extend(le16(name.len() as u16));
+            central.extend([0; 12]);
+            central.extend(le32(offset));
+            central.extend(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend(&central);
+        out.extend(0x0605_4b50u32.to_le_bytes());
+        out.extend([0; 4]);
+        out.extend((entries.len() as u16).to_le_bytes());
+        out.extend((entries.len() as u16).to_le_bytes());
+        out.extend(cd_size.to_le_bytes());
+        out.extend(cd_offset.to_le_bytes());
+        out.extend([0; 2]);
+        out
+    }
+
+    const KEY: &str = "com.example.pdm-test";
+
+    #[test]
+    fn the_stamp_is_read_from_the_designs_own_metadata_only() {
+        let doc = serde_json::json!({
+            "features": [],
+            "format": "solidcraft/65",
+            "metadata": { KEY: { "design": "abc" }, "com.other.tool": { "x": 1 } },
+            "components": [ { "metadata": { KEY: { "design": "child" } } } ],
+        });
+        let sc = zip(&[("document.json", doc.to_string().as_bytes(), true), ("container.json", br#"{"format":"solidcraft-container/1"}"#, false)]);
+        assert_eq!(read_stamp(&sc, KEY), StampRead::Stamped("abc".into()));
+        assert_eq!(read_stamp(&sc, "com.example.other"), StampRead::NotStamped);
+        // Only a component carries the key: the design itself isn't stamped.
+        let child_only = serde_json::json!({ "features": [], "components": [ { "metadata": { KEY: { "design": "child" } } } ] });
+        let sc = zip(&[("container.json", b"{}", false), ("document.json", child_only.to_string().as_bytes(), true)]);
+        assert_eq!(read_stamp(&sc, KEY), StampRead::NotStamped);
+        // A plain JSON .sc.
+        assert_eq!(read_stamp(doc.to_string().as_bytes(), KEY), StampRead::Stamped("abc".into()));
+    }
+
+    #[test]
+    fn what_doesnt_read_is_said_never_taken_as_no_stamp() {
+        let unreadable = |b: &[u8]| matches!(read_stamp(b, KEY), StampRead::Unreadable(_));
+        assert!(unreadable(b"\x00\x01binary"));
+        assert!(unreadable(b"PK\x03\x04 truncated"));
+        assert!(unreadable(&zip(&[("container.json", b"{}", false)])), "no document.json");
+        assert!(unreadable(&zip(&[("document.json", b"{ not json", true)])));
+        let no_id = serde_json::json!({ "metadata": { KEY: { "other": 1 } } });
+        assert!(unreadable(&zip(&[("document.json", no_id.to_string().as_bytes(), true)])));
+        let mut cut = zip(&[("document.json", br#"{"metadata":{}}"#, true)]);
+        let n = cut.len();
+        cut.truncate(n - 30);
+        assert!(unreadable(&cut));
+    }
+
+    /// The sample design that `PDM_TEST_SC_STAMP_DESIGN` names (SolidCraft 0.48.1's container),
+    /// when it names a file: it reads, and has no stamp.
+    #[test]
+    fn a_real_design_reads() {
+        let Some(sample) = std::env::var_os("PDM_TEST_SC_STAMP_DESIGN").map(PathBuf::from).filter(|p| p.is_file()) else {
+            eprintln!("skipped: set PDM_TEST_SC_STAMP_DESIGN to a small SolidCraft design with no PDM stamp");
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&sample) else {
+            eprintln!("skipped: no sample design at {}", sample.display());
+            return;
+        };
+        let doc = document_json(&bytes).unwrap();
+        assert!(String::from_utf8_lossy(&doc).contains("\"features\""));
+        assert_eq!(read_stamp(&bytes, KEY), StampRead::NotStamped);
+    }
+
+    /// The installed SolidCraft writes a stamp into a copy of the sample, in place: it reads back,
+    /// nothing else in the design changes, and a `.bak` of the user's is kept. The stamped copy is
+    /// compared with a plain save of the sample by the same CLI, because a newer CLI saves the
+    /// design in its own format. Only with `PDM_LIVE_SOLIDCRAFT=1`, and with `PDM_TEST_SC_STAMP_DESIGN`
+    /// naming a small SolidCraft design with no PDM stamp.
+    #[test]
+    fn live_a_stamp_is_written_in_place_keeping_the_users_backup() {
+        if std::env::var("PDM_LIVE_SOLIDCRAFT").as_deref() != Ok("1") {
+            eprintln!("skipped: set PDM_LIVE_SOLIDCRAFT=1 to run the installed solidcraft-cli");
+            return;
+        }
+        let Some(sample) = std::env::var_os("PDM_TEST_SC_STAMP_DESIGN").map(PathBuf::from).filter(|p| p.is_file()) else {
+            eprintln!("skipped: set PDM_TEST_SC_STAMP_DESIGN to a small SolidCraft design with no PDM stamp");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bracket.sc");
+        std::fs::copy(&sample, &file).unwrap();
+        std::fs::write(dir.path().join("bracket.sc.bak"), b"the user's own backup").unwrap();
+        let cli = std::env::var_os("PDM_SOLIDCRAFT_CLI").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("solidcraft-cli"));
+        let stamp = SolidCraftStamp::new(cli.clone(), vec!["sc".into()]);
+        stamp.write(&file, KEY, "0123456789abcdef0123456789abcdef").unwrap();
+        let after = std::fs::read(&file).unwrap();
+        assert_eq!(stamp.read(&after, KEY), StampRead::Stamped("0123456789abcdef0123456789abcdef".into()));
+        assert_eq!(std::fs::read(dir.path().join("bracket.sc.bak")).unwrap(), b"the user's own backup");
+        let plain_dir = tempfile::tempdir().unwrap();
+        let plain = plain_dir.path().join("bracket.sc");
+        std::fs::copy(&sample, &plain).unwrap();
+        let empty = plain_dir.path().join("empty.json");
+        std::fs::write(&empty, b"{\"commands\": []}").unwrap();
+        let status = std::process::Command::new(&cli)
+            .arg("run")
+            .arg(&empty)
+            .arg("--in")
+            .arg(&plain)
+            .arg("--save")
+            .arg(&plain)
+            .arg("--quiet")
+            .arg("--allow-errors")
+            .status()
+            .unwrap();
+        assert!(status.success(), "a plain save by {}: {status}", cli.display());
+        let plain_bytes = std::fs::read(&plain).unwrap();
+        assert_eq!(stamp.read(&plain_bytes, KEY), StampRead::NotStamped);
+        let mut before: Value = serde_json::from_slice(&document_json(&plain_bytes).unwrap()).unwrap();
+        let mut now: Value = serde_json::from_slice(&document_json(&after).unwrap()).unwrap();
+        before.as_object_mut().unwrap().remove("metadata");
+        now.as_object_mut().unwrap().remove("metadata");
+        assert_eq!(before, now, "only the metadata changed, against a plain save by the same solidcraft-cli");
+        let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(names.len(), 2, "no leftovers: {names:?}");
+    }
+}

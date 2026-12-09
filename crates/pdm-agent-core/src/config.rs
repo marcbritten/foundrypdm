@@ -1,0 +1,686 @@
+//! The agent's configuration: which connectors, for which file types.
+//!
+//! One TOML file per user. Each `[[connector]]` names a program the agent works with:
+//!
+//! ```toml
+//! [[connector]]
+//! id = "solidcraft"
+//! kind = "solidcraft"          # built in: control channel, lock files, CLI
+//!
+//! [[connector]]
+//! id = "drawings"
+//! kind = "files"               # any file type, opened with its default program
+//! extensions = ["pdf", "dxf"]
+//!
+//! [[connector]]
+//! id = "fusion"
+//! kind = "mcp"                 # a program's own MCP server, on this computer only
+//! url = "http://127.0.0.1:27182/mcp"
+//! extensions = ["f3d"]
+//! [connector.operations.open_documents]
+//! tool = "<a tool from the server's tools/list>"
+//! ```
+//!
+//! A **plugin** is any MCP server, in any language, that serves the PDM operations as tools named
+//! `pdm_connector_<operation>` (`pdm_connector_open`, `pdm_connector_open_documents`, ...). It is configured as `kind = "mcp"`
+//! with `profile = "plugin"` and needs no tool mapping. So there is one way to add a program: an MCP
+//! server, either the program's own (mapped here) or one written for the PDM.
+
+use crate::connector::Operation;
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// The signed-in user's own folder: `%USERPROFILE%` on Windows, `$HOME` elsewhere.
+pub fn user_home() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The rest of a path that starts with `~` (`~`, `~/...`, `~\...`), else `None`.
+fn tilde_rest(text: &str) -> Option<&str> {
+    if text == "~" {
+        return Some("");
+    }
+    text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\"))
+}
+
+fn join_home(home: &Path, rest: &str) -> PathBuf {
+    rest.split(['/', '\\']).filter(|s| !s.is_empty()).fold(home.to_path_buf(), |p, part| p.join(part))
+}
+
+fn expand_value(v: &mut Value, home: Option<&Path>, what: &str, problems: &mut Vec<String>) {
+    match v {
+        Value::String(text) => {
+            if let Some(rest) = tilde_rest(text) {
+                match home {
+                    Some(h) => *text = join_home(h, rest).display().to_string(),
+                    None => problems.push(format!("{what}: `{text}` starts with ~, but the user's folder isn't known (no USERPROFILE)")),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|i| expand_value(i, home, what, problems)),
+        Value::Object(map) => map.values_mut().for_each(|i| expand_value(i, home, what, problems)),
+        _ => {}
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    /// The folder local copies go under. Use the same path on every PC.
+    #[serde(default)]
+    pub local_root: Option<PathBuf>,
+    /// The project folder CAM jobs go in, one folder per piece (`<cam_jobs_dir>/<piece>/`).
+    /// No default, so pushing to CAM needs it set.
+    #[serde(default)]
+    pub cam_jobs_dir: Option<String>,
+    /// The project folder the shop files are kept in, as PDM items: CAM templates, machines,
+    /// posts, tool libraries. CAM jobs are built and posted only from checked-in, current versions
+    /// there. No default.
+    #[serde(default)]
+    pub shop_dir: Option<String>,
+    /// The metadata key (reverse-DNS) under which the agent stamps each design it adds with an id,
+    /// so a check-in can refuse another design copied over the file. No default: without it
+    /// nothing is stamped or checked.
+    #[serde(default)]
+    pub design_stamp_key: Option<String>,
+    /// On a shop-floor PC: the folder released CAM programs are pulled into (`cam-pull`,
+    /// `pdm_cam_pull`), a full path; it needn't be in the local root. No default.
+    #[serde(default)]
+    pub floor_dir: Option<PathBuf>,
+    /// The folder that the Post program menu item writes programs into, a full path. Default: the
+    /// CAM job's own folder.
+    #[serde(default)]
+    pub post_dir: Option<PathBuf>,
+    /// The file type of a posted program, such as `sbp`, for the Post program menu item. No
+    /// default: the item refuses without it.
+    #[serde(default)]
+    pub program_extension: Option<String>,
+    #[serde(default, rename = "connector")]
+    pub connectors: Vec<ConnectorConfig>,
+    /// The PDM server (milestone M6). Without it, the PDM commands need `--dev-server DIR`.
+    #[serde(default)]
+    pub server: Option<ServerConfig>,
+}
+
+/// Where the PDM server is. The sign-in token is never in this file: `pdm-agent sign-in` puts it
+/// in the Windows Credential Manager (milestone M5).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    /// `https://...`, or `http://` on this computer only (a scratch server).
+    pub url: String,
+    /// Seconds a request may wait for the server to read or answer. Default 60.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+/// The kinds of connector the agent has.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorKind {
+    /// Built in: SolidCraft's control channel, its lock files, `solidcraft-cli`.
+    Solidcraft,
+    /// Built in: CamCraft job scripts, `camcraft-cli`, the window's `--mcp-port`.
+    Camcraft,
+    /// Any file type, opened with its default program (or a named one). Nothing else.
+    Files,
+    /// A program's MCP server on this computer, or a PDM plugin written as an MCP server.
+    Mcp,
+}
+
+impl ConnectorKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            ConnectorKind::Solidcraft => "solidcraft",
+            ConnectorKind::Camcraft => "camcraft",
+            ConnectorKind::Files => "files",
+            ConnectorKind::Mcp => "mcp",
+        }
+    }
+
+    /// The extensions a connector of this kind handles when the configuration names none.
+    pub fn default_extensions(self) -> &'static [&'static str] {
+        match self {
+            ConnectorKind::Solidcraft => &["sc", "solidcraft"],
+            ConnectorKind::Camcraft => &["camproj"],
+            ConnectorKind::Files | ConnectorKind::Mcp => &[],
+        }
+    }
+}
+
+/// How an MCP connector's operations reach the server's tools.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum McpProfile {
+    /// The server is a program's own (Fusion's, CamCraft's); `operations` maps each PDM
+    /// operation to one of its tools.
+    #[default]
+    Mapped,
+    /// The server is a PDM plugin: it serves `pdm_connector_<operation>` tools itself.
+    Plugin,
+}
+
+/// One `[[connector]]`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorConfig {
+    pub id: String,
+    pub kind: ConnectorKind,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+    /// File extensions, lower case, no dot. Empty: the kind's defaults.
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// The program to start (SolidCraft, CamCraft), or for `files` a program to open with
+    /// instead of the default one.
+    #[serde(default)]
+    pub program: Option<PathBuf>,
+    /// The program's command-line tool (`solidcraft-cli`, `camcraft-cli`).
+    #[serde(default)]
+    pub cli: Option<PathBuf>,
+    /// `solidcraft`: the control folder, when not the default.
+    #[serde(default)]
+    pub control_dir: Option<PathBuf>,
+    /// `mcp`: a Streamable HTTP endpoint on this computer (127.0.0.1, localhost or [::1]).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// `mcp`: a program that serves MCP on stdio, then its arguments.
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub profile: Option<McpProfile>,
+    /// `mcp` with the `mapped` profile: which tool does each operation.
+    #[serde(default)]
+    pub operations: BTreeMap<Operation, ToolMapping>,
+    /// Settings only one kind reads (`[connector.settings]`), such as a CamCraft template. The
+    /// connector checks them itself.
+    #[serde(default)]
+    pub settings: Value,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+/// One operation's tool on an MCP server.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ToolMapping {
+    /// The tool's name, as the server's `tools/list` gives it.
+    pub tool: String,
+    /// The tool's arguments. A string that is exactly `{name}` becomes that value (typed); `{name}`
+    /// inside a longer string is replaced by its text. Names: `path`, `target`, `format`,
+    /// `read_only`, `item`.
+    #[serde(default)]
+    pub arguments: Value,
+    /// A JSON pointer (`/document/path`) into the tool's structured result, when the value the
+    /// operation needs is inside it.
+    #[serde(default)]
+    pub result: Option<String>,
+}
+
+impl ConnectorConfig {
+    /// The extensions this connector handles, with the kind's defaults when none are named.
+    pub fn effective_extensions(&self) -> Vec<String> {
+        if self.extensions.is_empty() {
+            self.kind.default_extensions().iter().map(|e| e.to_string()).collect()
+        } else {
+            self.extensions.clone()
+        }
+    }
+
+    pub fn profile(&self) -> McpProfile {
+        self.profile.unwrap_or_default()
+    }
+}
+
+/// Everything wrong with a configuration, each problem in its own words.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConfigError {
+    pub problems: Vec<String>,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the agent's configuration has {} problem(s):", self.problems.len())?;
+        for p in &self.problems {
+            write!(f, "\n- {p}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl AgentConfig {
+    /// With no configuration file: SolidCraft only.
+    pub fn default_config() -> AgentConfig {
+        AgentConfig {
+            local_root: None,
+            cam_jobs_dir: None,
+            shop_dir: None,
+            design_stamp_key: None,
+            floor_dir: None,
+            post_dir: None,
+            program_extension: None,
+            server: None,
+            connectors: vec![ConnectorConfig {
+                id: "solidcraft".into(),
+                kind: ConnectorKind::Solidcraft,
+                enabled: true,
+                extensions: vec![],
+                program: None,
+                cli: None,
+                control_dir: None,
+                url: None,
+                command: vec![],
+                profile: None,
+                operations: BTreeMap::new(),
+                settings: Value::Null,
+            }],
+        }
+    }
+
+    /// Read and check a configuration. A path that starts with `~` is in the signed-in user's own
+    /// folder (`%USERPROFILE%`), so one file serves every PC and user: `local_root = "~/PDM"`.
+    pub fn from_toml(text: &str) -> Result<AgentConfig, ConfigError> {
+        AgentConfig::from_toml_with_home(text, user_home().as_deref())
+    }
+
+    /// [`AgentConfig::from_toml`] with the user's folder given (tests).
+    pub fn from_toml_with_home(text: &str, home: Option<&Path>) -> Result<AgentConfig, ConfigError> {
+        let mut config: AgentConfig = toml::from_str(text).map_err(|e| ConfigError { problems: vec![e.to_string()] })?;
+        let problems = config.expand_home(home);
+        if !problems.is_empty() {
+            return Err(ConfigError { problems });
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Replace a leading `~` in every path setting (and in connector settings' text values) with
+    /// the user's folder. Names each path it can't expand.
+    fn expand_home(&mut self, home: Option<&Path>) -> Vec<String> {
+        let mut problems = Vec::new();
+        let path = |p: &mut Option<PathBuf>, what: &str, problems: &mut Vec<String>| {
+            if let Some(v) = p.as_mut()
+                && let Some(text) = v.to_str()
+                && let Some(rest) = tilde_rest(text)
+            {
+                match home {
+                    Some(h) => *v = join_home(h, rest),
+                    None => problems.push(format!("{what} `{text}` starts with ~, but the user's folder isn't known (no USERPROFILE)")),
+                }
+            }
+        };
+        path(&mut self.local_root, "local_root", &mut problems);
+        path(&mut self.floor_dir, "floor_dir", &mut problems);
+        for c in &mut self.connectors {
+            let id = c.id.clone();
+            path(&mut c.program, &format!("connector `{id}` program"), &mut problems);
+            path(&mut c.cli, &format!("connector `{id}` cli"), &mut problems);
+            path(&mut c.control_dir, &format!("connector `{id}` control_dir"), &mut problems);
+            expand_value(&mut c.settings, home, &format!("connector `{id}` settings"), &mut problems);
+        }
+        problems
+    }
+
+    pub fn load(path: &Path) -> Result<AgentConfig, ConfigError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| ConfigError { problems: vec![format!("{}: {e}", path.display())] })?;
+        AgentConfig::from_toml(&text)
+    }
+
+    /// The enabled connectors.
+    pub fn enabled(&self) -> impl Iterator<Item = &ConnectorConfig> {
+        self.connectors.iter().filter(|c| c.enabled)
+    }
+
+    /// Check the whole configuration and list every problem.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let mut problems = Vec::new();
+        if let Some(dir) = &self.cam_jobs_dir
+            && let Err(e) = crate::paths::ProjectPath::new(dir)
+        {
+            problems.push(format!("cam_jobs_dir: {e}"));
+        }
+        if let Some(dir) = &self.shop_dir
+            && let Err(e) = crate::paths::ProjectPath::new(dir)
+        {
+            problems.push(format!("shop_dir: {e}"));
+        }
+        if let Some(key) = &self.design_stamp_key
+            && let Err(e) = crate::stamp::valid_key(key)
+        {
+            problems.push(format!("design_stamp_key: {e}"));
+        }
+        if let (Some(shop), Some(jobs)) = (&self.shop_dir, &self.cam_jobs_dir)
+            && let (Ok(shop), Ok(jobs)) = (crate::paths::ProjectPath::new(shop), crate::paths::ProjectPath::new(jobs))
+            && (shop.key() == jobs.key() || shop.key().starts_with(&format!("{}/", jobs.key())) || jobs.key().starts_with(&format!("{}/", shop.key())))
+        {
+            problems.push("shop_dir and cam_jobs_dir must be separate folders: jobs change all the time, shop files only by check-in".into());
+        }
+        if let Some(dir) = &self.floor_dir
+            && !dir.is_absolute()
+        {
+            problems.push(format!("floor_dir `{}` must be a full path", dir.display()));
+        }
+        if let Some(root) = &self.local_root
+            && !root.is_absolute()
+        {
+            problems.push(format!("local_root `{}` must be a full path", root.display()));
+        }
+        if let Some(server) = &self.server
+            && !(server.url.starts_with("https://") || is_loopback_url(&server.url))
+        {
+            problems.push(format!("server.url `{}` must start with https://, or be http:// on this computer", server.url));
+        }
+        let mut ids = BTreeSet::new();
+        let mut owners: BTreeMap<String, String> = BTreeMap::new();
+        for c in &self.connectors {
+            let who = format!("connector `{}`", c.id);
+            if c.id.is_empty() || !c.id.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_') {
+                problems.push(format!("{who}: an id is lower-case letters, digits, `-` and `_`"));
+            }
+            if !ids.insert(c.id.as_str()) {
+                problems.push(format!("{who}: the id is used twice"));
+            }
+            for ext in &c.extensions {
+                if ext.is_empty() || ext.starts_with('.') || !ext.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit()) {
+                    problems.push(format!("{who}: extension `{ext}` must be lower case with no dot, like `sc`"));
+                }
+            }
+            if c.enabled {
+                for ext in c.effective_extensions() {
+                    if let Some(other) = owners.insert(ext.clone(), c.id.clone()) {
+                        problems.push(format!("{who}: `.{ext}` is already handled by connector `{other}`"));
+                    }
+                }
+            }
+            if !(c.settings.is_null() || c.settings.is_object()) {
+                problems.push(format!("{who}: settings must be a table, [connector.settings]"));
+            }
+            if c.control_dir.is_some() && c.kind != ConnectorKind::Solidcraft {
+                problems.push(format!("{who}: control_dir is for a solidcraft connector"));
+            }
+            match c.kind {
+                ConnectorKind::Mcp => check_mcp(c, &who, &mut problems),
+                kind => {
+                    if c.url.is_some() || !c.command.is_empty() || c.profile.is_some() || !c.operations.is_empty() {
+                        problems.push(format!("{who}: url, command, profile and operations are for an mcp connector, not {}", kind.name()));
+                    }
+                    if kind == ConnectorKind::Files {
+                        if c.extensions.is_empty() {
+                            problems.push(format!("{who}: a files connector needs its extensions"));
+                        }
+                        if c.cli.is_some() {
+                            problems.push(format!("{who}: cli is for solidcraft and camcraft connectors"));
+                        }
+                    }
+                }
+            }
+        }
+        if problems.is_empty() { Ok(()) } else { Err(ConfigError { problems }) }
+    }
+}
+
+fn check_mcp(c: &ConnectorConfig, who: &str, problems: &mut Vec<String>) {
+    match (&c.url, c.command.is_empty()) {
+        (Some(_), false) => problems.push(format!("{who}: give url or command, not both")),
+        (None, true) => problems.push(format!("{who}: an mcp connector needs url (HTTP) or command (stdio)")),
+        (Some(url), true) => {
+            if !is_loopback_url(url) {
+                problems.push(format!(
+                    "{who}: url `{url}` must be on this computer (http:// or tcp:// on 127.0.0.1, localhost or [::1]; https isn't built in, and a server on this computer doesn't need it): the agent connects only to programs on this computer and to the PDM server"
+                ));
+            }
+        }
+        (None, false) => {}
+    }
+    if c.program.is_some() || c.cli.is_some() {
+        problems.push(format!("{who}: program and cli are not for an mcp connector; use command to start a stdio server"));
+    }
+    match c.profile() {
+        McpProfile::Mapped => {
+            if c.operations.is_empty() {
+                problems.push(format!("{who}: a mapped mcp connector needs at least one [connector.operations.<name>] with its tool"));
+            }
+            for (op, mapping) in &c.operations {
+                if mapping.tool.trim().is_empty() {
+                    problems.push(format!("{who}: operation {op} names no tool"));
+                }
+                if let Some(pointer) = &mapping.result
+                    && !(pointer.is_empty() || pointer.starts_with('/'))
+                {
+                    problems.push(format!("{who}: operation {op}: result `{pointer}` must be a JSON pointer like /document/path"));
+                }
+            }
+        }
+        McpProfile::Plugin => {
+            if !c.operations.is_empty() {
+                problems.push(format!("{who}: a plugin serves pdm_connector_<operation> tools itself; leave operations out"));
+            }
+        }
+    }
+}
+
+/// `http://` (Streamable HTTP) or `tcp://` (newline JSON over a socket) on 127.0.0.1, localhost or [::1].
+/// `https://` is refused: the agent's HTTP client is built without TLS.
+pub fn is_loopback_url(url: &str) -> bool {
+    let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("tcp://"));
+    let Some(rest) = rest else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().map(|h| format!("[{h}]")).unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or("").to_ascii_lowercase()
+    };
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_pdm_server_is_https_or_on_this_computer() {
+        let with = |url: &str| toml::from_str::<AgentConfig>(&format!("[server]\nurl = \"{url}\"\n")).unwrap();
+        assert!(with("https://pdm.example.com").validate().is_ok());
+        assert!(with("http://127.0.0.1:18080").validate().is_ok());
+        let e = with("http://pdm.example.com").validate().unwrap_err();
+        assert!(e.to_string().contains("server.url"), "{e}");
+        // No token in this file, and the old environment-variable setting is gone (M5).
+        assert!(AgentConfig::from_toml("[server]\nurl = \"https://x\"\ntoken = \"no tokens in this file\"\n").is_err());
+        assert!(AgentConfig::from_toml("[server]\nurl = \"https://x\"\ntoken_env = \"PDM_SERVER_TOKEN\"\n").is_err());
+    }
+
+    const SHOP: &str = r#"
+local_root = "C:/PDM"
+
+[[connector]]
+id = "solidcraft"
+kind = "solidcraft"
+
+[[connector]]
+id = "camcraft"
+kind = "camcraft"
+cli = "C:/Program Files/CamCraft/camcraft-cli.exe"
+
+[[connector]]
+id = "drawings"
+kind = "files"
+extensions = ["pdf", "dxf"]
+
+[[connector]]
+id = "fusion"
+kind = "mcp"
+url = "http://127.0.0.1:27182/mcp"
+extensions = ["f3d"]
+
+[connector.operations.open_documents]
+tool = "fusion_documents"
+result = "/documents"
+
+[connector.operations.export]
+tool = "fusion_export"
+arguments = { file = "{target}", format = "{format}" }
+
+[[connector]]
+id = "router-cam"
+kind = "mcp"
+profile = "plugin"
+command = ["C:/Tools/router-pdm-plugin.exe", "--stdio"]
+extensions = ["crv"]
+"#;
+
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
+    #[test]
+    fn a_full_shop_configuration_reads() {
+        let c = AgentConfig::from_toml(SHOP).unwrap();
+        assert_eq!(c.connectors.len(), 5);
+        assert_eq!(c.connectors[0].effective_extensions(), vec!["sc", "solidcraft"]);
+        assert_eq!(c.connectors[1].effective_extensions(), vec!["camproj"]);
+        let fusion = &c.connectors[3];
+        assert_eq!(fusion.profile(), McpProfile::Mapped);
+        assert_eq!(fusion.operations[&Operation::OpenDocuments].result.as_deref(), Some("/documents"));
+        assert_eq!(fusion.operations[&Operation::Export].arguments, json!({"file": "{target}", "format": "{format}"}));
+        assert_eq!(c.connectors[4].profile(), McpProfile::Plugin);
+    }
+
+    #[test]
+    fn the_post_menu_settings_are_read() {
+        let c = AgentConfig::from_toml("post_dir = \"C:/CNC/Posted\"\nprogram_extension = \"sbp\"\n").unwrap();
+        assert_eq!(c.post_dir.as_deref(), Some(Path::new("C:/CNC/Posted")));
+        assert_eq!(c.program_extension.as_deref(), Some("sbp"));
+        let none = AgentConfig::default_config();
+        assert!(none.post_dir.is_none() && none.program_extension.is_none());
+    }
+
+    #[test]
+    fn no_file_means_solidcraft_only() {
+        let c = AgentConfig::default_config();
+        c.validate().unwrap();
+        assert_eq!(c.enabled().count(), 1);
+    }
+
+    fn problems(text: &str) -> Vec<String> {
+        AgentConfig::from_toml(text).unwrap_err().problems
+    }
+
+    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
+    #[test]
+    fn a_tilde_is_the_users_own_folder() {
+        let home = Path::new(r"C:\Users\pe");
+        let c = AgentConfig::from_toml_with_home(
+            r#"
+local_root = "~/PDM"
+floor_dir = '~\PDM Floor'
+[[connector]]
+id = "camcraft"
+kind = "camcraft"
+cli = "~/AppData/Local/Programs/camcraft/camcraft-cli.exe"
+[connector.settings.sheet]
+template = "~/PDM/Shop/Router Sheet.camproj"
+coolant = "off"
+"#,
+            Some(home),
+        )
+        .unwrap();
+        assert_eq!(c.local_root.as_deref(), Some(home.join("PDM").as_path()));
+        assert_eq!(c.floor_dir.as_deref(), Some(home.join("PDM Floor").as_path()));
+        assert_eq!(c.connectors[0].cli.as_deref(), Some(home.join("AppData").join("Local").join("Programs").join("camcraft").join("camcraft-cli.exe").as_path()));
+        assert_eq!(c.connectors[0].settings["sheet"]["template"], home.join("PDM").join("Shop").join("Router Sheet.camproj").display().to_string());
+        assert_eq!(c.connectors[0].settings["sheet"]["coolant"], "off", "other text is left alone");
+        // A ~ in the middle is just a character; with no user folder known, each ~ path is named.
+        let c = AgentConfig::from_toml_with_home("local_root = 'C:/a~b'", Some(home)).unwrap();
+        assert_eq!(c.local_root.as_deref(), Some(Path::new("C:/a~b")));
+        let e = AgentConfig::from_toml_with_home("local_root = '~/PDM'\nfloor_dir = '~/F'", None).unwrap_err().problems.join("\n");
+        assert!(e.contains("local_root") && e.contains("floor_dir") && e.contains("USERPROFILE"), "{e}");
+    }
+
+    #[test]
+    fn mistakes_are_named() {
+        let p = problems(
+            r#"
+local_root = "relative/path"
+[[connector]]
+id = "A"
+kind = "files"
+extensions = [".PDF"]
+[[connector]]
+id = "sc"
+kind = "solidcraft"
+url = "http://127.0.0.1:1/mcp"
+[[connector]]
+id = "sc"
+kind = "solidcraft"
+"#,
+        );
+        let all = p.join("\n");
+        assert!(all.contains("local_root"), "{all}");
+        assert!(all.contains("an id is lower-case"), "{all}");
+        assert!(all.contains("lower case with no dot"), "{all}");
+        assert!(all.contains("are for an mcp connector"), "{all}");
+        assert!(all.contains("the id is used twice"), "{all}");
+        assert!(all.contains("already handled by connector `sc`"), "{all}");
+    }
+
+    #[test]
+    fn mcp_endpoints_stay_on_this_computer() {
+        let p = problems("[[connector]]\nid = \"x\"\nkind = \"mcp\"\nurl = \"https://mcp.example.com/fusion\"\n[connector.operations.open]\ntool = \"t\"\n");
+        assert!(p.iter().any(|m| m.contains("must be on this computer")), "{p:?}");
+        assert!(is_loopback_url("http://127.0.0.1:27182/mcp"));
+        assert!(is_loopback_url("http://localhost:9000"));
+        assert!(is_loopback_url("http://[::1]:9000/mcp"));
+        assert!(!is_loopback_url("http://127.0.0.1.evil.example/mcp"));
+        assert!(!is_loopback_url("http://user@127.0.0.1/"));
+        assert!(!is_loopback_url("ftp://127.0.0.1/"));
+        assert!(is_loopback_url("tcp://127.0.0.1:7979"));
+        assert!(!is_loopback_url("https://127.0.0.1:27182/mcp"), "no TLS in the client");
+        assert!(!is_loopback_url("tcp://10.0.0.5:7979"));
+    }
+
+    #[test]
+    fn mcp_needs_one_endpoint_and_a_mapping_unless_it_is_a_plugin() {
+        let p = problems("[[connector]]\nid = \"x\"\nkind = \"mcp\"\n");
+        assert!(p.iter().any(|m| m.contains("needs url (HTTP) or command (stdio)")), "{p:?}");
+        assert!(p.iter().any(|m| m.contains("needs at least one")), "{p:?}");
+        let p = problems(
+            "[[connector]]\nid = \"x\"\nkind = \"mcp\"\nprofile = \"plugin\"\ncommand = [\"p.exe\"]\n[connector.operations.open]\ntool = \"t\"\n",
+        );
+        assert!(p.iter().any(|m| m.contains("leave operations out")), "{p:?}");
+        // An operation name that isn't one of ours is refused when read.
+        let p = problems("[[connector]]\nid = \"x\"\nkind = \"mcp\"\ncommand = [\"p\"]\n[connector.operations.make_coffee]\ntool = \"t\"\n");
+        assert!(!p.is_empty());
+    }
+
+    #[test]
+    fn a_disabled_connector_doesnt_claim_its_extensions() {
+        let c = AgentConfig::from_toml(
+            "[[connector]]\nid = \"a\"\nkind = \"files\"\nextensions = [\"pdf\"]\nenabled = false\n[[connector]]\nid = \"b\"\nkind = \"files\"\nextensions = [\"pdf\"]\n",
+        )
+        .unwrap();
+        assert_eq!(c.enabled().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["b"]);
+    }
+
+    #[test]
+    fn the_shop_folder_is_a_project_path_apart_from_the_jobs() {
+        let c = AgentConfig::from_toml("shop_dir = \"Shop\"\ncam_jobs_dir = \"CAM\"\n").unwrap();
+        assert_eq!(c.shop_dir.as_deref(), Some("Shop"));
+        for bad in ["shop_dir = \"../Shop\"", "shop_dir = \"CAM/Shop\"\ncam_jobs_dir = \"CAM\""] {
+            assert!(AgentConfig::from_toml(bad).is_err(), "{bad}");
+        }
+        // The same folder spelled in other letters, where names ignore case.
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(AgentConfig::from_toml("shop_dir = \"cam\"\ncam_jobs_dir = \"CAM\"").is_err());
+        }
+    }
+}
