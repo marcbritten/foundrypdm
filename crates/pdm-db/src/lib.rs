@@ -3913,16 +3913,32 @@ pub async fn delete_item(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Item, 
     let item = get_item(pool, id, org_id)
         .await?
         .ok_or_else(|| PdmError::NotFound(format!("item {id}")))?;
-    let res = sqlx::query("DELETE FROM items WHERE id = $1 AND org_id = $2")
+    let res = match sqlx::query("DELETE FROM items WHERE id = $1 AND org_id = $2")
         .bind(id)
         .bind(org_id)
         .execute(pool)
         .await
-        .map_err(PdmError::Db)?;
+    {
+        Ok(res) => res,
+        Err(e) if is_version_reference_violation(&e) => {
+            return Err(PdmError::conflict_because(
+                "version_in_use",
+                "a version of this item is used by another item: delete that item first",
+            ));
+        }
+        Err(e) => return Err(PdmError::Db(e)),
+    };
     if res.rows_affected() == 0 {
         return Err(PdmError::NotFound(format!("item {id}")));
     }
     Ok(item)
+}
+
+/// Is `err` the refusal to delete a version that another version uses? The check is deferred, so
+/// it can fail at commit, and the constraint name tells it apart from the other foreign keys.
+fn is_version_reference_violation(err: &sqlx::Error) -> bool {
+    err.as_database_error().and_then(|db| db.constraint())
+        == Some("version_references_to_version_id_fkey")
 }
 
 // ── Lifecycle state machine ──────────────────────────────────────────────
@@ -4261,6 +4277,7 @@ pub async fn checkin_version(
     native_format: &str,
     new_version: bool,
     lease: &CheckinLease<'_>,
+    references: &[pdm_core::VersionReference],
 ) -> Result<CheckinResult, PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     let lock = sqlx::query_as::<_, FileLock>(&format!(
@@ -4332,6 +4349,24 @@ pub async fn checkin_version(
     .fetch_one(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
+    // The references are written with the version, in the same transaction. Their versions were
+    // checked to exist before this call.
+    if !references.is_empty() {
+        let to: Vec<Uuid> = references.iter().map(|r| r.version_id).collect();
+        let kinds: Vec<String> = references.iter().map(|r| r.kind.clone()).collect();
+        let occurrences: Vec<i32> = references.iter().map(|r| r.occurrences).collect();
+        sqlx::query(
+            "INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences)
+             SELECT $1, t.id, t.k, t.n FROM unnest($2::uuid[], $3::text[], $4::int4[]) AS t(id, k, n)",
+        )
+        .bind(version.id)
+        .bind(&to)
+        .bind(&kinds)
+        .bind(&occurrences)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    }
     // The lease is the one this check-in read (by its row id), so a lease that someone else took
     // meanwhile is never touched.
     let kept = if lease.keep {
@@ -4400,6 +4435,10 @@ const VERSION_DETAIL_COLUMNS: &str = "v.id, v.file_id, v.seq, v.version, v.revis
                 v.derived_solidcraft_sha256, v.derived_solidcraft_size_bytes,
                 v.derived_solidcraft_error, v.derived_solidcraft_job_id,
                 f.mime_type, f.filename, v.workstation,
+                (SELECT COUNT(DISTINCT uf.item_id) FROM version_references r
+                   JOIN file_versions uv ON uv.id = r.to_version_id
+                   JOIN files uf ON uf.id = uv.file_id
+                  WHERE r.from_version_id = v.id) AS reference_items,
                 COALESCE(NULLIF(au.display_name, ''), au.email) AS author_name";
 
 /// The tables of [`VERSION_DETAIL_COLUMNS`].
@@ -4446,6 +4485,87 @@ pub async fn get_version_detail(
         version.filename = pdm_core::version_filename(&version.filename, &version.native_format);
         version
     }))
+}
+
+/// The ids of `version_ids` that are versions of `org_id` and exist. A missing version, and one of
+/// another organization, is not in the answer.
+pub async fn version_ids_in_org(
+    pool: &PgPool,
+    org_id: Uuid,
+    version_ids: &[Uuid],
+) -> Result<Vec<Uuid>, PdmError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT v.id FROM file_versions v
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+          WHERE v.id = ANY($1) AND i.org_id = $2",
+    )
+    .bind(version_ids)
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// One reference of a version, seen from the other end: the item and version it names, and how it
+/// is used. `version` is the version's `seq`.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct VersionRefEnd {
+    pub item_id: Uuid,
+    pub item_number: String,
+    pub version_id: Uuid,
+    pub version: i32,
+    pub kind: String,
+    pub occurrences: i32,
+}
+
+/// One page of the references of `version_id`, with the total. With `outgoing`, these are the
+/// versions it uses. Otherwise they are the versions that use it. Every row keeps to `org_id`.
+pub async fn version_reference_page(
+    pool: &PgPool,
+    org_id: Uuid,
+    version_id: Uuid,
+    outgoing: bool,
+    offset: i64,
+    limit: i64,
+) -> Result<(Vec<VersionRefEnd>, i64), PdmError> {
+    // The column names come from this list only, never from a request.
+    let (own, other) = if outgoing {
+        ("from_version_id", "to_version_id")
+    } else {
+        ("to_version_id", "from_version_id")
+    };
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM version_references r
+           JOIN file_versions v ON v.id = r.{other}
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+          WHERE r.{own} = $1 AND i.org_id = $2"
+    ))
+    .bind(version_id)
+    .bind(org_id)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let rows = sqlx::query_as::<_, VersionRefEnd>(&format!(
+        "SELECT i.id AS item_id, i.part_number AS item_number, r.{other} AS version_id,
+                v.seq AS version, r.kind, r.occurrences
+           FROM version_references r
+           JOIN file_versions v ON v.id = r.{other}
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+          WHERE r.{own} = $1 AND i.org_id = $2
+          ORDER BY i.part_number, i.id, v.seq, r.{other}
+          OFFSET $3 LIMIT $4"
+    ))
+    .bind(version_id)
+    .bind(org_id)
+    .bind(offset)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok((rows, total))
 }
 
 pub async fn get_version(pool: &PgPool, id: Uuid) -> Result<Option<FileVersion>, PdmError> {
@@ -7398,6 +7518,17 @@ pub struct WhereUsed {
     pub nc_programs: Vec<WhereUsedNcProgram>,
     pub nests: Vec<WhereUsedNest>,
     pub production_jobs: Vec<WhereUsedJob>,
+    /// The items whose newest version uses a version of this item.
+    pub assemblies: Vec<WhereUsedAssembly>,
+}
+
+/// An item whose newest version uses a version of the item. `version` is that version's `seq`.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct WhereUsedAssembly {
+    pub item_id: Uuid,
+    pub item_number: String,
+    pub version_id: Uuid,
+    pub version: i32,
 }
 
 /// The most rows each where-used list returns.
@@ -7498,11 +7629,45 @@ pub async fn where_used(pool: &PgPool, org_id: Uuid, item_id: Uuid) -> Result<Wh
     .fetch_all(pool)
     .await
     .map_err(PdmError::Db)?;
+    let assemblies = where_used_assemblies(pool, org_id, item_id).await?;
     Ok(WhereUsed {
         nc_programs,
         nests,
         production_jobs,
+        assemblies,
     })
+}
+
+/// The items of `org_id` whose newest version uses a version of `item_id`. Each item is listed
+/// once, with the newest version that uses it. The list holds `WHERE_USED_LIMIT` rows, by part number.
+pub async fn where_used_assemblies(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+) -> Result<Vec<WhereUsedAssembly>, PdmError> {
+    sqlx::query_as::<_, WhereUsedAssembly>(
+        "SELECT a.item_id, a.item_number, a.version_id, a.version FROM (
+            SELECT DISTINCT ON (i.id) i.id AS item_id, i.part_number AS item_number,
+                   hv.id AS version_id, hv.seq AS version
+              FROM version_references r
+              JOIN file_versions used ON used.id = r.to_version_id
+              JOIN files uf ON uf.id = used.file_id
+              JOIN file_versions hv ON hv.id = r.from_version_id
+              JOIN files f ON f.id = hv.file_id
+              JOIN items i ON i.id = f.item_id
+             WHERE uf.item_id = $1 AND i.org_id = $2
+               AND hv.seq = (SELECT MAX(x.seq) FROM file_versions x WHERE x.file_id = f.id)
+             ORDER BY i.id, hv.seq DESC
+        ) a
+        ORDER BY a.item_number, a.item_id
+        LIMIT $3",
+    )
+    .bind(item_id)
+    .bind(org_id)
+    .bind(WHERE_USED_LIMIT)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
 }
 
 /// The CAM client that made an NC program, the messages it raised, and the input versions it

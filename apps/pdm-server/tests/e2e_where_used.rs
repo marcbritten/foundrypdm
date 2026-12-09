@@ -172,12 +172,12 @@ async fn e2e_where_used_lists_programs_nests_and_jobs_with_their_versions() {
     }
     let (item, unused) = (&items[0], &items[1]);
 
-    // An item that nothing uses has three empty lists.
+    // An item that nothing uses has four empty lists.
     let (s, v) = where_used(&c, &ed, unused).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(
         v["where_used"],
-        json!({ "nc_programs": [], "nests": [], "production_jobs": [] })
+        json!({ "assemblies": [], "nc_programs": [], "nests": [], "production_jobs": [] })
     );
 
     // v1, then v2 as a design change. The NC program and its job use v1, the nest uses v2.
