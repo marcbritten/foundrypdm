@@ -723,6 +723,11 @@ pub struct VersionDetail {
     pub commit_message: String,
     pub base_version_id: Option<Uuid>,
     pub native_format: String,
+    /// The `design.analyze` measurements (the JSON of the CLI's `eval`), when the worker stored
+    /// them. Absent while there are none. `GET /items/paths` leaves them out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub measurements: Option<serde_json::Value>,
     pub sha256: String,
     pub size_bytes: i64,
     /// SHA-256 hex of the rendered thumbnail PNG, if one has been produced.
@@ -1950,6 +1955,35 @@ pub const LIFECYCLE_STATES: &[&str] = &["wip", "in_review", "approved", "release
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_detail_measurements_only_when_stored() -> Result<(), serde_json::Error> {
+        let mut detail: VersionDetail = serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "file_id": "00000000-0000-0000-0000-000000000002",
+            "seq": 1,
+            "version": 1,
+            "revision": 1,
+            "blob_id": "00000000-0000-0000-0000-000000000003",
+            "author_id": "00000000-0000-0000-0000-000000000004",
+            "committed_at": "2026-12-09T10:00:00Z",
+            "commit_message": "",
+            "base_version_id": null,
+            "native_format": "step",
+            "sha256": "00",
+            "size_bytes": 2,
+            "mime_type": "application/step",
+            "author_name": "Test"
+        }))?;
+        assert!(detail.measurements.is_none());
+        let value = serde_json::to_value(&detail)?;
+        assert!(value.get("measurements").is_none());
+
+        detail.measurements = Some(serde_json::json!({"body_count": 1}));
+        let value = serde_json::to_value(&detail)?;
+        assert_eq!(value["measurements"]["body_count"], 1);
+        Ok(())
+    }
 
     #[test]
     fn part_number_format() {

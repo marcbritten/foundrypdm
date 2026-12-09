@@ -136,7 +136,7 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
   the items of the caller's organization that have a path, sorted by path. `limit` is 1 to 2000, default 500, and
   `offset` defaults to 0. Each row is `{ item_id, path, head, lock }`:
   - `head` is null when the item has no version. Otherwise it is the head version, the same object as
-    `head_version` in `GET /items/{id}`.
+    `head_version` in `GET /items/{id}`, without `measurements`.
   - `lock` is null, or the live lease: `{ user_id, display_name, email, workstation, acquired_at, lease_expires_at }`.
 - The three path routes are closed to outside accounts (`403`).
 - `GET /items/{id}/where-used` → `{ where_used: { nc_programs, nests, production_jobs, assemblies }, limit }`: the
@@ -276,6 +276,9 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
 - `GET /items/{id}/versions` → `{ versions: [Version] }` (newest last). Each version has `workstation`, the
   computer that checked it in. It is null for an older version and for a check-in with no `workstation`.
   Each version also has `reference_items`, the number of distinct items that it uses.
+  A version has `measurements`, the `design.analyze` result, when the worker stored one. It is absent before
+  that and for a file that the worker does not measure. `GET /items/{id}` (`head_version` and `versions`) and
+  `GET /versions/{id}` give the same field.
 - `GET /versions/{id}/references?offset=&limit=` → `{ references: [Reference], total }`: the versions this version
   uses. `offset` defaults to 0. `limit` defaults to 100 and is at most 1000, else `422`. A reference has `item_id`,
   `item_number` (the part number of the item), `version_id`, `version` (the `seq` of that version), `kind` and
