@@ -345,6 +345,115 @@ mod name_tests {
     }
 }
 
+// ── Passwords ────────────────────────────────────────────────────────────
+
+/// The least password length when no setting says otherwise.
+pub const PASSWORD_MIN_DEFAULT: usize = 4;
+/// The greatest least length a setting may give.
+pub const PASSWORD_MIN_LIMIT: usize = 1024;
+/// The longest password taken (NIST and OWASP: allow at least 64).
+pub const PASSWORD_MAX_CHARS: usize = 1024;
+
+/// A short list of very common passwords, of 8 characters or more. It is not a breach list.
+const COMMON_PASSWORDS: &[&str] = &[
+    "password", "password1", "password12", "password123", "passw0rd", "12345678", "123456789", "1234567890",
+    "11111111", "00000000", "87654321", "qwerty12", "qwerty123", "qwertyuiop", "1q2w3e4r", "1qaz2wsx",
+    "zaq12wsx", "asdfghjk", "abc12345", "abcd1234", "iloveyou", "sunshine", "princess", "football",
+    "baseball", "welcome1", "welcome123", "admin123", "letmein1", "changeme", "trustno1", "superman",
+    "starwars", "computer", "michelle", "jennifer", "whatever", "internet",
+];
+
+/// The rules a new password must pass. The defaults keep the server's older rule: at least 4
+/// characters, with no other check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PasswordRules {
+    /// The least number of characters (`PDM_PASSWORD_MIN_LENGTH`).
+    pub min_chars: usize,
+    /// Also refuse the common passwords, the account's email and the part of it before "@"
+    /// (`PDM_PASSWORD_REFUSE_COMMON`).
+    pub refuse_common: bool,
+}
+
+impl Default for PasswordRules {
+    fn default() -> Self {
+        PasswordRules {
+            min_chars: PASSWORD_MIN_DEFAULT,
+            refuse_common: false,
+        }
+    }
+}
+
+/// The password settings, read once when the server or the CLI starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PasswordSettings {
+    pub rules: PasswordRules,
+    /// A new password ends the account's other portal (web) sessions (`PDM_PASSWORD_ENDS_SESSIONS`).
+    /// API tokens and device tokens stay.
+    pub ends_sessions: bool,
+}
+
+impl PasswordSettings {
+    /// Read the settings from the environment. The second value names a setting that was not
+    /// usable, so that the caller can log it.
+    pub fn from_env() -> (PasswordSettings, Option<String>) {
+        Self::from_vars(|k| std::env::var(k).ok())
+    }
+
+    /// The settings from a lookup of the variables. A missing value keeps the default. A value
+    /// that is not a whole number from 4 to 1024 keeps the default and gives a warning. A flag is
+    /// on only for `1` or `true`.
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> (PasswordSettings, Option<String>) {
+        let flag = |key: &str| get(key).is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+        let (min_chars, warning) = match get("PDM_PASSWORD_MIN_LENGTH") {
+            None => (PASSWORD_MIN_DEFAULT, None),
+            Some(raw) => match raw.trim().parse::<usize>() {
+                Ok(n) if (PASSWORD_MIN_DEFAULT..=PASSWORD_MIN_LIMIT).contains(&n) => (n, None),
+                _ => (
+                    PASSWORD_MIN_DEFAULT,
+                    Some(format!(
+                        "PDM_PASSWORD_MIN_LENGTH must be a whole number from {PASSWORD_MIN_DEFAULT} to \
+                         {PASSWORD_MIN_LIMIT}; using {PASSWORD_MIN_DEFAULT}"
+                    )),
+                ),
+            },
+        };
+        let settings = PasswordSettings {
+            rules: PasswordRules {
+                min_chars,
+                refuse_common: flag("PDM_PASSWORD_REFUSE_COMMON"),
+            },
+            ends_sessions: flag("PDM_PASSWORD_ENDS_SESSIONS"),
+        };
+        (settings, warning)
+    }
+}
+
+/// Why a new password is not taken, or `None` when it passes. The length counts characters, not
+/// bytes. The longest password is refused under any rules. With `refuse_common`, the account's
+/// email (or the part before "@") and the common passwords are refused too, without regard to case.
+pub fn password_problem(password: &str, rules: &PasswordRules, email: &str) -> Option<String> {
+    let n = password.chars().count();
+    if n < rules.min_chars {
+        return Some(format!("the password must be at least {} characters", rules.min_chars));
+    }
+    if n > PASSWORD_MAX_CHARS {
+        return Some(format!("the password can't be longer than {PASSWORD_MAX_CHARS} characters"));
+    }
+    if !rules.refuse_common {
+        return None;
+    }
+    let lower = password.to_lowercase();
+    let email = email.trim().to_lowercase();
+    let name = email.split('@').next().unwrap_or("");
+    if !email.is_empty() && (lower == email || (!name.is_empty() && lower == name)) {
+        return Some("the password can't be the account's email address or the part before \"@\"".into());
+    }
+    if COMMON_PASSWORDS.contains(&lower.as_str()) {
+        return Some("that is one of the most common passwords. Choose another one".into());
+    }
+    None
+}
+
 // ── Entities ─────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -644,6 +753,63 @@ pub struct VersionDetail {
     pub filename: String,
     /// Display name (falling back to email) of the version's author.
     pub author_name: String,
+    /// The workstation that checked the version in. Null for older versions and for a check-in
+    /// that named none.
+    #[serde(default)]
+    pub workstation: Option<String>,
+    /// How many items this version uses (distinct items, from its references).
+    #[serde(default)]
+    pub reference_items: i64,
+}
+
+/// The most versions one check-in may list as used.
+pub const MAX_VERSION_REFERENCES: usize = 5000;
+
+/// The most times one version may use another version.
+pub const MAX_REFERENCE_OCCURRENCES: i32 = 1_000_000;
+
+/// The kinds a reference may have. A reference with no kind is a `model`.
+pub const VERSION_REFERENCE_KINDS: [&str; 3] = ["model", "assembly", "drawing"];
+
+/// One version that a check-in uses: the version, how many times, and the kind of use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionReference {
+    pub version_id: Uuid,
+    pub occurrences: i32,
+    pub kind: String,
+}
+
+/// Checks the references of one check-in before anything is written. A version is given once. At
+/// most [`MAX_VERSION_REFERENCES`] are allowed. Each count is from 1 to
+/// [`MAX_REFERENCE_OCCURRENCES`], and each kind is one of [`VERSION_REFERENCE_KINDS`].
+pub fn validate_version_references(references: &[VersionReference]) -> Result<(), PdmError> {
+    if references.len() > MAX_VERSION_REFERENCES {
+        return Err(PdmError::Validation(format!(
+            "a version can use at most {MAX_VERSION_REFERENCES} versions"
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for r in references {
+        if !(1..=MAX_REFERENCE_OCCURRENCES).contains(&r.occurrences) {
+            return Err(PdmError::Validation(format!(
+                "reference to version {}: occurrences must be from 1 to {MAX_REFERENCE_OCCURRENCES}",
+                r.version_id
+            )));
+        }
+        if !VERSION_REFERENCE_KINDS.contains(&r.kind.as_str()) {
+            return Err(PdmError::Validation(format!(
+                "reference to version {}: kind must be model, assembly or drawing",
+                r.version_id
+            )));
+        }
+        if !seen.insert(r.version_id) {
+            return Err(PdmError::Validation(format!(
+                "version {} is referenced twice; give it once with its occurrences",
+                r.version_id
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// File extensions `solidcraft-cli convert` reads (lower case): the B-rep CAD formats the PDM's
@@ -1199,6 +1365,11 @@ pub struct NcProgram {
     pub generator_version: Option<String>,
     /// Messages the generator raised for this program. Empty when none.
     pub warnings: Vec<String>,
+    /// The checks the generator ran on this program: one object with `name`, `passed` and
+    /// `detail` for each. Empty when none.
+    pub checks: serde_json::Value,
+    /// How many checks did not pass. A release needs an acknowledge when this is more than 0.
+    pub failed_checks: i32,
     /// The user who recorded the program. NULL when none or the user was removed.
     pub created_by: Option<Uuid>,
 }
@@ -2249,5 +2420,168 @@ mod tests {
     #[test]
     fn external_id_limit_is_twenty() {
         assert_eq!(MAX_EXTERNAL_IDS_PER_PROJECT, 20);
+    }
+}
+
+#[cfg(test)]
+mod password_rule_tests {
+    use super::*;
+
+    fn rules(min_chars: usize, refuse_common: bool) -> PasswordRules {
+        PasswordRules {
+            min_chars,
+            refuse_common,
+        }
+    }
+
+    /// The refusal text, or "accepted" when the password passes.
+    fn refusal(password: &str, rules: &PasswordRules, email: &str) -> String {
+        password_problem(password, rules, email).unwrap_or_else(|| "accepted".to_string())
+    }
+
+    #[test]
+    fn the_default_length_is_four_characters() {
+        let r = PasswordRules::default();
+        assert_eq!(r.min_chars, 4);
+        assert!(!r.refuse_common);
+        let short = refusal("abc", &r, "a@x.test");
+        assert!(short.contains("at least 4"), "{short}");
+        assert_eq!(password_problem("abcd", &r, "a@x.test"), None);
+    }
+
+    #[test]
+    fn the_length_counts_characters_not_bytes() {
+        let r = PasswordRules::default();
+        assert_eq!(password_problem("ÄÖÜä", &r, "a@x.test"), None, "4 characters, 8 bytes");
+        let three = refusal("ÄÖÜ", &r, "a@x.test");
+        assert!(three.contains("at least 4"), "{three}");
+    }
+
+    #[test]
+    fn a_longer_minimum_refuses_shorter_passwords() {
+        let r = rules(8, false);
+        assert_eq!(password_problem("correct horse", &r, "a@x.test"), None);
+        let seven = refusal("ÄÖÜäöüß", &r, "a@x.test");
+        assert!(seven.contains("at least 8"), "{seven}");
+        assert_eq!(password_problem("ÄÖÜäöüßé", &r, "a@x.test"), None, "8 characters");
+    }
+
+    #[test]
+    fn a_password_over_1024_characters_is_refused_under_any_rules() {
+        let long = "x".repeat(1025);
+        for r in [rules(4, false), rules(4, true)] {
+            let msg = refusal(&long, &r, "a@x.test");
+            assert!(msg.contains("longer"), "{msg}");
+        }
+        assert_eq!(password_problem(&"x".repeat(1024), &rules(4, false), "a@x.test"), None);
+    }
+
+    #[test]
+    fn common_passwords_are_refused_only_when_refusing_common() {
+        let on = rules(4, true);
+        let off = rules(4, false);
+        assert!(refusal("Password123", &on, "a@x.test").contains("most common"));
+        assert_eq!(password_problem("Password123", &off, "a@x.test"), None);
+    }
+
+    #[test]
+    fn the_email_and_its_name_part_are_refused_only_when_refusing_common() {
+        let on = rules(4, true);
+        let off = rules(4, false);
+        let full = refusal("Floor@Scratch.test", &on, "floor@scratch.test");
+        assert!(full.contains("email"), "{full}");
+        let name = refusal("floorman", &on, "floorman@x.test");
+        assert!(name.contains("email"), "{name}");
+        assert_eq!(password_problem("floorman", &off, "floorman@x.test"), None);
+        assert_eq!(password_problem("Floor@Scratch.test", &off, "floor@scratch.test"), None);
+    }
+
+    #[test]
+    fn env_values_are_read_with_defaults_and_warnings() {
+        let read = |vars: &[(&str, &str)]| {
+            PasswordSettings::from_vars(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()))
+        };
+        let (none, warn) = read(&[]);
+        assert_eq!(none.rules, PasswordRules::default());
+        assert!(!none.ends_sessions);
+        assert_eq!(warn, None, "a missing value gives no warning");
+
+        let (good, warn) = read(&[("PDM_PASSWORD_MIN_LENGTH", " 12 ")]);
+        assert_eq!(good.rules.min_chars, 12);
+        assert_eq!(warn, None);
+
+        let (top, warn) = read(&[("PDM_PASSWORD_MIN_LENGTH", "1024")]);
+        assert_eq!(top.rules.min_chars, 1024);
+        assert_eq!(warn, None);
+
+        for bad in ["abc", "", "3", "1025", "-8", "8.5"] {
+            let (s, warn) = read(&[("PDM_PASSWORD_MIN_LENGTH", bad)]);
+            assert_eq!(s.rules.min_chars, 4, "{bad}");
+            assert!(warn.is_some(), "{bad} gives a warning");
+        }
+
+        let (flags, warn) = read(&[
+            ("PDM_PASSWORD_REFUSE_COMMON", "true"),
+            ("PDM_PASSWORD_ENDS_SESSIONS", "1"),
+        ]);
+        assert!(flags.rules.refuse_common);
+        assert!(flags.ends_sessions);
+        assert_eq!(warn, None);
+        let (off, _) = read(&[("PDM_PASSWORD_REFUSE_COMMON", "yes"), ("PDM_PASSWORD_ENDS_SESSIONS", "0")]);
+        assert!(!off.rules.refuse_common, "only 1 or true turns a flag on");
+        assert!(!off.ends_sessions);
+        let (upper, _) = read(&[("PDM_PASSWORD_REFUSE_COMMON", " TRUE "), ("PDM_PASSWORD_ENDS_SESSIONS", "True")]);
+        assert!(upper.rules.refuse_common, "true in any case turns a flag on");
+        assert!(upper.ends_sessions);
+    }
+}
+
+#[cfg(test)]
+mod version_reference_tests {
+    use super::*;
+
+    fn reference(version_id: Uuid, occurrences: i32, kind: &str) -> VersionReference {
+        VersionReference { version_id, occurrences, kind: kind.to_string() }
+    }
+
+    #[test]
+    fn a_list_of_distinct_versions_with_counts_and_kinds_passes() {
+        let refs = vec![
+            reference(Uuid::new_v4(), 2, "model"),
+            reference(Uuid::new_v4(), 1, "drawing"),
+            reference(Uuid::new_v4(), MAX_REFERENCE_OCCURRENCES, "assembly"),
+        ];
+        assert!(validate_version_references(&refs).is_ok());
+        assert!(validate_version_references(&[]).is_ok());
+    }
+
+    #[test]
+    fn a_repeated_version_is_refused() {
+        let id = Uuid::new_v4();
+        let refs = vec![reference(id, 1, "model"), reference(id, 2, "model")];
+        assert!(matches!(validate_version_references(&refs), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn a_count_outside_one_to_a_million_is_refused() {
+        let id = Uuid::new_v4();
+        for n in [0, -1, MAX_REFERENCE_OCCURRENCES + 1] {
+            let refs = vec![reference(id, n, "model")];
+            assert!(matches!(validate_version_references(&refs), Err(PdmError::Validation(_))), "{n}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_kind_is_refused() {
+        let refs = vec![reference(Uuid::new_v4(), 1, "sketch")];
+        assert!(matches!(validate_version_references(&refs), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn more_than_five_thousand_references_are_refused() {
+        let refs: Vec<VersionReference> =
+            (0..=MAX_VERSION_REFERENCES).map(|_| reference(Uuid::new_v4(), 1, "model")).collect();
+        assert!(matches!(validate_version_references(&refs), Err(PdmError::Validation(_))));
+        assert!(validate_version_references(&refs[..MAX_VERSION_REFERENCES]).is_ok());
     }
 }

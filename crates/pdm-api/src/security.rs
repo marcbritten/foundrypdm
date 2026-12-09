@@ -31,6 +31,8 @@
 //! `routes`) work for `PDM_INVITE_LINK_HOURS` (72) and `PDM_RESET_LINK_MINUTES` (60). Failed
 //! company sign-in collects count on their own address counter too (`sso-ip:`), so they cannot lock
 //! password sign-in. A company sign-in clears no counter.
+//! The password rules and what a new password ends are read by `pdm_core::PasswordSettings`
+//! (`PDM_PASSWORD_MIN_LENGTH`, `PDM_PASSWORD_REFUSE_COMMON` and `PDM_PASSWORD_ENDS_SESSIONS`).
 
 use crate::error::AppError;
 use crate::state::AppState;
@@ -64,6 +66,8 @@ pub struct AuthPolicy {
     /// How long a new-password link that an administrator sends works, in minutes
     /// (`PDM_RESET_LINK_MINUTES`).
     pub reset_link_minutes: i64,
+    /// The password rules and the session effect of a new password (`PDM_PASSWORD_*`).
+    pub password: pdm_core::PasswordSettings,
 }
 
 impl Default for AuthPolicy {
@@ -78,6 +82,10 @@ impl Default for AuthPolicy {
             trust_proxy: false,
             invite_link_hours: 72,
             reset_link_minutes: 60,
+            password: pdm_core::PasswordSettings {
+                rules: pdm_core::PasswordRules::default(),
+                ends_sessions: false,
+            },
         }
     }
 }
@@ -85,7 +93,14 @@ impl Default for AuthPolicy {
 impl AuthPolicy {
     /// Read the settings from the environment.
     pub fn from_env() -> AuthPolicy {
-        Self::from_vars(|k| std::env::var(k).ok())
+        let (password, warning) = pdm_core::PasswordSettings::from_env();
+        if let Some(warning) = warning {
+            tracing::warn!("{warning}");
+        }
+        AuthPolicy {
+            password,
+            ..Self::from_vars(|k| std::env::var(k).ok())
+        }
     }
 
     /// A value that is missing, not a number, or below its minimum keeps the default. A typo must
@@ -110,6 +125,7 @@ impl AuthPolicy {
             // The upper bounds keep the link's expiry date inside what chrono can add.
             invite_link_hours: read("PDM_INVITE_LINK_HOURS", 1, d.invite_link_hours).min(24 * 30),
             reset_link_minutes: read("PDM_RESET_LINK_MINUTES", 1, d.reset_link_minutes).min(24 * 60),
+            password: pdm_core::PasswordSettings::from_vars(&get).0,
         }
     }
 

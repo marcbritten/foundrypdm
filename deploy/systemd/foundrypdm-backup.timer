@@ -1,0 +1,12 @@
+# When the FoundryPDM backup runs: nightly at 02:30, server time, and at the next start if the
+# machine was off then. Change OnCalendar to suit the site.
+[Unit]
+Description=FoundryPDM nightly backup
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

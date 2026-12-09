@@ -23,7 +23,7 @@ function loadFunctions(names, globals){
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[c]);
 const fmtTime = () => "just now";
 
-const ctx = loadFunctions(["ncFileButtons", "ncProvenanceHTML", "ncInputsHTML"], { esc, fmtTime });
+const ctx = loadFunctions(["ncFileButtons", "ncProvenanceHTML", "ncFailedChecksHTML", "ncInputsHTML"], { esc, fmtTime });
 
 test("the row shows the generator, its version and the warning count", () => {
   const html = ctx.ncProvenanceHTML({

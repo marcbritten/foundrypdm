@@ -53,6 +53,7 @@ pub enum Answer {
     Items,
     Item,
     ItemVersions,
+    Version,
 }
 
 use Allow::{Download, Own};
@@ -72,6 +73,7 @@ pub const ALLOWED: &[(&str, &str, Allow)] = &[
     ("GET", "/projects/{project_id}/items", Allow::Answer(Answer::Items)),
     ("GET", "/items/{item_id}", Allow::Answer(Answer::Item)),
     ("GET", "/items/{item_id}/versions", Allow::Answer(Answer::ItemVersions)),
+    ("GET", "/versions/{version_id}", Allow::Answer(Answer::Version)),
     // And to download. Previews are not recorded.
     ("GET", "/versions/{version_id}/blob", Download { audited: true }),
     ("GET", "/versions/{version_id}/derived-step", Download { audited: true }),
@@ -265,6 +267,12 @@ async fn answer(
         (Answer::ItemVersions, Some(OutsideTarget::Item(i))) => {
             json!({ "versions": item_versions(state, i).await? })
         }
+        (Answer::Version, Some(OutsideTarget::Version(v))) => {
+            let version = pdm_db::get_version_detail(pool, org, v)
+                .await?
+                .ok_or_else(|| not_found(OutsideTarget::Version(v)))?;
+            json!({ "version": version_json(&version) })
+        }
         _ => return Err(missing()),
     })
 }
@@ -350,7 +358,7 @@ mod tests {
             let n = need(&Method::from_bytes(m.as_bytes()).unwrap(), p).unwrap();
             assert!(n <= Need::Viewer, "{m} {p} needs {n:?}");
         }
-        assert_eq!(ALLOWED.len(), 14, "a change to what outside accounts reach is a decision: update the docs");
+        assert_eq!(ALLOWED.len(), 15, "a change to what outside accounts reach is a decision: update the docs");
     }
 
     #[test]
@@ -388,6 +396,7 @@ mod tests {
             ("POST", "/items/{item_id}/checkout"),
             ("PUT", "/blobs"),
             ("HEAD", "/versions/{version_id}/blob"),
+            ("GET", "/nc-programs/{id}"),
             ("POST", "/nc-programs/{id}/release"),
             ("POST", "/nc-programs/{id}/withdraw"),
             ("GET", "/nc-programs/{id}/releases"),

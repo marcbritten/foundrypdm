@@ -35,6 +35,9 @@ use crate::secrets::{self, Purpose, SettingsKey};
 pub const KEY_NOT_SET_MESSAGE: &str =
     "No settings key is set. Set PDM_SETTINGS_KEY_FILE, then restart the server.";
 /// The refusal for a save or a send while the key file is broken.
+/// The refusal for a new mail secret when `PDM_SETTINGS_KEY_REQUIRED` is on and no key is set.
+pub const KEY_REQUIRED_MESSAGE: &str = "The new mail secret was not saved. No settings key is set, and PDM_SETTINGS_KEY_REQUIRED is on. Set PDM_SETTINGS_KEY_FILE to a key file, then restart the server. See \"Settings key\" in docs/docker-server.md.";
+
 pub const KEY_BROKEN_MESSAGE: &str =
     "The settings key file is missing or not valid. Restore it, then restart the server.";
 /// A send whose saved secret does not open with the current key.
@@ -538,7 +541,8 @@ fn seal_value(key: &LessSafeKey, purpose: Purpose, org_id: Uuid, plain: &str) ->
 
 /// The stored pair `(plain, sealed)` after a save. `typed` is the value from the form, where a
 /// blank value means none. A new value is sealed when the key is ready. With no key set, a new
-/// value is stored in plain text, as before the settings key existed. With a broken key, a new value
+/// value is stored in plain text, as before the settings key existed, unless `require_key` is on.
+/// With `require_key` on and no key set, a new value is refused. With a broken key, a new value
 /// is refused, because the operator meant to seal it. Without a new value, a legacy plain value is
 /// sealed when the key is ready. Otherwise both stored values stay as they are.
 pub fn secret_for_save(
@@ -548,11 +552,15 @@ pub fn secret_for_save(
     typed: Option<&str>,
     plain: &str,
     sealed: &str,
+    require_key: bool,
 ) -> Result<(String, String), PdmError> {
     let typed = typed.map(str::trim).filter(|t| !t.is_empty());
     match (typed, key.ready()) {
         (Some(new), Some(ready)) => Ok((String::new(), seal_value(ready, purpose, org_id, new)?)),
-        (Some(new), None) if matches!(key, SettingsKey::NotSet) => Ok((new.to_string(), String::new())),
+        (Some(new), None) if matches!(key, SettingsKey::NotSet) && !require_key => Ok((new.to_string(), String::new())),
+        (Some(_), None) if matches!(key, SettingsKey::NotSet) => {
+            Err(PdmError::conflict_because("settings_key_not_set", KEY_REQUIRED_MESSAGE))
+        }
         (Some(_), None) => Err(key_refusal(key)),
         (None, Some(ready)) if !plain.is_empty() => Ok((String::new(), seal_value(ready, purpose, org_id, plain)?)),
         (None, _) => Ok((plain.to_string(), sealed.to_string())),
@@ -1983,7 +1991,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
     fn a_save_with_a_ready_key_seals_the_secret_and_stores_no_plain_field() {
         let key = ready_key();
         let (plain, sealed) =
-            secret_for_save(&key, Purpose::MailPassword, org(), Some(" smtp-typed-9 "), "", "").expect("saved");
+            secret_for_save(&key, Purpose::MailPassword, org(), Some(" smtp-typed-9 "), "", "", false).expect("saved");
         let s = MailSettings {
             password: plain,
             password_sealed: sealed,
@@ -2002,7 +2010,7 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
     #[test]
     fn a_save_with_no_key_stores_the_secret_in_plain_text_as_before() {
         let (plain, sealed) =
-            secret_for_save(&SettingsKey::NotSet, Purpose::MailPassword, org(), Some("new-pw"), "", "").expect("saved");
+            secret_for_save(&SettingsKey::NotSet, Purpose::MailPassword, org(), Some("new-pw"), "", "", false).expect("saved");
         assert_eq!((plain.as_str(), sealed.as_str()), ("new-pw", ""));
         // A new plain value replaces a sealed one that the key cannot open.
         let (plain, sealed) = secret_for_save(
@@ -2012,19 +2020,41 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
             Some("new-pw"),
             "",
             "sealed:v1:AAAA",
+            false,
         )
         .expect("saved");
         assert_eq!((plain.as_str(), sealed.as_str()), ("new-pw", ""));
         // A blank save keeps what is stored.
-        let kept = secret_for_save(&SettingsKey::NotSet, Purpose::MailPassword, org(), None, "", "sealed:v1:AAAA")
+        let kept = secret_for_save(&SettingsKey::NotSet, Purpose::MailPassword, org(), None, "", "sealed:v1:AAAA", false)
             .expect("kept");
         assert_eq!(kept, (String::new(), "sealed:v1:AAAA".to_string()));
     }
 
     #[test]
+    fn a_new_secret_with_no_key_follows_the_key_required_setting() {
+        // Setting off: a new value is stored in plain text, as before.
+        let off = secret_for_save(&SettingsKey::NotSet, Purpose::MailPassword, org(), Some("new-pw"), "", "", false);
+        assert_eq!(off.expect("plain"), ("new-pw".to_string(), String::new()));
+        // Setting on: a new value is refused with the reason, and nothing is stored.
+        let on = secret_for_save(&SettingsKey::NotSet, Purpose::MailPassword, org(), Some("new-pw"), "", "", true);
+        let e = on.expect_err("refused");
+        assert_eq!(e.reason(), Some("settings_key_not_set"));
+        assert!(e.to_string().contains(KEY_REQUIRED_MESSAGE), "{e}");
+        assert!(!e.to_string().contains("new-pw"), "{e}");
+        // Setting on, no new value: the stored values are kept.
+        let kept = secret_for_save(&SettingsKey::NotSet, Purpose::MailPassword, org(), None, "old-pw", "", true);
+        assert_eq!(kept.expect("kept"), ("old-pw".to_string(), String::new()));
+        // Setting on, key ready: the new value is sealed.
+        let key = ready_key();
+        let (plain, sealed) =
+            secret_for_save(&key, Purpose::MailPassword, org(), Some("new-pw"), "", "", true).expect("sealed");
+        assert!(plain.is_empty() && sealed.starts_with("sealed:v1:"), "{sealed}");
+    }
+
+    #[test]
     fn a_save_with_a_broken_key_is_refused_with_its_reason_and_keeps_nothing_new() {
         let key = SettingsKey::Broken("file missing");
-        let e = secret_for_save(&key, Purpose::MailPassword, org(), Some("new-pw"), "", "").expect_err("refused");
+        let e = secret_for_save(&key, Purpose::MailPassword, org(), Some("new-pw"), "", "", false).expect_err("refused");
         assert_eq!(e.reason(), Some("settings_key_broken"));
         assert!(e.to_string().contains(KEY_BROKEN_MESSAGE), "{e}");
         assert!(!e.to_string().contains("new-pw"), "{e}");
@@ -2075,12 +2105,12 @@ rvel7zfolu/MAEl9/UFb16Kx0A==
         let old = secrets::seal(&test_key(0x24), Purpose::MailPassword, org(), "old-pw").expect("sealed");
         let key = ready_key();
         let (plain, sealed) =
-            secret_for_save(&key, Purpose::MailPassword, org(), Some("new-pw"), "", &old).expect("saved");
+            secret_for_save(&key, Purpose::MailPassword, org(), Some("new-pw"), "", &old, false).expect("saved");
         assert!(plain.is_empty());
         let ready = key.ready().expect("ready");
         assert_eq!(secrets::open(ready, Purpose::MailPassword, org(), &sealed).expect("opens"), "new-pw");
         let (kept_plain, kept_sealed) =
-            secret_for_save(&key, Purpose::MailPassword, org(), None, "", &sealed).expect("kept");
+            secret_for_save(&key, Purpose::MailPassword, org(), None, "", &sealed, false).expect("kept");
         assert_eq!((kept_plain.as_str(), kept_sealed.as_str()), ("", sealed.as_str()));
     }
 

@@ -36,7 +36,6 @@ function myId(){ return ME && ME.user ? ME.user.id : null; }
 function myName(){ return ME && ME.user ? (ME.user.display_name || ME.user.email) : ""; }
 function isRole(min){ const r = ME && ME.user ? ME.user.role : "viewer";
   const L = {viewer:0, operator:1, editor:2, admin:3}; return (L[r]??0) >= (L[min]??0); }
-
 // ── state ────────────────────────────────────────────────────────────────
 let TOKEN = localStorage.getItem("pdm_token") || "";
 let ME = null;
@@ -1085,7 +1084,7 @@ async function signin(){
     }
     TOKEN = d.token; localStorage.setItem("pdm_token", TOKEN);
     $("login_password").value = "";
-    ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full" };
+    ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", password_min_length: d.password_min_length };
     enterWorkspace();
     deviceSignInFromAddress();
   } catch(e){ authBusy(false); toast("Sign in failed: " + e.message, "err"); }
@@ -1257,7 +1256,7 @@ async function ssoCollect(handoff){
   // The sign-in method comes from the server: the hand-off's user, else GET /me, before the password controls render.
   let signIn = d.user.sign_in || d.sign_in;
   if (!signIn){ try { signIn = (await api("GET", "/me")).sign_in; } catch(e){ signIn = undefined; } }
-  ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", sign_in: signIn };
+  ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", sign_in: signIn, password_min_length: d.password_min_length };
   try { history.replaceState(null, "", ssoSafeReturnPath(d.return_path)); } catch(e){}
   enterWorkspace();
   deviceSignInFromAddress();
@@ -2848,6 +2847,8 @@ function cachedItem(id){
 async function menuItem(id){
   return cachedItem(id) || (await api("GET", "/items/" + id)).item;
 }
+// Hard delete of a project or an item needs the role the server names (PDM_HARD_DELETE_ROLE).
+function canHardDelete(){ return isRole((ME && ME.hard_delete_role) || "editor"); }
 // Filtered by role (viewers browse and download; editors change) and by state. On the item's own
 // page the header already offers opening, uploading and releasing.
 function itemMenuEntries(it){
@@ -2878,7 +2879,7 @@ function itemMenuEntries(it){
     entries.push({ label:"Mark obsolete…", act: () => doLifecycle(it.id, "obsolete", it) });
   entries.push("sep");
   entries.push({ label: it.archived_at ? "Unarchive" : "Archive", act: () => doArchiveItem(it.id, it) });
-  entries.push({ label:"Delete…", danger:true, act: () => doDeleteItem(it.id, it) });
+  if (canHardDelete()) entries.push({ label:"Delete…", danger:true, act: () => doDeleteItem(it.id, it) });
   return entries;
 }
 // Menu items are buttons: arrow keys move, Escape closes and returns focus to what opened the menu.
@@ -2951,7 +2952,7 @@ async function openKebabMenu(ev, id, kind){
       { label: "Edit", act: () => doEditProject(id) },
       { label: p && p.archived_at ? "Unarchive" : "Archive", act: () => doArchiveProject(id) },
       "sep",
-      { label: "Delete…", danger: true, act: () => doDeleteProject(id) },
+      ...(canHardDelete() ? [{ label: "Delete…", danger: true, act: () => doDeleteProject(id) }] : []),
     ];
   } else {
     const seq = MENU_SEQ.n;
@@ -6127,8 +6128,9 @@ function ncNoteField(value){
 // The release dialog asks for an optional note and sends { note }. When the server answers 409
 // with reason needs_acknowledge (the source has a newer version), the dialog shows the server's
 // message and a second dialog offers "Release anyway", which sends acknowledge. Cancel sends
-// nothing. Resolves true when the program was released, false when the user cancelled.
-async function releaseNcProgramFlow(send){
+// nothing. Resolves true when the program was released, false when the user cancelled. The
+// optional program names its failed checks in the second dialog.
+async function releaseNcProgramFlow(send, program){
   let note = "";
   const first = await openModal("Release NC program", [ncNoteField("")], { label:"Release", busyLabel:"Releasing…",
     onSubmit: async v => {
@@ -6141,7 +6143,7 @@ async function releaseNcProgramFlow(send){
   const again = await openModal("Release anyway?", [ncNoteField(note)],
     { label:"Release anyway", busyLabel:"Releasing…",
       onSubmit: async v => { await send({ note: v.note || "", acknowledge: true }); return true; } },
-    "<p>" + esc(first.message) + "</p>");
+    "<p>" + esc(first.message) + "</p>" + ncFailedChecksHTML((program || {}).checks));
   return again !== null;
 }
 // The release log of one NC program. Each event shows the action, the user, the time and the note.
@@ -6161,13 +6163,26 @@ function ncFileButtons(p, canEdit){
     (canEdit ? "<button class='small' data-ncl='" + esc(p.id) + "'>Pulls</button> " : "") +
     (canEdit ? "<button class='small' data-nfe='" + esc(p.id) + "'>Floor edits</button> " : "");
 }
-// The generator, its version and the warning count of an NC program row. Empty when none is set.
+// The failed checks of an NC program: the check name and its detail. Empty when none failed.
+// Every server text is escaped.
+function ncFailedChecksHTML(checks){
+  const failed = (Array.isArray(checks) ? checks : []).filter(c => !c.passed);
+  if (!failed.length) return "";
+  return "<ul class='dim'>" + failed.map(c => "<li><span class='mono'>" + esc(String(c.name || "")) + "</span>" +
+    (c.detail ? " · " + esc(String(c.detail)).replace(/\n/g, "<br>") : "") + "</li>").join("") + "</ul>";
+}
+// The generator, its version, the warning count and the checks of an NC program row. Empty when
+// none is set. A failed check shows its count and its names. When every check passed, it says so.
 function ncProvenanceHTML(p){
   const parts = [];
   if (p.generator) parts.push(esc(p.generator) + (p.generator_version ? " " + esc(p.generator_version) : ""));
   const n = (p.warnings || []).length;
   if (n) parts.push("<span class='state outdated'>" + n + (n === 1 ? " warning" : " warnings") + "</span>");
-  return parts.length ? "<div class='dim'>" + parts.join(" · ") + "</div>" : "";
+  const checks = Array.isArray(p.checks) ? p.checks : [];
+  const failed = checks.filter(c => !c.passed).length;
+  if (failed) parts.push("<span class='state outdated'>" + failed + (failed === 1 ? " failed check" : " failed checks") + "</span>");
+  else if (checks.length) parts.push("All " + checks.length + " checks passed");
+  return parts.length ? "<div class='dim'>" + parts.join(" · ") + "</div>" + ncFailedChecksHTML(checks) : "";
 }
 // The inputs of an NC program: role, item, version number, short digest, and a mark for a newer
 // version. nameOf gives the item's name for an item id. Every server text is escaped.
@@ -6184,12 +6199,23 @@ function ncInputsHTML(inputs, nameOf){
 }
 // The floor-edit log of an NC program: when noticed, who, the digest after the edit, the counts,
 // the note and the changed lines with their marks. Every server text is escaped.
+// The computer, the user on it, the file name and the file time of a floor edit. Only the parts
+// that the client sent are shown.
+function ncFloorEditOriginHTML(e){
+  const parts = [];
+  if (e.workstation) parts.push("Computer " + esc(e.workstation));
+  if (e.os_user) parts.push("User " + esc(e.os_user));
+  if (e.file_name) parts.push("File " + esc(e.file_name));
+  if (e.file_modified_at) parts.push("File time " + esc(fmtTime(e.file_modified_at)));
+  return parts.length ? "<div class='dim'>" + parts.join(" · ") + "</div>" : "";
+}
 function ncFloorEditsHTML(edits){
   if (!edits.length) return "<p class='muted'>No floor edits yet.</p>";
   return "<ol>" + edits.map(e =>
     "<li><strong>" + esc(fmtTime(e.noticed_at)) + "</strong> · " + esc(e.recorded_by_name || "Removed user") +
     " · <span class='mono'>" + esc(String(e.sha256_after || "").slice(0, 12)) + "</span>" +
     " · " + esc(String(e.lines_added ?? "?")) + " added, " + esc(String(e.lines_removed ?? "?")) + " removed" +
+    ncFloorEditOriginHTML(e) +
     (e.note ? "<div class='dim' style='white-space:pre-line'>" + esc(e.note) + "</div>" : "") +
     (Array.isArray(e.lines) && e.lines.length
       ? "<pre class='mono' style='white-space:pre-wrap'>" +
@@ -6343,7 +6369,8 @@ async function viewMfg(v){
   const step = to => STEP[to] || ["Saving…", "Could not change the status"];
   v.querySelectorAll("[data-ncr]").forEach(b => b.addEventListener("click", async () => {
     if (b.disabled) return;
-    try { if (await releaseNcProgramFlow(body => api("POST", "/nc-programs/" + b.dataset.ncr + "/release", body))) render(false); }
+    const program = ncs.find(n => n.id === b.dataset.ncr) || {};
+    try { if (await releaseNcProgramFlow(body => api("POST", "/nc-programs/" + b.dataset.ncr + "/release", body), program)) render(false); }
     catch(e){ toast("Could not release the NC program: " + e.message, "err"); }
   }));
   v.querySelectorAll("[data-ncw]").forEach(b => b.addEventListener("click", async () => {
@@ -6999,6 +7026,9 @@ function roleOptions(){
     { value:"admin", label:"Admin: also manages users and settings" }
   ];
 }
+// The least password length the server takes (`password_min_length` from /me, /auth/login or
+// /auth/password-link/check). 4 until the server says otherwise.
+function pwMin(){ return (ME && ME.password_min_length) || 4; }
 async function addUser(){
   // With SSO on, a new staff account signs in with the company account: the form has no password field.
   const fields = [
@@ -7007,7 +7037,7 @@ async function addUser(){
     { id:"role", label:"Role", type:"select",
       options:roleOptions(), value:"editor" }
   ];
-  if (!SSO_ON) fields.push({ id:"password", label:"Password (min 4 characters)", required:true, type:"password" });
+  if (!SSO_ON) fields.push({ id:"password", label:"Password (at least " + pwMin() + " characters)", required:true, type:"password" });
   const f = await openModal("Add user", fields, { label:"Add user", busyLabel:"Adding…", onSubmit: async f => {
     const body = { email: f.email, display_name: f.display_name || null, role: f.role };
     if (!SSO_ON) body.password = f.password;
@@ -7164,7 +7194,7 @@ async function changePassword(){
   if (!ME.user) return;
   const f = await openModal("Change password: " + myName(), [
     { id:"current", label:"Current password", required:true, type:"password" },
-    { id:"new", label:"New password (min 4 characters)", required:true, type:"password" },
+    { id:"new", label:"New password (at least " + pwMin() + " characters)", required:true, type:"password" },
     { id:"confirm", label:"Confirm new password", required:true, type:"password" }
   ], { label:"Change password", busyLabel:"Changing…", onSubmit: async f => {
     if (f.new !== f.confirm)
@@ -7238,7 +7268,7 @@ async function resetPassword(u){
       await api("POST", "/users/" + u.id + "/password", { password: pw });
       return { pw };
     } },
-    secretFieldHTML("rp-new", "New password (at least 4 characters)", genPassword(), true) +
+    secretFieldHTML("rp-new", "New password (at least " + pwMin() + " characters)", genPassword(), true) +
     "<p class='dim'>A password was generated for you. You can type your own instead.</p>");
   field = $("rp-new");
   wireSecretField(field, $("rp-new-show"), $("rp-new-copy"));
@@ -7278,7 +7308,7 @@ async function passwordLinkPage(token){
   catch(e){ toast(e.message, "err", 12000); return "unusable"; }
   for (;;){
     const f = await openModal((info.purpose === "invite" ? "Welcome: choose your password" : "Choose a new password") + " for " + info.email, [
-      { id:"new", label:"New password (at least 4 characters)", required:true, type:"password" },
+      { id:"new", label:"New password (at least " + (info.password_min_length || 4) + " characters)", required:true, type:"password" },
       { id:"confirm", label:"Confirm new password", required:true, type:"password" }
     ], "Set password");
     if (!f) return "cancelled";
@@ -9487,7 +9517,7 @@ async function renderDetailTab(){
 function whereUsedCount(used){
   const w = used && used.where_used;
   if (!w) return null;
-  const lists = [w.nc_programs || [], w.nests || [], w.production_jobs || []];
+  const lists = [w.nc_programs || [], w.nests || [], w.production_jobs || [], w.assemblies || []];
   const n = lists.reduce((sum, l) => sum + l.length, 0);
   if (!n) return null;
   return lists.some(l => l.length >= used.limit) ? n + "+" : n;
@@ -9521,21 +9551,40 @@ function tabWhereUsed(box){
   }
   const head = DETAIL.data.head_version, w = used.where_used;
   const rows = whereUsedRows(w, head ? head.seq : null);
-  if (!rows.length){
+  const asm = w.assemblies || [];
+  if (!rows.length && !asm.length){
     box.innerHTML = "<div class='empty'>No NC program, nest or production job uses this item yet. " +
       "Make NC programs and production jobs on the Manufacturing page, and nests on the Nesting page.</div>";
     return;
   }
-  const full = ["nc_programs", "nests", "production_jobs"].some(k => (w[k] || []).length >= used.limit);
-  box.innerHTML = "<table><thead><tr><th>Kind</th><th>Name</th><th>Version</th><th>State</th><th>Created</th></tr></thead><tbody>" +
-    rows.map(r => "<tr><td>" + esc(r.kind) + "</td>" +
-      "<td><a href='" + esc(r.href) + "'>" + esc(r.name || "Open the " + (r.kind === "NC program" ? r.kind : r.kind.toLowerCase())) + "</a></td>" +
-      "<td>" + (r.seq == null ? "<span class='dim'>No version recorded</span>"
-        : "v" + r.seq + (r.tag ? " · " + esc(r.tag) : "") + (r.older ? " <span class='dim'>older version</span>" : "")) + "</td>" +
-      "<td>" + esc(r.state) + "</td>" +
-      "<td class='muted' title='" + fmtDate(r.created) + "'>" + fmtTime(r.created) + "</td></tr>").join("") +
-    "</tbody></table>" +
-    (full ? "<div class='dim' style='margin-top:8px'>Each kind shows its newest " + used.limit + " records.</div>" : "");
+  // The manufacturing rows come first, as before. The assemblies follow: the items whose newest version uses this item.
+  let html = "";
+  if (rows.length){
+    const full = ["nc_programs", "nests", "production_jobs"].some(k => (w[k] || []).length >= used.limit);
+    html = (asm.length ? "<h3 class='sec'>Manufacturing</h3>" : "") +
+      "<table><thead><tr><th>Kind</th><th>Name</th><th>Version</th><th>State</th><th>Created</th></tr></thead><tbody>" +
+      rows.map(r => "<tr><td>" + esc(r.kind) + "</td>" +
+        "<td><a href='" + esc(r.href) + "'>" + esc(r.name || "Open the " + (r.kind === "NC program" ? r.kind : r.kind.toLowerCase())) + "</a></td>" +
+        "<td>" + (r.seq == null ? "<span class='dim'>No version recorded</span>"
+          : "v" + r.seq + (r.tag ? " · " + esc(r.tag) : "") + (r.older ? " <span class='dim'>older version</span>" : "")) + "</td>" +
+        "<td>" + esc(r.state) + "</td>" +
+        "<td class='muted' title='" + fmtDate(r.created) + "'>" + fmtTime(r.created) + "</td></tr>").join("") +
+      "</tbody></table>" +
+      (full ? "<div class='dim' style='margin-top:8px'>Each kind shows its newest " + used.limit + " records.</div>" : "");
+  }
+  if (asm.length){
+    html += "<h3 class='sec'>Assemblies</h3>" +
+      "<table><thead><tr><th>Item</th><th>Version</th></tr></thead><tbody>" +
+      asm.map(a => "<tr><td><a href='#/items/" + esc(a.item_id) + "'>" + esc(a.item_number || "Open the item") + "</a></td>" +
+        "<td>v" + esc(a.version) + "</td></tr>").join("") +
+      "</tbody></table>" +
+      (asm.length >= used.limit ? "<div class='dim' style='margin-top:8px'>The list shows its first " + used.limit + " assemblies.</div>" : "");
+  }
+  box.innerHTML = html;
+}
+// The count of items a version uses, as the version list shows it. Empty for a version that uses none.
+function usesItemsText(n){
+  return n ? "Uses " + n + (n === 1 ? " item" : " items") : "";
 }
 
 // ── sheet metal tab (MFG): spec + flat-pattern DXF attach/download ─────
@@ -9985,7 +10034,8 @@ async function tabVersions(box){
         (vv.thumbnail_sha256 ? "/versions/" + vv.id + "/thumbnail" : "") + "'></span>" +
         "<b>v" + vv.seq + "</b>" +
         (versionChangeTag(vv) ? " <span class='dim' style='white-space:nowrap'>" + versionChangeTag(vv) + "</span>" : "") +
-        (head && head.id === vv.id ? " <span class='badge'>Current</span>" : "") + "</span></td>" +
+        (head && head.id === vv.id ? " <span class='badge'>Current</span>" : "") +
+        (vv.reference_items ? " <span class='dim' style='white-space:nowrap'>" + usesItemsText(vv.reference_items) + "</span>" : "") + "</span></td>" +
       "<td>" + kindBadge(vv.mime_type, sourceFilename(vv,d) || vv.native_format) + "</td>" +
       "<td class='muted num'>" + bytes(vv.size_bytes) + "</td>" +
       "<td class='mono muted' title='" + esc(vv.sha256 || "") + "'>" + shaShort(vv.sha256) + "</td>" +

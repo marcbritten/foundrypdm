@@ -1,0 +1,26 @@
+# The FoundryPDM server. install.sh installs and starts it.
+#   systemctl status foundrypdm-server     running or not, and the last log lines
+#   journalctl -u foundrypdm-server -f     the server log
+#
+# pdm.env holds the server's own settings. server.env is written by install.sh from
+# foundrypdm.env and the image's settings. It is read last, so its values win.
+[Unit]
+Description=FoundryPDM server
+Requires=postgresql.service
+After=postgresql.service network-online.target
+Wants=network-online.target
+
+[Service]
+User=pdm
+Group=pdm
+WorkingDirectory=/var/lib/pdm
+EnvironmentFile=/etc/foundrypdm/pdm.env
+EnvironmentFile=/etc/foundrypdm/server.env
+ExecStart=/usr/local/bin/pdm-server --listen ${PDM_LISTEN}
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

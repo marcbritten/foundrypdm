@@ -34,6 +34,12 @@ pub struct AppState {
     pub events: EventHub,
     /// The settings key that seals the mail secrets, read once at start (see `secrets`).
     pub settings_key: crate::secrets::SettingsKey,
+    /// Whether a new mail secret needs a ready settings key, from `PDM_SETTINGS_KEY_REQUIRED`
+    /// (see `secrets::key_required_from_env`). Read once at start.
+    pub settings_key_required: bool,
+    /// The role that may hard-delete a project or an item: `editor` or `admin` (see
+    /// `roles::parse_hard_delete_role`). Read once at start.
+    pub hard_delete_role: &'static str,
     /// The host's public address from `PDM_PUBLIC_URL`, checked at start (see `public_url`).
     pub public_url: Option<String>,
     /// Company sign-in (OpenID Connect): the settings and the provider, when `PDM_OIDC_ISSUER` is

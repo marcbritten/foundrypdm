@@ -1012,8 +1012,12 @@ pub async fn find_password_link(pool: &PgPool, token_hash: &str) -> Result<Optio
 
 /// The outcome of [`use_password_link`].
 pub enum PasswordLinkUse {
-    /// The link was used and the password is set.
-    Done(PasswordLink),
+    /// The link was used and the password is set. `web_sessions_ended` counts the web sign-ins
+    /// the new password ended.
+    Done {
+        link: PasswordLink,
+        web_sessions_ended: u64,
+    },
     /// The link can't be used: unknown, used, expired, or its account is inactive.
     Unusable,
     /// The account is on the company sign-in. The link is marked used, and no password is set.
@@ -1102,13 +1106,17 @@ pub async fn use_password_link(
         .execute(&mut *tx)
         .await
         .map_err(PdmError::Db)?;
-    sqlx::query("DELETE FROM api_tokens WHERE user_id = $1 AND kind = 'web'")
+    let web_sessions_ended = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1 AND kind = 'web'")
         .bind(link.user_id)
         .execute(&mut *tx)
         .await
-        .map_err(PdmError::Db)?;
+        .map_err(PdmError::Db)?
+        .rows_affected();
     tx.commit().await.map_err(PdmError::Db)?;
-    Ok(PasswordLinkUse::Done(link))
+    Ok(PasswordLinkUse::Done {
+        link,
+        web_sessions_ended,
+    })
 }
 
 /// Moves a staff account to the company sign-in, in one transaction: sets `sign_in = 'sso'`,
@@ -1835,6 +1843,20 @@ pub struct OwnToken {
 
 /// The caller's tokens, oldest first. This includes the portal sign-in sessions the caller has
 /// open (`kind` is `web`), so a user can also end a session on another computer.
+/// Delete the account's web sign-ins (`kind = 'web'`), except the one `keep` names. API tokens and
+/// device tokens stay. Returns how many were deleted.
+pub async fn delete_web_sessions(pool: &PgPool, user_id: Uuid, keep: Option<Uuid>) -> Result<u64, PdmError> {
+    let done = sqlx::query(
+        "DELETE FROM api_tokens WHERE user_id = $1 AND kind = 'web' AND ($2::uuid IS NULL OR id <> $2)",
+    )
+    .bind(user_id)
+    .bind(keep)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected())
+}
+
 pub async fn list_own_tokens(pool: &PgPool, user_id: Uuid) -> Result<Vec<OwnToken>, PdmError> {
     sqlx::query_as::<_, OwnToken>(
         "SELECT id, name, kind, created_at, last_used_at, expires_at FROM api_tokens
@@ -3891,16 +3913,32 @@ pub async fn delete_item(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Item, 
     let item = get_item(pool, id, org_id)
         .await?
         .ok_or_else(|| PdmError::NotFound(format!("item {id}")))?;
-    let res = sqlx::query("DELETE FROM items WHERE id = $1 AND org_id = $2")
+    let res = match sqlx::query("DELETE FROM items WHERE id = $1 AND org_id = $2")
         .bind(id)
         .bind(org_id)
         .execute(pool)
         .await
-        .map_err(PdmError::Db)?;
+    {
+        Ok(res) => res,
+        Err(e) if is_version_reference_violation(&e) => {
+            return Err(PdmError::conflict_because(
+                "version_in_use",
+                "a version of this item is used by another item: delete that item first",
+            ));
+        }
+        Err(e) => return Err(PdmError::Db(e)),
+    };
     if res.rows_affected() == 0 {
         return Err(PdmError::NotFound(format!("item {id}")));
     }
     Ok(item)
+}
+
+/// Is `err` the refusal to delete a version that another version uses? The check is deferred, so
+/// it can fail at commit, and the constraint name tells it apart from the other foreign keys.
+fn is_version_reference_violation(err: &sqlx::Error) -> bool {
+    err.as_database_error().and_then(|db| db.constraint())
+        == Some("version_references_to_version_id_fkey")
 }
 
 // ── Lifecycle state machine ──────────────────────────────────────────────
@@ -4239,6 +4277,7 @@ pub async fn checkin_version(
     native_format: &str,
     new_version: bool,
     lease: &CheckinLease<'_>,
+    references: &[pdm_core::VersionReference],
 ) -> Result<CheckinResult, PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     let lock = sqlx::query_as::<_, FileLock>(&format!(
@@ -4290,8 +4329,8 @@ pub async fn checkin_version(
         Some(h) => (h.seq + 1, h.version, h.revision + 1),
     };
     let version = sqlx::query_as::<_, FileVersion>(
-        "INSERT INTO file_versions (file_id, seq, version, revision, blob_id, author_id, commit_message, base_version_id, native_format)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        "INSERT INTO file_versions (file_id, seq, version, revision, blob_id, author_id, commit_message, base_version_id, native_format, workstation)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING id, file_id, seq, version, revision, blob_id, author_id, committed_at, commit_message,
                     base_version_id, native_format, measurements,
                     thumbnail_sha256, thumbnail_size_bytes,
@@ -4306,9 +4345,28 @@ pub async fn checkin_version(
     .bind(commit_message)
     .bind(previous_head.as_ref().map(|v| v.id))
     .bind(native_format)
+    .bind(lease.workstation)
     .fetch_one(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
+    // The references are written with the version, in the same transaction. Their versions were
+    // checked to exist before this call.
+    if !references.is_empty() {
+        let to: Vec<Uuid> = references.iter().map(|r| r.version_id).collect();
+        let kinds: Vec<String> = references.iter().map(|r| r.kind.clone()).collect();
+        let occurrences: Vec<i32> = references.iter().map(|r| r.occurrences).collect();
+        sqlx::query(
+            "INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences)
+             SELECT $1, t.id, t.k, t.n FROM unnest($2::uuid[], $3::text[], $4::int4[]) AS t(id, k, n)",
+        )
+        .bind(version.id)
+        .bind(&to)
+        .bind(&kinds)
+        .bind(&occurrences)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    }
     // The lease is the one this check-in read (by its row id), so a lease that someone else took
     // meanwhile is never touched.
     let kept = if lease.keep {
@@ -4376,7 +4434,11 @@ const VERSION_DETAIL_COLUMNS: &str = "v.id, v.file_id, v.seq, v.version, v.revis
                 v.derived_step_sha256, v.derived_step_size_bytes,
                 v.derived_solidcraft_sha256, v.derived_solidcraft_size_bytes,
                 v.derived_solidcraft_error, v.derived_solidcraft_job_id,
-                f.mime_type, f.filename,
+                f.mime_type, f.filename, v.workstation,
+                (SELECT COUNT(DISTINCT uf.item_id) FROM version_references r
+                   JOIN file_versions uv ON uv.id = r.to_version_id
+                   JOIN files uf ON uf.id = uv.file_id
+                  WHERE r.from_version_id = v.id) AS reference_items,
                 COALESCE(NULLIF(au.display_name, ''), au.email) AS author_name";
 
 /// The tables of [`VERSION_DETAIL_COLUMNS`].
@@ -4401,6 +4463,109 @@ pub async fn list_version_details(
         version.filename = pdm_core::version_filename(&version.filename, &version.native_format);
     }
     Ok(versions)
+}
+
+/// One version in the detail shape of [`list_version_details`], if it exists in `org_id`.
+pub async fn get_version_detail(
+    pool: &PgPool,
+    org_id: Uuid,
+    version_id: Uuid,
+) -> Result<Option<pdm_core::VersionDetail>, PdmError> {
+    let found = sqlx::query_as::<_, pdm_core::VersionDetail>(&format!(
+        "SELECT {VERSION_DETAIL_COLUMNS} {VERSION_DETAIL_JOINS}
+         JOIN items i ON i.id = f.item_id
+         WHERE v.id = $1 AND i.org_id = $2"
+    ))
+    .bind(version_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(found.map(|mut version| {
+        version.filename = pdm_core::version_filename(&version.filename, &version.native_format);
+        version
+    }))
+}
+
+/// The ids of `version_ids` that are versions of `org_id` and exist. A missing version, and one of
+/// another organization, is not in the answer.
+pub async fn version_ids_in_org(
+    pool: &PgPool,
+    org_id: Uuid,
+    version_ids: &[Uuid],
+) -> Result<Vec<Uuid>, PdmError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT v.id FROM file_versions v
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+          WHERE v.id = ANY($1) AND i.org_id = $2",
+    )
+    .bind(version_ids)
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// One reference of a version, seen from the other end: the item and version it names, and how it
+/// is used. `version` is the version's `seq`.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct VersionRefEnd {
+    pub item_id: Uuid,
+    pub item_number: String,
+    pub version_id: Uuid,
+    pub version: i32,
+    pub kind: String,
+    pub occurrences: i32,
+}
+
+/// One page of the references of `version_id`, with the total. With `outgoing`, these are the
+/// versions it uses. Otherwise they are the versions that use it. Every row keeps to `org_id`.
+pub async fn version_reference_page(
+    pool: &PgPool,
+    org_id: Uuid,
+    version_id: Uuid,
+    outgoing: bool,
+    offset: i64,
+    limit: i64,
+) -> Result<(Vec<VersionRefEnd>, i64), PdmError> {
+    // The column names come from this list only, never from a request.
+    let (own, other) = if outgoing {
+        ("from_version_id", "to_version_id")
+    } else {
+        ("to_version_id", "from_version_id")
+    };
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM version_references r
+           JOIN file_versions v ON v.id = r.{other}
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+          WHERE r.{own} = $1 AND i.org_id = $2"
+    ))
+    .bind(version_id)
+    .bind(org_id)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let rows = sqlx::query_as::<_, VersionRefEnd>(&format!(
+        "SELECT i.id AS item_id, i.part_number AS item_number, r.{other} AS version_id,
+                v.seq AS version, r.kind, r.occurrences
+           FROM version_references r
+           JOIN file_versions v ON v.id = r.{other}
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+          WHERE r.{own} = $1 AND i.org_id = $2
+          ORDER BY i.part_number, i.id, v.seq, r.{other}
+          OFFSET $3 LIMIT $4"
+    ))
+    .bind(version_id)
+    .bind(org_id)
+    .bind(offset)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok((rows, total))
 }
 
 pub async fn get_version(pool: &PgPool, id: Uuid) -> Result<Option<FileVersion>, PdmError> {
@@ -7160,6 +7325,7 @@ pub fn check_cam_project_event(
         generator_version: None,
         warnings: input.warnings.clone(),
         inputs: input.inputs.clone(),
+        checks: Vec::new(),
     })
 }
 
@@ -7314,10 +7480,27 @@ pub async fn list_cam_project_events(
 }
 
 pub async fn list_nc_programs(pool: &PgPool, org_id: Uuid) -> Result<Vec<NcProgram>, PdmError> {
+    list_nc_programs_filtered(pool, org_id, None, None).await
+}
+
+/// The NC programs of the organization, newest first. `item_id` and `cam_project_id` keep only
+/// the programs of that item or CAM project. None keeps every program.
+pub async fn list_nc_programs_filtered(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Option<Uuid>,
+    cam_project_id: Option<Uuid>,
+) -> Result<Vec<NcProgram>, PdmError> {
     sqlx::query_as::<_, NcProgram>(
-        "SELECT * FROM nc_programs WHERE org_id = $1 ORDER BY created_at DESC",
+        "SELECT * FROM nc_programs
+          WHERE org_id = $1
+            AND ($2::uuid IS NULL OR item_id = $2)
+            AND ($3::uuid IS NULL OR cam_project_id = $3)
+          ORDER BY created_at DESC",
     )
     .bind(org_id)
+    .bind(item_id)
+    .bind(cam_project_id)
     .fetch_all(pool)
     .await
     .map_err(PdmError::Db)
@@ -7335,6 +7518,17 @@ pub struct WhereUsed {
     pub nc_programs: Vec<WhereUsedNcProgram>,
     pub nests: Vec<WhereUsedNest>,
     pub production_jobs: Vec<WhereUsedJob>,
+    /// The items whose newest version uses a version of this item.
+    pub assemblies: Vec<WhereUsedAssembly>,
+}
+
+/// An item whose newest version uses a version of the item. `version` is that version's `seq`.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct WhereUsedAssembly {
+    pub item_id: Uuid,
+    pub item_number: String,
+    pub version_id: Uuid,
+    pub version: i32,
 }
 
 /// The most rows each where-used list returns.
@@ -7435,11 +7629,45 @@ pub async fn where_used(pool: &PgPool, org_id: Uuid, item_id: Uuid) -> Result<Wh
     .fetch_all(pool)
     .await
     .map_err(PdmError::Db)?;
+    let assemblies = where_used_assemblies(pool, org_id, item_id).await?;
     Ok(WhereUsed {
         nc_programs,
         nests,
         production_jobs,
+        assemblies,
     })
+}
+
+/// The items of `org_id` whose newest version uses a version of `item_id`. Each item is listed
+/// once, with the newest version that uses it. The list holds `WHERE_USED_LIMIT` rows, by part number.
+pub async fn where_used_assemblies(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+) -> Result<Vec<WhereUsedAssembly>, PdmError> {
+    sqlx::query_as::<_, WhereUsedAssembly>(
+        "SELECT a.item_id, a.item_number, a.version_id, a.version FROM (
+            SELECT DISTINCT ON (i.id) i.id AS item_id, i.part_number AS item_number,
+                   hv.id AS version_id, hv.seq AS version
+              FROM version_references r
+              JOIN file_versions used ON used.id = r.to_version_id
+              JOIN files uf ON uf.id = used.file_id
+              JOIN file_versions hv ON hv.id = r.from_version_id
+              JOIN files f ON f.id = hv.file_id
+              JOIN items i ON i.id = f.item_id
+             WHERE uf.item_id = $1 AND i.org_id = $2
+               AND hv.seq = (SELECT MAX(x.seq) FROM file_versions x WHERE x.file_id = f.id)
+             ORDER BY i.id, hv.seq DESC
+        ) a
+        ORDER BY a.item_number, a.item_id
+        LIMIT $3",
+    )
+    .bind(item_id)
+    .bind(org_id)
+    .bind(WHERE_USED_LIMIT)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
 }
 
 /// The CAM client that made an NC program, the messages it raised, and the input versions it
@@ -7453,6 +7681,82 @@ pub struct NcProgramProvenance {
     pub generator_version: Option<String>,
     pub warnings: Vec<String>,
     pub inputs: Vec<NcProgramInputIn>,
+    /// The checks the client ran on the program. Empty when none.
+    pub checks: Vec<NcCheckIn>,
+}
+
+/// One check that the CAM client ran on an NC program, as the client sends it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NcCheckIn {
+    /// The check name: 1 to 64 characters of a-z, 0-9 and underscore.
+    pub name: String,
+    pub passed: bool,
+    /// What the check found. Optional.
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// One check as a program stores it. `detail` is empty when none was given.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NcCheck {
+    pub name: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+/// The most checks one program holds.
+pub const NC_CHECKS_MAX: usize = 50;
+/// The longest check name, in characters.
+pub const NC_CHECK_NAME_MAX_CHARS: usize = 64;
+/// The longest check detail, in characters.
+pub const NC_CHECK_DETAIL_MAX_CHARS: usize = 2000;
+
+/// Check the checks of one NC program and return them as stored. The names are unique in the
+/// program. A detail keeps its line breaks and loses its outer spaces.
+pub fn check_nc_checks(checks: &[NcCheckIn]) -> Result<Vec<NcCheck>, PdmError> {
+    if checks.len() > NC_CHECKS_MAX {
+        return Err(PdmError::Validation(format!(
+            "a program holds at most {NC_CHECKS_MAX} checks"
+        )));
+    }
+    let mut stored: Vec<NcCheck> = Vec::with_capacity(checks.len());
+    for (n, check) in checks.iter().enumerate() {
+        let no = n + 1;
+        let name = check.name.as_str();
+        let name_len = name.chars().count();
+        if name_len == 0
+            || name_len > NC_CHECK_NAME_MAX_CHARS
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Err(PdmError::Validation(format!(
+                "check {no}: the name must hold 1 to {NC_CHECK_NAME_MAX_CHARS} characters of a-z, 0-9 and underscore"
+            )));
+        }
+        if stored.iter().any(|other| other.name == name) {
+            return Err(PdmError::Validation(format!(
+                "check {no}: the name is already a check of this program"
+            )));
+        }
+        let detail = check.detail.as_deref().unwrap_or("").trim();
+        if detail.chars().count() > NC_CHECK_DETAIL_MAX_CHARS {
+            return Err(PdmError::Validation(format!(
+                "check {no}: the detail may hold at most {NC_CHECK_DETAIL_MAX_CHARS} characters"
+            )));
+        }
+        if detail.chars().any(|c| c.is_control() && c != '\n' && c != '\r') {
+            return Err(PdmError::Validation(format!(
+                "check {no}: the detail may not hold control characters except line breaks"
+            )));
+        }
+        stored.push(NcCheck {
+            name: name.to_string(),
+            passed: check.passed,
+            detail: detail.to_string(),
+        });
+    }
+    Ok(stored)
 }
 
 /// One input version that a program was made from, as the client sends it.
@@ -7543,12 +7847,17 @@ pub fn check_nc_provenance(prov: &NcProgramProvenance) -> Result<NcProgramProven
             sha256: sha,
         });
     }
+    let checks = check_nc_checks(&prov.checks)?
+        .into_iter()
+        .map(|c| NcCheckIn { name: c.name, passed: c.passed, detail: Some(c.detail) })
+        .collect();
     Ok(NcProgramProvenance {
         id: prov.id,
         generator,
         generator_version,
         warnings,
         inputs,
+        checks,
     })
 }
 
@@ -7607,11 +7916,15 @@ pub async fn create_nc_program(
     refs.extend(machine_id.map(OrgRef::Machine));
     refs.extend(post_processor_id.map(OrgRef::PostProcessor));
     require_org_refs(&mut tx, org_id, &refs).await?;
+    let checks = check_nc_checks(&prov.checks)?;
+    let checks_json =
+        serde_json::to_value(&checks).map_err(|e| PdmError::Internal(e.to_string()))?;
+    let failed_checks = checks.iter().filter(|c| !c.passed).count() as i32;
     let inserted = sqlx::query_as::<_, NcProgram>(
         "INSERT INTO nc_programs (id, org_id, item_id, file_version_id, mfg_setup_id, cam_project_id,
             machine_id, post_processor_id, post_processor_version, gcode_sha256, file_name,
-            generator, generator_version, warnings, created_by)
-         VALUES (COALESCE($1::uuid, gen_random_uuid()), $2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+            generator, generator_version, warnings, created_by, checks, failed_checks)
+         VALUES (COALESCE($1::uuid, gen_random_uuid()), $2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
          ON CONFLICT (id) DO NOTHING RETURNING *",
     )
     .bind(prov.id)
@@ -7629,6 +7942,8 @@ pub async fn create_nc_program(
     .bind(&prov.generator_version)
     .bind(&prov.warnings)
     .bind(by_user)
+    .bind(checks_json)
+    .bind(failed_checks)
     .fetch_optional(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
@@ -7911,6 +8226,18 @@ pub struct NcFloorEditIn {
     pub note: String,
     /// When the client noticed the change, Unix seconds.
     pub noticed_at: i64,
+    /// The computer that made the edit. Optional.
+    #[serde(default)]
+    pub workstation: Option<String>,
+    /// The user on that computer. Optional.
+    #[serde(default)]
+    pub os_user: Option<String>,
+    /// The name of the edited file, not its path. Optional.
+    #[serde(default)]
+    pub file_name: Option<String>,
+    /// When the edited file was last changed, as an RFC 3339 time. Optional.
+    #[serde(default)]
+    pub file_modified_at: Option<DateTime<Utc>>,
 }
 
 /// A floor edit as stored. `recorded_by_name` is NULL when the user no longer exists.
@@ -7929,6 +8256,34 @@ pub struct NcProgramFloorEdit {
     pub recorded_by: Option<Uuid>,
     pub recorded_by_name: Option<String>,
     pub received_at: DateTime<Utc>,
+    /// The computer that made the edit. Empty when not given.
+    pub workstation: String,
+    /// The user on that computer. Empty when not given.
+    pub os_user: String,
+    /// The name of the edited file. Empty when not given.
+    pub file_name: String,
+    /// When the edited file was last changed. NULL when not given.
+    pub file_modified_at: Option<DateTime<Utc>>,
+}
+
+/// Check the computer, the user and the file name of a floor edit. Returns them trimmed, as
+/// (workstation, os_user, file_name). The text checks are the lease checks. An empty file name
+/// is allowed.
+pub fn check_nc_floor_edit_origin(input: &NcFloorEditIn) -> Result<(String, String, String), PdmError> {
+    let workstation = lease_text(input.workstation.as_deref(), "the workstation")?;
+    let os_user = lease_text(input.os_user.as_deref(), "the OS user")?;
+    let file_name = input.file_name.as_deref().unwrap_or("").trim().to_string();
+    if file_name.chars().count() > NC_FILE_NAME_MAX_CHARS {
+        return Err(PdmError::Validation(format!(
+            "the file name may hold at most {NC_FILE_NAME_MAX_CHARS} characters"
+        )));
+    }
+    if file_name.chars().any(|c| c == '/' || c == '\\' || c.is_control()) {
+        return Err(PdmError::Validation(
+            "the file name may not hold a slash, a backslash or a control character".into(),
+        ));
+    }
+    Ok((workstation, os_user, file_name))
 }
 
 /// Check a floor edit that needs no database. Returns the trimmed note. `now` is the server time.
@@ -7977,7 +8332,8 @@ pub fn check_nc_floor_edit(input: &NcFloorEditIn, now: DateTime<Utc>) -> Result<
 
 const NC_FLOOR_EDIT_SELECT: &str = "SELECT f.id, f.nc_program_id, f.sha256_before, f.sha256_after,
         f.size_after, f.lines, f.lines_added, f.lines_removed, f.note, f.noticed_at, f.recorded_by,
-        u.display_name AS recorded_by_name, f.received_at
+        u.display_name AS recorded_by_name, f.received_at, f.workstation, f.os_user, f.file_name,
+        f.file_modified_at
    FROM nc_program_floor_edits f
    LEFT JOIN users u ON u.id = f.recorded_by AND u.org_id = f.org_id";
 
@@ -8008,6 +8364,7 @@ pub async fn record_nc_program_floor_edit(
     input: &NcFloorEditIn,
 ) -> Result<(NcProgramFloorEdit, bool), PdmError> {
     let note = check_nc_floor_edit(input, Utc::now())?;
+    let (workstation, os_user, file_name) = check_nc_floor_edit_origin(input)?;
     let noticed_at = DateTime::<Utc>::from_timestamp(input.noticed_at, 0)
         .ok_or_else(|| PdmError::Validation("noticed_at isn't a time".into()))?;
     let exists: Option<Uuid> =
@@ -8049,8 +8406,9 @@ pub async fn record_nc_program_floor_edit(
     };
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO nc_program_floor_edits (id, org_id, nc_program_id, sha256_before, sha256_after,
-            size_after, lines, lines_added, lines_removed, note, noticed_at, recorded_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            size_after, lines, lines_added, lines_removed, note, noticed_at, recorded_by,
+            workstation, os_user, file_name, file_modified_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
          ON CONFLICT (id) DO NOTHING RETURNING id",
     )
     .bind(input.id)
@@ -8065,6 +8423,10 @@ pub async fn record_nc_program_floor_edit(
     .bind(&note)
     .bind(noticed_at)
     .bind(by_user)
+    .bind(workstation)
+    .bind(os_user)
+    .bind(file_name)
+    .bind(input.file_modified_at)
     .fetch_optional(pool)
     .await
     .map_err(PdmError::Db)?;
@@ -8128,6 +8490,10 @@ mod nc_floor_edit_tests {
             lines_removed: Some(1),
             note: "  fixed the lead-in\n".into(),
             noticed_at: Utc::now().timestamp(),
+            workstation: None,
+            os_user: None,
+            file_name: None,
+            file_modified_at: None,
         }
     }
 
@@ -8257,6 +8623,110 @@ mod nc_file_name_tests {
     }
 }
 
+#[cfg(test)]
+mod nc_checks_tests {
+    use super::*;
+
+    fn check(name: &str, passed: bool, detail: Option<&str>) -> NcCheckIn {
+        NcCheckIn { name: name.into(), passed, detail: detail.map(str::to_string) }
+    }
+
+    #[test]
+    fn a_check_name_holds_lower_case_letters_digits_and_underscore() {
+        assert!(check_nc_checks(&[check("bore_depth_2", true, None)]).is_ok());
+        assert!(matches!(check_nc_checks(&[check("", true, None)]), Err(PdmError::Validation(_))));
+        assert!(matches!(check_nc_checks(&[check("Bore", true, None)]), Err(PdmError::Validation(_))));
+        assert!(matches!(check_nc_checks(&[check("bore-depth", true, None)]), Err(PdmError::Validation(_))));
+        assert!(matches!(check_nc_checks(&[check("bore depth", true, None)]), Err(PdmError::Validation(_))));
+        assert!(matches!(check_nc_checks(&[check("bore.depth", true, None)]), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn a_check_name_holds_at_most_64_characters() {
+        assert!(check_nc_checks(&[check(&"a".repeat(64), true, None)]).is_ok());
+        assert!(matches!(
+            check_nc_checks(&[check(&"a".repeat(65), true, None)]),
+            Err(PdmError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn check_names_are_unique_in_one_program() {
+        let twice = [check("tab_depth", true, None), check("tab_depth", false, None)];
+        assert!(matches!(check_nc_checks(&twice), Err(PdmError::Validation(_))));
+        let two = [check("tab_depth", true, None), check("tab_width", true, None)];
+        assert!(check_nc_checks(&two).is_ok());
+    }
+
+    #[test]
+    fn a_program_holds_at_most_50_checks() {
+        let fifty: Vec<NcCheckIn> = (0..50).map(|n| check(&format!("c{n}"), true, None)).collect();
+        assert!(check_nc_checks(&fifty).is_ok());
+        let mut more = fifty;
+        more.push(check("extra", true, None));
+        assert!(matches!(check_nc_checks(&more), Err(PdmError::Validation(_))));
+    }
+
+    #[test]
+    fn a_detail_holds_at_most_2000_characters_and_no_control_character() {
+        assert!(check_nc_checks(&[check("a", false, Some(&"x".repeat(2000)))]).is_ok());
+        assert!(matches!(
+            check_nc_checks(&[check("a", false, Some(&"x".repeat(2001)))]),
+            Err(PdmError::Validation(_))
+        ));
+        assert!(matches!(
+            check_nc_checks(&[check("a", false, Some("bad\u{7}"))]),
+            Err(PdmError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn a_detail_keeps_line_breaks_and_loses_outer_spaces() {
+        let stored = check_nc_checks(&[check("a", false, Some("  line 1\nline 2 \n"))]).ok();
+        assert_eq!(stored.and_then(|s| s.first().map(|c| c.detail.clone())).as_deref(), Some("line 1\nline 2"));
+        let none = check_nc_checks(&[check("a", true, None)]).ok();
+        assert_eq!(none.and_then(|s| s.first().map(|c| c.detail.clone())).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_floor_edit_origin_is_checked_and_trimmed() {
+        let mut input = NcFloorEditIn {
+            id: Uuid::nil(),
+            sha256_before: "a".repeat(64),
+            sha256_after: "b".repeat(64),
+            size_after: 1,
+            lines: None,
+            lines_added: None,
+            lines_removed: None,
+            note: String::new(),
+            noticed_at: Utc::now().timestamp(),
+            workstation: Some(" PC-3 ".into()),
+            os_user: Some("shop".into()),
+            file_name: Some(" bracket.nc ".into()),
+            file_modified_at: None,
+        };
+        let origin = check_nc_floor_edit_origin(&input).ok();
+        assert_eq!(
+            origin.as_ref().map(|(ws, user, file)| (ws.as_str(), user.as_str(), file.as_str())),
+            Some(("PC-3", "shop", "bracket.nc"))
+        );
+        input.workstation = Some("PC\u{7}3".into());
+        assert!(matches!(check_nc_floor_edit_origin(&input), Err(PdmError::Validation(_))));
+        input.workstation = Some("x".repeat(201));
+        assert!(matches!(check_nc_floor_edit_origin(&input), Err(PdmError::Validation(_))));
+        input.workstation = None;
+        input.os_user = Some("a\nb".into());
+        assert!(matches!(check_nc_floor_edit_origin(&input), Err(PdmError::Validation(_))));
+        input.os_user = None;
+        input.file_name = Some("dir/bracket.nc".into());
+        assert!(matches!(check_nc_floor_edit_origin(&input), Err(PdmError::Validation(_))));
+        input.file_name = Some("x".repeat(256));
+        assert!(matches!(check_nc_floor_edit_origin(&input), Err(PdmError::Validation(_))));
+        input.file_name = None;
+        assert_eq!(check_nc_floor_edit_origin(&input).ok().map(|t| t.2).as_deref(), Some(""));
+    }
+}
+
 /// The longest release or withdrawal note, in characters.
 pub const NC_RELEASE_NOTE_MAX_CHARS: usize = 2000;
 
@@ -8307,8 +8777,8 @@ async fn lock_nc_program(
     .ok_or_else(|| PdmError::NotFound(format!("NC program {id}")))
 }
 
-/// Release an NC program. An outdated program or one with warnings needs `acknowledge`. The release and its log row
-/// are one transaction.
+/// Release an NC program. An outdated program, one with warnings or one with a failed check needs
+/// `acknowledge`. The release and its log row are one transaction.
 pub async fn release_nc_program(
     pool: &PgPool,
     org_id: Uuid,
@@ -8326,7 +8796,8 @@ pub async fn release_nc_program(
             "this program is released already",
         ));
     }
-    if (current.outdated || !current.warnings.is_empty()) && !acknowledge {
+    let failed = current.failed_checks.max(0);
+    if (current.outdated || !current.warnings.is_empty() || failed > 0) && !acknowledge {
         let mut causes = Vec::new();
         if current.outdated {
             causes.push("the source or an input has a newer version".to_string());
@@ -8335,6 +8806,10 @@ pub async fn release_nc_program(
         if warnings > 0 {
             let noun = if warnings == 1 { "warning" } else { "warnings" };
             causes.push(format!("the program has {warnings} {noun}"));
+        }
+        if failed > 0 {
+            let noun = if failed == 1 { "check" } else { "checks" };
+            causes.push(format!("the program has {failed} failed {noun}"));
         }
         return Err(PdmError::conflict_because(
             "needs_acknowledge",

@@ -55,6 +55,9 @@ const MIGRATION_0049: &str = include_str!("../migrations/0049_cam_project_events
 const MIGRATION_0050: &str = include_str!("../migrations/0050_device_sign_in.sql");
 const MIGRATION_0051: &str = include_str!("../migrations/0051_name_rules.sql");
 const MIGRATION_0052: &str = include_str!("../migrations/0052_lease_session.sql");
+const MIGRATION_0053: &str = include_str!("../migrations/0053_nc_program_checks.sql");
+const MIGRATION_0054: &str = include_str!("../migrations/0054_version_workstation.sql");
+const MIGRATION_0055: &str = include_str!("../migrations/0055_version_references.sql");
 
 pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
@@ -132,6 +135,9 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
         (50, MIGRATION_0050),
         (51, MIGRATION_0051),
         (52, MIGRATION_0052),
+        (53, MIGRATION_0053),
+        (54, MIGRATION_0054),
+        (55, MIGRATION_0055),
     ];
     for (version, sql) in migrations {
         if !applied.contains(version) {

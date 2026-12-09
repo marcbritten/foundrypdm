@@ -40,7 +40,7 @@ test("password links: the fields must agree, the server sets it, and nobody is s
     JSON, Error,
     fetch:async (path, opts) => {
       const body = JSON.parse(opts.body); posts.push({ path, body });
-      const data = path.endsWith("/check") ? { email:"new@example.test", purpose:"invite" } : { ok:true, email:"new@example.test" };
+      const data = path.endsWith("/check") ? { email:"new@example.test", purpose:"invite", password_min_length:4 } : { ok:true, email:"new@example.test" };
       return { ok:true, status:200, json:async () => data };
     },
     openModal:async (title, fields) => { titles.push(title); assert.match(fields[0].label, /at least 4 characters/); return answers.shift(); },
