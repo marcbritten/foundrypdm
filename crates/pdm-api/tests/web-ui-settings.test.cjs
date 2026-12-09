@@ -361,7 +361,7 @@ test("reset password shows the new password after it is set", async () => {
   const { $ } = stubDom();
   const dialogs = [], posted = [];
   $("rp-new").value = "Kq7mP2xR9wTz";
-  const c = loadFunctions(["resetPassword", "secretFieldHTML", "wireSecretField", "copyText"], {
+  const c = loadFunctions(["pwMin", "resetPassword", "secretFieldHTML", "wireSecretField", "copyText"], {ME: null,
     $, esc: s => String(s), genPassword: () => "Kq7mP2xR9wTz", toast(){},
     openModal: async (title, fields, submit, extra) => {
       dialogs.push({ title, fields, submit, extra });

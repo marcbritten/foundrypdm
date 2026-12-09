@@ -36,7 +36,6 @@ function myId(){ return ME && ME.user ? ME.user.id : null; }
 function myName(){ return ME && ME.user ? (ME.user.display_name || ME.user.email) : ""; }
 function isRole(min){ const r = ME && ME.user ? ME.user.role : "viewer";
   const L = {viewer:0, operator:1, editor:2, admin:3}; return (L[r]??0) >= (L[min]??0); }
-
 // ── state ────────────────────────────────────────────────────────────────
 let TOKEN = localStorage.getItem("pdm_token") || "";
 let ME = null;
@@ -1085,7 +1084,7 @@ async function signin(){
     }
     TOKEN = d.token; localStorage.setItem("pdm_token", TOKEN);
     $("login_password").value = "";
-    ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full" };
+    ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", password_min_length: d.password_min_length };
     enterWorkspace();
     deviceSignInFromAddress();
   } catch(e){ authBusy(false); toast("Sign in failed: " + e.message, "err"); }
@@ -1257,7 +1256,7 @@ async function ssoCollect(handoff){
   // The sign-in method comes from the server: the hand-off's user, else GET /me, before the password controls render.
   let signIn = d.user.sign_in || d.sign_in;
   if (!signIn){ try { signIn = (await api("GET", "/me")).sign_in; } catch(e){ signIn = undefined; } }
-  ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", sign_in: signIn };
+  ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", sign_in: signIn, password_min_length: d.password_min_length };
   try { history.replaceState(null, "", ssoSafeReturnPath(d.return_path)); } catch(e){}
   enterWorkspace();
   deviceSignInFromAddress();
@@ -2634,7 +2633,10 @@ function itemType(it){
 // Rows drawn by itemsTable, by id, so a row's menu can find its item in any list.
 const ITEM_ROWS = new Map();
 // sort = { key, dir } marks the sorted column (aria-sort) when given.
-function itemsTable(list, showProject, selSet, sort){
+// hide, when given, is a Set of column keys left out (see ITEM_COLUMNS).
+function itemsTable(list, showProject, selSet, sort, hide){
+  const on = key => !(hide && hide.has(key));
+  if (!on("project")) showProject = false;
   if (!list.length) return "<div class='empty'>No items match. Upload a file or create an item.</div>";
   for (const it of list) ITEM_ROWS.set(it.id, it);
   // Sort buttons only where the caller sorts (sort given); elsewhere plain headings.
@@ -2643,11 +2645,12 @@ function itemsTable(list, showProject, selSet, sort){
     "><button type='button' class='thsort' data-fk='sort:" + key + "'>" + label + "</button></th>";
   const head = "<thead><tr>" +
     (selSet ? "<th style='width:28px'></th>" : "") +
-    sortTh("_name", "Name") + sortTh("part_number", "Part number") +
-    "<th>Type</th>" +
+    sortTh("_name", "Name") + (on("pn") ? sortTh("part_number", "Part number") : "") +
+    (on("type") ? "<th>Type</th>" : "") +
     (showProject ? "<th>Project</th>" : "") +
-    "<th>State</th><th>Version</th>" +
-    sortTh("modified_at", "Modified") + sortTh("owner_name", "Owner") + "<th>Lock</th>" +
+    (on("state") ? "<th>State</th>" : "") + (on("version") ? "<th>Version</th>" : "") +
+    (on("modified") ? sortTh("modified_at", "Modified") : "") + (on("owner") ? sortTh("owner_name", "Owner") : "") +
+    (on("lock") ? "<th>Lock</th>" : "") +
     "<th style='width:32px'></th></tr></thead>";
   const rows = list.map(it => {
     const k = kindInfo(it.mime_type, it.filename);
@@ -2660,24 +2663,154 @@ function itemsTable(list, showProject, selSet, sort){
         "<span class='fileicon' title='" + esc(k.label) + "'>" + k.icon + "</span>" +
         "<a class='nm' href='#/items/" + it.id + "' data-fk='item:" + it.id + "' title='" + esc(nm) + "'>" +
         esc(nm) + "</a>" + archBadge(it.archived_at) + "</span></td>" +
-       "<td class='mono pn'>" + esc(it.part_number) + "</td>" +
-       "<td class='muted'>" + [kindBadge(it.mime_type, it.filename), type === "—" ? "" : type, smBadge(it)]
-         .filter(Boolean).join(" ") + "</td>" +
+       (on("pn") ? "<td class='mono pn'>" + esc(it.part_number) + "</td>" : "") +
+       (on("type") ? "<td class='muted'>" + [kindBadge(it.mime_type, it.filename), type === "—" ? "" : type, smBadge(it)]
+         .filter(Boolean).join(" ") + "</td>" : "") +
        (showProject ? "<td class='muted'>" + esc(it._project || PMAP[it.project_id]?.name || "—") + "</td>" : "") +
-      "<td>" + stateBadge(it.lifecycle_state) + "</td>" +
-      "<td style='white-space:nowrap'>" + (it.head_version_seq != null ? "v" + it.head_version_seq : "—") +
-        (it.latest_revision ? " " + revBadge(it.latest_revision) : "") + "</td>" +
-      "<td class='muted'>" + fmtTime(it.modified_at) + "</td>" +
-      "<td class='muted'>" + esc(it.owner_name || "—") + "</td>" +
-      "<td>" + (it.locked_by ? "<span style='color:var(--warn)' title='checked out'>" + kindSvg("ic-lock") + " " + esc(it.locked_by) + "</span>" : "") + "</td>" +
+      (on("state") ? "<td>" + stateBadge(it.lifecycle_state) + "</td>" : "") +
+      (on("version") ? "<td style='white-space:nowrap'>" + itemVersionText(it) + "</td>" : "") +
+      (on("modified") ? "<td class='muted'>" + fmtTime(it.modified_at) + "</td>" : "") +
+      (on("owner") ? "<td class='muted'>" + esc(it.owner_name || "—") + "</td>" : "") +
+      (on("lock") ? "<td>" + lockText(it) + "</td>" : "") +
       "<td style='text-align:right'><button class='kebab-btn' data-kb='item' data-kid='" + it.id +
         "' title='Item actions'>⋮</button></td>" +
       "</tr>";
   }).join("");
   return "<table>" + head + "<tbody>" + rows + "</tbody></table>";
 }
+function itemVersionText(it){
+  return (it.head_version_seq != null ? "v" + it.head_version_seq : "—") +
+    (it.latest_revision ? " " + revBadge(it.latest_revision) : "");
+}
+function lockText(it){
+  return it.locked_by ? "<span style='color:var(--warn)' title='checked out'>" + kindSvg("ic-lock") + " " +
+    esc(it.locked_by) + "</span>" : "";
+}
+
+// ── Items page display options (kept per browser) ──────────────────────
+// view: details (table), list (compact names in columns) or tiles (cards with a large preview).
+// size: preview size, s to xl. group: how rows are gathered under headings. hide: table columns left out.
+const ITEM_VIEWS = [["details","Details"],["list","List"],["tiles","Tiles"]];
+const ITEM_SIZES = [["s","S"],["m","M"],["l","L"],["xl","XL"]];
+const ITEM_GROUPS = [["none","No grouping"],["folder","Project › folder"],["project","Project"],
+  ["classification","Category"],["type","File type"],["state","State"],["owner","Owner"]];
+const ITEM_COLUMNS = [["pn","Part number"],["type","Type"],["project","Project"],["state","State"],
+  ["version","Version"],["modified","Modified"],["owner","Owner"],["lock","Lock"]];
+function itemsViewPrefs(raw){
+  let v = raw;
+  if (typeof raw === "string"){ try { v = JSON.parse(raw); } catch(e){ v = null; } }
+  if (!v || typeof v !== "object") v = {};
+  const pick = (x, list, d) => list.some(o => o[0] === x) ? x : d;
+  const cols = ITEM_COLUMNS.map(c => c[0]);
+  return {
+    view: pick(v.view, ITEM_VIEWS, "details"),
+    size: pick(v.size, ITEM_SIZES, "m"),
+    group: pick(v.group, ITEM_GROUPS, "none"),
+    hide: Array.isArray(v.hide) ? [...new Set(v.hide.filter(k => cols.includes(k)))] : [],
+  };
+}
+function loadItemsView(){
+  try { return itemsViewPrefs(localStorage.getItem("pdm_items_view")); } catch(e){ return itemsViewPrefs(null); }
+}
+function saveItemsView(p){
+  try { localStorage.setItem("pdm_items_view", JSON.stringify(itemsViewPrefs(p))); } catch(e){}
+}
+// The heading an item goes under. folderPath maps a folder id to "Folder / Subfolder".
+function itemGroupLabel(it, by, folderPath){
+  const proj = it._project || (typeof PMAP !== "undefined" && PMAP[it.project_id] && PMAP[it.project_id].name) || "No project";
+  switch (by){
+    case "project": return proj;
+    case "folder": {
+      const f = it.folder_id ? ((folderPath && folderPath[it.folder_id]) || "Unknown folder") : "";
+      return f ? proj + " › " + f : proj + " › (project root)";
+    }
+    case "classification": return it.classification || "No category";
+    case "type": return it.sheet_metal ? "Sheet metal" : kindInfo(it.mime_type, it.filename).label;
+    case "state": return lifecycleLabel(it.lifecycle_state);
+    case "owner": return it.owner_name || "No owner";
+    default: return "";
+  }
+}
+// Groups in name order (a project's root before its folders); items keep the order they came in.
+function groupItems(list, by, folderPath){
+  if (!by || by === "none") return [{ label:"", items:list }];
+  const m = new Map();
+  for (const it of list){
+    const k = itemGroupLabel(it, by, folderPath);
+    if (!m.has(k)) m.set(k, []);
+    m.get(k).push(it);
+  }
+  const rootLast = k => k.endsWith("(project root)") ? k.replace("(project root)", "") : k + " ";
+  return [...m.entries()]
+    .sort((a, b) => (by === "folder" ? rootLast(a[0]).localeCompare(rootLast(b[0])) : a[0].localeCompare(b[0])))
+    .map(([label, items]) => ({ label, items }));
+}
+// Folder paths for the projects in a list, fetched once per project and kept for a minute.
+const FOLDER_PATHS = new Map();
+async function itemsFolderPaths(list){
+  const pids = [...new Set(list.map(it => it.project_id).filter(Boolean))];
+  const out = {};
+  await Promise.all(pids.map(async pid => {
+    let c = FOLDER_PATHS.get(pid);
+    if (!c || Date.now() - c.at > 60000){
+      const folders = await api("GET", "/projects/" + pid + "/folders").then(d => d.folders || []).catch(() => null);
+      if (!folders) return;
+      c = { at: Date.now(), paths: Object.fromEntries(folderPathOptions(folders).filter(o => o.value).map(o => [o.value, o.label])) };
+      FOLDER_PATHS.set(pid, c);
+    }
+    Object.assign(out, c.paths);
+  }));
+  return out;
+}
+// List and Tiles views: one card per item, the same click, menu and selection as a table row.
+function itemsTiles(list, selSet, mode){
+  for (const it of list) ITEM_ROWS.set(it.id, it);
+  return "<div class='itiles " + (mode === "list" ? "ilist" : "igrid") + "' role='list'>" + list.map(it => {
+    const k = kindInfo(it.mime_type, it.filename);
+    const nm = itemName(it);
+    const sel = selSet ? "<input type='checkbox' class='itsel' data-sel='" + it.id + "' aria-label='Select " + esc(nm) + "'" +
+      (selSet.has(it.id) ? " checked" : "") + " onclick='event.stopPropagation()'>" : "";
+    const kebab = "<button class='kebab-btn' data-kb='item' data-kid='" + it.id + "' title='Item actions'>⋮</button>";
+    const name = "<a class='nm' href='#/items/" + it.id + "' data-fk='item:" + it.id + "' title='" + esc(nm) + "'>" + esc(nm) + "</a>";
+    if (mode === "list")
+      return "<div class='itile clickable" + (it.archived_at ? " archived" : "") + (selSet && selSet.has(it.id) ? " picked" : "") +
+        "' role='listitem' data-id='" + it.id + "'>" + sel +
+        "<span class='thumb-sm' data-thumb='/items/" + it.id + "/thumbnail'></span>" +
+        "<span class='itx'>" + name + "<span class='mono dim pn'>" + esc(it.part_number) + "</span></span>" +
+        archBadge(it.archived_at) + kebab + "</div>";
+    return "<div class='itile clickable" + (it.archived_at ? " archived" : "") + (selSet && selSet.has(it.id) ? " picked" : "") +
+      "' role='listitem' data-id='" + it.id + "'>" +
+      "<div class='itop'>" + sel + "<div class='grow'></div>" + kebab + "</div>" +
+      "<span class='thumb-sm ibig' data-thumb='/items/" + it.id + "/thumbnail'></span>" +
+      "<div class='itx'>" + name +
+        "<div class='mono dim pn'>" + esc(it.part_number) + "</div>" +
+        "<div class='imeta'>" + kindBadge(it.mime_type, it.filename) + smBadge(it) + stateBadge(it.lifecycle_state) +
+          "<span class='dim'>" + itemVersionText(it) + "</span>" + archBadge(it.archived_at) + "</div>" +
+        (it.locked_by ? "<div class='imeta'>" + lockText(it) + "</div>" : "") +
+      "</div></div>";
+  }).join("") + "</div>";
+}
+// The display menu on the Items page: view, preview size, grouping and table columns.
+function itemsDisplayBar(p){
+  const seg = (attr, list, cur, label) => "<div class='seg' role='group' aria-label='" + label + "'>" +
+    list.map(([v, l]) => "<button type='button' data-fk='" + attr + ":" + v + "' data-" + attr + "='" + v + "' aria-pressed='" + (cur === v) + "'" +
+      (cur === v ? " class='on'" : "") + ">" + l + "</button>").join("") + "</div>";
+  return "<div class='row idisp' style='margin-bottom:8px'>" +
+    "<span class='dim'>View</span>" + seg("iv", ITEM_VIEWS, p.view, "View") +
+    "<span class='dim'>Preview size</span>" + seg("isz", ITEM_SIZES, p.size, "Preview size") +
+    "<label class='dim' for='igroup'>Group by</label><select id='igroup'>" +
+      ITEM_GROUPS.map(([v, l]) => "<option value='" + v + "'" + (p.group === v ? " selected" : "") + ">" + l + "</option>").join("") +
+    "</select>" +
+    (p.view === "details" ?
+      "<details class='icols'><summary>Columns</summary><div class='icolsmenu'>" +
+        ITEM_COLUMNS.map(([k, l]) => "<label><input type='checkbox' data-fk='icol:" + k + "' data-icol='" + k + "'" +
+          (p.hide.includes(k) ? "" : " checked") + "> " + l + "</label>").join("") +
+      "</div></details>" : "") +
+    "</div>";
+}
+
 function wireItemTable(container, opts){
-  container.querySelectorAll("tr.clickable").forEach(tr => {
+  container.querySelectorAll("tr.clickable, .itile.clickable").forEach(tr => {
     tr.addEventListener("click", e => {
       // The name is a real link: Ctrl/Cmd/Shift-click opens it in a new tab or window.
       const a = e.target.closest && e.target.closest("a[href]");
@@ -2714,6 +2847,8 @@ function cachedItem(id){
 async function menuItem(id){
   return cachedItem(id) || (await api("GET", "/items/" + id)).item;
 }
+// Hard delete of a project or an item needs the role the server names (PDM_HARD_DELETE_ROLE).
+function canHardDelete(){ return isRole((ME && ME.hard_delete_role) || "editor"); }
 // Filtered by role (viewers browse and download; editors change) and by state. On the item's own
 // page the header already offers opening, uploading and releasing.
 function itemMenuEntries(it){
@@ -2744,7 +2879,7 @@ function itemMenuEntries(it){
     entries.push({ label:"Mark obsolete…", act: () => doLifecycle(it.id, "obsolete", it) });
   entries.push("sep");
   entries.push({ label: it.archived_at ? "Unarchive" : "Archive", act: () => doArchiveItem(it.id, it) });
-  entries.push({ label:"Delete…", danger:true, act: () => doDeleteItem(it.id, it) });
+  if (canHardDelete()) entries.push({ label:"Delete…", danger:true, act: () => doDeleteItem(it.id, it) });
   return entries;
 }
 // Menu items are buttons: arrow keys move, Escape closes and returns focus to what opened the menu.
@@ -2817,7 +2952,7 @@ async function openKebabMenu(ev, id, kind){
       { label: "Edit", act: () => doEditProject(id) },
       { label: p && p.archived_at ? "Unarchive" : "Archive", act: () => doArchiveProject(id) },
       "sep",
-      { label: "Delete…", danger: true, act: () => doDeleteProject(id) },
+      ...(canHardDelete() ? [{ label: "Delete…", danger: true, act: () => doDeleteProject(id) }] : []),
     ];
   } else {
     const seq = MENU_SEQ.n;
@@ -5282,8 +5417,12 @@ async function viewItems(v){
         "<button id='inext' class='small'" + (ROUTE._page >= pages ? " disabled" : "") + ">Next →</button>"
         : "") +
     "</div>" +
+    "<div id='idispwrap'></div>" +
     "<div id='itwrap'></div>";
   const wrap = $("itwrap");
+  const P = loadItemsView();
+  if (!(ROUTE._gshut instanceof Set)) ROUTE._gshut = new Set();
+  let folderPath = null;
   const bulkBar = () => {
     const n = ROUTE._sel.size;
     if (!n) return "";
@@ -5299,7 +5438,17 @@ async function viewItems(v){
       (ROUTE._lsort === "_name" ? "name" : "owner") + " within this page only (page " + ROUTE._page +
       " of " + pages + ").</div>" : "";
     const sort = ROUTE._lsort ? { key:ROUTE._lsort, dir:ROUTE._ldir } : { key:ROUTE._sort, dir:ROUTE._dir };
-    wrap.innerHTML = bulkBar() + note + (list.length ? itemsTable(list, true, ROUTE._sel, sort) :
+    const hide = new Set(P.hide);
+    const body = part => P.view === "details" ? itemsTable(part, true, ROUTE._sel, sort, hide)
+      : itemsTiles(part, ROUTE._sel, P.view);
+    const groups = groupItems(list, P.group, folderPath);
+    const grouped = P.group === "none" ? body(list) : (pages > 1 ?
+      "<div class='dim' style='margin:4px 0'>Grouped within this page only (page " + ROUTE._page + " of " + pages + ").</div>" : "") +
+      groups.map(g => "<details class='igrp'" + (ROUTE._gshut.has(g.label) ? "" : " open") + " data-g='" + esc(g.label) + "'>" +
+        "<summary><b>" + esc(g.label) + "</b> <span class='dim'>" + g.items.length + "</span></summary>" +
+        body(g.items) + "</details>").join("");
+    wrap.className = "isz-" + P.size + " iv-" + P.view;
+    wrap.innerHTML = bulkBar() + note + (list.length ? grouped :
       emptyState("ic-items", "No items match",
         "Upload a file into a project, or widen the kind, category or text filters.",
         "<div><button class='cta' id='iproj'>Open projects</button></div>"));
@@ -5307,6 +5456,9 @@ async function viewItems(v){
     const bf = $("bsmflat"); if (bf) bf.onclick = () => exportFlatPatterns([...ROUTE._sel]);
     const bl = $("blast"); if (bl) bl.onclick = () => openLaserNestDialog([...ROUTE._sel]);
     const bc = $("bsmclear"); if (bc) bc.onclick = () => { ROUTE._sel.clear(); fill(shown()); };
+    wrap.querySelectorAll("details.igrp").forEach(d => d.addEventListener("toggle", () => {
+      if (d.open) ROUTE._gshut.delete(d.dataset.g); else ROUTE._gshut.add(d.dataset.g);
+    }));
     wireItemTable(wrap, {
       onSort: k => {
         if (k === "_name" || k === "owner_name"){
@@ -5331,6 +5483,30 @@ async function viewItems(v){
     if (ROUTE._lsort) list = sortItems(list, ROUTE._lsort, ROUTE._ldir || "asc");
     return list;
   };
+  const drawDisplay = () => {
+    const box = $("idispwrap");
+    if (!box) return;
+    const wasOpen = !!box.querySelector("details.icols[open]");
+    box.innerHTML = itemsDisplayBar(P);
+    if (wasOpen){ const d = box.querySelector("details.icols"); if (d) d.open = true; }
+    const changed = async () => {
+      saveItemsView(P);
+      if (P.group === "folder" && !folderPath) folderPath = await itemsFolderPaths(loaded);
+      await keepFocus(box, async () => drawDisplay());
+      await fill(shown());
+    };
+    box.querySelectorAll("[data-iv]").forEach(b => b.onclick = () => { P.view = b.dataset.iv; changed(); });
+    box.querySelectorAll("[data-isz]").forEach(b => b.onclick = () => { P.size = b.dataset.isz; changed(); });
+    $("igroup").onchange = e => { P.group = e.target.value; changed(); };
+    box.querySelectorAll("[data-icol]").forEach(cb => cb.onchange = () => {
+      const k = cb.dataset.icol;
+      P.hide = cb.checked ? P.hide.filter(x => x !== k) : P.hide.concat(k);
+      changed();
+    });
+  };
+  if (P.group === "folder") folderPath = await itemsFolderPaths(loaded);
+  if (ROUTE.name !== "items" || routeToHash() !== asked) return;
+  drawDisplay();
   await fill(shown());
   $("isort").value = ROUTE._sort;
   $("idir").value = ROUTE._dir;
@@ -5952,8 +6128,9 @@ function ncNoteField(value){
 // The release dialog asks for an optional note and sends { note }. When the server answers 409
 // with reason needs_acknowledge (the source has a newer version), the dialog shows the server's
 // message and a second dialog offers "Release anyway", which sends acknowledge. Cancel sends
-// nothing. Resolves true when the program was released, false when the user cancelled.
-async function releaseNcProgramFlow(send){
+// nothing. Resolves true when the program was released, false when the user cancelled. The
+// optional program names its failed checks in the second dialog.
+async function releaseNcProgramFlow(send, program){
   let note = "";
   const first = await openModal("Release NC program", [ncNoteField("")], { label:"Release", busyLabel:"Releasing…",
     onSubmit: async v => {
@@ -5966,7 +6143,7 @@ async function releaseNcProgramFlow(send){
   const again = await openModal("Release anyway?", [ncNoteField(note)],
     { label:"Release anyway", busyLabel:"Releasing…",
       onSubmit: async v => { await send({ note: v.note || "", acknowledge: true }); return true; } },
-    "<p>" + esc(first.message) + "</p>");
+    "<p>" + esc(first.message) + "</p>" + ncFailedChecksHTML((program || {}).checks));
   return again !== null;
 }
 // The release log of one NC program. Each event shows the action, the user, the time and the note.
@@ -5986,13 +6163,26 @@ function ncFileButtons(p, canEdit){
     (canEdit ? "<button class='small' data-ncl='" + esc(p.id) + "'>Pulls</button> " : "") +
     (canEdit ? "<button class='small' data-nfe='" + esc(p.id) + "'>Floor edits</button> " : "");
 }
-// The generator, its version and the warning count of an NC program row. Empty when none is set.
+// The failed checks of an NC program: the check name and its detail. Empty when none failed.
+// Every server text is escaped.
+function ncFailedChecksHTML(checks){
+  const failed = (Array.isArray(checks) ? checks : []).filter(c => !c.passed);
+  if (!failed.length) return "";
+  return "<ul class='dim'>" + failed.map(c => "<li><span class='mono'>" + esc(String(c.name || "")) + "</span>" +
+    (c.detail ? " · " + esc(String(c.detail)).replace(/\n/g, "<br>") : "") + "</li>").join("") + "</ul>";
+}
+// The generator, its version, the warning count and the checks of an NC program row. Empty when
+// none is set. A failed check shows its count and its names. When every check passed, it says so.
 function ncProvenanceHTML(p){
   const parts = [];
   if (p.generator) parts.push(esc(p.generator) + (p.generator_version ? " " + esc(p.generator_version) : ""));
   const n = (p.warnings || []).length;
   if (n) parts.push("<span class='state outdated'>" + n + (n === 1 ? " warning" : " warnings") + "</span>");
-  return parts.length ? "<div class='dim'>" + parts.join(" · ") + "</div>" : "";
+  const checks = Array.isArray(p.checks) ? p.checks : [];
+  const failed = checks.filter(c => !c.passed).length;
+  if (failed) parts.push("<span class='state outdated'>" + failed + (failed === 1 ? " failed check" : " failed checks") + "</span>");
+  else if (checks.length) parts.push("All " + checks.length + " checks passed");
+  return parts.length ? "<div class='dim'>" + parts.join(" · ") + "</div>" + ncFailedChecksHTML(checks) : "";
 }
 // The inputs of an NC program: role, item, version number, short digest, and a mark for a newer
 // version. nameOf gives the item's name for an item id. Every server text is escaped.
@@ -6009,12 +6199,23 @@ function ncInputsHTML(inputs, nameOf){
 }
 // The floor-edit log of an NC program: when noticed, who, the digest after the edit, the counts,
 // the note and the changed lines with their marks. Every server text is escaped.
+// The computer, the user on it, the file name and the file time of a floor edit. Only the parts
+// that the client sent are shown.
+function ncFloorEditOriginHTML(e){
+  const parts = [];
+  if (e.workstation) parts.push("Computer " + esc(e.workstation));
+  if (e.os_user) parts.push("User " + esc(e.os_user));
+  if (e.file_name) parts.push("File " + esc(e.file_name));
+  if (e.file_modified_at) parts.push("File time " + esc(fmtTime(e.file_modified_at)));
+  return parts.length ? "<div class='dim'>" + parts.join(" · ") + "</div>" : "";
+}
 function ncFloorEditsHTML(edits){
   if (!edits.length) return "<p class='muted'>No floor edits yet.</p>";
   return "<ol>" + edits.map(e =>
     "<li><strong>" + esc(fmtTime(e.noticed_at)) + "</strong> · " + esc(e.recorded_by_name || "Removed user") +
     " · <span class='mono'>" + esc(String(e.sha256_after || "").slice(0, 12)) + "</span>" +
     " · " + esc(String(e.lines_added ?? "?")) + " added, " + esc(String(e.lines_removed ?? "?")) + " removed" +
+    ncFloorEditOriginHTML(e) +
     (e.note ? "<div class='dim' style='white-space:pre-line'>" + esc(e.note) + "</div>" : "") +
     (Array.isArray(e.lines) && e.lines.length
       ? "<pre class='mono' style='white-space:pre-wrap'>" +
@@ -6168,7 +6369,8 @@ async function viewMfg(v){
   const step = to => STEP[to] || ["Saving…", "Could not change the status"];
   v.querySelectorAll("[data-ncr]").forEach(b => b.addEventListener("click", async () => {
     if (b.disabled) return;
-    try { if (await releaseNcProgramFlow(body => api("POST", "/nc-programs/" + b.dataset.ncr + "/release", body))) render(false); }
+    const program = ncs.find(n => n.id === b.dataset.ncr) || {};
+    try { if (await releaseNcProgramFlow(body => api("POST", "/nc-programs/" + b.dataset.ncr + "/release", body), program)) render(false); }
     catch(e){ toast("Could not release the NC program: " + e.message, "err"); }
   }));
   v.querySelectorAll("[data-ncw]").forEach(b => b.addEventListener("click", async () => {
@@ -6824,6 +7026,9 @@ function roleOptions(){
     { value:"admin", label:"Admin: also manages users and settings" }
   ];
 }
+// The least password length the server takes (`password_min_length` from /me, /auth/login or
+// /auth/password-link/check). 4 until the server says otherwise.
+function pwMin(){ return (ME && ME.password_min_length) || 4; }
 async function addUser(){
   // With SSO on, a new staff account signs in with the company account: the form has no password field.
   const fields = [
@@ -6832,7 +7037,7 @@ async function addUser(){
     { id:"role", label:"Role", type:"select",
       options:roleOptions(), value:"editor" }
   ];
-  if (!SSO_ON) fields.push({ id:"password", label:"Password (min 4 characters)", required:true, type:"password" });
+  if (!SSO_ON) fields.push({ id:"password", label:"Password (at least " + pwMin() + " characters)", required:true, type:"password" });
   const f = await openModal("Add user", fields, { label:"Add user", busyLabel:"Adding…", onSubmit: async f => {
     const body = { email: f.email, display_name: f.display_name || null, role: f.role };
     if (!SSO_ON) body.password = f.password;
@@ -6989,7 +7194,7 @@ async function changePassword(){
   if (!ME.user) return;
   const f = await openModal("Change password: " + myName(), [
     { id:"current", label:"Current password", required:true, type:"password" },
-    { id:"new", label:"New password (min 4 characters)", required:true, type:"password" },
+    { id:"new", label:"New password (at least " + pwMin() + " characters)", required:true, type:"password" },
     { id:"confirm", label:"Confirm new password", required:true, type:"password" }
   ], { label:"Change password", busyLabel:"Changing…", onSubmit: async f => {
     if (f.new !== f.confirm)
@@ -7063,7 +7268,7 @@ async function resetPassword(u){
       await api("POST", "/users/" + u.id + "/password", { password: pw });
       return { pw };
     } },
-    secretFieldHTML("rp-new", "New password (at least 4 characters)", genPassword(), true) +
+    secretFieldHTML("rp-new", "New password (at least " + pwMin() + " characters)", genPassword(), true) +
     "<p class='dim'>A password was generated for you. You can type your own instead.</p>");
   field = $("rp-new");
   wireSecretField(field, $("rp-new-show"), $("rp-new-copy"));
@@ -7103,7 +7308,7 @@ async function passwordLinkPage(token){
   catch(e){ toast(e.message, "err", 12000); return "unusable"; }
   for (;;){
     const f = await openModal((info.purpose === "invite" ? "Welcome: choose your password" : "Choose a new password") + " for " + info.email, [
-      { id:"new", label:"New password (at least 4 characters)", required:true, type:"password" },
+      { id:"new", label:"New password (at least " + (info.password_min_length || 4) + " characters)", required:true, type:"password" },
       { id:"confirm", label:"Confirm new password", required:true, type:"password" }
     ], "Set password");
     if (!f) return "cancelled";
@@ -8908,6 +9113,16 @@ function versionDownloadName(vv,d){
   const name=sourceFilename(vv,d)||d.item.part_number, dot=name.lastIndexOf(".");
   return dot>0 ? name.slice(0,dot)+"-v"+vv.seq+name.slice(dot) : name+"-v"+vv.seq;
 }
+async function downloadDesign(path, filename){
+  try {
+    const buf = await api("GET", path);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([buf]));
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  } catch(e){ toast("Download: " + e.message, "err"); }
+}
 // Formats the server's `cad.solidcraft` job converts: native CAD goes through
 // Dutchman (feature history where it maps), geometry-only formats through the
 // SolidCraft CLI.
@@ -9866,14 +10081,7 @@ async function tabVersions(box){
   box.querySelectorAll("[data-dl]").forEach(b => b.addEventListener("click", async () => {
     const vv = vs.find(x => x.id === b.dataset.dl);
     if (!vv) return;
-    try {
-      const buf = await api("GET", "/versions/" + vv.id + "/blob");
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([buf]));
-      a.download = versionDownloadName(vv,d);
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    } catch(e){ toast("Download: " + e.message, "err"); }
+    await downloadDesign("/versions/" + vv.id + "/blob", versionDownloadName(vv,d));
   }));
   box.querySelectorAll("[data-rs]").forEach(b => b.addEventListener("click", () => {
     const vv = vs.find(x => x.id === b.dataset.rs);
@@ -10018,7 +10226,7 @@ function tabRevisions(box){
   const revs = DETAIL.revs, vs = DETAIL.data.versions || [];
   const byId = {}; vs.forEach(v => byId[v.id] = v);
   box.innerHTML = revs.length ?
-    "<table><thead><tr><th>Revision</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th></tr></thead><tbody>" +
+    "<table><thead><tr><th>Revision</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>File</th></tr></thead><tbody>" +
     revs.map(r => {
       const vv = byId[r.version_id];
       return "<tr>" +
@@ -10028,13 +10236,24 @@ function tabRevisions(box){
       "<td>" + (vv ? kindBadge(vv.mime_type, vv.native_format || sourceFilename(vv, DETAIL.data)) : "—") + "</td>" +
       "<td class='muted'>" + esc((UMAP[r.released_by] && (UMAP[r.released_by].display_name || UMAP[r.released_by].email)) || "—") + "</td>" +
       "<td class='muted' title='" + fmtDate(r.released_at) + "'>" + fmtTime(r.released_at) + "</td>" +
-      "<td class='muted'>" + esc(r.release_note || "") + "</td></tr>";
+      "<td class='muted'>" + esc(r.release_note || "") + "</td>" +
+      "<td>" + (vv ? "<button class='small' data-revision-download='" + esc(r.id) + "'>Download</button>" : "") + "</td></tr>";
     }).join("") +
     "</tbody></table>" +
     "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>A revision is a label that a release puts on one version. " +
     "It never changes, and a release never overwrites a version.</div>" :
     "<div class='empty'>No revisions yet. Use “Release revision” in the header to release the current version " +
     "(the labels go A, B, C…).</div>";
+  box.querySelectorAll("[data-revision-download]").forEach(button => button.addEventListener("click", () => {
+    const revision = revs.find(r => r.id === button.dataset.revisionDownload);
+    if (!revision) return;
+    const version = byId[revision.version_id];
+    // Browsers normalize dot segments in URLs. Older releases can have those labels.
+    const path = revision.label === "." || revision.label === ".."
+      ? "/versions/" + version.id + "/blob"
+      : "/items/" + DETAIL.id + "/revisions/" + encodeURIComponent(revision.label) + "/blob";
+    return downloadDesign(path, sourceFilename(version, DETAIL.data) || DETAIL.data.item.part_number);
+  }));
 }
 
 // ── comments / activity / permissions tabs ──

@@ -396,6 +396,7 @@ mod tests {
             ("POST", "/items/{item_id}/checkout"),
             ("PUT", "/blobs"),
             ("HEAD", "/versions/{version_id}/blob"),
+            ("GET", "/nc-programs/{id}"),
             ("POST", "/nc-programs/{id}/release"),
             ("POST", "/nc-programs/{id}/withdraw"),
             ("GET", "/nc-programs/{id}/releases"),

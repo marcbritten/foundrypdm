@@ -96,7 +96,7 @@ function adminStubs(opts){
 test("New user with SSO on: no password field, the staff note, and no password sent", async () => {
   const { globals, calls } = adminStubs({ ssoOn: true,
     modalResult: { email: "new@staff.test", display_name: "", role: "editor" } });
-  const ctx = loadFunctions(["addUser"], globals);
+  const ctx = loadFunctions(["pwMin", "addUser"], globals);
   loadConst("SSO_STAFF_NOTE", ctx);
   await ctx.addUser();
   const m = calls.modal[0];
@@ -112,7 +112,7 @@ test("New user with SSO on: no password field, the staff note, and no password s
 test("New user with SSO off: the password field stays and the password is sent", async () => {
   const { globals, calls } = adminStubs({ ssoOn: false,
     modalResult: { email: "new@staff.test", display_name: "Jane", role: "viewer", password: "longenough1" } });
-  const ctx = loadFunctions(["addUser"], globals);
+  const ctx = loadFunctions(["pwMin", "addUser"], globals);
   await ctx.addUser();
   const m = calls.modal[0];
   assert.deepEqual(plain(m.fields.map(f => f.id)), ["email", "display_name", "role", "password"]);
@@ -125,7 +125,7 @@ test("New user refused with sso_account_no_password shows the server message in 
   const { globals, calls } = adminStubs({ ssoOn: false,
     modalResult: { email: "new@staff.test", display_name: "", role: "editor", password: "longenough1" },
     apiError: refused(SERVER_NO_PW, "sso_account_no_password") });
-  const ctx = loadFunctions(["addUser"], globals);
+  const ctx = loadFunctions(["pwMin", "addUser"], globals);
   await ctx.addUser();
   assert.deepEqual(calls.modalError, [SERVER_NO_PW], "the refusal stays in the dialog");
   assert.equal(calls.toast.length, 0);
@@ -135,7 +135,7 @@ test("New user refused with sso_account_no_password shows the server message in 
   const { globals, calls } = adminStubs({ ssoOn: true,
     modalResult: { email: "new@staff.test", display_name: "", role: "editor" },
     apiError: refused(SERVER_NO_PW, "sso_account_no_password") });
-  const ctx = loadFunctions(["addUser"], globals);
+  const ctx = loadFunctions(["pwMin", "addUser"], globals);
   loadConst("SSO_STAFF_NOTE", ctx);
   await ctx.addUser();
   assert.deepEqual(calls.modalError, [SERVER_NO_PW], "the refusal stays in the dialog");
@@ -256,7 +256,7 @@ test("the settings page renders My account only for a password account (source c
 
 test("Change password refused with sso_account shows the server message in the dialog", async () => {
   const errors = [];
-  const ctx = loadFunctions(["changePassword", "myName"], {
+  const ctx = loadFunctions(["pwMin", "changePassword", "myName"], {
     ME: { user: { id: "u", display_name: "Jane" }, sign_in: "sso" }, TOKEN: "t",
     myName: () => "Jane",
     // The portal's dialog runs onSubmit and shows what it throws, and the dialog stays open.
@@ -349,6 +349,6 @@ test("the sign-in note sits under the company button in the same box, with the s
 });
 
 test("the new-user form builds no password field and sends no password with SSO on (source check)", () => {
-  assert.match(app, /if \(!SSO_ON\) fields\.push\(\{ id:"password", label:"Password \(min 4 characters\)"/);
+  assert.match(app, /if \(!SSO_ON\) fields\.push\(\{ id:"password", label:"Password \(at least " \+ pwMin\(\) \+ " characters\)"/);
   assert.match(app, /if \(!SSO_ON\) body\.password = f\.password;/);
 });

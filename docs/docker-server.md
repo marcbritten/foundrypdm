@@ -83,14 +83,19 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_GOOGLE_ISSUER_OVERRIDE` | unset | Replaces the Google issuer address of the signed-in Google mail mode. Read only with `PDM_MAIL_OAUTH_TEST=1`. Tests only. |
 | `PDM_GMAIL_API_BASE` | unset | Replaces the Gmail API address. Read only with `PDM_MAIL_OAUTH_TEST=1`. Tests only. |
 | `PDM_SETTINGS_KEY_FILE` | unset | File that holds the settings key. It seals the SMTP password and the JMAP token. Read once at start. See "Settings key". |
+| `PDM_SETTINGS_KEY_REQUIRED` | `off` | When `1` or `true`, a new SMTP password or JMAP token is refused while no settings key is set (409, `settings_key_not_set`). A save that sends no new secret still works. |
 | `PDM_WEB_UPDATE_HOURS` | `6` | Hours between SolidCraft web release checks |
 | `PDM_CRAFT_UPDATE` | `1` | Auto-update the bundled ArtCraft editors (PdfCraft / CadCraft, boot + every 6 h); `0` opts out |
 | `PDM_CRAFT_UPDATE_HOURS` | `6` | Hours between ArtCraft editor release checks |
 | `PDM_WORKER` | `0` on API, `1` on worker | Whether this process claims jobs |
 | `PDM_WORKER_CONCURRENCY` | `4` | Parallel jobs on the worker |
 | `PDM_LOCK_LEASE_HOURS` | `24` | Check-out lease |
+| `PDM_HARD_DELETE_ROLE` | `editor` | The role that may hard-delete a project or an item: `editor` or `admin`. Another value keeps `editor` and logs a warning. |
 | `PDM_SESSION_IDLE_MINUTES` | `120` | A web sign-in ends after this many minutes without a request (`0` = never); see [Sign-in sessions](#sign-in-sessions) |
 | `PDM_SESSION_LIFETIME_MINUTES` | `720` | A web sign-in ends this many minutes after it was made, however busy (`0` = no limit) |
+| `PDM_PASSWORD_MIN_LENGTH` | `4` | The least number of characters in a new password, from `4` to `1024`. A value outside that range, or not a whole number, keeps `4` and logs a warning. |
+| `PDM_PASSWORD_REFUSE_COMMON` | `off` | When `1` or `true`, a new password is also refused if it is a common password, or the account's email or the part of the email before "@". |
+| `PDM_PASSWORD_ENDS_SESSIONS` | `off` | When `1` or `true`, a new password ends the account's other portal sign-ins. API tokens and device tokens stay. |
 | `PDM_LOGIN_FREE_ATTEMPTS` | `5` | Failed sign-ins on an account before its next attempt waits |
 | `PDM_LOGIN_BASE_WAIT_SECS` | `30` | The first wait after the free attempts. Each further failure doubles it |
 | `PDM_LOGIN_MAX_WAIT_SECS` | `3600` | The longest wait on an account |
@@ -187,7 +192,7 @@ Set `PDM_S3_*` to AWS, MinIO, Garage, etc. Create the bucket before starting PDM
 
 ### Settings key
 
-When a settings key is set, the SMTP password and the JMAP token are stored sealed, with AES-256-GCM. The server seals them with a key that it reads from a file outside the database. Set `PDM_SETTINGS_KEY_FILE` to the path of that file. You choose the path. Without a key, the secrets are stored in plain text, as before. A mailbox sign-in is the exception: a connect needs a ready key, and a new OAuth client secret needs one too. The refresh token of a mailbox is a long-lived grant to send mail, so it is never stored in plain text. See [Mail accounts](mail-accounts.md).
+When a settings key is set, the SMTP password and the JMAP token are stored sealed, with AES-256-GCM. The server seals them with a key that it reads from a file outside the database. Set `PDM_SETTINGS_KEY_FILE` to the path of that file. You choose the path. Without a key, the secrets are stored in plain text, as before. With `PDM_SETTINGS_KEY_REQUIRED` on, a new secret is refused in place of that, and the start log says so. A mailbox sign-in is the exception: a connect needs a ready key, and a new OAuth client secret needs one too. The refresh token of a mailbox is a long-lived grant to send mail, so it is never stored in plain text. See [Mail accounts](mail-accounts.md).
 
 The file holds 64 hex characters, which is one 32-byte key. Make it with:
 

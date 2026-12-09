@@ -641,7 +641,9 @@ pub async fn me(
         "kind": kind,
         "sign_in": sign_in,
         "host_admin": host_admin,
-        "scopes": authed.scopes
+        "scopes": authed.scopes,
+        "password_min_length": state.auth.password.rules.min_chars,
+        "hard_delete_role": state.hard_delete_role
     })
     .into())
 }
@@ -705,11 +707,11 @@ pub async fn change_own_password(
     // The current password is right, so the count starts again now. A refused new password
     // below then leaves no count behind.
     pdm_db::clear_sign_in_failures_for_user(&state.pool, org, &user.email).await?;
-    if body.new.len() < 4 {
-        return Err(AppError(PdmError::Validation("password too short".into())));
-    }
     if body.new.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() {
         return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
+    }
+    if let Some(problem) = pdm_core::password_problem(&body.new, &state.auth.password.rules, &user.email) {
+        return Err(AppError(PdmError::Validation(problem)));
     }
     let hash = pdm_db::hash_password(&body.new)?;
     if !pdm_db::set_user_password(&state.pool, user.id, &hash).await? {
@@ -717,6 +719,12 @@ pub async fn change_own_password(
     }
     // A new password voids the links sent before it.
     pdm_db::void_password_links(&state.pool, user.id).await?;
+    // The caller's own session stays. The account's other web sign-ins end, when the setting is on.
+    let web_sessions_ended = if state.auth.password.ends_sessions {
+        Some(pdm_db::delete_web_sessions(&state.pool, user.id, Some(authed.token_id)).await?)
+    } else {
+        None
+    };
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -725,10 +733,10 @@ pub async fn change_own_password(
         "user.password_changed",
         "user",
         Some(user.id),
-        None,
+        web_sessions_ended.map(|n| serde_json::json!({ "web_sessions_ended": n })),
     )
     .await?;
-    Ok(serde_json::json!({ "ok": true }).into())
+    Ok(with_web_sessions_ended(serde_json::json!({ "ok": true }), web_sessions_ended).into())
 }
 
 // ── Settings: part-number prefixes ─────────────────────────────────────
@@ -918,6 +926,7 @@ pub async fn put_mail_settings(
         body.password.as_deref(),
         &current.password,
         &current.password_sealed,
+        state.settings_key_required,
     )?;
     let (jmap_token, jmap_token_sealed) = crate::mail::secret_for_save(
         &state.settings_key,
@@ -926,6 +935,7 @@ pub async fn put_mail_settings(
         body.jmap_token.as_deref(),
         &current.jmap_token,
         &current.jmap_token_sealed,
+        state.settings_key_required,
     )?;
     let oauth_client_secret_sealed = crate::mail::oauth_client_secret_for_save(
         &state.settings_key,
@@ -2209,7 +2219,7 @@ pub async fn delete_project(
     Path(project_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
-    let user = require_role(&authed, "editor")?.clone();
+    let user = require_role(&authed, state.hard_delete_role)?.clone();
     let project = pdm_db::delete_project(&state.pool, org, project_id).await?;
     pdm_db::record_audit(
         &state.pool,
@@ -2994,7 +3004,7 @@ pub async fn delete_item(
     Path(item_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
-    let user = require_role(&authed, "editor")?.clone();
+    let user = require_role(&authed, state.hard_delete_role)?.clone();
     let item = pdm_db::delete_item(&state.pool, org, item_id).await?;
     pdm_db::record_audit(
         &state.pool,
@@ -3407,6 +3417,10 @@ pub async fn download_version_blob(
     Path(version_id): Path<Uuid>,
 ) -> Result<Response, AppError> {
     owned_version_source(&state, &authed, version_id).await?;
+    version_blob_response(&state, version_id).await
+}
+
+async fn version_blob_response(state: &AppState, version_id: Uuid) -> Result<Response, AppError> {
     let version = pdm_db::get_version(&state.pool, version_id)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound(format!("version {version_id}"))))?;
@@ -3987,6 +4001,19 @@ pub async fn list_revisions(
     Ok(serde_json::json!({ "revisions": revisions }).into())
 }
 
+/// GET /items/{item_id}/revisions/{label}/blob — original design bytes pinned by the release.
+pub async fn download_revision_blob(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((item_id, label)): Path<(Uuid, String)>,
+) -> Result<Response, AppError> {
+    owned_item(&state, require_org(&authed), item_id).await?;
+    let version_id = pdm_db::released_version_id(&state.pool, item_id, &label)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("revision {label}"))))?;
+    version_blob_response(&state, version_id).await
+}
+
 /// GET /items/{item_id}/revisions/next: the label the next release gets when it names none.
 /// That is the one after the latest release (A to Z, then AA), skipping labels in use and labels
 /// that pending approval requests ask for. The portal shows it in the release dialog, so the
@@ -4545,7 +4572,8 @@ pub async fn login(
     Ok(serde_json::json!({
         "token": token_value,
         "user": user,
-        "org": org
+        "org": org,
+        "password_min_length": state.auth.password.rules.min_chars,
     })
     .into())
 }
@@ -4871,13 +4899,15 @@ pub async fn create_user_handler(
     let hash = match body.password.as_deref() {
         // A company sign-in account gets no password hash.
         _ if sign_in == "sso" => None,
-        Some(pw) if pw.len() < 4 => {
-            return Err(AppError(PdmError::Validation("password too short".into())));
-        }
         Some(pw) if pw.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() => {
             return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
         }
-        Some(pw) => Some(pdm_db::hash_password(pw)?),
+        Some(pw) => {
+            if let Some(problem) = pdm_core::password_problem(pw, &state.auth.password.rules, &body.email) {
+                return Err(AppError(PdmError::Validation(problem)));
+            }
+            Some(pdm_db::hash_password(pw)?)
+        }
         None => None,
     };
     let user = pdm_db::create_user_of_kind(
@@ -5359,6 +5389,15 @@ async fn usable_link(
     }
 }
 
+/// Add `web_sessions_ended` to a password answer. It is set only when `PDM_PASSWORD_ENDS_SESSIONS`
+/// is on, so the answer keeps its old shape otherwise.
+fn with_web_sessions_ended(mut reply: serde_json::Value, web_sessions_ended: Option<u64>) -> serde_json::Value {
+    if let Some(n) = web_sessions_ended {
+        reply["web_sessions_ended"] = serde_json::json!(n);
+    }
+    reply
+}
+
 /// POST /auth/password-link/check: public. Says whose link this is and what it is for, for the
 /// portal's page. Nothing else is said.
 pub async fn password_link_check(
@@ -5367,7 +5406,12 @@ pub async fn password_link_check(
     Json(body): Json<PasswordLinkCheckReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let found = usable_link(&state, crate::security::link_ip_key(&ip).as_deref(), &body.token).await?;
-    Ok(serde_json::json!({ "email": found.email, "purpose": found.purpose }).into())
+    Ok(serde_json::json!({
+        "email": found.email,
+        "purpose": found.purpose,
+        "password_min_length": state.auth.password.rules.min_chars,
+    })
+    .into())
 }
 
 /// POST /auth/password-link: public. Chooses a password with a one-time link. The password is
@@ -5382,15 +5426,18 @@ pub async fn password_link_use(
     let ip_key = crate::security::link_ip_key(&ip);
     let found = usable_link(&state, ip_key.as_deref(), &body.token).await?;
     // The same rule as `set_user_password_handler`.
-    if body.password.len() < 4 {
-        return Err(AppError(PdmError::Validation("password too short".into())));
-    }
     if body.password.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() {
         return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
     }
+    if let Some(problem) = pdm_core::password_problem(&body.password, &state.auth.password.rules, &found.email) {
+        return Err(AppError(PdmError::Validation(problem)));
+    }
     let hash = pdm_db::hash_password(&body.password)?;
-    let link = match pdm_db::use_password_link(&state.pool, &link_hash(&body.token), &hash).await? {
-        pdm_db::PasswordLinkUse::Done(link) => link,
+    let (link, web_sessions_ended) = match pdm_db::use_password_link(&state.pool, &link_hash(&body.token), &hash).await? {
+        pdm_db::PasswordLinkUse::Done {
+            link,
+            web_sessions_ended,
+        } => (link, web_sessions_ended),
         // The link was used or expired between the check and this use.
         pdm_db::PasswordLinkUse::Unusable => {
             crate::security::note_ip_failure(&state, ip_key.as_deref()).await?;
@@ -5400,6 +5447,12 @@ pub async fn password_link_use(
         pdm_db::PasswordLinkUse::SsoAccount => return Err(sso_account_refusal()),
     };
     pdm_db::clear_sign_in_failures_for_user(&state.pool, link.org_id, &found.email).await?;
+    // The link already ends the account's web sign-ins. The count is reported when the setting is on.
+    let web_sessions_ended = state.auth.password.ends_sessions.then_some(web_sessions_ended);
+    let detail = match web_sessions_ended {
+        Some(n) => serde_json::json!({ "purpose": link.purpose, "web_sessions_ended": n }),
+        None => serde_json::json!({ "purpose": link.purpose }),
+    };
     pdm_db::record_audit(
         &state.pool,
         link.org_id,
@@ -5408,10 +5461,10 @@ pub async fn password_link_use(
         "user.password_set_by_link",
         "user",
         Some(link.user_id),
-        Some(serde_json::json!({ "purpose": link.purpose })),
+        Some(detail),
     )
     .await?;
-    Ok(serde_json::json!({ "ok": true, "email": found.email }).into())
+    Ok(with_web_sessions_ended(serde_json::json!({ "ok": true, "email": found.email }), web_sessions_ended).into())
 }
 
 #[derive(Deserialize)]
@@ -5472,11 +5525,11 @@ pub async fn set_user_password_handler(
     if pdm_db::get_user_sign_in(&state.pool, user_id).await?.as_deref() == Some("sso") {
         return Err(sso_account_refusal());
     }
-    if body.password.len() < 4 {
-        return Err(AppError(PdmError::Validation("password too short".into())));
-    }
     if body.password.chars().nth(pdm_db::MAX_PASSWORD_CHARS).is_some() {
         return Err(AppError(PdmError::BadRequest("a password has at most 1024 characters".into())));
+    }
+    if let Some(problem) = pdm_core::password_problem(&body.password, &state.auth.password.rules, &target.email) {
+        return Err(AppError(PdmError::Validation(problem)));
     }
     let hash = pdm_db::hash_password(&body.password)?;
     if !pdm_db::set_user_password(&state.pool, user_id, &hash).await? {
@@ -5486,6 +5539,16 @@ pub async fn set_user_password_handler(
     let links_voided = pdm_db::void_password_links(&state.pool, user_id).await?;
     // A new password ends a sign-in wait or hold on the account.
     let sign_in_cleared = pdm_db::clear_sign_in_failures_for_user(&state.pool, org, &target.email).await?;
+    // The admin's own session stays. The account's other web sign-ins end, when the setting is on.
+    let web_sessions_ended = if state.auth.password.ends_sessions {
+        Some(pdm_db::delete_web_sessions(&state.pool, user_id, Some(authed.token_id)).await?)
+    } else {
+        None
+    };
+    let mut detail = serde_json::json!({ "sign_in_cleared": sign_in_cleared, "links_voided": links_voided });
+    if let Some(n) = web_sessions_ended {
+        detail["web_sessions_ended"] = serde_json::json!(n);
+    }
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -5494,10 +5557,10 @@ pub async fn set_user_password_handler(
         "user.password_set",
         "user",
         Some(user_id),
-        Some(serde_json::json!({ "sign_in_cleared": sign_in_cleared, "links_voided": links_voided })),
+        Some(detail),
     )
     .await?;
-    Ok(serde_json::json!({ "ok": true }).into())
+    Ok(with_web_sessions_ended(serde_json::json!({ "ok": true }), web_sessions_ended).into())
 }
 
 /// DELETE /users/{user_id}/sign-in-lock: clear a user's failed sign-ins and any wait or hold they
@@ -6892,6 +6955,9 @@ pub struct CreateNcProgramReq {
     /// The input versions the program was made from.
     #[serde(default)]
     pub inputs: Vec<pdm_db::NcProgramInputIn>,
+    /// The checks the client ran on the program. A failed check needs an acknowledge to release.
+    #[serde(default)]
+    pub checks: Vec<pdm_db::NcCheckIn>,
 }
 
 #[derive(Deserialize)]
@@ -7049,9 +7115,12 @@ fn sees_unreleased(authed: &Authed) -> bool {
 }
 
 /// The optional query of `GET /nc-programs`. `released=true` gives released programs only.
+/// `item_id` and `cam_project_id` keep the programs of one item or one CAM project.
 #[derive(Deserialize, Default)]
 pub struct NcListQuery {
     pub released: Option<bool>,
+    pub item_id: Option<Uuid>,
+    pub cam_project_id: Option<Uuid>,
 }
 
 /// GET /nc-programs
@@ -7061,11 +7130,32 @@ pub async fn list_nc_programs(
     Query(query): Query<NcListQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
-    let mut programs = pdm_db::list_nc_programs(&state.pool, org).await?;
+    let mut programs = pdm_db::list_nc_programs_filtered(
+        &state.pool,
+        org,
+        query.item_id,
+        query.cam_project_id,
+    )
+    .await?;
     if query.released == Some(true) || !sees_unreleased(&authed) {
         programs.retain(|p| p.released);
     }
     Ok(serde_json::json!({ "nc_programs": programs }).into())
+}
+
+/// GET /nc-programs/{id}: one NC program. Below the editor role only a released program is shown.
+/// An unreleased one gets the 404 of an unknown id.
+pub async fn get_nc_program(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let program = pdm_db::get_nc_program(&state.pool, org, id)
+        .await?
+        .filter(|p| p.released || sees_unreleased(&authed))
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("NC program {id}"))))?;
+    Ok(serde_json::json!({ "nc_program": program }).into())
 }
 
 /// POST /nc-programs
@@ -7082,6 +7172,7 @@ pub async fn create_nc_program(
         generator_version: body.generator_version,
         warnings: body.warnings,
         inputs: body.inputs,
+        checks: body.checks,
     };
     let (n, duplicate) = pdm_db::create_nc_program(
         &state.pool,
@@ -7162,6 +7253,7 @@ pub async fn release_nc_program(
             "note": note,
             "acknowledged": req.acknowledge && n.outdated,
             "warnings": n.warnings.len(),
+            "failed_checks": n.failed_checks,
         })),
     )
     .await?;
@@ -10408,6 +10500,10 @@ pub fn api_router() -> Router<AppState> {
         .route("/items/{item_id}/release", post(release))
         .route("/items/{item_id}/revisions", get(list_revisions))
         .route("/items/{item_id}/revisions/next", get(next_revision))
+        .route(
+            "/items/{item_id}/revisions/{label}/blob",
+            get(download_revision_blob),
+        )
         .route("/items/{item_id}/where-used", get(item_where_used))
         .route(
             "/items/{item_id}/comments",
@@ -10513,6 +10609,7 @@ pub fn api_router() -> Router<AppState> {
             "/nc-programs",
             get(list_nc_programs).post(create_nc_program),
         )
+        .route("/nc-programs/{id}", get(get_nc_program))
         .route("/nc-programs/{id}/release", post(release_nc_program))
         .route("/nc-programs/{id}/withdraw", post(withdraw_nc_program))
         .route("/nc-programs/{id}/releases", get(list_nc_program_releases))

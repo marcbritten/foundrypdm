@@ -73,7 +73,7 @@ async fn editor(c: &Client, key: &str) -> String {
 }
 
 /// Check in one new version on top of version `base` (`None` for the first).
-async fn check_in(c: &Client, token: &str, item: &str, base: Option<i64>) {
+async fn check_in(c: &Client, token: &str, item: &str, base: Option<i64>) -> String {
     let (s, _) = send(
         c,
         Method::POST,
@@ -83,11 +83,12 @@ async fn check_in(c: &Client, token: &str, item: &str, base: Option<i64>) {
     )
     .await;
     assert!(s.is_success(), "checkout: {s}");
+    let contents = format!("revision order {item} {}", uuid::Uuid::new_v4());
     let r = c
         .put(format!("{}/blobs", self::base()))
         .bearer_auth(token)
         .header("Content-Type", "application/octet-stream")
-        .body(format!("revision order {item} {}", uuid::Uuid::new_v4()).into_bytes())
+        .body(contents.clone())
         .send()
         .await
         .expect("PUT /blobs");
@@ -110,6 +111,25 @@ async fn check_in(c: &Client, token: &str, item: &str, base: Option<i64>) {
         None,
     )
     .await;
+    contents
+}
+
+async fn revision_contents(
+    c: &Client,
+    token: &str,
+    item: &str,
+    label: &str,
+) -> (StatusCode, String) {
+    let response = c
+        .get(format!("{}/items/{item}/revisions/{label}/blob", base()))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("revision download");
+    (
+        response.status(),
+        response.text().await.expect("revision contents"),
+    )
 }
 
 async fn release(c: &Client, token: &str, item: &str, label: Option<&str>) -> (StatusCode, Value) {
@@ -220,7 +240,20 @@ async fn e2e_revisions_follow_release_order_and_one_label_per_version() {
     let item = v["item"]["id"].as_str().expect("item").to_string();
 
     // v1 released as Z. The same version is not released again.
-    check_in(&c, &ed, &item, None).await;
+    let first_contents = check_in(&c, &ed, &item, None).await;
+    let (_, history) = send(
+        &c,
+        Method::GET,
+        &format!("/items/{item}/versions"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(history["versions"].as_array().expect("versions").len(), 1);
+    assert_eq!(
+        revision_contents(&c, &admin, &item, "Z").await.0,
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(next_label(&c, &ed, &item).await, json!("A"));
     let (s, v) = release(&c, &ed, &item, Some("Z")).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -235,10 +268,39 @@ async fn e2e_revisions_follow_release_order_and_one_label_per_version() {
 
     // AA follows Z, from the server, and the item list shows AA as the latest.
     assert_eq!(next_label(&c, &ed, &item).await, json!("AA"));
-    check_in(&c, &ed, &item, Some(1)).await;
+    let second_contents = check_in(&c, &ed, &item, Some(1)).await;
+    let (_, history) = send(
+        &c,
+        Method::GET,
+        &format!("/items/{item}/versions"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(history["versions"].as_array().expect("versions").len(), 2);
+    let version_id = history["versions"][1]["id"].as_str().expect("v1 id");
+    let history_download = c
+        .get(format!("{}/versions/{version_id}/blob", base()))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .expect("history download");
+    assert_eq!(history_download.status(), StatusCode::OK);
+    assert_eq!(
+        history_download.text().await.expect("historical contents"),
+        first_contents
+    );
+    assert_eq!(
+        revision_contents(&c, &admin, &item, "Z").await,
+        (StatusCode::OK, first_contents)
+    );
     let (s, v) = release(&c, &ed, &item, None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["revision"]["label"], json!("AA"));
+    assert_eq!(
+        revision_contents(&c, &admin, &item, "AA").await,
+        (StatusCode::OK, second_contents)
+    );
     assert_eq!(latest_in_list(&c, &ed, &project, &item).await, json!("AA"));
 
     // A typed label is the latest. The next label follows it.
@@ -251,9 +313,13 @@ async fn e2e_revisions_follow_release_order_and_one_label_per_version() {
     // With approval: the approved release gets the server's next label, and a released version
     // cannot be asked for again.
     gate(&c, true).await;
-    check_in(&c, &ed, &item, Some(3)).await;
+    let approved_contents = check_in(&c, &ed, &item, Some(3)).await;
     let (s, v) = release(&c, &ed, &item, None).await;
     assert!(s.is_success(), "gated release: {s} {v}");
+    assert_eq!(
+        revision_contents(&c, &admin, &item, "R").await.0,
+        StatusCode::NOT_FOUND
+    );
     let request = v["approval_request"]["id"]
         .as_str()
         .expect("request")
@@ -280,6 +346,10 @@ async fn e2e_revisions_follow_release_order_and_one_label_per_version() {
     );
     // One pending request per version.
     check_in(&c, &ed, &item, Some(4)).await;
+    assert_eq!(
+        revision_contents(&c, &admin, &item, "R").await,
+        (StatusCode::OK, approved_contents)
+    );
     let (s, v) = release(&c, &ed, &item, None).await;
     assert!(s.is_success(), "request for v5: {s} {v}");
     let (s, v) = release(&c, &ed, &item, Some("T")).await;

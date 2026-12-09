@@ -357,10 +357,31 @@ fn routes_in(src: &str, start_marker: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Reads `PDM_HARD_DELETE_ROLE`: `editor` (the default) or `admin`. A blank or unset value gives
+/// `editor`. Any other value is an `Err` with the value as written, and the caller keeps `editor`.
+pub fn parse_hard_delete_role(value: Option<&str>) -> Result<&'static str, String> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok("editor"),
+        Some(v) if v.eq_ignore_ascii_case("editor") => Ok("editor"),
+        Some(v) if v.eq_ignore_ascii_case("admin") => Ok("admin"),
+        Some(v) => Err(v.to_string()),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hard_delete_role_is_editor_by_default_and_admin_when_set() {
+        assert_eq!(parse_hard_delete_role(None), Ok("editor"));
+        assert_eq!(parse_hard_delete_role(Some("")), Ok("editor"));
+        assert_eq!(parse_hard_delete_role(Some(" editor ")), Ok("editor"));
+        assert_eq!(parse_hard_delete_role(Some("Admin")), Ok("admin"));
+        assert_eq!(parse_hard_delete_role(Some("operator")), Err("operator".to_string()));
+        assert_eq!(parse_hard_delete_role(Some("yes")), Err("yes".to_string()));
+    }
 
     #[test]
     fn every_write_route_has_a_role_and_every_policy_entry_is_a_route() {

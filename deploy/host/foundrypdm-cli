@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# pdm-cli with the server's settings, run as the server's user. install.sh puts it in
+# /usr/local/sbin. Use it the same way as the Docker kit's `docker compose exec pdm pdm-cli`.
+#
+#   foundrypdm-cli create-org --name "<organization name>"
+#   foundrypdm-cli create-user --org "<organization name>" --email <...> --role admin --password='<...>'
+set -euo pipefail
+[ "$(id -u)" = 0 ] || { echo "foundrypdm-cli: run as root (it reads the server's settings)" >&2; exit 1; }
+# A fixed description: without one, systemd logs the whole command line, a --password=... with it.
+exec systemd-run --quiet --pipe --wait --collect --service-type=exec --description="FoundryPDM pdm-cli" \
+    -p User=pdm -p Group=pdm -p WorkingDirectory=/var/lib/pdm \
+    -p EnvironmentFile=/etc/foundrypdm/pdm.env -p EnvironmentFile=/etc/foundrypdm/server.env \
+    /usr/local/bin/pdm-cli "$@"

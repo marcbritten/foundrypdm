@@ -1,0 +1,188 @@
+# FoundryPDM server on one Debian host
+
+This runbook installs the FoundryPDM server on one Debian 13 (or newer) host. The host runs
+PostgreSQL and the server as systemd services. Docker is not needed on the host. The build machine
+needs Docker, because the release files come out of the server image.
+
+The result matches the Docker kit in `deploy/DEPLOY.md`. The settings, the backup and the restore
+scripts are the same. Read DEPLOY.md for the details that both kits share: the settings key, the
+reverse proxy, mail and upgrades.
+
+Status: tested in a throwaway Debian 13 container with systemd: make-release.sh, install.sh,
+foundrypdm-cli, a sign-in, the backup unit, install.sh again, and restore.sh --replace.
+
+## Decisions before you start
+
+1. **The host.** Debian 13 or newer, on x86_64 or arm64. Plan its disk space for the database, the
+   stored files and the backups.
+2. **The host name.** The name that clients use, for example `pdm.example.com`.
+3. **The reverse proxy.** A proxy on this host or on another host, with HTTPS. See "The reverse
+   proxy" below.
+4. **The backups.** The folder, the days to keep, and where a copy goes off the host.
+5. **The organization name** and the first administrator.
+6. **Mail.** The route to use, as in DEPLOY.md, step 8.
+
+## Example host: a Proxmox container
+
+Any Debian 13 host works. One example is a Proxmox container. Create it with the Debian 13
+template, give it a fixed address, and make a mount point for the backups. Install the release
+file inside the container, as in the steps below. Keep the firewall on the container so that only
+the reverse proxy reaches the server port.
+
+## 1. On the build machine: the release file
+
+1. Build the server image from the commit (DEPLOY.md, step 1):
+
+   ```
+   bash deploy/build-image.sh <tag>
+   ```
+
+2. Make the release file from that image:
+
+   ```
+   bash deploy/host/make-release.sh foundrypdm-server:<tag> <release name> <output folder>
+   ```
+
+   The release name is a short name, such as `0.1.0`. The script writes
+   `foundrypdm-host-<release name>.tar.gz` and its `.sha256`.
+
+## 2. On the host: copy and check the release file
+
+1. Copy the release file and its `.sha256` to the host.
+2. Check the file:
+
+   ```
+   sha256sum -c foundrypdm-host-<release name>.tar.gz.sha256
+   ```
+
+## 3. On the host: install
+
+1. Unpack the installer from the release file. It goes to `/opt/foundrypdm`:
+
+   ```
+   sudo tar -xzf foundrypdm-host-<release name>.tar.gz -C / opt/foundrypdm
+   ```
+
+2. Run the installer. It needs root:
+
+   ```
+   sudo bash /opt/foundrypdm/install.sh foundrypdm-host-<release name>.tar.gz
+   ```
+
+3. The installer checks the file. It then installs PostgreSQL and dbus, makes the `pdm` user and the
+   database, and starts the server. It waits until the server answers.
+4. Run the installer again after any change to `/etc/foundrypdm/foundrypdm.env`. It is safe to run
+   again.
+
+The installer keeps the settings files that already exist. It makes them only the first time.
+
+## 4. Settings
+
+The settings are in `/etc/foundrypdm`, readable by root only:
+
+| File | What it holds | After a change |
+|---|---|---|
+| `foundrypdm.env` | The host name, the listen address, the database password, the upload limit, the backups, the key file and the public address | Run `install.sh` again |
+| `pdm.env` | The server's own settings, as in DEPLOY.md, step 3 | Run `systemctl restart foundrypdm-server` |
+| `server.env` | Written by `install.sh`. Do not edit it | Not needed |
+| `secrets/` | The settings key, and a mail service-account key if you use one | Restart the server |
+
+1. Open `/etc/foundrypdm/foundrypdm.env`. Set `PDM_HOSTNAME` to your host name.
+2. Run `sudo bash /opt/foundrypdm/install.sh <release file>`.
+
+## 5. The organization and the first administrator
+
+```
+sudo foundrypdm-cli create-org --name "<organization name>"
+sudo foundrypdm-cli create-user --org "<organization name>" --email <you@...> \
+    --display-name "<your name>" --role admin --password='<a password>'
+```
+
+Then sign in at `https://<PDM_HOSTNAME>/` through the reverse proxy.
+
+## 6. The reverse proxy
+
+The server listens on `PDM_LISTEN` (default `127.0.0.1:8080`). It has no HTTPS of its own. Put a
+reverse proxy in front of it. DEPLOY.md, section "Your own reverse proxy", lists what the proxy
+must do: forward every path, allow the upload size, turn off buffering for `/events/stream`, set
+`X-Forwarded-For` to the client address, and allow long uploads.
+
+- With the proxy on this host, keep `PDM_LISTEN` on `127.0.0.1`.
+- With the proxy on another host, the server must listen on an address that the proxy can reach.
+  Then the firewall must let only that proxy reach the port. Any other client could send its own
+  `X-Forwarded-For` header.
+
+## 7. Mail
+
+Set mail as in DEPLOY.md, step 8. In the portal, set the portal address to `https://<PDM_HOSTNAME>/`.
+Then click "Send test".
+
+## 8. Backups
+
+The timer runs `backup.sh` every night at 02:30, with a random delay of up to ten minutes. The
+backups go to `PDM_BACKUP_DIR`, which is `/var/backups/foundrypdm` by default.
+
+- `systemctl list-timers foundrypdm-backup.timer` shows the next run.
+- `systemctl status foundrypdm-backup.service` shows the last run.
+- `sudo bash /opt/foundrypdm/backup.sh` runs one backup now.
+- `last-success` in the backup folder shows the last good backup.
+
+Copy the backup folder off the host. A backup on the same disk does not protect you from a disk
+failure. Keep your own copies of `foundrypdm.env`, `pdm.env` and the settings key. The backup does
+not include them.
+
+## 9. A restore test
+
+Test a restore before you need one:
+
+```
+sudo bash /opt/foundrypdm/restore.sh /var/backups/foundrypdm            # onto an empty server
+sudo bash /opt/foundrypdm/restore.sh /var/backups/foundrypdm --replace  # over a server that has data
+```
+
+With `--replace`, the script saves what is there first, in `db/pre-restore-<time>.dump`.
+
+## The settings key
+
+The settings key seals the mail password and the mail token. Its file is named by
+`PDM_SETTINGS_KEY_FILE` in `foundrypdm.env`. The installer makes it once and never overwrites it.
+Keep a copy of the key apart from the backups. DEPLOY.md, "Settings key", says what to do when the
+key is missing.
+
+## Upgrading
+
+1. On the build machine, build the image from the new commit, and make a new release file with a
+   new release name.
+2. On the host, run:
+
+   ```
+   sudo bash /opt/foundrypdm/backup.sh
+   sudo tar -xzf foundrypdm-host-<new release name>.tar.gz -C / opt/foundrypdm
+   sudo bash /opt/foundrypdm/install.sh foundrypdm-host-<new release name>.tar.gz
+   ```
+
+3. Open `https://<PDM_HOSTNAME>/version`. Check that it shows the new build.
+
+**To roll back, restore the backup from before the upgrade.** Do not only install the old release.
+The database changes go forward only. DEPLOY.md, "Upgrading", says why.
+
+## Day to day
+
+```
+systemctl status foundrypdm-server        # running or not
+journalctl -u foundrypdm-server -f        # the server log
+sudo systemctl restart foundrypdm-server  # after a change to pdm.env
+cat /var/backups/foundrypdm/last-success  # the last good backup
+```
+
+**Locked out.** If every administrator is held, run this on the host:
+
+```
+sudo foundrypdm-cli set-password --org "<org>" --email <admin> --password='<new>'
+```
+
+## Limits
+
+- The release holds the server, `pdm-cli`, Sparrow and the web portal. The SolidCraft CLI is added
+  only when the image holds it.
+- The installer uses Debian's PostgreSQL package and Debian's locale support.

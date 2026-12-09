@@ -146,7 +146,7 @@ test("Project item counts come from one request for every project, not a capped 
 
 test("Item rows: the name is a link with its full text; sort state is announced", () => {
   const rows = new Map();
-  const ctx = loadFunctions(["itemsTable"], {
+  const ctx = loadFunctions(["itemsTable", "itemVersionText", "lockText"], {
     esc, ITEM_ROWS: rows, PMAP:{},
     kindInfo: () => ({ icon:"", label:"CAD", cls:"cad" }), kindBadge: () => "<span class='badge'>CAD</span>",
     itemType: () => "Solid", smBadge: () => "", archBadge: () => "", stateBadge: s => s,

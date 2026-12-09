@@ -1,0 +1,13 @@
+# Nightly backup of the FoundryPDM server on this host. It runs backup.sh from /opt/foundrypdm.
+# install.sh installs it with its timer.
+#   systemctl list-timers foundrypdm-backup.timer    the next run
+#   systemctl status foundrypdm-backup.service       the last run (a failed run shows here)
+[Unit]
+Description=FoundryPDM backup
+Requires=postgresql.service
+After=postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/foundrypdm
+ExecStart=/usr/bin/bash /opt/foundrypdm/backup.sh

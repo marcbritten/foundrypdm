@@ -71,6 +71,20 @@ impl SettingsKey {
     }
 }
 
+/// The environment variable that makes a key required for a new mail secret.
+pub const KEY_REQUIRED_VAR: &str = "PDM_SETTINGS_KEY_REQUIRED";
+
+/// Reads whether a new mail secret needs a settings key (`PDM_SETTINGS_KEY_REQUIRED`). Off by default.
+pub fn key_required_from_env() -> bool {
+    key_required_from_env_value(std::env::var(KEY_REQUIRED_VAR).ok().as_deref())
+}
+
+/// Reads the value of `PDM_SETTINGS_KEY_REQUIRED`. `1` and `true` turn it on, in any case. Any
+/// other value, and an unset variable, leave it off.
+pub fn key_required_from_env_value(value: Option<&str>) -> bool {
+    matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true"))
+}
+
 /// Reads the key state from `PDM_SETTINGS_KEY_FILE`.
 pub fn from_env() -> SettingsKey {
     from_env_value(std::env::var(KEY_FILE_VAR).ok().as_deref())
@@ -546,5 +560,16 @@ mod tests {
             open(&key, Purpose::MailOAuthFlowResult, org_a(), &stored),
             Err(OpenError::Rejected)
         );
+    }
+
+    #[test]
+    fn key_required_is_on_only_for_one_or_true() {
+        assert!(!key_required_from_env_value(None));
+        assert!(!key_required_from_env_value(Some("")));
+        assert!(!key_required_from_env_value(Some("0")));
+        assert!(!key_required_from_env_value(Some("yes")));
+        assert!(key_required_from_env_value(Some("1")));
+        assert!(key_required_from_env_value(Some(" True ")));
+        assert!(key_required_from_env_value(Some("TRUE")));
     }
 }

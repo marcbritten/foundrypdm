@@ -42,7 +42,7 @@ test("the release dialog sends the note, and an empty note sends an empty string
   const sent = [];
   const send = async body => { sent.push(body); return { nc_program: {} }; };
   const d = fakeDialogs(["first line\nsecond"]);
-  const ctx = loadFunctions(["ncNoteField", "releaseNcProgramFlow"], { openModal: d.openModal, esc });
+  const ctx = loadFunctions(["ncNoteField", "releaseNcProgramFlow", "ncFailedChecksHTML"], { openModal: d.openModal, esc });
   assert.equal(await ctx.releaseNcProgramFlow(send), true);
   assert.deepEqual(plain(sent), [{ note: "first line\nsecond" }]);
   assert.equal(d.dialogs[0].title, "Release NC program");
@@ -51,7 +51,7 @@ test("the release dialog sends the note, and an empty note sends an empty string
 
   const sent2 = [];
   const d2 = fakeDialogs([""]);
-  const ctx2 = loadFunctions(["ncNoteField", "releaseNcProgramFlow"], { openModal: d2.openModal, esc });
+  const ctx2 = loadFunctions(["ncNoteField", "releaseNcProgramFlow", "ncFailedChecksHTML"], { openModal: d2.openModal, esc });
   assert.equal(await ctx2.releaseNcProgramFlow(async b => { sent2.push(b); return {}; }), true);
   assert.deepEqual(plain(sent2), [{ note: "" }]);
 });
@@ -64,7 +64,7 @@ test("needs_acknowledge shows the server message and Release anyway resends with
     return { nc_program: {} };
   };
   const d = fakeDialogs(["checked on the shop floor", "checked on the shop floor"]);
-  const ctx = loadFunctions(["ncNoteField", "releaseNcProgramFlow"], { openModal: d.openModal, esc });
+  const ctx = loadFunctions(["ncNoteField", "releaseNcProgramFlow", "ncFailedChecksHTML"], { openModal: d.openModal, esc });
   assert.equal(await ctx.releaseNcProgramFlow(send), true);
   assert.deepEqual(plain(sent), [{ note: "checked on the shop floor" }, { note: "checked on the shop floor", acknowledge: true }]);
   assert.equal(d.dialogs.length, 2);
@@ -76,7 +76,7 @@ test("needs_acknowledge shows the server message and Release anyway resends with
 test("cancelling the release dialog or the Release anyway dialog sends nothing more", async () => {
   const sent = [];
   const cancelFirst = { openModal: async () => null };
-  const ctx = loadFunctions(["ncNoteField", "releaseNcProgramFlow"], { openModal: cancelFirst.openModal, esc });
+  const ctx = loadFunctions(["ncNoteField", "releaseNcProgramFlow", "ncFailedChecksHTML"], { openModal: cancelFirst.openModal, esc });
   assert.equal(await ctx.releaseNcProgramFlow(async b => sent.push(b)), false);
   assert.deepEqual(plain(sent), [], "cancel sends nothing");
 
@@ -89,7 +89,7 @@ test("cancelling the release dialog or the Release anyway dialog sends nothing m
     return null;
   };
   const send = async b => { sent2.push(b); throw errorWith("needs_acknowledge", "newer version"); };
-  const ctx2 = loadFunctions(["ncNoteField", "releaseNcProgramFlow"], { openModal, esc });
+  const ctx2 = loadFunctions(["ncNoteField", "releaseNcProgramFlow", "ncFailedChecksHTML"], { openModal, esc });
   assert.equal(await ctx2.releaseNcProgramFlow(send), false);
   assert.deepEqual(plain(sent2), [{ note: "n" }], "cancelling Release anyway sends no acknowledge");
 });
