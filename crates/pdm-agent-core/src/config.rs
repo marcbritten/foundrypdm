@@ -66,7 +66,7 @@ fn expand_value(v: &mut Value, home: Option<&Path>, what: &str, problems: &mut V
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
     /// The folder local copies go under. Use the same path on every PC.
@@ -103,6 +103,33 @@ pub struct AgentConfig {
     /// The PDM server (milestone M6). Without it, the PDM commands need `--dev-server DIR`.
     #[serde(default)]
     pub server: Option<ServerConfig>,
+    /// The always-running agent watches the server for check-outs made or undone elsewhere (the
+    /// web portal, another PC) and tells the user. Default on. Off: the agent renews and ends its
+    /// own check-outs as before, and tells no one about the others.
+    #[serde(default = "lease_watch_by_default")]
+    pub lease_watch: bool,
+}
+
+fn lease_watch_by_default() -> bool {
+    true
+}
+
+impl Default for AgentConfig {
+    /// The same as an empty configuration file: the lease watch is on.
+    fn default() -> Self {
+        AgentConfig {
+            local_root: None,
+            cam_jobs_dir: None,
+            shop_dir: None,
+            design_stamp_key: None,
+            floor_dir: None,
+            post_dir: None,
+            program_extension: None,
+            connectors: Vec::new(),
+            server: None,
+            lease_watch: true,
+        }
+    }
 }
 
 /// Where the PDM server is. The sign-in token is never in this file: `pdm-agent sign-in` puts it
@@ -267,6 +294,7 @@ impl AgentConfig {
             post_dir: None,
             program_extension: None,
             server: None,
+            lease_watch: true,
             connectors: vec![ConnectorConfig {
                 id: "solidcraft".into(),
                 kind: ConnectorKind::Solidcraft,
@@ -674,6 +702,15 @@ kind = "solidcraft"
         )
         .unwrap();
         assert_eq!(c.enabled().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["b"]);
+    }
+
+    #[test]
+    fn the_lease_watch_is_on_unless_the_configuration_turns_it_off() {
+        assert!(AgentConfig::default().lease_watch);
+        assert!(AgentConfig::default_config().lease_watch);
+        assert!(AgentConfig::from_toml("").unwrap().lease_watch);
+        assert!(!AgentConfig::from_toml("lease_watch = false").unwrap().lease_watch);
+        assert!(AgentConfig::from_toml("lease_watch = \"no\"").is_err());
     }
 
     #[test]

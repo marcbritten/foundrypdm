@@ -90,6 +90,7 @@ pdm-agent --config FILE login-start on | off | status
                      # window), which starts serve with that configuration; failures go to agent.log
 pdm-agent mcp        # the bridge an MCP client starts (stdio <-> the agent); change tools ask in the agent's prompt
                      # (pdm_cam_post posts a CAM job while the agent runs: shop_dir, checked posts, the prompt names them)
+pdm-agent take-over <file>   # take over your own check-out from the web portal or another PC. Asks first.
 pdm-agent action <name> [<file>] [--wait-secs N]
                      # one user action through the running agent, with no Allow prompt (the tray and the
                      # Explorer menu use it). It prints one JSON line. Exit 0: done. 1: refused. 4: the agent does not run.
@@ -99,6 +100,7 @@ pdm-agent [--config FILE] [--root DIR] shell-menu on | off | status
                      # off removes it, and the agent does not write it again until shell-menu on.
                      # With pdm_menu.dll beside the agent, the menu shows only the items that fit the selected files.
                      # Post program needs program_extension. post_dir sets its folder (agent.example.toml).
+                     # lease_watch = false turns off the watch for check-outs made elsewhere. The default is on.
 
 # MCP connectors: list a server's tools (to write a mapping), call one
 pdm-agent [--config FILE] mcp-tools <connector> | mcp-call <connector> <tool> [<json arguments>]

@@ -409,6 +409,16 @@ impl PdmTools<'_, '_> {
                 let out = self.workspace.check_out(&p).map_err(|e| e.to_string())?;
                 Ok(json!({"checked_out": p.as_str(), "version": out.number, "file": out.path.display().to_string(), "kept_changes_from_version": out.kept_changes_from}))
             }),
+            "pdm_take_over" => self.path(args).and_then(|p| {
+                let from = match self.workspace.lease_seen(&p) {
+                    Ok(pdm_agent_core::workspace::LeaseSeen::SameAccountElsewhere(h)) => Some(h),
+                    _ => None,
+                };
+                let question = crate::daemon::take_over_question(self.workspace.server(), &p, from.as_ref());
+                self.ask(question, by)?;
+                let out = self.workspace.take_over(&p).map_err(|e| e.to_string())?;
+                Ok(json!({"checked_out": p.as_str(), "version": out.number, "file": out.path.display().to_string(), "kept_changes_from_version": out.kept_changes_from}))
+            }),
             "pdm_check_in" => self.path(args).and_then(|p| {
                 let keep = flag("keep_checked_out");
                 self.ask(format!("Check in {p} as a new version{}?", if keep { ", keeping it checked out" } else { "" }), by)?;
@@ -783,6 +793,12 @@ pub fn tool_list() -> Vec<Tool> {
         tool("pdm_add", "Put a local file under the PDM as a new item. Asks the user.", schema(p(), &["path"]), false),
         tool("pdm_check_out", "Check out an item (writable, nobody else can check in). Asks the user.", schema(p(), &["path"]), false),
         tool(
+            "pdm_take_over",
+            "Take over your own check-out of an item from the web portal or another PC. Asks the user.",
+            schema(p(), &["path"]),
+            false,
+        ),
+        tool(
             "pdm_check_in",
             "Check in a checked-out item as a new version. Refused while its program has unsaved changes. Asks the user.",
             schema(json!({"path": path_arg(), "keep_checked_out": {"type": "boolean"}}), &["path"]),
@@ -982,6 +998,39 @@ mod tests {
         let out = tools.call("pdm_check_out", &json!({"path": "Hinge.sc"})).unwrap();
         assert!(!out.is_error, "{}", out.text);
         assert_eq!(asked.borrow().len(), 1, "an MCP client's check-out still asks once");
+    }
+
+    #[test]
+    fn pdm_take_over_asks_and_moves_the_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+        let hinge = ProjectPath::new("Hinge.sc").unwrap();
+        std::fs::write(ws.local_path(&hinge), b"hinge").unwrap();
+        ws.add(&hinge).unwrap();
+        let item = server.find(&hinge).unwrap().unwrap().id;
+        server.lease_as(&item, &Holder { user: me().user, host: "browser-pc".into() });
+        let mut reg = registry();
+        let asked = Rc::new(RefCell::new(Vec::new()));
+
+        // Refused: the lease stays on the other computer.
+        {
+            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(DenyAll), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into() };
+            let out = tools.call("pdm_take_over", &json!({"path": "Hinge.sc"})).unwrap();
+            assert!(out.is_error && out.text.contains("Denied") && out.text.contains("Nothing was changed"), "{}", out.text);
+        }
+        assert_eq!(server.find(&hinge).unwrap().unwrap().lease.unwrap().holder.host, "browser-pc");
+
+        // Allowed: the lease moves to this computer, and the question names where it was.
+        let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into() };
+        let out = tools.call("pdm_take_over", &json!({"path": "Hinge.sc"})).unwrap();
+        assert!(!out.is_error, "{}", out.text);
+        assert_eq!(asked.borrow().len(), 1, "{:?}", asked.borrow());
+        assert!(asked.borrow()[0].starts_with("An MCP client") && asked.borrow()[0].contains("Take over your check-out of Hinge.sc from browser-pc?"), "{:?}", asked.borrow());
+        assert_eq!(out.structured.unwrap()["checked_out"], "Hinge.sc");
+        assert_eq!(server.find(&hinge).unwrap().unwrap().lease.unwrap().holder.host, me().host);
+        assert!(ws.state().get(&hinge).unwrap().checked_out);
     }
 
     #[test]
