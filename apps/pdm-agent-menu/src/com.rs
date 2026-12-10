@@ -583,6 +583,7 @@ mod tests {
             sha256: "0".repeat(64),
             checked_out: false,
             design: Default::default(),
+            properties: Default::default(),
         });
         state.save(root).unwrap();
         for rel in ["Folder/Bracket.sc", "Folder/New.sc", "With Space/a b.sc", "With Space/c.sc"] {

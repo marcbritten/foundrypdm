@@ -678,6 +678,7 @@ impl<'s> Workspace<'s> {
     /// design stamp it carries.
     fn record(&mut self, path: &ProjectPath, version: &Version, checked_out: bool) {
         let design = self.design_of_local(path);
+        let properties = self.state.get(path).map(|f| f.properties.clone()).unwrap_or_default();
         self.state.put(LocalFile {
             path: path.clone(),
             item: version.item.clone(),
@@ -686,6 +687,7 @@ impl<'s> Workspace<'s> {
             sha256: version.sha256.clone(),
             checked_out,
             design,
+            properties,
         });
     }
 
