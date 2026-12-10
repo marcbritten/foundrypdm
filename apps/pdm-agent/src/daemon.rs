@@ -676,6 +676,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
         let mut monitor = crate::monitor::Monitor::default();
         ws.set_lock_conventions(registry.lock_conventions());
         ws.set_design_stamp(opts.config.design_stamp_key.clone(), registry.design_stamps());
+        ws.set_design_properties(if opts.config.design_properties { registry.design_properties() } else { Vec::new() });
         log_renewals(&ws.renew_leases(), status, log);
         with(status, |s| s.last_check = Some(utc_now()));
         states.set(status, log, "ready".into(), Some(user.clone()));
@@ -788,6 +789,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
                         });
                         states.set(status, log, "ready".into(), Some(user.clone()));
                         send_waiting_cam_records(tools.workspace, log);
+                        send_waiting_properties(tools.workspace, log);
                         warn_withdrawn(tools.workspace, &mut warned_withdrawn, status, log);
                         cam_duties(&mut tools, opts.config.runner.as_ref(), &mut cam_asks, status, log);
                         if opts.config.lease_watch {
@@ -1144,6 +1146,20 @@ fn send_waiting_cam_records(ws: &Workspace, log: &Log) {
             }
         }
         Err(e) => log.line(&format!("the CAM records couldn't be read: {e}")),
+    }
+}
+
+/// On the tick, with the server answering: send the design values that wait, and log what went.
+fn send_waiting_properties(ws: &mut Workspace, log: &Log) {
+    match ws.send_waiting_properties() {
+        Ok(sent) => {
+            for (path, note) in sent {
+                if !note.pushed.is_empty() {
+                    log.line(&format!("{path}: sent the design's values to the server: {}", note.pushed.join(", ")));
+                }
+            }
+        }
+        Err(e) => log.line(&format!("the waiting design values could not be sent: {e}")),
     }
 }
 

@@ -10,14 +10,17 @@ use pdm_agent_core::cam::{CamRecords, post_job, push_to_cam, refresh_jobs, shop_
 use pdm_agent_core::config::AgentConfig;
 use pdm_agent_core::connector::{Connector, Operation};
 use pdm_agent_core::paths::ProjectPath;
+use pdm_agent_core::props::{Conflict, Side, Step};
 use pdm_agent_core::registry::Registry;
 use pdm_agent_core::server::{Holder, MemoryServer, Server};
-use pdm_agent_core::workspace::{CheckIn, LeaseSeen, LocalState, Workspace};
+use pdm_agent_core::workspace::{CheckIn, LeaseSeen, LocalState, PropertiesView, Workspace, WorkspaceError};
+use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-pub const COMMANDS: [&str; 20] = [
-    "add", "checkout", "checkin", "undo-checkout", "take-over", "get", "status", "items", "split", "mcp", "cam-push", "cam-jobs", "cam-refresh", "cam-status",
-    "cam-post", "cam-programs", "cam-pull", "cam-queue", "cam-queue-sheet", "cam-queued",
+pub const COMMANDS: [&str; 21] = [
+    "add", "checkout", "checkin", "undo-checkout", "take-over", "get", "properties", "status", "items", "split", "mcp", "cam-push", "cam-jobs", "cam-refresh",
+    "cam-status", "cam-post", "cam-programs", "cam-pull", "cam-queue", "cam-queue-sheet", "cam-queued",
 ];
 
 /// Remove a flag from `args`; whether it was there.
@@ -109,6 +112,7 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
     let reg = registry(&config);
     ws.set_lock_conventions(reg.lock_conventions());
     ws.set_design_stamp(config.design_stamp_key.clone(), reg.design_stamps());
+    ws.set_design_properties(if config.design_properties { reg.design_properties() } else { Vec::new() });
     drop(reg);
     let err = |e: pdm_agent_core::workspace::WorkspaceError| Failure::Other(e.to_string());
 
@@ -126,8 +130,9 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
     match args.first().map(String::as_str) {
         Some("add") => {
             let path = target(&ws, &args)?;
-            let item = ws.add(&path).map_err(err)?;
+            let (item, note) = ws.add_with_note(&path).map_err(err)?;
             println!("added {path} as item {}, version 1 (now read-only)", item.id);
+            print_lines(&note.lines());
         }
         Some("checkout") => {
             let path = target(&ws, &args)?;
@@ -139,6 +144,7 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                     out.number
                 );
             }
+            print_lines(&out.properties.lines());
         }
         Some("checkin") => {
             let path = target(&ws, &args)?;
@@ -153,19 +159,30 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                 }
                 saved
             };
-            match ws.check_in(&path, &mut reg, &mut confirm, keep).map_err(|e| {
-                let hint = if matches!(e, pdm_agent_core::workspace::WorkspaceError::NotConfirmedSaved { .. }) {
-                    " (pass --saved to confirm it is saved)"
-                } else {
-                    ""
+            let mut choose = |p: &ProjectPath, conflicts: &[Conflict]| choose_on_terminal(p, conflicts);
+            let checked = ws.check_in_choosing(&path, &mut reg, &mut confirm, keep, &mut choose).map_err(|e| {
+                let hint = match &e {
+                    WorkspaceError::NotConfirmedSaved { .. } => " (pass --saved to confirm it is saved)",
+                    WorkspaceError::PropertyConflict { .. } if !std::io::stdin().is_terminal() => {
+                        " (run the check-in on a terminal to choose, or keep the same value in both places)"
+                    }
+                    _ => "",
                 };
                 Failure::Other(format!("{e}{hint}"))
-            })? {
+            })?;
+            let lines = checked.properties.lines();
+            match checked.result {
                 CheckIn::NewVersion(v) => {
                     println!("checked in {path} as version {}{}", v.number, if keep { ", still checked out" } else { " (now read-only)" })
                 }
                 CheckIn::Unchanged => println!("{path} was unchanged: no new version{}", if keep { "" } else { ", check-out given back" }),
             }
+            print_lines(&lines);
+        }
+        Some("properties") => {
+            let path = target(&ws, &args)?;
+            let view = ws.properties_view(&path).map_err(err)?;
+            print_properties(&view);
         }
         Some("undo-checkout") => {
             let path = target(&ws, &args)?;
@@ -218,6 +235,12 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                 }
                 if let Some(h) = s.leased_by {
                     notes.push(format!("checked out by {h}"));
+                }
+                if !s.properties_to_send.is_empty() {
+                    notes.push(waiting_properties(s.properties_to_send.len(), "to go to the server"));
+                }
+                if !s.properties_to_write.is_empty() {
+                    notes.push(waiting_properties(s.properties_to_write.len(), "to go into the design"));
                 }
                 println!("{}  v{}  {}", s.path, s.number, if notes.is_empty() { "up to date".into() } else { notes.join(", ") });
             }
@@ -455,6 +478,112 @@ fn ask_on_terminal(question: &str) -> bool {
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
+/// Prints each line with two spaces in front.
+fn print_lines(lines: &[String]) {
+    for line in lines {
+        println!("  {line}");
+    }
+}
+
+/// One line for the waiting design property keys: "1 design property waits ..." or "N design properties wait ...".
+fn waiting_properties(n: usize, tail: &str) -> String {
+    if n == 1 { format!("1 design property waits {tail}") } else { format!("{n} design properties wait {tail}") }
+}
+
+/// A design property text for a line: `none` when empty, else the text in quotes.
+fn quoted_text(text: &str) -> String {
+    if text.is_empty() { "none".into() } else { format!("\"{text}\"") }
+}
+
+/// The step's words for `properties`.
+fn step_words(step: Option<Step>) -> &'static str {
+    match step {
+        Some(Step::Agree) => "same",
+        Some(Step::Push) => "send to the server",
+        Some(Step::Pull) => "write into the design",
+        Some(Step::Conflict) => "ask at check-in",
+        None => "not known",
+    }
+}
+
+/// `pdm-agent properties <file>`: the design properties of one item on both sides, and what the next
+/// check-out or check-in does with each key.
+fn print_properties(view: &PropertiesView) {
+    if !view.on {
+        println!("design properties are not copied for {} (no connector reads them, or design_properties is off)", view.path);
+        return;
+    }
+    println!("{}: design properties", view.path);
+    for k in &view.keys {
+        let text = |t: &Option<String>| match t {
+            Some(t) => quoted_text(t),
+            None => "not read".into(),
+        };
+        let mut line = format!(
+            "  {}: design {}, server {}, agreed {}, next: {}",
+            k.key,
+            text(&k.design),
+            text(&k.server),
+            text(&k.agreed),
+            step_words(k.step)
+        );
+        if let Some(w) = &k.waiting_push {
+            line.push_str(&format!(" (waits to go to the server: {})", quoted_text(w)));
+        }
+        if let Some(w) = &k.waiting_pull {
+            line.push_str(&format!(" (waits to go into the design: {})", quoted_text(w)));
+        }
+        if let Some(why) = &k.skipped {
+            line.push_str(&format!(" (not copied: {why})"));
+        }
+        println!("{line}");
+    }
+    let number = |t: &Option<String>| match t {
+        Some(t) if !t.is_empty() => format!("\"{t}\""),
+        _ => "none".into(),
+    };
+    let expression = if view.part_number_expression { " (follows an expression)" } else { "" };
+    println!("  part number: design {}, item {}{expression}", number(&view.design_part_number), number(&view.item_part_number));
+    for note in &view.notes {
+        println!("  {note}");
+    }
+}
+
+/// The terminal's choice for keys that changed in the design and on the server: `d` keeps the design's
+/// value, `s` the server's, and anything else cancels the check-in. `PDM_AGENT_APPROVAL=deny` cancels
+/// without asking.
+fn choose_on_terminal(path: &ProjectPath, conflicts: &[Conflict]) -> Option<BTreeMap<String, Side>> {
+    use std::io::{BufRead, Write};
+    if std::env::var("PDM_AGENT_APPROVAL").as_deref() == Ok("deny") {
+        return None;
+    }
+    println!("These design properties of {path} changed in the design and on the server:");
+    for c in conflicts {
+        println!("  {}: design \"{}\", server \"{}\"", c.key, c.design, c.server);
+    }
+    let mut chosen = BTreeMap::new();
+    for c in conflicts {
+        print!("Keep the design's value of {} (d), the server's value (s), or cancel the check-in (c)? [d/s/C] ", c.key);
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if std::io::stdin().lock().read_line(&mut line).is_err() {
+            return None;
+        }
+        chosen.insert(c.key.clone(), side_from_answer(&line)?);
+    }
+    Some(chosen)
+}
+
+/// The side that a terminal answer names: `d` or `design` the design, `s` or `server` the server. Any other
+/// answer (also an empty line) is `None`, which cancels.
+fn side_from_answer(answer: &str) -> Option<Side> {
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "d" | "design" => Some(Side::Design),
+        "s" | "server" => Some(Side::Server),
+        _ => None,
+    }
+}
+
 /// `pdm-agent mcp`: serve the PDM's MCP tools on stdio until the client closes it. Change tools
 /// ask the user in a dialog; `PDM_AGENT_APPROVAL=deny` refuses them all (for computers with no one
 /// at the screen, and for tests). There is no setting that allows them all.
@@ -579,5 +708,16 @@ mod tests {
 
         let only_disabled = AgentConfig::from_toml("[[connector]]\nid = \"old\"\nkind = \"solidcraft\"\nenabled = false\ncli = \"C:/Old/solidcraft-cli.exe\"\n").unwrap();
         assert_eq!(solidcraft_cli(&only_disabled), PathBuf::from("solidcraft-cli"));
+    }
+
+    #[test]
+    fn the_terminal_answer_keeps_a_side_or_cancels() {
+        assert_eq!(side_from_answer("d\n"), Some(Side::Design));
+        assert_eq!(side_from_answer("design"), Some(Side::Design));
+        assert_eq!(side_from_answer(" S \n"), Some(Side::Server));
+        assert_eq!(side_from_answer("server\r\n"), Some(Side::Server));
+        assert_eq!(side_from_answer("\n"), None, "an empty line cancels");
+        assert_eq!(side_from_answer("c\n"), None);
+        assert_eq!(side_from_answer("yes\n"), None);
     }
 }
