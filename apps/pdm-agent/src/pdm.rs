@@ -183,7 +183,7 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                 _ => None,
             };
             let question = crate::daemon::take_over_question(ws.server(), &path, from.as_ref());
-            if !terminal_approver().confirm(&question) {
+            if !ask_on_terminal(&question) {
                 return Err(Failure::Other(format!("take-over of {path} canceled: nothing changed")));
             }
             ws.take_over(&path).map_err(err)?;
@@ -412,6 +412,22 @@ fn terminal_approver() -> Box<dyn Approver> {
         Ok("deny") => Box::new(DenyAll),
         _ => Box::new(Dialog),
     }
+}
+
+/// A question for the user who typed the command, answered on the terminal with y or n. No answer
+/// is no. `PDM_AGENT_APPROVAL=deny` answers no without asking.
+fn ask_on_terminal(question: &str) -> bool {
+    use std::io::{BufRead, Write};
+    if std::env::var("PDM_AGENT_APPROVAL").as_deref() == Ok("deny") {
+        return false;
+    }
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().lock().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// `pdm-agent mcp`: serve the PDM's MCP tools on stdio until the client closes it. Change tools
