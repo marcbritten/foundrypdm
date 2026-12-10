@@ -177,6 +177,11 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/laser-nests/{id}/rerun", Editor),
     // Ending a background job: queued ones settle at once, running ones are killed by the worker.
     ("POST", "/jobs/{id}/cancel", Editor),
+    // Agent jobs: queue, claim, report progress, and finish. The agent of an editor runs them.
+    ("POST", "/jobs", Editor),
+    ("POST", "/jobs/claim", Editor),
+    ("POST", "/jobs/{id}/progress", Editor),
+    ("POST", "/jobs/{id}/finish", Editor),
     // Users, tokens and settings. Host-wide settings need a host admin, as the handler checks.
     ("POST", "/users", Admin),
     ("POST", "/users/invite", Admin),

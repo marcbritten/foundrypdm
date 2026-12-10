@@ -540,6 +540,43 @@ job's process when the job is ended.
   and what is imported so far stands. The link's status settles to `cancelled`. **404** when no
   folder is linked; **409** when no sync is running.
 
+#### Agent jobs
+An agent job is a job that a signed-in desktop agent runs. The server worker never takes it. Its row
+has `runner: "agent"`. A call that queues, claims or reports on a job needs the editor role. Agent jobs
+are listed as `agent_jobs` in `GET /capabilities`.
+- `POST /jobs` (editor) with `{ kind, pool, payload?, max_attempts? }` → `201 { job }`. Queues a job for
+  the agents of `pool`. `kind` is 1 to 64 characters. It starts with a lowercase letter or digit, uses only
+  `a-z`, `0-9`, `.`, `-` and `_`, and has at least one `.` (for example `cam.build`). `payload` is a JSON
+  object of at most 65536 bytes, `{}` by default. `max_attempts` is 1 to 10, 3 by default.
+- `POST /jobs/claim` (editor) with `{ pool, kinds, lease_seconds? }` → `200 { job }` or `{ job: null }`.
+  Claims the oldest queued job of `pool` whose kind is in `kinds`. `kinds` lists 1 to 20 kinds.
+  `lease_seconds` is 10 to 3600, 300 by default. The claimed job is `running`, its `claimed_by` is the
+  caller and its progress is 0. Before it claims, the call settles the expired leases of the organization.
+- `POST /jobs/{id}/progress` (editor) with `{ progress?, note?, lease_seconds? }` → `200 { job,
+  cancel_requested }`. Sets the progress (0 to 100) and the note (at most 200 characters), and renews the
+  lease. `cancel_requested` is `true` once the job was asked to end. The agent stops its work then and
+  calls the finish route.
+- `POST /jobs/{id}/finish` (editor) with `{ ok, result?, error? }` → `200 { job }`. `ok: true` settles the
+  job to `done` at 100 percent, and `result` is stored on the job. `ok: false` settles it to `failed`,
+  and `error` is stored as `last_error` (at most 2000 characters). A job that was asked to end settles to
+  `cancelled` whatever `ok` says.
+- The progress and finish routes answer **404** for a job of another organization or an unknown job. They
+  answer **409** when the job is not running under the caller, for example when its lease ran out or
+  another agent holds it. The message gives the job's status.
+- **Lease rule.** A claim or a progress report sets `lease_until`. When it passes, the job goes back to
+  `queued` and its attempts count goes up by one. Once the attempts reach `max_attempts`, the job fails
+  instead, with `last_error` set to a message that says the lease ran out. The worker and the claim route
+  settle expired leases.
+- **Cancel.** `POST /jobs/{id}/cancel` works for agent jobs as for server jobs. A queued job settles to
+  `cancelled` at once. A running job gets `cancel_requested`, and its agent learns of it from the next
+  progress answer.
+- The job fields `runner`, `pool`, `lease_until`, `requested_by`, `claimed_by` and `result` are added to
+  **Job**. `runner` is `server` or `agent`, `pool` is the agent pool (empty for server jobs), and `result`
+  is a JSON object or `null`.
+- The audit trail records `job.queued`, `job.started`, `job.finished`, `job.failed` and `job.cancelled`
+  for agent jobs (object type `job`, so the activity feeds leave them out). A lease that ran out records
+  `job.queued` with `reason: "lease_expired"`, or `job.failed` or `job.cancelled`.
+
 ## Gaps (roadmap)
 - **Pagination** on list endpoints (currently unbounded).
 - **Comments** (`GET/POST /items/{id}/comments`) — schema exists (0004), API not exposed.

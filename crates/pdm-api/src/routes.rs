@@ -430,6 +430,7 @@ pub const API_VERSION: u32 = 1;
 /// is listed only when company sign-in (OIDC) is configured.
 pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
     let mut features = vec![
+        "agent_jobs",
         "device_sign_in",
         "events_stream",
         "item_paths",
@@ -3914,6 +3915,267 @@ pub async fn cancel_job_handler(
     )
     .await?;
     Ok(Json(serde_json::json!({"job":job})))
+}
+
+/// The most a job payload or result may weigh, once serialized.
+const AGENT_JOB_JSON_MAX_BYTES: usize = 65_536;
+
+/// Check a job kind for an agent job: 1 to 64 characters, starts with a lowercase letter or
+/// digit, uses only lowercase letters, digits, `.`, `-` and `_`, and has at least one `.`.
+fn check_agent_kind(kind: &str) -> Result<(), PdmError> {
+    let valid = (1..=64).contains(&kind.len())
+        && kind.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && kind
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_'))
+        && kind.contains('.');
+    if valid {
+        Ok(())
+    } else {
+        Err(PdmError::BadRequest(
+            "kind must be 1 to 64 characters, start with a lowercase letter or digit, use only a-z, 0-9, '.', '-' and '_', and contain a '.'".into(),
+        ))
+    }
+}
+
+/// Check an agent pool name: 1 to 64 characters, starts with a lowercase letter or digit, and
+/// uses only lowercase letters, digits, `.`, `-` and `_`.
+fn check_agent_pool(pool: &str) -> Result<(), PdmError> {
+    let valid = (1..=64).contains(&pool.len())
+        && pool.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && pool
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_'));
+    if valid {
+        Ok(())
+    } else {
+        Err(PdmError::BadRequest(
+            "pool must be 1 to 64 characters, start with a lowercase letter or digit, and use only a-z, 0-9, '.', '-' and '_'".into(),
+        ))
+    }
+}
+
+/// Check the list of kinds an agent asks to claim: 1 to 20 valid kinds.
+fn check_agent_kinds(kinds: &[String]) -> Result<(), PdmError> {
+    if !(1..=20).contains(&kinds.len()) {
+        return Err(PdmError::BadRequest("kinds must list 1 to 20 kinds".into()));
+    }
+    kinds.iter().try_for_each(|k| check_agent_kind(k))
+}
+
+/// Check that a payload or result is a JSON object of at most 65536 bytes.
+fn check_agent_json_object(field: &str, value: &serde_json::Value) -> Result<(), PdmError> {
+    if !value.is_object() {
+        return Err(PdmError::BadRequest(format!("{field} must be a JSON object")));
+    }
+    let size = serde_json::to_vec(value).map(|b| b.len()).unwrap_or(usize::MAX);
+    if size > AGENT_JOB_JSON_MAX_BYTES {
+        return Err(PdmError::BadRequest(format!(
+            "{field} must be at most {AGENT_JOB_JSON_MAX_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// The lease a claim or progress report asks for: 10 to 3600 seconds, 300 by default.
+fn check_agent_lease(seconds: Option<i64>) -> Result<i64, PdmError> {
+    match seconds {
+        None => Ok(300),
+        Some(n) if (10..=3600).contains(&n) => Ok(n),
+        Some(_) => Err(PdmError::BadRequest(
+            "lease_seconds must be from 10 to 3600".into(),
+        )),
+    }
+}
+
+/// The progress a runner reports: 0 to 100.
+fn check_agent_progress(progress: Option<i64>) -> Result<Option<i16>, PdmError> {
+    match progress {
+        None => Ok(None),
+        Some(p) if (0..=100).contains(&p) => Ok(Some(p as i16)),
+        Some(_) => Err(PdmError::BadRequest("progress must be from 0 to 100".into())),
+    }
+}
+
+/// The answer when a progress or finish report changes no row: 404 for a job the org does not
+/// have, else 409 with the job's status.
+async fn agent_job_not_held(state: &AppState, id: Uuid, org: Uuid) -> AppError {
+    match pdm_db::get_job(&state.pool, id, org).await {
+        Ok(None) => AppError(PdmError::NotFound("job".into())),
+        Ok(Some(job)) => AppError(PdmError::Conflict(format!(
+            "the job is {}, or another runner holds it",
+            job.status
+        ))),
+        Err(e) => AppError(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CreateAgentJobReq {
+    pub kind: String,
+    pub pool: String,
+    #[serde(default)]
+    pub payload: Option<serde_json::Value>,
+    #[serde(default)]
+    pub max_attempts: Option<i32>,
+}
+
+#[derive(Deserialize)]
+pub struct ClaimAgentJobReq {
+    pub pool: String,
+    pub kinds: Vec<String>,
+    #[serde(default)]
+    pub lease_seconds: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub struct AgentJobProgressReq {
+    #[serde(default)]
+    pub progress: Option<i64>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub lease_seconds: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub struct FinishAgentJobReq {
+    pub ok: bool,
+    #[serde(default)]
+    pub result: Option<serde_json::Value>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// POST /jobs: queue a job for a desktop agent in a pool. The server worker never runs it.
+pub async fn create_agent_job_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Json(body): Json<CreateAgentJobReq>,
+) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
+    let user = require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    check_agent_kind(&body.kind)?;
+    check_agent_pool(&body.pool)?;
+    let payload = body.payload.unwrap_or_else(|| serde_json::json!({}));
+    check_agent_json_object("payload", &payload)?;
+    let max_attempts = match body.max_attempts {
+        None => 3,
+        Some(n) if (1..=10).contains(&n) => n,
+        Some(_) => {
+            return Err(AppError(PdmError::BadRequest(
+                "max_attempts must be from 1 to 10".into(),
+            )));
+        }
+    };
+    let job = pdm_db::enqueue_agent_job(
+        &state.pool,
+        org,
+        &body.kind,
+        &body.pool,
+        &payload,
+        user.id,
+        max_attempts,
+    )
+    .await?;
+    pdm_db::record_agent_job_event(&state.pool, &job, Some(user.id), "job.queued", serde_json::json!({}))
+        .await;
+    Ok((StatusCode::CREATED, Json(serde_json::json!({"job": job}))))
+}
+
+/// POST /jobs/claim: an agent asks for the oldest queued job of its pool that it can run. Expired
+/// leases are settled first. Answers `{"job": null}` when nothing matches.
+pub async fn claim_agent_job_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Json(body): Json<ClaimAgentJobReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    check_agent_pool(&body.pool)?;
+    check_agent_kinds(&body.kinds)?;
+    let lease = check_agent_lease(body.lease_seconds)?;
+    let settled = pdm_db::settle_expired_agent_leases(&state.pool, Some(org)).await?;
+    for job in &settled {
+        pdm_db::record_lease_settle_event(&state.pool, job, Some(user.id)).await;
+    }
+    let job = pdm_db::claim_agent_job(&state.pool, org, user.id, &body.pool, &body.kinds, lease)
+        .await?;
+    if let Some(job) = &job {
+        pdm_db::record_agent_job_event(&state.pool, job, Some(user.id), "job.started", serde_json::json!({}))
+            .await;
+    }
+    Ok(Json(serde_json::json!({"job": job})))
+}
+
+/// POST /jobs/{id}/progress: an agent reports how far its job is and renews the lease. The answer
+/// says whether an end was asked for, so the agent can stop its work.
+pub async fn agent_job_progress_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<AgentJobProgressReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    let progress = check_agent_progress(body.progress)?;
+    let lease = check_agent_lease(body.lease_seconds)?;
+    let Some(job) = pdm_db::agent_job_progress(
+        &state.pool,
+        org,
+        id,
+        user.id,
+        progress,
+        body.note.as_deref(),
+        lease,
+    )
+    .await?
+    else {
+        return Err(agent_job_not_held(&state, id, org).await);
+    };
+    let cancel_requested = job.cancel_requested;
+    Ok(Json(serde_json::json!({"job": job, "cancel_requested": cancel_requested})))
+}
+
+/// POST /jobs/{id}/finish: an agent reports the end of its job, with a result or an error. A job
+/// that was ended while it ran settles to `cancelled`.
+pub async fn finish_agent_job_handler(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<FinishAgentJobReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    if let Some(result) = &body.result {
+        check_agent_json_object("result", result)?;
+    }
+    let error = body.error.unwrap_or_default();
+    let Some(job) = pdm_db::finish_agent_job(
+        &state.pool,
+        org,
+        id,
+        user.id,
+        body.ok,
+        body.result.as_ref(),
+        &error,
+    )
+    .await?
+    else {
+        return Err(agent_job_not_held(&state, id, org).await);
+    };
+    match job.status.as_str() {
+        "done" => {
+            pdm_db::record_agent_job_event(&state.pool, &job, Some(user.id), "job.finished", serde_json::json!({}))
+                .await
+        }
+        "cancelled" => {
+            pdm_db::record_agent_job_event(&state.pool, &job, Some(user.id), "job.cancelled", serde_json::json!({}))
+                .await
+        }
+        _ => pdm_db::record_lease_settle_event(&state.pool, &job, Some(user.id)).await,
+    }
+    Ok(Json(serde_json::json!({"job": job})))
 }
 
 /// Render a PNG thumbnail response from a version's recorded thumbnail blob.
@@ -10665,6 +10927,9 @@ pub fn api_router() -> Router<AppState> {
         .route("/versions/{version_id}/preview", post(regenerate_preview))
         .route("/jobs/{id}", get(get_job_handler))
         .route("/jobs/{id}/cancel", post(cancel_job_handler))
+        .route("/jobs/claim", post(claim_agent_job_handler))
+        .route("/jobs/{id}/progress", post(agent_job_progress_handler))
+        .route("/jobs/{id}/finish", post(finish_agent_job_handler))
         .route("/search", get(search))
         .route("/audit", get(audit))
         .route("/events/stream", get(crate::events::stream))
@@ -10683,7 +10948,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/users/{user_id}/sso-link/confirm", post(confirm_sso_link_handler))
         .route("/users/{user_id}/host-admin", put(set_host_admin_handler))
         .route("/host-admins", get(list_host_admins_handler))
-        .route("/jobs", get(list_jobs_handler))
+        .route("/jobs", get(list_jobs_handler).post(create_agent_job_handler))
         .route(
             "/approvals",
             get(list_approvals_handler).post(create_approval_request_handler),
@@ -10893,6 +11158,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn agent_job_kinds_and_pools_are_checked() {
+        for ok in ["cam.build", "design.analyze", "a1.b-2_c.d"] {
+            assert!(super::check_agent_kind(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "CAM.build", "cam", ".cam", "-cam.build", "cam build.x", "cam.Build"] {
+            assert!(super::check_agent_kind(bad).is_err(), "{bad}");
+        }
+        assert!(super::check_agent_kind(&format!("a.{}", "b".repeat(62))).is_ok());
+        assert!(super::check_agent_kind(&format!("a.{}", "b".repeat(63))).is_err());
+        assert!(super::check_agent_pool("cam-e2e-1.a").is_ok());
+        assert!(super::check_agent_pool("").is_err());
+        assert!(super::check_agent_pool("Cam").is_err());
+        assert!(super::check_agent_pool("cam pool").is_err());
+        assert!(super::check_agent_pool(&"p".repeat(65)).is_err());
+        let err = super::check_agent_kind("CAM").err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains("kind"), "the message names the field: {err}");
+    }
+
+    #[test]
+    fn agent_job_kind_lists_and_json_are_checked() {
+        let one = vec!["cam.build".to_string()];
+        assert!(super::check_agent_kinds(&one).is_ok());
+        assert!(super::check_agent_kinds(&[]).is_err());
+        assert!(super::check_agent_kinds(&vec!["cam.build".to_string(); 21]).is_err());
+        assert!(super::check_agent_kinds(&["CAM".to_string()]).is_err());
+        assert!(super::check_agent_json_object("payload", &serde_json::json!({"a": 1})).is_ok());
+        assert!(super::check_agent_json_object("payload", &serde_json::json!([1])).is_err());
+        assert!(super::check_agent_json_object("payload", &serde_json::json!("x")).is_err());
+        let big = serde_json::json!({ "s": "x".repeat(super::AGENT_JOB_JSON_MAX_BYTES) });
+        let err = super::check_agent_json_object("result", &big).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains("result"), "the message names the field: {err}");
+    }
+
+    #[test]
+    fn agent_job_leases_and_progress_are_checked() {
+        assert_eq!(super::check_agent_lease(None).ok(), Some(300));
+        assert_eq!(super::check_agent_lease(Some(10)).ok(), Some(10));
+        assert_eq!(super::check_agent_lease(Some(3600)).ok(), Some(3600));
+        assert!(super::check_agent_lease(Some(9)).is_err());
+        assert!(super::check_agent_lease(Some(3601)).is_err());
+        assert_eq!(super::check_agent_progress(None).ok(), Some(None));
+        assert_eq!(super::check_agent_progress(Some(100)).ok(), Some(Some(100)));
+        assert!(super::check_agent_progress(Some(101)).is_err());
+        assert!(super::check_agent_progress(Some(-1)).is_err());
+    }
+
     /// Company sign-in is listed only when it is configured. Both lists are sorted, have no
     /// duplicates and always name `events_stream`.
     #[test]
@@ -10906,6 +11218,13 @@ mod tests {
     fn capability_features_lists_unresolved_references() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"unresolved_references"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_agent_jobs() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"agent_jobs"));
         }
     }
 
