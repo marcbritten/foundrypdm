@@ -14,4 +14,5 @@ pub mod channel;
 pub mod connector;
 pub mod lockfile;
 pub mod split;
+pub mod props;
 pub mod stamp;

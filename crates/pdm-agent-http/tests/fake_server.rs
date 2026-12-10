@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use pdm_agent_core::paths::ProjectPath;
-use pdm_agent_core::server::{CamEvent, CamFileRef, CamPieceRef, CamRecord, EditLine, Holder, Link, Server, ServerError};
+use pdm_agent_core::server::{CamEvent, CamFileRef, CamPieceRef, CamRecord, EditLine, Holder, ItemFields, Link, Server, ServerError};
 use pdm_agent_core::workspace::Workspace;
 use pdm_agent_solidcraft::split::flow::{SplitCli, split_design};
 use pdm_agent_http::HttpServer;
@@ -1700,3 +1700,168 @@ fn a_step_jobs_records_pass() {
     upstream_only(&fake);
 }
 
+
+/// A server that takes an add at `Job/part.sc`. `POST /items/by-path` answers `posted`, and
+/// `GET /items/by-path` answers `resumed`. `GET /items/{ITEM}` is upstream's item with the part
+/// number `part_number`. The second value keeps each POST body.
+fn add_fake(posted: (u16, serde_json::Value), resumed: serde_json::Value, part_number: &'static str) -> (Fake, Arc<Mutex<Vec<serde_json::Value>>>) {
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&bodies);
+    let mut item = upstream_item(Some("Job/part.sc"));
+    item["item"]["part_number"] = serde_json::json!(part_number);
+    let fake = serve(Arc::new(move |method, p, body| match (method, p) {
+        (_, "/me") => me(),
+        ("POST", "/items/by-path") => {
+            kept.lock().unwrap().push(serde_json::from_slice(body).unwrap());
+            json(posted.0, posted.1.clone())
+        }
+        ("GET", p) if p.starts_with("/items/by-path?path=Job/part.sc") => json(200, resumed.clone()),
+        ("GET", p) if p == format!("/items/{ITEM}") => json(200, item.clone()),
+        ("POST", p) if p == format!("/items/{ITEM}/checkout") => json(200, serde_json::json!({ "lock": { "acquired_at": "2026-12-08T10:00:00Z" } })),
+        ("PUT", "/blobs") => json(200, serde_json::json!({ "blob": { "sha256": sha(b"new") } })),
+        ("POST", p) if p == format!("/items/{ITEM}/checkin") => json(
+            200,
+            serde_json::json!({ "version": { "id": V3, "file_id": FILE_ID, "seq": 3, "committed_at": "2026-12-08T11:00:00Z" } }),
+        ),
+        _ => no_route(),
+    }));
+    (fake, bodies)
+}
+
+#[test]
+fn an_add_sends_its_part_number_and_description() {
+    let answer = (200, serde_json::json!({ "item": { "id": ITEM, "part_number": "ACME-7" }, "head_version": null, "path": "Job/part.sc" }));
+    let (fake, bodies) = add_fake(answer, serde_json::json!({}), "ACME-7");
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    let fields = ItemFields { part_number: Some("ACME-7".into()), description: Some("Bracket".into()) };
+    let mut firsts = Vec::new();
+    let item = server
+        .add_numbered(&ProjectPath::new("Job/part.sc").unwrap(), &holder, &[], &fields, &mut |number| {
+            firsts.push(number.to_string());
+            Ok(b"new".to_vec())
+        })
+        .unwrap();
+    assert_eq!(item.id, ITEM);
+    assert_eq!(firsts, vec!["ACME-7".to_string()]);
+    let sent = bodies.lock().unwrap()[0].clone();
+    assert_eq!(sent, serde_json::json!({ "path": "Job/part.sc", "part_number": "ACME-7", "description": "Bracket" }));
+}
+
+#[test]
+fn an_add_with_no_fields_sends_neither() {
+    let (fake, bodies) = add_fake((200, serde_json::json!({ "item": { "id": ITEM } })), serde_json::json!({}), "ACME-8");
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    server.add(&ProjectPath::new("Job/part.sc").unwrap(), b"new", &holder, &[]).unwrap();
+    let sent = bodies.lock().unwrap()[0].clone();
+    assert_eq!(sent, serde_json::json!({ "path": "Job/part.sc" }));
+}
+
+#[test]
+fn the_server_number_goes_to_first() {
+    let answer = (200, serde_json::json!({ "item": { "id": ITEM, "part_number": "BE-000012" }, "head_version": null, "path": "Job/part.sc" }));
+    let (fake, bodies) = add_fake(answer, serde_json::json!({}), "BE-000012");
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    let mut firsts = Vec::new();
+    server
+        .add_numbered(&ProjectPath::new("Job/part.sc").unwrap(), &holder, &[], &ItemFields::default(), &mut |number| {
+            firsts.push(number.to_string());
+            Ok(b"new".to_vec())
+        })
+        .unwrap();
+    assert_eq!(firsts, vec!["BE-000012".to_string()]);
+    assert_eq!(bodies.lock().unwrap()[0], serde_json::json!({ "path": "Job/part.sc" }));
+}
+
+#[test]
+fn a_resumed_add_reads_the_number_from_the_item() {
+    let taken = (409, serde_json::json!({ "error": { "code": "conflict", "reason": "path_taken", "message": "conflict: path taken" } }));
+    let resumed = serde_json::json!({ "item": { "id": ITEM, "owner_id": ME }, "head_version": null, "path": "Job/part.sc" });
+    let (fake, _) = add_fake(taken, resumed, "BE-000013");
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    let mut firsts = Vec::new();
+    let item = server
+        .add_numbered(&ProjectPath::new("Job/part.sc").unwrap(), &holder, &[], &ItemFields::default(), &mut |number| {
+            firsts.push(number.to_string());
+            Ok(b"new".to_vec())
+        })
+        .unwrap();
+    assert_eq!(item.id, ITEM);
+    assert_eq!(firsts, vec!["BE-000013".to_string()]);
+}
+
+#[test]
+fn a_failed_first_sends_nothing_more() {
+    let answer = (200, serde_json::json!({ "item": { "id": ITEM, "part_number": "ACME-9" }, "head_version": null, "path": "Job/part.sc" }));
+    let (fake, _) = add_fake(answer, serde_json::json!({}), "ACME-9");
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    let err = server
+        .add_numbered(&ProjectPath::new("Job/part.sc").unwrap(), &holder, &[], &ItemFields::default(), &mut |_| Err("the write failed".into()))
+        .err()
+        .unwrap();
+    assert_eq!(err, ServerError::Other("the write failed".into()));
+    let seen = fake.seen.lock().unwrap().clone();
+    assert!(seen.contains(&"POST /items/by-path".to_string()), "{seen:?}");
+    assert!(!seen.iter().any(|s| s.contains("/checkout") || s.contains("/blobs") || s.contains("/checkin")), "{seen:?}");
+}
+
+#[test]
+fn item_fields_and_description() {
+    let bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&bodies);
+    let mut item = upstream_item(Some("Job/part.sc"));
+    item["item"]["part_number"] = serde_json::json!("ACME-7");
+    item["item"]["description"] = serde_json::json!("Bracket");
+    let fake = serve(Arc::new(move |method, p, body| match (method, p) {
+        (_, "/me") => me(),
+        ("GET", p) if p == format!("/items/{ITEM}") => json(200, item.clone()),
+        ("PUT", p) if p == format!("/items/{ITEM}") => {
+            kept.lock().unwrap().push(serde_json::from_slice(body).unwrap());
+            json(200, serde_json::json!({ "item": { "id": ITEM } }))
+        }
+        _ => no_route(),
+    }));
+    let server = connect(&fake);
+    assert_eq!(
+        server.item_fields(ITEM).unwrap(),
+        ItemFields { part_number: Some("ACME-7".into()), description: Some("Bracket".into()) }
+    );
+    server.set_description(ITEM, "New").unwrap();
+    assert_eq!(bodies.lock().unwrap().clone(), vec![serde_json::json!({ "description": "New" })]);
+    assert!(fake.seen.lock().unwrap().contains(&format!("PUT /items/{ITEM}")));
+}
+
+/// A server whose part-number list has two pages. Page 1 holds "ACME-10" and "acme-1", and page 2
+/// holds `second`. Both pages say `has_more` as the server does.
+fn taken_fake(second: &'static str) -> Fake {
+    serve(Arc::new(move |_, p, _| match p {
+        "/me" => me(),
+        "/items?q=ACME-1&include_archived=true&limit=200&page=1" => json(
+            200,
+            serde_json::json!({ "items": [ { "id": "a", "part_number": "ACME-10" }, { "id": "b", "part_number": "acme-1" } ], "page": 1, "limit": 200, "total": 3, "has_more": true }),
+        ),
+        "/items?q=ACME-1&include_archived=true&limit=200&page=2" => json(
+            200,
+            serde_json::json!({ "items": [ { "id": "c", "part_number": second } ], "page": 2, "limit": 200, "total": 3, "has_more": false }),
+        ),
+        _ => no_route(),
+    }))
+}
+
+#[test]
+fn a_part_number_is_compared_exactly_over_every_page() {
+    let fake = taken_fake("ACME-1");
+    let server = connect(&fake);
+    assert!(server.part_number_taken("ACME-1").unwrap());
+    let seen = fake.seen.lock().unwrap().clone();
+    assert!(seen.contains(&"GET /items?q=ACME-1&include_archived=true&limit=200&page=1".to_string()), "{seen:?}");
+    assert!(seen.contains(&"GET /items?q=ACME-1&include_archived=true&limit=200&page=2".to_string()), "{seen:?}");
+
+    let fake = taken_fake("ACME-11");
+    let server = connect(&fake);
+    assert!(!server.part_number_taken("ACME-1").unwrap());
+}

@@ -243,6 +243,10 @@ impl Connector for SolidCraftConnector {
         Some(Arc::new(crate::stamp::SolidCraftStamp::new(self.cli.clone(), self.info.extensions.clone())))
     }
 
+    fn design_properties(&self) -> Option<Arc<dyn pdm_agent_core::props::DesignProperties>> {
+        Some(Arc::new(crate::props::SolidCraftProperties::new(self.cli.clone(), self.info.extensions.clone())))
+    }
+
     fn lock_convention(&self) -> Option<Arc<dyn LockConvention>> {
         Some(Arc::new(SolidCraftLocks))
     }
