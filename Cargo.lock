@@ -2377,6 +2377,7 @@ dependencies = [
 name = "pdm-agent-http"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "pdm-agent-core",
  "pdm-agent-solidcraft",
  "rustls",

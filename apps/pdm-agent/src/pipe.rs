@@ -4,7 +4,7 @@
 //!   network clients are refused. The first instance is created with "first instance only", so a
 //!   name someone else already holds is reported, never shared.
 //! - **Proof both ways:** the agent writes a fresh random token to a file in the user's data
-//!   folder (`%LOCALAPPDATA%\pdm-agent`, or `PDM_AGENT_DATA_DIR`). Each side proves it can read
+//!   folder (`%LOCALAPPDATA%\pdm-agent` on Windows, `~/.local/share/pdm-agent` elsewhere, or `PDM_AGENT_DATA_DIR`). Each side proves it can read
 //!   that file with an HMAC-SHA256 over the other side's random nonce. The token itself never
 //!   crosses the pipe, so a program squatting on the name learns nothing, and the bridge refuses
 //!   to talk to it.
@@ -38,15 +38,9 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// From `PDM_AGENT_DATA_DIR`, else `%LOCALAPPDATA%\pdm-agent`.
+    /// From `PDM_AGENT_DATA_DIR`, else the default data folder (see `paths::default_data_dir`).
     pub fn from_env() -> io::Result<Endpoint> {
-        let dir = match std::env::var_os("PDM_AGENT_DATA_DIR").filter(|v| !v.is_empty()) {
-            Some(d) => PathBuf::from(d),
-            None => PathBuf::from(
-                std::env::var_os("LOCALAPPDATA").ok_or_else(|| io::Error::other("LOCALAPPDATA isn't set; set PDM_AGENT_DATA_DIR"))?,
-            )
-            .join("pdm-agent"),
-        };
+        let dir = pdm_agent_core::paths::default_data_dir().map_err(io::Error::other)?;
         Endpoint::in_dir(&dir)
     }
 

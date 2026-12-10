@@ -58,7 +58,8 @@
 //! The agent asks the user in a dialog before any MCP tool that changes something (the always-running
 //! agent's comes from its tray window, and counts as No after 5 minutes). With
 //! `PDM_AGENT_APPROVAL=deny` it refuses them all instead; nothing allows them all. The agent's
-//! pipe, token file and log are in `%LOCALAPPDATA%\pdm-agent`, or `PDM_AGENT_DATA_DIR`.
+//! pipe, token file and log are in `%LOCALAPPDATA%\pdm-agent` on Windows, `~/.local/share/pdm-agent`
+//! elsewhere, or `PDM_AGENT_DATA_DIR`.
 //!
 //! With no `--config`, the agent reads `PDM_AGENT_CONFIG` if set, else uses SolidCraft only.
 //! `--root` overrides the configuration's `local_root`. A `<file>` is a local path or a project
