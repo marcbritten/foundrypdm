@@ -330,7 +330,8 @@ pub enum Renewal {
     /// Free on the server, and the local copy has no edits: the check-out ended here (undone in the
     /// web portal, or lapsed). The file is read-only at the newest version.
     Ended(ProjectPath),
-    /// Free on the server, with local edits: the lease was taken back here, and the edits are kept.
+    /// Free on the server, and the local copy has edits, is open in a program, or is missing: the
+    /// lease was taken back here, and the local copy is kept.
     TakenBack(ProjectPath),
     /// Someone else holds the lease. The local copy and its edits are untouched; checking it in
     /// will be refused until they give it back.
@@ -379,10 +380,10 @@ impl<'s> Workspace<'s> {
     /// time (24 hours by default), so the agent checks each one whenever it runs. Each check-out's
     /// lease is read first:
     /// - Held here: the lease is renewed ([`Renewal::Renewed`]).
-    /// - Free, and the local copy has no edits: the check-out ends here ([`Renewal::Ended`]), as
-    ///   [`Workspace::end_check_out_here`] does.
-    /// - Free, with local edits: the lease is taken back, and the edits are kept
-    ///   ([`Renewal::TakenBack`]).
+    /// - Free, and [`Workspace::may_end_here`] is true: the check-out ends here
+    ///   ([`Renewal::Ended`]), as [`Workspace::end_check_out_here`] does.
+    /// - Free, and the local copy has edits, is open in a program, or is missing: the lease is
+    ///   taken back, and the local copy is kept ([`Renewal::TakenBack`]).
     /// - Held by another account, or by this account on another computer: reported as lost, never
     ///   taken back ([`Renewal::Lost`]).
     ///
@@ -409,13 +410,14 @@ impl<'s> Workspace<'s> {
                 Err(e) => Renewal::Failed { path, why: e.to_string() },
             },
             LeaseSeen::SameAccountElsewhere(holder) | LeaseSeen::OtherAccount(holder) => Renewal::Lost { path, holder },
-            LeaseSeen::Free => match self.has_local_edits(&path) {
-                Ok(true) => match self.check_out(&path) {
-                    Ok(_) => Renewal::TakenBack(path),
+            LeaseSeen::Free => match self.may_end_here(&path) {
+                Ok(true) => match self.end_check_out_here(&path) {
+                    Ok(_) => Renewal::Ended(path),
                     Err(e) => Renewal::Failed { why: e.to_string(), path },
                 },
-                Ok(false) => match self.end_check_out_here(&path) {
-                    Ok(_) => Renewal::Ended(path),
+                Ok(false) => match self.check_out(&path) {
+                    Ok(_) => Renewal::TakenBack(path),
+                    Err(WorkspaceError::Server(ServerError::LeasedByOther(l))) => Renewal::Lost { path, holder: l.holder },
                     Err(e) => Renewal::Failed { why: e.to_string(), path },
                 },
                 Err(e) => Renewal::Failed { why: e.to_string(), path },
@@ -446,22 +448,42 @@ impl<'s> Workspace<'s> {
         Ok(self.local_sha(path)?.is_some_and(|sha| sha != lf.sha256))
     }
 
+    /// Whether a check-out that the server no longer holds may end here, as
+    /// [`Workspace::end_check_out_here`] would end it. True only when the file is checked out
+    /// here, the local file exists, it has no local edits, and no program has it open. A missing
+    /// file, or one that is open, is false. Reads the program's lock files, as the save does.
+    pub fn may_end_here(&self, path: &ProjectPath) -> Result<bool> {
+        let checked_out = self.state.get(path).is_some_and(|lf| lf.checked_out);
+        Ok(checked_out && self.end_blocker(path)?.is_none())
+    }
+
+    /// Why a check-out can't end here, or `None` when it can. The file must exist, have no local
+    /// edits, and not be open in a program.
+    fn end_blocker(&self, path: &ProjectPath) -> Result<Option<String>> {
+        if !self.local_path(path).is_file() {
+            return Ok(Some("isn't on this computer".into()));
+        }
+        if self.has_local_edits(path)? {
+            return Ok(Some("has local edits".into()));
+        }
+        Ok(self.open_by(path).map(|by| format!("is open in a program ({by})")))
+    }
+
     /// End a check-out that the server no longer holds (undone in the web portal, or lapsed). The
     /// record is no longer checked out, the file is read-only, and the newest version is local.
-    /// Refused, with nothing changed, when the file isn't checked out here or has local edits. The
+    /// Refused, with nothing changed, unless [`Workspace::may_end_here`] is true: the file isn't
+    /// checked out here, isn't on this computer, has local edits, or is open in a program. The
     /// server's release is not called: the lease is gone, or it isn't this PC's.
     pub fn end_check_out_here(&mut self, path: &ProjectPath) -> Result<Version> {
         let lf = self.state.get(path).cloned().ok_or_else(|| WorkspaceError::NotInPdm(path.clone()))?;
         if !lf.checked_out {
             return Err(WorkspaceError::LeaseRefused { path: path.clone(), why: "isn't checked out here".into() });
         }
-        if self.has_local_edits(path)? {
-            return Err(WorkspaceError::LeaseRefused { path: path.clone(), why: "has local edits".into() });
+        if let Some(why) = self.end_blocker(path)? {
+            return Err(WorkspaceError::LeaseRefused { path: path.clone(), why });
         }
         let local = self.local_path(path);
-        if local.is_file() {
-            set_read_only(&local, true)?;
-        }
+        set_read_only(&local, true)?;
         self.state.put(LocalFile { checked_out: false, ..lf });
         self.save_state()?;
         self.get_latest(path)
@@ -471,7 +493,9 @@ impl<'s> Workspace<'s> {
     /// nothing calls this on its own. The server's lease is released by force, then checked out
     /// here, as [`Workspace::check_out`] does. A free or own lease is checked out as usual.
     /// Refused, with nothing changed on the server, when another account holds the lease, or
-    /// when the local copy has edits on an older version.
+    /// when the local copy has edits on an older version. When the check-out here fails after the
+    /// lease was released, the error says the lease was taken from the other computer and not
+    /// checked out here.
     pub fn take_over(&mut self, path: &ProjectPath) -> Result<CheckedOut> {
         let item = self.server.find(path)?.ok_or_else(|| WorkspaceError::NotInPdm(path.clone()))?;
         match self.seen_in(&item) {
@@ -480,7 +504,7 @@ impl<'s> Workspace<'s> {
                 path: path.clone(),
                 why: format!("is checked out by {holder}. Ask that person to undo the check-out."),
             }),
-            LeaseSeen::SameAccountElsewhere(_) => {
+            LeaseSeen::SameAccountElsewhere(from) => {
                 let older = self.has_local_edits(path)? && self.state.get(path).is_some_and(|lf| lf.version != item.current.id);
                 if older {
                     return Err(WorkspaceError::LeaseRefused {
@@ -489,7 +513,12 @@ impl<'s> Workspace<'s> {
                     });
                 }
                 self.server.release_forced(&item.id, &self.holder)?;
-                self.check_out(path)
+                // The lease is gone from `from` now. If this PC can't take it, say so, so the
+                // user knows nobody holds it.
+                self.check_out(path).map_err(|e| WorkspaceError::LeaseRefused {
+                    path: path.clone(),
+                    why: format!("was taken from {from}, but this PC couldn't check it out ({e}). Check it out again."),
+                })
             }
         }
     }
@@ -607,19 +636,27 @@ impl<'s> Workspace<'s> {
 
     /// Refuse when a program's lock file says the file is open.
     fn ensure_not_open(&self, path: &ProjectPath) -> Result<()> {
+        match self.open_by(path) {
+            Some(by) => Err(WorkspaceError::OpenInProgram { path: path.clone(), by }),
+            None => Ok(()),
+        }
+    }
+
+    /// Who has the file at `path` open, as a program's lock file says. `None` when no lock says
+    /// it is open.
+    fn open_by(&self, path: &ProjectPath) -> Option<String> {
         let local = self.local_path(path);
         let now = now_secs();
         for conv in &self.locks {
             let state = conv.read(&conv.lock_for(&local));
             if state.is_open(now) {
-                let by = match state {
+                return Some(match state {
                     LockState::Held(i) => format!("by {} on {}, {}", i.user, i.host, i.app),
                     _ => "a lock file that doesn't read".into(),
-                };
-                return Err(WorkspaceError::OpenInProgram { path: path.clone(), by });
+                });
             }
         }
-        Ok(())
+        None
     }
 
     /// A local file at `path` that the agent has no record of: `Ok(true)` when it is exactly

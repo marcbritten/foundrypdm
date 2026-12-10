@@ -26,7 +26,7 @@ use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::server::{Holder, MemoryServer, Server, ServerError};
 use pdm_agent_core::store::State;
 use pdm_agent_core::watch::{FolderEvent, SaveWatcher, WatchOptions};
-use pdm_agent_core::workspace::{LeaseSeen, Renewal, Workspace};
+use pdm_agent_core::workspace::{LeaseSeen, Renewal, Workspace, WorkspaceError};
 use serde_json::{Value, json};
 use pdm_agent_http::tokens::TokenStore;
 use std::collections::{BTreeMap, BTreeSet};
@@ -552,10 +552,12 @@ fn tell_renewal(r: &Renewal, status: &Shared, log: &Log) {
     let warning = match r {
         Renewal::Renewed(_) => return,
         Renewal::Ended(path) => format!(
-            "the check-out of {path} ended on the server (undone in the web portal, or it lapsed); the local copy is read-only again"
+            "the check-out of {path} ended on the server (undone in the web portal, or it lapsed). The local copy is read-only again."
         ),
-        Renewal::TakenBack(path) => format!("the check-out of {path} ended on the server; your edits are kept, so this PC checked it out again"),
-        Renewal::Lost { path, holder } => format!("lost the check-out of {path}: {holder} has it now; local edits are kept"),
+        Renewal::TakenBack(path) => format!(
+            "the check-out of {path} ended on the server. The file has edits, is open in a program, or is missing here, so this PC checked it out again."
+        ),
+        Renewal::Lost { path, holder } => format!("lost the check-out of {path}: {holder} has it now. Local edits are kept."),
         Renewal::Failed { path, why } => format!("couldn't renew the check-out of {path}: {why}"),
     };
     log.line(&warning);
@@ -1032,8 +1034,8 @@ fn audit_failed(e: &ServerError, watch: &mut LeaseWatch, log: &Log) {
 /// - Held by this account on another computer, and not checked out here: one notice to check the
 ///   check-out in the web portal or on that PC, or to take it over here.
 /// - Held elsewhere, and checked out here: the check-out is lost, as the renewal says.
-/// - Free, and checked out here: the check-out ends here, or the lease is taken back when the local
-///   copy has edits, as the renewal does.
+/// - Free, and checked out here: the check-out ends here when the local copy can end, or the lease
+///   is taken back otherwise, as the renewal does.
 /// - Held here, or held by another account on a file not checked out here: nothing.
 ///
 /// A holder is noticed once: the same holder text on the next tick says nothing.
@@ -1073,17 +1075,22 @@ fn check_lease(ws: &mut Workspace, path: &ProjectPath, item: &str, watch: &mut L
     }
 }
 
-/// A check-out here whose lease is free on the server. Without local edits, it ends here. With
-/// local edits, the lease is taken back, and the edits are kept.
+/// A check-out here whose lease is free on the server. It ends here when
+/// [`Workspace::may_end_here`] is true. Otherwise the check-out is made again here, as the renewal
+/// does. A lease that another computer holds by then is reported as lost. This never takes over a
+/// lease: a take-over asks the user first.
 fn free_check_out(ws: &mut Workspace, path: &ProjectPath, status: &Shared, log: &Log) {
-    match ws.has_local_edits(path) {
-        Ok(true) => match ws.take_over(path) {
-            Ok(_) => tell_renewal(&Renewal::TakenBack(path.clone()), status, log),
-            Err(e) => log.line(&format!("the check-out of {path} couldn't be taken back: {e}")),
-        },
-        Ok(false) => match ws.end_check_out_here(path) {
+    match ws.may_end_here(path) {
+        Ok(true) => match ws.end_check_out_here(path) {
             Ok(_) => tell_renewal(&Renewal::Ended(path.clone()), status, log),
             Err(e) => log.line(&format!("the check-out of {path} couldn't be ended here: {e}")),
+        },
+        Ok(false) => match ws.check_out(path) {
+            Ok(_) => tell_renewal(&Renewal::TakenBack(path.clone()), status, log),
+            Err(WorkspaceError::Server(ServerError::LeasedByOther(l))) => {
+                tell_renewal(&Renewal::Lost { path: path.clone(), holder: l.holder }, status, log)
+            }
+            Err(e) => log.line(&format!("the check-out of {path} couldn't be taken back: {e}")),
         },
         Err(e) => log.line(&format!("the check-out of {path} couldn't be checked: {e}")),
     }
@@ -2268,7 +2275,28 @@ mod tests {
         assert_eq!(std::fs::read(ws.local_path(&path)).unwrap(), b"v2 edited here", "the edits are kept");
         let notes = lease_watch_notices(&status, "Check-out ended");
         assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].contains("your edits are kept"), "{}", notes[0]);
+        assert!(notes[0].contains("The file has edits"), "{}", notes[0]);
+    }
+
+    #[test]
+    fn free_check_out_never_takes_a_lease_held_elsewhere() {
+        let (root, logs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = MemoryServer::new();
+        let mut ws = Workspace::open(root.path(), &server, lease_watch_me()).unwrap();
+        let (path, item) = lease_watch_add(&mut ws, "Hinge.sc");
+        ws.check_out(&path).unwrap();
+        std::fs::write(ws.local_path(&path), b"v2 edited here").unwrap();
+        // The same account takes the lease on another computer after the watch read it as free.
+        server.lease_as(&item, &lease_watch_portal());
+        let (status, log) = (lease_watch_status(), Log::open(&logs.path().join("agent.log")));
+        free_check_out(&mut ws, &path, &status, &log);
+        let holder = server.find(&path).unwrap().unwrap().lease.unwrap().holder;
+        assert_eq!(holder, lease_watch_portal(), "the lease stays on the other computer");
+        assert!(ws.state().get(&path).unwrap().checked_out, "the record is still checked out here");
+        assert_eq!(std::fs::read(ws.local_path(&path)).unwrap(), b"v2 edited here", "the edits are kept");
+        let notes = lease_watch_notices(&status, "Check-out lost");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("Hinge.sc") && notes[0].contains("browser-pc"), "{}", notes[0]);
     }
 
     #[test]
