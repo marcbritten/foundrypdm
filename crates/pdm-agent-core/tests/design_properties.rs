@@ -488,12 +488,13 @@ fn an_add_sends_the_part_number_description_and_properties() {
 }
 
 #[test]
-fn an_add_with_no_part_number_writes_the_servers_in_one_run() {
+fn an_add_with_no_part_number_writes_the_servers_number_into_version_1() {
     let lab = new_design(json!({"description": "Plate"}));
     let mut ws = lab.ws_stamped();
     let (item, _) = ws.add_with_note(&lab.path).unwrap();
 
-    assert_eq!(lab.writes(), 1);
+    // The stamp, then the server's number.
+    assert_eq!(lab.writes(), 2);
     let number = lab.server.item_fields(&item.id).unwrap().part_number.unwrap();
     assert!(number.starts_with("PN-"), "{number}");
     let v1 = lab.server.download(&item.current.id).unwrap();
@@ -784,6 +785,30 @@ fn a_part_number_that_differs_is_reported_at_check_in() {
 }
 
 #[test]
+fn another_design_is_refused_before_any_property_question() {
+    let lab = new_design(json!({"material": "Oak"}));
+    let mut ws = lab.ws_stamped();
+    ws.add_with_note(&lab.path).unwrap();
+    ws.check_out(&lab.path).unwrap();
+    let id = lab.server.find(&lab.path).unwrap().unwrap().id;
+    lab.server.set_property(&id, "material", &json!("Maple")).unwrap();
+    std::fs::write(lab.file(), design(json!({"material": "Ash", KEY: {"design": "another-design-id"}}), "other body")).unwrap();
+    let writes = lab.writes();
+
+    let mut asked = false;
+    let err = check_in_plain(&mut ws, &lab.path, &mut |_, _| {
+        asked = true;
+        None
+    })
+    .err()
+    .unwrap();
+    assert!(matches!(err, WorkspaceError::OtherDesign { .. }), "{err}");
+    assert!(!asked);
+    assert_eq!(lab.writes(), writes);
+    assert_eq!(meta_of(&lab.file())["material"], "Ash");
+}
+
+#[test]
 fn a_failed_write_at_check_out_waits() {
     let lab = Lab::new(json!({"material": "Oak"}), "body");
     lab.set("material", "Oak");
@@ -802,6 +827,21 @@ fn a_failed_write_at_check_out_waits() {
     let done = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).unwrap();
     assert_eq!(done.properties.pulled, vec!["material".to_string()]);
     assert_eq!(meta_of(&lab.file())["material"], "Maple");
+}
+
+#[test]
+fn a_failed_number_write_still_adds() {
+    let lab = new_design(json!({"description": "Plate"}));
+    let mut ws = lab.ws();
+    lab.fail.store(true, Ordering::SeqCst);
+    let (item, note) = ws.add_with_note(&lab.path).unwrap();
+
+    let number = lab.server.item_fields(&item.id).unwrap().part_number.unwrap();
+    assert!(number.starts_with("PN-"), "{number}");
+    assert!(note.notes.iter().any(|n| n.contains("could not write it into the design")), "{note:?}");
+    assert!(split(&std::fs::read(lab.file()).unwrap()).unwrap().0.get("part_number").is_none());
+    let v1 = lab.server.download(&item.current.id).unwrap();
+    assert!(split(&v1).unwrap().0.get("part_number").is_none());
 }
 
 #[test]

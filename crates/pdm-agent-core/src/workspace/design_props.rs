@@ -7,7 +7,7 @@ use crate::paths::ProjectPath;
 use crate::props::{self, Agreed, Conflict, DESCRIPTION, DesignProperties, DesignValues, PART_NUMBER, SYNCED, Side, Step};
 use crate::server::{ItemFields, ServerError};
 use crate::fsutil::set_read_only;
-use crate::stamp::{DesignStamp, StampRead};
+use crate::stamp::DesignStamp;
 use crate::store::{LocalFile, PropertyRecord, WaitingPush};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -642,8 +642,9 @@ impl Workspace<'_> {
     }
 
     /// [`Workspace::add`] for a design that has properties: its part number and description go into
-    /// the create call, the stamp and the part number go into version 1 in one write, and the
-    /// properties go to the server after the add.
+    /// the create call, and the stamp goes into the design before the create. The server's part
+    /// number is written into the design after the create, in its own write. If that write fails,
+    /// the add goes on without it. The properties go to the server after the add.
     pub(super) fn add_copying(&mut self, path: &ProjectPath, p: Arc<dyn DesignProperties>) -> Result<(Item, PropertyNote)> {
         self.ensure_not_open(path)?;
         let local = self.local_path(path);
@@ -674,14 +675,18 @@ impl Workspace<'_> {
                 _ => fields.part_number = Some(own),
             }
         }
-        // Without the number in the design, the stamp goes in now, before version 1 is uploaded.
-        if let Some((key, s, id)) = stamp.as_ref().filter(|_| !write_number) {
+        // The stamp goes into the design before anything is created, so a failed write adds nothing.
+        if let Some((key, s, id)) = stamp.as_ref() {
             self.stamp_local(path, key, s, id)?;
         }
-        let stamp_for_first = stamp.as_ref().filter(|_| write_number).map(|(key, _, id)| (key.as_str(), id.as_str()));
         let server = self.server;
         let holder = self.holder.clone();
-        let mut first = |number: &str| self.first_version(path, &p, write_number, stamp_for_first, number);
+        let mut failed: Option<String> = None;
+        let mut sent = String::new();
+        let mut first = |number: &str| {
+            sent = number.to_string();
+            self.first_version(path, &p, write_number, number, &mut failed)
+        };
         let item = match server.add_numbered(path, &holder, &[], &fields, &mut first) {
             Ok(item) => item,
             Err(e) => {
@@ -696,7 +701,12 @@ impl Workspace<'_> {
                 }
                 note.notes.push(format!("Part number {number} is another item's, so the server numbered this item."));
                 fields.part_number = None;
-                let mut retry = |n: &str| self.first_version(path, &p, true, None, n);
+                // The retry writes its own number, so a failure of the first try no longer counts.
+                failed = None;
+                let mut retry = |n: &str| {
+                    sent = n.to_string();
+                    self.first_version(path, &p, true, n, &mut failed)
+                };
                 server.add_numbered(path, &holder, &[], &fields, &mut retry)?
             }
         };
@@ -704,8 +714,19 @@ impl Workspace<'_> {
         set_read_only(&self.local_path(path), true)?;
         let after = std::fs::read(&local)?;
         let number = p.read(&after).ok().map(|d| d.get(PART_NUMBER).to_string()).unwrap_or_default();
-        if write_number && !number.is_empty() {
-            note.notes.push(format!("The server numbered the item {number}, and the agent wrote it into the design."));
+        if write_number {
+            match failed {
+                Some(why) => {
+                    let server_number = self.server.item_fields(&item.id).ok().and_then(|f| f.part_number).filter(|n| !n.is_empty()).unwrap_or(sent);
+                    note.notes.push(format!(
+                        "The server numbered the item {server_number}. The agent could not write it into the design: {why}. Version 1 has no part number."
+                    ));
+                }
+                None if !number.is_empty() => {
+                    note.notes.push(format!("The server numbered the item {number}, and the agent wrote it into the design."));
+                }
+                None => {}
+            }
         }
         note.absorb(self.after_add(path, item.current.number, false));
         self.save_state()?;
@@ -713,31 +734,29 @@ impl Workspace<'_> {
     }
 
     /// The bytes of version 1 of a design that is being added. With `write_number`, the server's
-    /// part number and the stamp go into the design in one write, and each is read back.
+    /// part number is written into the design and read back. A failed write is not an error here:
+    /// its reason is set in `failed`, and the design goes up as it was.
     fn first_version(
         &self,
         path: &ProjectPath,
         p: &Arc<dyn DesignProperties>,
         write_number: bool,
-        stamp: Option<(&str, &str)>,
         number: &str,
+        failed: &mut Option<String>,
     ) -> std::result::Result<Vec<u8>, String> {
         let local = self.local_path(path);
-        if write_number && (!number.is_empty() || stamp.is_some()) {
-            let mut values = BTreeMap::new();
-            if !number.is_empty() {
-                values.insert(PART_NUMBER.to_string(), number.to_string());
-            }
-            p.write(&local, &values, stamp)?;
-            let bytes = std::fs::read(&local).map_err(|e| e.to_string())?;
-            if !number.is_empty() && p.read(&bytes)?.get(PART_NUMBER) != number {
-                return Err("the part number didn't read back after the write".into());
-            }
-            if let Some((key, id)) = stamp {
-                let read = self.stamper(path).map(|(_, s)| s.read(&bytes, key));
-                if !matches!(&read, Some(StampRead::Stamped(s)) if s.as_str() == id) {
-                    return Err("the PDM stamp didn't read back after the write".into());
+        if write_number && !number.is_empty() {
+            let values = BTreeMap::from([(PART_NUMBER.to_string(), number.to_string())]);
+            let written = p.write(&local, &values, None).and_then(|()| {
+                let bytes = std::fs::read(&local).map_err(|e| e.to_string())?;
+                if p.read(&bytes)?.get(PART_NUMBER) == number {
+                    Ok(())
+                } else {
+                    Err("the part number didn't read back after the write".to_string())
                 }
+            });
+            if let Err(why) = written {
+                *failed = Some(why);
             }
         }
         std::fs::read(&local).map_err(|e| e.to_string())

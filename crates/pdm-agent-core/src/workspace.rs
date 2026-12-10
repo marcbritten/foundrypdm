@@ -1010,6 +1010,11 @@ impl<'s> Workspace<'s> {
             }
         }
         let mut bytes = std::fs::read(&local)?;
+        // Another design copied over the file is refused before the agent asks about its
+        // properties or writes into it.
+        if sha256_bytes(&bytes) != lf.sha256 {
+            self.check_design(path, &lf, &bytes)?;
+        }
         let plan = self.plan_check_in(path, &bytes, false, choose)?;
         if let Some(written) = &plan.bytes {
             bytes = written.clone();
