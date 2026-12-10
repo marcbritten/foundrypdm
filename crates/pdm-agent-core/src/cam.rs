@@ -1458,11 +1458,26 @@ fn file_ref(pin: &ShopPin) -> CamFileRef {
 
 /// Machine labels as the server keeps them: a label that is a full path (CamCraft's is the `.mch`
 /// it came from) becomes a path in the local root, or only the file name, like a program's path.
+/// A Windows drive path is a full path on every platform, because jobs and shop files come from
+/// Windows PCs. Off Windows it keeps only its file name, as it does on Windows outside the root.
 fn machine_labels(root: &Path, labels: &[String]) -> Vec<String> {
     labels
         .iter()
-        .map(|l| if Path::new(l).is_absolute() { program_name(root, Path::new(l)) } else { l.clone() })
+        .map(|l| {
+            if Path::new(l).is_absolute() {
+                program_name(root, Path::new(l))
+            } else if is_drive_path(l) {
+                l.rsplit(['/', '\\']).next().unwrap_or_default().to_string()
+            } else {
+                l.clone()
+            }
+        })
         .collect()
+}
+
+/// A Windows drive path, such as `C:/Shop/router.mch` or `C:\Shop\router.mch`.
+fn is_drive_path(text: &str) -> bool {
+    matches!(text.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
 }
 
 /// Where a program was written, as the server keeps it: a path in the local root, or only the
@@ -1985,6 +2000,22 @@ pub fn log_floor_edits(ws: &Workspace, settle: std::time::Duration) -> Result<Ve
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_windows_drive_path_keeps_only_its_file_name_on_every_platform() {
+        let root = std::env::temp_dir().join("pdm-agent-machine-labels");
+        let labels = vec![
+            "C:/Shop/router.mch".to_string(),
+            r"D:\Shop\Router 2.mch".to_string(),
+            "ShopBot PRS5".to_string(),
+            "C:router.mch".to_string(),
+        ];
+        assert_eq!(
+            machine_labels(&root, &labels),
+            vec!["router.mch", "Router 2.mch", "ShopBot PRS5", "C:router.mch"],
+            "a drive path from a Windows PC never reaches the server whole"
+        );
+    }
 
     #[test]
     fn repoint_warnings_name_the_file_and_the_project_path_and_no_folder() {
