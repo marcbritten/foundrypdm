@@ -261,6 +261,7 @@ fn tool_set<'w, 's>(ws: &'w mut Workspace<'s>, reg: &'w mut Registry, env: &Env,
         shop_dir: Some(project(SHOP)?),
         floor_dir: env.floor.clone(),
         solidcraft_cli: std::env::var_os("PDM_SOLIDCRAFT_CLI").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("solidcraft-cli")),
+        cam_pool: None,
     })
 }
 

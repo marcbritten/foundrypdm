@@ -18,9 +18,10 @@
 
 use crate::Failure;
 use crate::activity::{Activity, Local, Note};
+use crate::cam_queue;
 use crate::mcp_server::{Approver, NotReady, PdmTools};
 use crate::pipe::{self, ConnectError, CreateError, Endpoint, Listener, Mode, PipeStream};
-use pdm_agent_core::config::AgentConfig;
+use pdm_agent_core::config::{AgentConfig, RunnerConfig};
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::server::{Holder, MemoryServer, Server, ServerError};
 use pdm_agent_core::store::State;
@@ -672,6 +673,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
         let mut last_check = Instant::now();
         // Withdrawn programs already warned about (record ids), so each is warned about once.
         let mut warned_withdrawn = std::collections::HashSet::new();
+        let mut cam_asks = CamAsks::default();
         warn_withdrawn(&ws, &mut warned_withdrawn, status, log);
         log_floor_edits(&ws, floor_settle(opts.tick), log);
         let shop_dir = opts.config.shop_dir.as_deref().and_then(|d| ProjectPath::new(d).ok());
@@ -683,6 +685,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
             shop_dir,
             floor_dir: opts.config.floor_dir.clone(),
             solidcraft_cli: crate::pdm::solidcraft_cli(&opts.config),
+            cam_pool: opts.config.cam.as_ref().and_then(|c| c.runner_pool.clone()),
         };
         loop {
             let job = match pending.take() {
@@ -772,6 +775,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
                         states.set(status, log, "ready".into(), Some(user.clone()));
                         send_waiting_cam_records(tools.workspace, log);
                         warn_withdrawn(tools.workspace, &mut warned_withdrawn, status, log);
+                        cam_duties(&mut tools, opts.config.runner.as_ref(), &mut cam_asks, status, log);
                     }
                     Err(ServerError::SignInRefused) => {
                         log.line("the server refused the sign-in; opening again");
@@ -961,6 +965,59 @@ fn send_waiting_cam_records(ws: &Workspace, log: &Log) {
         }
         Err(e) => log.line(&format!("the CAM records couldn't be read: {e}")),
     }
+}
+
+/// When this runner last asked the server for a job, and whether it said the server has no jobs.
+#[derive(Default)]
+struct CamAsks {
+    last: Option<Instant>,
+    no_route_logged: bool,
+}
+
+/// The CAM duties on a tick with the server answering: queued jobs that finished get a note, and
+/// the runner asks for a job when it is due and runs the one it gets. Nothing here waits for a
+/// person.
+fn cam_duties(tools: &mut PdmTools<'_, '_>, runner: Option<&RunnerConfig>, asks: &mut CamAsks, status: &Shared, log: &Log) {
+    let root = tools.workspace.root().to_path_buf();
+    match cam_queue::finished(tools.workspace.server(), &root) {
+        Ok(done) => {
+            for (q, job) in done {
+                log.line(&format!("queued CAM job {} for {} is {}", q.id, q.what, job.status));
+                notify(status, cam_queue::note_for(&q, &job));
+            }
+        }
+        Err(e) => log.line(&format!("the queued CAM jobs couldn't be read: {e}")),
+    }
+    let Some(cfg) = runner else { return };
+    if asks.last.is_some_and(|t| t.elapsed() < Duration::from_secs(cfg.every_seconds)) {
+        return;
+    }
+    asks.last = Some(Instant::now());
+    let job = match cam_queue::claim(tools.workspace.server(), cfg) {
+        Ok(job) => job,
+        Err(ServerError::NoRoute(_)) => {
+            if !asks.no_route_logged {
+                asks.no_route_logged = true;
+                log.line("this PDM server has no agent jobs; the runner waits");
+            }
+            return;
+        }
+        Err(e) => {
+            log.line(&format!("the runner couldn't claim a job: {e}"));
+            return;
+        }
+    };
+    asks.no_route_logged = false;
+    let Some(job) = job else { return };
+    with(status, |s| {
+        s.busy = true;
+        s.doing = Some(format!("running CAM job {}", job.id));
+    });
+    let _ = cam_queue::run_claimed(tools, cfg, &job, &|line: &str| log.line(line));
+    with(status, |s| {
+        s.busy = false;
+        s.doing = None;
+    });
 }
 
 #[cfg(test)]

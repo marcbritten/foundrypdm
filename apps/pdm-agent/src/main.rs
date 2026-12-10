@@ -83,6 +83,7 @@ use std::time::{Duration, Instant};
 
 mod actions;
 mod activity;
+mod cam_queue;
 mod capabilities;
 mod daemon;
 mod folder_setup;

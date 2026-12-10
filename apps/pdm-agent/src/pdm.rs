@@ -4,7 +4,7 @@
 //! `--dev-server DIR`, against a development server kept in a folder. That one keeps the server's
 //! rules (leases, kept versions, no stale base) but it isn't the PDM server.
 
-use crate::{Failure, registry};
+use crate::{Failure, cam_queue, registry};
 use pdm_agent_core::cam::{CamRecords, post_job, push_to_cam, refresh_jobs, shop_news};
 use pdm_agent_core::config::AgentConfig;
 use pdm_agent_core::connector::{Connector, Operation};
@@ -14,9 +14,9 @@ use pdm_agent_core::server::{Holder, MemoryServer, Server};
 use pdm_agent_core::workspace::{CheckIn, LocalState, Workspace};
 use std::path::{Path, PathBuf};
 
-pub const COMMANDS: [&str; 16] = [
+pub const COMMANDS: [&str; 19] = [
     "add", "checkout", "checkin", "undo-checkout", "get", "status", "items", "split", "mcp", "cam-push", "cam-jobs", "cam-refresh", "cam-status",
-    "cam-post", "cam-programs", "cam-pull",
+    "cam-post", "cam-programs", "cam-pull", "cam-queue", "cam-queue-sheet", "cam-queued",
 ];
 
 /// Remove a flag from `args`; whether it was there.
@@ -82,6 +82,8 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
     let replace = take_flag(&mut args, "--replace");
     let out_file = crate::take_option(&mut args, "--out").map_err(|()| Failure::Usage)?.map(PathBuf::from);
     let connector = crate::take_option(&mut args, "--connector").map_err(|()| Failure::Usage)?;
+    let pool_opt = crate::take_option(&mut args, "--pool").map_err(|()| Failure::Usage)?;
+    let post_opt = crate::take_option(&mut args, "--post").map_err(|()| Failure::Usage)?;
     let root = root
         .or_else(|| config.local_root.clone())
         .ok_or_else(|| Failure::Other("no local root: set local_root in the configuration, or pass --root DIR".into()))?;
@@ -373,6 +375,29 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                 println!("{}  {}  v{}{lease}", item.id, item.path, item.current.number);
             }
         }
+        Some("cam-queue") => {
+            let piece = target(&ws, &args)?;
+            let pool = cam_queue::pick_pool(pool_opt.as_deref(), config.cam.as_ref().and_then(|c| c.runner_pool.as_deref())).map_err(Failure::Other)?;
+            let job = cam_queue::queue_build(&ws, &pool, &piece, post_opt.as_deref()).map_err(Failure::Other)?;
+            println!("queued {} ({}) for {piece} on pool {pool}; a CAM PC's runner claims it", job.id, job.kind);
+        }
+        Some("cam-queue-sheet") => {
+            let file = args.get(1).filter(|_| args.len() == 2).ok_or(Failure::Usage)?;
+            let text = std::fs::read_to_string(file).map_err(|e| Failure::Other(format!("{file}: {e}")))?;
+            let plan: serde_json::Value = serde_json::from_str(&text).map_err(|e| Failure::Other(format!("{file}: {e}")))?;
+            let pool = cam_queue::pick_pool(pool_opt.as_deref(), config.cam.as_ref().and_then(|c| c.runner_pool.as_deref())).map_err(Failure::Other)?;
+            let job = cam_queue::queue_sheet(&ws, &pool, plan, post_opt.as_deref()).map_err(Failure::Other)?;
+            println!("queued {} ({}) on pool {pool}; a CAM PC's runner claims it", job.id, job.kind);
+        }
+        Some("cam-queued") if args.len() == 1 => {
+            let rows = cam_queue::read_all(ws.server(), ws.root()).map_err(Failure::Other)?;
+            if rows.is_empty() {
+                println!("no CAM jobs queued from this PC");
+            }
+            for (q, job) in &rows {
+                println!("{}", cam_queue::describe(q, job.as_ref()));
+            }
+        }
         Some("split") => {
             let design = target(&ws, &args)?;
             let cli = pdm_agent_solidcraft::split::flow::InstalledCli::new(solidcraft_cli(&config));
@@ -404,6 +429,7 @@ fn serve_mcp(config: &AgentConfig, ws: &mut Workspace) -> Result<(), Failure> {
         shop_dir,
         floor_dir: config.floor_dir.clone(),
         solidcraft_cli: solidcraft_cli(config),
+        cam_pool: config.cam.as_ref().and_then(|c| c.runner_pool.clone()),
     };
     let stdin = std::io::stdin();
     pdm_agent_mcp_lite::server::serve(&mut tools, std::io::BufReader::new(stdin.lock()), std::io::stdout().lock())
