@@ -136,7 +136,7 @@ A pool name has 1 to 64 characters: a to z, 0 to 9, `.`, `-` and `_`, starting w
 
 The CAM PC's account needs the editor role on the server, because posting and recording need it.
 
-The runner runs only these tools for a job: `pdm_cam_push`, `pdm_cam_refresh`, `pdm_cam_sheet_job`, `pdm_cam_post`, and `pdm_get_latest`. The last one brings in a sheet DXF that is not on the CAM PC yet. The payload never names a tool. A build fails when the piece has a newer version than the queued one. The engineer then queues it again.
+The runner runs only these tools for a job: `pdm_cam_push`, `pdm_cam_refresh`, `pdm_cam_sheet_job`, `pdm_cam_post`, and `pdm_get_latest`. Before each job, the runner brings the files under `shop_dir` to their current versions. For a sheet job it also brings in the sheet DXF and its nest file, which must be in the PDM. The payload never names a tool. A build fails when the piece has a newer version than the queued one. The engineer then queues it again.
 
 The CAM job file stays on the CAM PC. Posted programs and CAM records go to the server. The runner never releases a program. The engineer releases it on the server, and the shop floor pulls it from there.
 

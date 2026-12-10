@@ -259,8 +259,15 @@ pub fn queue_build(ws: &Workspace, pool: &str, piece: &ProjectPath, post_out: Op
 }
 
 /// Queue a sheet job from a plan, as `pdm_cam_sheet_job` takes it.
-pub fn queue_sheet(ws: &Workspace, pool: &str, plan: Value, post_out: Option<&str>) -> Result<AgentJob, String> {
+pub fn queue_sheet(ws: &Workspace, pool: &str, mut plan: Value, post_out: Option<&str>) -> Result<AgentJob, String> {
     check_offer(ws.server())?;
+    // The CAM PC has no local root of the engineer's. Each file goes as a project path.
+    for key in ["dxf", "job"] {
+        if let Some(text) = plan[key].as_str() {
+            let p = ws.resolve(Path::new(text)).map_err(|e| format!("the plan's {key} {text} is not in the local root: {e}"))?;
+            plan[key] = json!(p.as_str());
+        }
+    }
     let payload = json!({"plan": plan, "post": post_out.is_some(), "out": post_out});
     let checked = sheet_payload(&payload)?;
     let what = checked.plan["job"].as_str().unwrap_or_default().to_string();
@@ -405,6 +412,7 @@ pub fn run_claimed(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, job: &Agent
 
 fn run_steps(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, job: &AgentJob, say: &dyn Fn(&str)) -> Result<Value, Stop> {
     progress(tools, cfg, &job.id, 5, "Starting", say)?;
+    bring_in_shop(tools)?;
     match job.kind.as_str() {
         BUILD => {
             let payload = build_payload(&job.payload)?;
@@ -428,6 +436,21 @@ fn progress(tools: &PdmTools<'_, '_>, cfg: &RunnerConfig, id: &str, pct: u8, not
             Ok(())
         }
     }
+}
+
+/// Bring the shop files (the PDM items under `shop_dir`) to their current versions here. Returns
+/// how many. Without `shop_dir` there are none.
+fn bring_in_shop(tools: &mut PdmTools<'_, '_>) -> Result<usize, Stop> {
+    let Some(dir) = tools.shop_dir.clone() else {
+        return Ok(0);
+    };
+    let items = tools.workspace.server().items().map_err(|e| Stop::Failed(e.to_string()))?;
+    let prefix = format!("{}/", dir.key());
+    let shop: Vec<ProjectPath> = items.into_iter().map(|i| i.path).filter(|p| p.key().starts_with(&prefix)).collect();
+    for path in &shop {
+        tool(tools, "pdm_get_latest", json!({"path": path.as_str()})).map_err(|why| Stop::Failed(format!("the shop file {path} couldn't be brought in: {why}")))?;
+    }
+    Ok(shop.len())
 }
 
 /// Run one of the runner's tools as the user, with no prompt. Any other name is refused.
@@ -516,12 +539,23 @@ fn build(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, job: &AgentJob, p: &B
 }
 
 fn sheet(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, job: &AgentJob, p: &SheetPayload, say: &dyn Fn(&str)) -> Result<Value, Stop> {
-    // The sheet DXF must be in the local root for the sheet job to read it. A copy not here is
-    // brought in first.
+    // The sheet DXF and its nest file must be in the PDM. They are brought to their current
+    // versions here, so a sheet checked in again is read as it is now.
     let dxf = text_of(&p.plan, "dxf")?;
     let dxf_path = tools.workspace.resolve(Path::new(&dxf)).map_err(|e| e.to_string())?;
-    if !tools.workspace.local_path(&dxf_path).is_file() {
-        tool(tools, "pdm_get_latest", json!({"path": dxf_path.as_str()}))?;
+    if tools.workspace.server().find(&dxf_path).map_err(|e| e.to_string())?.is_none() {
+        return Err(Stop::Failed(format!("the sheet {dxf_path} isn't in the PDM; check it in, then queue the job again")));
+    }
+    tool(tools, "pdm_get_latest", json!({"path": dxf_path.as_str()}))?;
+    let dxf_file = Path::new(dxf_path.as_str());
+    let stem = dxf_file.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+    let folder = dxf_path.as_str().rsplit_once('/').map_or("", |(folder, _)| folder);
+    for name in pdm_agent_core::cam::nest_sidecar_names(&stem) {
+        let text = if folder.is_empty() { name } else { format!("{folder}/{name}") };
+        let sidecar = ProjectPath::new(&text)?;
+        if tools.workspace.server().find(&sidecar).map_err(|e| e.to_string())?.is_some() {
+            tool(tools, "pdm_get_latest", json!({"path": sidecar.as_str()}))?;
+        }
     }
     let built = tool(tools, "pdm_cam_sheet_job", json!({"plan": p.plan}))?;
     let job_path = job_project_path(tools, &text_of(&built, "job")?)?;
@@ -848,5 +882,126 @@ mod tests {
     fn the_queued_list_shows_a_server_that_cannot_be_reached_as_such() {
         let q = QueuedJob { id: "j1".into(), kind: BUILD.into(), pool: "cam".into(), what: "Parts/Box.sc".into(), queued_at: "t".into(), status: "queued".into() };
         assert_eq!(describe(&q, None), "j1  cam.build  Parts/Box.sc  pool cam  queued (server not reached)");
+    }
+
+    /// Builds a sheet job: its job file, a template that is a shop file, and one post, also a shop file.
+    struct SheetCam {
+        info: ConnectorInfo,
+        shop_file: PathBuf,
+    }
+
+    impl Connector for SheetCam {
+        fn info(&self) -> &ConnectorInfo {
+            &self.info
+        }
+        fn operations(&mut self) -> BTreeSet<Operation> {
+            [Operation::CamBuildSheetJob, Operation::CamJobFiles].into_iter().collect()
+        }
+        fn status(&mut self) -> ConnectorStatus {
+            ConnectorStatus::Ready
+        }
+        fn call(&mut self, op: Operation, args: &Value) -> pdm_agent_core::connector::Result<Value> {
+            match op {
+                Operation::CamBuildSheetJob => {
+                    let job = PathBuf::from(args["plan"]["job"].as_str().unwrap());
+                    std::fs::create_dir_all(job.parent().unwrap()).unwrap();
+                    std::fs::write(&job, b"job").unwrap();
+                    Ok(json!({"template": self.shop_file.display().to_string()}))
+                }
+                Operation::CamJobFiles => Ok(json!({
+                    "format": 78,
+                    "posts": [{"setup": null, "kind": "file", "path": self.shop_file.display().to_string()}],
+                    "machines": [{"setup": null, "label": "Router.mch", "embedded": true}],
+                    "problems": []
+                })),
+                other => panic!("{other} wasn't expected"),
+            }
+        }
+    }
+
+    /// The agent's tools on a CAM PC with an empty root: shop folder `Shop`, CAM folder `CAM`. No
+    /// shop file is checked in here; the runner brings them in.
+    fn cam_pc_tools<R>(root: &Path, server: &MemoryServer, f: impl FnOnce(&mut PdmTools<'_, '_>) -> R) -> R {
+        let holder = Holder { user: "cam".into(), host: "CAM1".into() };
+        let mut ws = Workspace::open(root, server, holder).unwrap();
+        let cam = SheetCam {
+            info: ConnectorInfo { id: "cam".into(), kind: "test".into(), extensions: vec!["camproj".into()] },
+            shop_file: root.join("Shop").join("a.post"),
+        };
+        let mut reg = Registry::new(vec![Box::new(cam)]);
+        let mut tools = PdmTools {
+            workspace: &mut ws,
+            registry: &mut reg,
+            approver: Box::new(DenyAll),
+            cam_jobs_dir: Some(p("CAM")),
+            shop_dir: Some(p("Shop")),
+            floor_dir: None,
+            solidcraft_cli: "solidcraft-cli".into(),
+            cam_pool: Some("cam".into()),
+        };
+        f(&mut tools)
+    }
+
+    /// Writes a file in the local root and puts it under the PDM.
+    fn put_file(ws: &mut Workspace<'_>, file: &str, bytes: &[u8]) {
+        let path = p(file);
+        std::fs::create_dir_all(ws.local_path(&path).parent().unwrap()).unwrap();
+        std::fs::write(ws.local_path(&path), bytes).unwrap();
+        ws.add(&path).unwrap();
+    }
+
+    #[test]
+    fn a_queued_sheet_plan_keeps_project_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        with_tools(root.path(), &server, |tools| {
+            let dxf = tools.workspace.local_path(&p("CAM/Nests/N1/Sheet 1.dxf")).display().to_string();
+            let job = tools.workspace.local_path(&p("CAM/Nests/N1/Sheet 1/Sheet 1.camproj")).display().to_string();
+            let plan = json!({"dxf": dxf, "job": job, "operations": []});
+            queue_sheet(tools.workspace, "cam", plan, None).unwrap();
+            let claimed = claim(tools.workspace.server(), &runner_cfg()).unwrap().unwrap();
+            assert_eq!(claimed.payload["plan"]["dxf"], "CAM/Nests/N1/Sheet 1.dxf", "{}", claimed.payload);
+            assert_eq!(claimed.payload["plan"]["job"], "CAM/Nests/N1/Sheet 1/Sheet 1.camproj", "{}", claimed.payload);
+            let kept = load(root.path()).unwrap();
+            assert_eq!(kept[0].what, "CAM/Nests/N1/Sheet 1/Sheet 1.camproj");
+        });
+    }
+
+    #[test]
+    fn a_sheet_job_on_an_empty_cam_pc_brings_in_the_shop_and_the_nest_file() {
+        let engineer = tempfile::tempdir().unwrap();
+        let cam_pc = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        let nest = pdm_agent_core::cam::nest_sidecar_names("Sheet 1")[0].clone();
+        let mut ws_a = Workspace::open(engineer.path(), &server, pe()).unwrap();
+        put_file(&mut ws_a, "Shop/a.post", b"post");
+        put_file(&mut ws_a, "CAM/Nests/N1/Sheet 1.dxf", b"dxf");
+        put_file(&mut ws_a, &format!("CAM/Nests/N1/{nest}"), b"{\"name\": \"N1\"}");
+        let dxf = ws_a.local_path(&p("CAM/Nests/N1/Sheet 1.dxf")).display().to_string();
+        let job = ws_a.local_path(&p("CAM/Nests/N1/Sheet 1/Sheet 1.camproj")).display().to_string();
+        let queued = queue_sheet(&ws_a, "cam", json!({"dxf": dxf, "job": job, "operations": []}), None).unwrap();
+        cam_pc_tools(cam_pc.path(), &server, |tools| {
+            let claimed = claim(tools.workspace.server(), &runner_cfg()).unwrap().unwrap();
+            assert_eq!(claimed.id, queued.id);
+            let done = run_claimed(tools, &runner_cfg(), &claimed, &quiet).unwrap();
+            assert_eq!(done.status, "done", "{}", done.last_error);
+        });
+        assert_eq!(std::fs::read(cam_pc.path().join("Shop/a.post")).unwrap(), b"post");
+        assert_eq!(std::fs::read(cam_pc.path().join("CAM/Nests/N1/Sheet 1.dxf")).unwrap(), b"dxf");
+        assert!(cam_pc.path().join("CAM/Nests/N1").join(&nest).is_file(), "the nest file came in");
+    }
+
+    #[test]
+    fn a_sheet_job_whose_dxf_is_not_in_the_pdm_fails_and_says_so() {
+        let cam_pc = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        let plan = json!({"dxf": "CAM/Nests/N9/Missing.dxf", "job": "CAM/Nests/N9/Missing/Missing.camproj", "operations": []});
+        server.queue_job(SHEET, "cam", &json!({"plan": plan, "post": false})).unwrap();
+        cam_pc_tools(cam_pc.path(), &server, |tools| {
+            let claimed = claim(tools.workspace.server(), &runner_cfg()).unwrap().unwrap();
+            let done = run_claimed(tools, &runner_cfg(), &claimed, &quiet).unwrap();
+            assert_eq!(done.status, "failed");
+            assert!(done.last_error.contains("isn't in the PDM"), "{}", done.last_error);
+        });
     }
 }
