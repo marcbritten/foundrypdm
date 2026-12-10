@@ -5577,7 +5577,7 @@ pub async fn home_dashboard(
 
 // ── Jobs ─────────────────────────────────────────────────────────────────
 
-const JOB_COLS: &str = "id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at, progress, progress_note, cancel_requested";
+const JOB_COLS: &str = "id, org_id, kind, payload, status, attempts, max_attempts, last_error, created_at, progress, progress_note, cancel_requested, runner, pool, lease_until, requested_by, claimed_by, result";
 
 pub async fn enqueue_job(
     pool: &PgPool,
@@ -5614,8 +5614,9 @@ pub async fn claim_jobs(
         .await
         .map_err(PdmError::Db)?;
     // Folder sync runs in the API and does not occupy a worker slot.
+    // Agent jobs run on desktop agents, so they take no worker slot.
     let running: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM jobs WHERE status = 'running' AND kind <> 'onshape.folder-sync'",
+        "SELECT count(*) FROM jobs WHERE status = 'running' AND runner = 'server' AND kind <> 'onshape.folder-sync'",
     )
     .fetch_one(&mut *tx)
     .await
@@ -5630,7 +5631,7 @@ pub async fn claim_jobs(
                 progress = 0, progress_note = 'Starting'
              WHERE id IN (
                  SELECT id FROM jobs
-                 WHERE status = 'queued' AND run_after <= now()
+                 WHERE status = 'queued' AND runner = 'server' AND run_after <= now()
                  ORDER BY run_after, created_at
                  LIMIT $2
                  FOR UPDATE SKIP LOCKED
@@ -5785,6 +5786,237 @@ pub async fn list_active_jobs(
     .fetch_all(pool)
     .await
     .map_err(PdmError::Db)
+}
+
+/// Queue a job for a desktop agent in `pool_name`. Called by `POST /jobs`. The
+/// worker never takes it. An agent of the pool claims it with `claim_agent_job`.
+pub async fn enqueue_agent_job(
+    pool: &PgPool,
+    org_id: Uuid,
+    kind: &str,
+    pool_name: &str,
+    payload: &serde_json::Value,
+    requested_by: Uuid,
+    max_attempts: i32,
+) -> Result<Job, PdmError> {
+    sqlx::query_as::<_, Job>(&format!(
+        "INSERT INTO jobs (org_id, kind, payload, runner, pool, requested_by, max_attempts, progress_note)
+         VALUES ($1, $2, $3, 'agent', $4, $5, $6, 'Waiting for a runner')
+         RETURNING {JOB_COLS}"
+    ))
+    .bind(org_id)
+    .bind(kind)
+    .bind(payload)
+    .bind(pool_name)
+    .bind(requested_by)
+    .bind(max_attempts)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Claim the oldest queued agent job of `pool_name` whose kind is in `kinds`.
+/// Called by `POST /jobs/claim`. The claim sets a lease of `lease_seconds`. Returns
+/// `None` when no job matches. `FOR UPDATE SKIP LOCKED` keeps two agents from
+/// taking the same job.
+pub async fn claim_agent_job(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    pool_name: &str,
+    kinds: &[String],
+    lease_seconds: i64,
+) -> Result<Option<Job>, PdmError> {
+    sqlx::query_as::<_, Job>(&format!(
+        "UPDATE jobs SET status = 'running', claimed_by = $3, locked_by = 'agent:' || $3::text,
+                lease_until = now() + make_interval(secs => $5), progress = 0, progress_note = 'Starting',
+                updated_at = now()
+          WHERE id = (SELECT id FROM jobs
+                       WHERE org_id = $1 AND runner = 'agent' AND status = 'queued' AND pool = $2
+                         AND kind = ANY($4) AND run_after <= now()
+                       ORDER BY created_at
+                       LIMIT 1
+                       FOR UPDATE SKIP LOCKED)
+         RETURNING {JOB_COLS}"
+    ))
+    .bind(org_id)
+    .bind(pool_name)
+    .bind(user_id)
+    .bind(kinds)
+    .bind(lease_seconds as f64)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Record progress from the agent that holds a running agent job, and renew its
+/// lease. Called by `POST /jobs/{id}/progress`. Returns `None` when the job is not
+/// running under `user_id`. The caller then checks whether the job exists.
+pub async fn agent_job_progress(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+    user_id: Uuid,
+    progress: Option<i16>,
+    note: Option<&str>,
+    lease_seconds: i64,
+) -> Result<Option<Job>, PdmError> {
+    let progress = progress.map(|p| p.clamp(0, 100));
+    let note: Option<String> = note.map(|n| n.chars().take(200).collect());
+    sqlx::query_as::<_, Job>(&format!(
+        "UPDATE jobs SET progress = COALESCE($4, progress), progress_note = COALESCE($5, progress_note),
+                lease_until = now() + make_interval(secs => $6), updated_at = now()
+          WHERE id = $1 AND org_id = $2 AND runner = 'agent' AND status = 'running' AND claimed_by = $3
+         RETURNING {JOB_COLS}"
+    ))
+    .bind(id)
+    .bind(org_id)
+    .bind(user_id)
+    .bind(progress)
+    .bind(note)
+    .bind(lease_seconds as f64)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Settle a running agent job from the agent that holds it. Called by
+/// `POST /jobs/{id}/finish`. A job that was ended while it ran settles to
+/// `cancelled`, whatever the agent reports. Returns `None` when the job is not
+/// running under `user_id`.
+pub async fn finish_agent_job(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+    user_id: Uuid,
+    ok: bool,
+    result: Option<&serde_json::Value>,
+    error: &str,
+) -> Result<Option<Job>, PdmError> {
+    let error: String = error.chars().take(2000).collect();
+    let result: Option<serde_json::Value> = result.cloned();
+    sqlx::query_as::<_, Job>(&format!(
+        "UPDATE jobs SET
+           status = CASE WHEN $4 THEN 'done' WHEN cancel_requested THEN 'cancelled' ELSE 'failed' END,
+           result = $5,
+           last_error = CASE WHEN $4 OR cancel_requested THEN '' ELSE $6 END,
+           cancel_requested = false, lease_until = NULL,
+           progress = CASE WHEN $4 THEN 100 WHEN cancel_requested THEN NULL ELSE progress END,
+           progress_note = CASE WHEN $4 THEN 'Done' WHEN cancel_requested THEN 'Ended' ELSE 'Failed' END,
+           attempts = attempts + 1, updated_at = now()
+         WHERE id = $1 AND org_id = $2 AND runner = 'agent' AND status = 'running' AND claimed_by = $3
+         RETURNING {JOB_COLS}"
+    ))
+    .bind(id)
+    .bind(org_id)
+    .bind(user_id)
+    .bind(ok)
+    .bind(result)
+    .bind(error)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Settle agent jobs whose lease ran out. Called once per worker pass
+/// (`org` = `None`) and before each agent claim (`org` = the caller's org). An
+/// ended job settles to `cancelled`. Any other job goes back to the queue, or
+/// fails when `max_attempts` is used up. Returns the jobs it changed, so the caller
+/// can record their events.
+pub async fn settle_expired_agent_leases(
+    pool: &PgPool,
+    org: Option<Uuid>,
+) -> Result<Vec<Job>, PdmError> {
+    sqlx::query_as::<_, Job>(&format!(
+        "UPDATE jobs SET
+           attempts = attempts + 1,
+           status = CASE WHEN cancel_requested THEN 'cancelled'
+                         WHEN attempts + 1 >= max_attempts THEN 'failed'
+                         ELSE 'queued' END,
+           last_error = CASE WHEN cancel_requested THEN ''
+                             ELSE 'the runner stopped reporting, and its lease ran out' END,
+           claimed_by = CASE WHEN cancel_requested OR attempts + 1 >= max_attempts THEN claimed_by ELSE NULL END,
+           locked_by = '', cancel_requested = false, lease_until = NULL, progress = NULL,
+           progress_note = CASE WHEN cancel_requested THEN 'Ended'
+                                WHEN attempts + 1 >= max_attempts THEN 'Failed'
+                                ELSE 'Waiting for a runner' END,
+           updated_at = now()
+         WHERE runner = 'agent' AND status = 'running' AND lease_until < now()
+           AND ($1::uuid IS NULL OR org_id = $1)
+         RETURNING {JOB_COLS}"
+    ))
+    .bind(org)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Record an audit event for an agent job. Best effort: a failed write only logs,
+/// because the job's own status is what counts. `actor` is the signed-in user for
+/// a route call, and `None` for the worker's lease settle.
+pub async fn record_agent_job_event(
+    pool: &PgPool,
+    job: &Job,
+    actor: Option<Uuid>,
+    action: &str,
+    extra: serde_json::Value,
+) {
+    let mut detail = serde_json::json!({ "kind": job.kind, "pool": job.pool });
+    for key in ["item_id", "version_id"] {
+        if let Some(v) = job.payload.get(key).filter(|v| v.is_string()) {
+            detail[key] = v.clone();
+        }
+    }
+    if let (Some(d), serde_json::Value::Object(extra)) = (detail.as_object_mut(), extra) {
+        d.extend(extra);
+    }
+    if let Err(e) = record_audit(
+        pool,
+        job.org_id,
+        actor,
+        "",
+        action,
+        "job",
+        Some(job.id),
+        Some(detail),
+    )
+    .await
+    {
+        tracing::warn!(job = %job.id, error = %e, "agent job event not recorded");
+    }
+}
+
+/// Record the event for a job that `settle_expired_agent_leases` changed. A job put
+/// back in the queue records `job.queued` with the reason, a failed job
+/// `job.failed`, and an ended job `job.cancelled`.
+pub async fn record_lease_settle_event(pool: &PgPool, job: &Job, actor: Option<Uuid>) {
+    match job.status.as_str() {
+        "queued" => {
+            record_agent_job_event(
+                pool,
+                job,
+                actor,
+                "job.queued",
+                serde_json::json!({ "reason": "lease_expired" }),
+            )
+            .await
+        }
+        "failed" => {
+            let error: String = job.last_error.chars().take(300).collect();
+            record_agent_job_event(
+                pool,
+                job,
+                actor,
+                "job.failed",
+                serde_json::json!({ "error": error, "retrying": false }),
+            )
+            .await
+        }
+        "cancelled" => {
+            record_agent_job_event(pool, job, actor, "job.cancelled", serde_json::json!({})).await
+        }
+        _ => {}
+    }
 }
 
 /// Append an event to the integration outbox (at-least-once delivery to
