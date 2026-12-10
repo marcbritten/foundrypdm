@@ -1093,6 +1093,7 @@ async fn import_to_pdm(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{OnshapeClient, is_direct_folder_document, translation_url};
     use serde_json::json;
