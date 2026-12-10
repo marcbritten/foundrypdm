@@ -2414,13 +2414,11 @@ pub async fn find_project_by_external_id(
     system: &str,
     external_id: &str,
 ) -> Result<Option<Project>, PdmError> {
-    sqlx::query_as::<_, Project>(
-        "SELECT p.id, p.org_id, p.name, p.description, p.created_at, p.archived_at,
-                p.image_data, p.main_assembly_id
-           FROM project_external_ids e
-           JOIN projects p ON p.id = e.project_id
-          WHERE e.org_id = $1 AND e.system = $2 AND e.external_id = $3",
-    )
+    sqlx::query_as::<_, Project>(&format!(
+        "SELECT {PROJECT_COLS} FROM projects
+          WHERE projects.id = (SELECT e.project_id FROM project_external_ids e
+                                WHERE e.org_id = $1 AND e.system = $2 AND e.external_id = $3)"
+    ))
     .bind(org_id)
     .bind(system)
     .bind(external_id)
@@ -2584,11 +2582,9 @@ pub async fn create_project_with_external_ids(
     match owners.as_slice() {
         [] => {}
         [(existing, _)] => {
-            let project = sqlx::query_as::<_, Project>(
-                "SELECT id, org_id, name, description, created_at, archived_at, image_data,
-                        main_assembly_id
-                   FROM projects WHERE id = $1 AND org_id = $2",
-            )
+            let project = sqlx::query_as::<_, Project>(&format!(
+                "SELECT {PROJECT_COLS} FROM projects WHERE id = $1 AND org_id = $2"
+            ))
             .bind(*existing)
             .bind(org_id)
             .fetch_one(&mut *tx)
@@ -2603,12 +2599,11 @@ pub async fn create_project_with_external_ids(
             )));
         }
     }
-    let project = sqlx::query_as::<_, Project>(
+    let project = sqlx::query_as::<_, Project>(&format!(
         "INSERT INTO projects (org_id, name, description)
          VALUES ($1, $2, $3)
-         RETURNING id, org_id, name, description, created_at, archived_at, image_data,
-                   main_assembly_id",
-    )
+         RETURNING {PROJECT_COLS}"
+    ))
     .bind(org_id)
     .bind(name)
     .bind(description)
@@ -3056,14 +3051,12 @@ pub async fn outside_projects(
     org_id: Uuid,
     user_id: Uuid,
 ) -> Result<Vec<Project>, PdmError> {
-    sqlx::query_as::<_, Project>(
-        "SELECT p.id, p.org_id, p.name, p.description, p.created_at, p.archived_at, p.image_data,
-                p.main_assembly_id
-         FROM projects p
-         JOIN project_members m ON m.project_id = p.id AND m.user_id = $2
-         WHERE p.org_id = $1 AND p.archived_at IS NULL
-         ORDER BY p.name",
-    )
+    sqlx::query_as::<_, Project>(&format!(
+        "SELECT {PROJECT_COLS} FROM projects
+         WHERE projects.org_id = $1 AND projects.archived_at IS NULL
+           AND projects.id IN (SELECT m.project_id FROM project_members m WHERE m.user_id = $2)
+         ORDER BY projects.name"
+    ))
     .bind(org_id)
     .bind(user_id)
     .fetch_all(pool)
