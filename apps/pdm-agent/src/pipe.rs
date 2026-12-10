@@ -1,11 +1,16 @@
-//! The always-running agent's local channel (milestone M5): a named pipe per Windows user.
+//! The always-running agent's local channel (milestone M5): a named pipe per Windows user, and a
+//! Unix domain socket per user on Linux and other Unix systems.
 //!
-//! - **Who can open it:** the pipe's access list names only the user who started the agent, and
-//!   network clients are refused. The first instance is created with "first instance only", so a
-//!   name someone else already holds is reported, never shared.
+//! - **Who can open it (Windows):** the pipe's access list names only the user who started the
+//!   agent, and network clients are refused. The first instance is created with "first instance
+//!   only", so a name someone else already holds is reported, never shared.
+//! - **Who can open it (Unix):** the socket's folder is private to the user (mode 0700, owned by
+//!   the user), and the socket file is mode 0600. Each connection also checks the peer's user id.
+//!   A socket file that another user made is never used.
 //! - **Proof both ways:** the agent writes a fresh random token to a file in the user's data
-//!   folder (`%LOCALAPPDATA%\pdm-agent`, or `PDM_AGENT_DATA_DIR`). Each side proves it can read
-//!   that file with an HMAC-SHA256 over the other side's random nonce. The token itself never
+//!   folder (`PDM_AGENT_DATA_DIR`, else `%LOCALAPPDATA%\pdm-agent` on Windows and
+//!   `~/.local/share/pdm-agent` elsewhere). Each side proves it can read that file with an
+//!   HMAC-SHA256 over the other side's random nonce. The token itself never
 //!   crosses the pipe, so a program squatting on the name learns nothing, and the bridge refuses
 //!   to talk to it.
 //! - **No impersonation:** a client opens the pipe at the identification level only, so whatever
@@ -13,12 +18,18 @@
 //! - **Limits:** the handshake must finish within [`HANDSHAKE_WITHIN`]; lines are capped.
 //!
 //! The pipe name comes from the user's SID and the data folder only, never the configuration.
+//! On Unix the socket path comes from the data folder and `XDG_RUNTIME_DIR`, never the
+//! configuration either.
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// The longest socket path Unix allows is about 108 bytes. Stay under this limit.
+#[cfg(unix)]
+const SOCKET_PATH_MAX: usize = 100;
 
 /// The handshake must be done within this.
 pub const HANDSHAKE_WITHIN: Duration = Duration::from_secs(3);
@@ -32,24 +43,43 @@ const PROTOCOL: u64 = 1;
 /// Where the agent of this user and data folder listens, and its token file.
 #[derive(Clone, Debug)]
 pub struct Endpoint {
-    /// `\\.\pipe\pdm-agent-<SID>-<hash of the data folder>`.
+    /// On Windows: `\\.\pipe\pdm-agent-<SID>-<hash of the data folder>`.
+    /// On Unix: the socket file, either `<XDG_RUNTIME_DIR>/pdm-agent/<hash>.sock` or
+    /// `<data folder>/run/agent.sock`.
     pub pipe: String,
     pub data_dir: PathBuf,
 }
 
 impl Endpoint {
-    /// From `PDM_AGENT_DATA_DIR`, else `%LOCALAPPDATA%\pdm-agent`.
+    /// From `PDM_AGENT_DATA_DIR`, else the default data folder (see `paths::default_data_dir`).
     pub fn from_env() -> io::Result<Endpoint> {
-        let dir = match std::env::var_os("PDM_AGENT_DATA_DIR").filter(|v| !v.is_empty()) {
-            Some(d) => PathBuf::from(d),
-            None => PathBuf::from(
-                std::env::var_os("LOCALAPPDATA").ok_or_else(|| io::Error::other("LOCALAPPDATA isn't set; set PDM_AGENT_DATA_DIR"))?,
-            )
-            .join("pdm-agent"),
-        };
+        let dir = pdm_agent_core::paths::default_data_dir().map_err(io::Error::other)?;
         Endpoint::in_dir(&dir)
     }
 
+    /// On Unix the socket goes in `XDG_RUNTIME_DIR` when that folder is private to the user,
+    /// else in the data folder. The name is a hash of the data folder, as on Windows.
+    #[cfg(unix)]
+    pub fn in_dir(dir: &Path) -> io::Result<Endpoint> {
+        let key = dir.to_str().ok_or_else(|| io::Error::other(format!("{}: the data folder path must be UTF-8 on Unix", dir.display())))?;
+        let digest = Sha256::digest(key.as_bytes());
+        let short = hex(&digest[..8]);
+        let socket = match runtime_dir() {
+            Some(runtime) => runtime.join("pdm-agent").join(format!("{short}.sock")),
+            None => dir.join("run").join("agent.sock"),
+        };
+        let pipe = socket.to_str().ok_or_else(|| io::Error::other("the agent's socket path must be UTF-8"))?.to_string();
+        if pipe.len() > SOCKET_PATH_MAX {
+            return Err(io::Error::other(format!(
+                "the agent's socket path is {} bytes, over the {SOCKET_PATH_MAX} byte limit; set a shorter PDM_AGENT_DATA_DIR",
+                pipe.len()
+            )));
+        }
+        Ok(Endpoint { pipe, data_dir: dir.to_path_buf() })
+    }
+
+    /// On Windows the pipe name is built from the user's SID and the folder, not case-sensitive.
+    #[cfg(not(unix))]
     pub fn in_dir(dir: &Path) -> io::Result<Endpoint> {
         let key = dir.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
         let digest = Sha256::digest(key.as_bytes());
@@ -69,6 +99,83 @@ impl Endpoint {
     pub fn read_token(&self) -> io::Result<String> {
         Ok(std::fs::read_to_string(self.token_file())?.trim().to_string())
     }
+}
+
+/// The effective user id of this process.
+#[cfg(unix)]
+pub fn effective_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// `XDG_RUNTIME_DIR`, when it is absolute, owned by this user and has mode 0700.
+#[cfg(unix)]
+fn runtime_dir() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    if !dir.is_absolute() {
+        return None;
+    }
+    let meta = std::fs::metadata(&dir).ok()?;
+    (meta.is_dir() && meta.uid() == effective_uid() && meta.mode() & 0o777 == 0o700).then_some(dir)
+}
+
+/// Make the agent's data folder, or check the one already there. On Unix the folder must belong
+/// to this user. A wider mode than 0700 is narrowed to 0700.
+#[cfg(unix)]
+pub fn prepare_data_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    match std::fs::metadata(dir) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(io::Error::other(format!("{} is not a folder", dir.display())));
+            }
+            if meta.uid() != effective_uid() {
+                return Err(io::Error::other(format!("{} belongs to another user; not using it", dir.display())));
+            }
+            if meta.mode() & 0o077 != 0 {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir),
+        Err(e) => Err(e),
+    }
+}
+
+/// Make the agent's data folder, as before.
+#[cfg(not(unix))]
+pub fn prepare_data_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
+/// Write the token the running agent and its clients share. On Unix the file is owner-only
+/// (0600), also when it was there already with a wider mode.
+#[cfg(unix)]
+pub fn write_token(ep: &Endpoint, token: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let path = ep.token_file();
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::other(format!("{} is a link; not writing the token through it", path.display())));
+            }
+            if meta.mode() & 0o777 != 0o600 {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+    file.write_all(token.as_bytes())
+}
+
+/// Write the token the running agent and its clients share.
+#[cfg(not(unix))]
+pub fn write_token(ep: &Endpoint, token: &str) -> io::Result<()> {
+    std::fs::write(ep.token_file(), token.as_bytes())
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -548,7 +655,221 @@ mod sys {
     }
 }
 
-#[cfg(not(windows))]
+/// Unix: a socket file in a folder that only this user can open.
+#[cfg(unix)]
+mod sys {
+    use super::{ConnectError, CreateError, Endpoint, PipeStream, effective_uid};
+    use std::fs::{self, File};
+    use std::io::{self, Read};
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    /// `n` random bytes from the kernel's generator.
+    pub fn random(buf: &mut [u8]) -> io::Result<()> {
+        File::open("/dev/urandom")?.read_exact(buf)
+    }
+
+    /// Bytes waiting to be read. `None` when the other side hung up with none left.
+    pub fn available(file: &File) -> io::Result<Option<u32>> {
+        let fd = file.as_raw_fd();
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd, and a zero timeout, so the call returns at once.
+        if unsafe { libc::poll(&mut pfd, 1, 0) } < 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::Interrupted { Ok(Some(0)) } else { Err(e) };
+        }
+        let mut waiting: libc::c_int = 0;
+        // SAFETY: FIONREAD stores one c_int at the pointer, which is valid for that size.
+        if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut waiting) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if waiting > 0 {
+            return Ok(Some(waiting as u32));
+        }
+        if pfd.revents & (libc::POLLHUP | libc::POLLERR | hung_up_extra()) != 0 {
+            return Ok(None);
+        }
+        Ok(Some(0))
+    }
+
+    /// The peer closed its write side too (Linux reports this separately from a full hang-up).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn hung_up_extra() -> libc::c_short {
+        libc::POLLRDHUP
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn hung_up_extra() -> libc::c_short {
+        0
+    }
+
+    /// Whether the peer of a connected socket runs as this user.
+    fn peer_is_us(stream: &UnixStream) -> bool {
+        matches!(peer_uid(stream.as_raw_fd()), Ok(uid) if uid == effective_uid())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn peer_uid(fd: RawFd) -> io::Result<u32> {
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `cred` and `len` are valid for the sizes given. SO_PEERCRED writes one ucred.
+        let r = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(cred.uid)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+    fn peer_uid(fd: RawFd) -> io::Result<u32> {
+        let mut uid: libc::uid_t = 0;
+        let mut gid: libc::gid_t = 0;
+        // SAFETY: both out pointers are valid for the types the call writes.
+        if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(uid)
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    fn peer_uid(_: RawFd) -> io::Result<u32> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "this system cannot read the peer's user id"))
+    }
+
+    /// The folder holds the socket. It must be ours and private (mode 0700), or it is made so.
+    fn prepare_dir(dir: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(io::Error::other(format!("{} is not a folder; not using it", dir.display())));
+                }
+                if meta.uid() != effective_uid() {
+                    return Err(io::Error::other(format!("{} belongs to another user; not using it", dir.display())));
+                }
+                if meta.mode() & 0o077 != 0 {
+                    return Err(io::Error::other(format!("{} is open to other users (mode {:o}); it must be 0700", dir.display(), meta.mode() & 0o777)));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::DirBuilder::new().recursive(true).mode(0o700).create(dir),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The agent's listening side. The socket file is removed when the listener goes, if it is
+    /// still the file this listener made.
+    pub struct Listener {
+        listener: UnixListener,
+        path: PathBuf,
+        /// Device and inode of the socket file.
+        id: (u64, u64),
+    }
+
+    impl Listener {
+        /// Create the socket. [`CreateError::InUse`] when a live agent answers at the path.
+        pub fn create(ep: &Endpoint) -> Result<Listener, CreateError> {
+            let path = PathBuf::from(&ep.pipe);
+            let dir = path.parent().ok_or_else(|| CreateError::Io(io::Error::other("the socket path has no folder")))?;
+            prepare_dir(dir).map_err(CreateError::Io)?;
+            match fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    // Only a socket of this user is ours to reuse or remove.
+                    if !meta.file_type().is_socket() || meta.uid() != effective_uid() {
+                        return Err(CreateError::Io(io::Error::other(format!("{} is not a socket of this user; not replacing it", path.display()))));
+                    }
+                    match UnixStream::connect(&path) {
+                        Ok(_probe) => return Err(CreateError::InUse),
+                        Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound) => {
+                            // No listener: the socket is stale, left by an agent that ended.
+                            fs::remove_file(&path).map_err(CreateError::Io)?;
+                        }
+                        Err(e) => return Err(CreateError::Io(e)),
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(CreateError::Io(e)),
+            }
+            // Another agent that started at the same moment may have bound the path already.
+            let listener = UnixListener::bind(&path).map_err(|e| match e.kind() {
+                io::ErrorKind::AddrInUse => CreateError::InUse,
+                _ => CreateError::Io(e),
+            })?;
+            let made = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).and_then(|()| fs::symlink_metadata(&path));
+            match made {
+                Ok(meta) => Ok(Listener { listener, path, id: (meta.dev(), meta.ino()) }),
+                Err(e) => {
+                    let _ = fs::remove_file(&path);
+                    Err(CreateError::Io(e))
+                }
+            }
+        }
+
+        /// Wait for the next client of this user. A connection from another user is dropped.
+        pub fn accept(&mut self) -> io::Result<PipeStream> {
+            loop {
+                let (stream, _) = self.listener.accept()?;
+                if peer_is_us(&stream) {
+                    return Ok(PipeStream { file: File::from(OwnedFd::from(stream)) });
+                }
+            }
+        }
+    }
+
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            if let Ok(meta) = fs::symlink_metadata(&self.path)
+                && (meta.dev(), meta.ino()) == self.id
+            {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    /// Connect to the agent, retrying for up to `wait` when the connect itself is interrupted.
+    pub fn connect(ep: &Endpoint, wait: Duration) -> Result<PipeStream, ConnectError> {
+        let path = PathBuf::from(&ep.pipe);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_socket() && meta.uid() == effective_uid() => {}
+            Ok(_) => {
+                return Err(ConnectError::Io(io::Error::other(format!("{} is not a socket of this user; not connecting", path.display()))));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(ConnectError::NotRunning),
+            Err(e) => return Err(ConnectError::Io(e)),
+        }
+        let deadline = Instant::now() + wait;
+        let stream = loop {
+            match UnixStream::connect(&path) {
+                Ok(s) => break s,
+                Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound) => {
+                    return Err(ConnectError::NotRunning);
+                }
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(ConnectError::Io(e)),
+            }
+        };
+        if !peer_is_us(&stream) {
+            return Err(ConnectError::Io(io::Error::new(io::ErrorKind::PermissionDenied, "the socket answers for another user; not talking to it")));
+        }
+        Ok(PipeStream { file: File::from(OwnedFd::from(stream)) })
+    }
+}
+
+/// Other systems have no channel yet.
+#[cfg(not(any(windows, unix)))]
 mod sys {
     use super::{ConnectError, CreateError, Endpoint, PipeStream};
     use std::io;
@@ -607,5 +928,146 @@ mod tests {
         assert!(a.pipe.starts_with(r"\\.\pipe\pdm-agent-S-1-"), "{}", a.pipe);
         assert_eq!(random_hex(16).unwrap().len(), 32);
         assert_ne!(random_hex(16).unwrap(), random_hex(16).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn endpoint_paths_follow_the_folder() {
+        let a = Endpoint::in_dir(Path::new("/scratch/agent-a")).unwrap();
+        let b = Endpoint::in_dir(Path::new("/scratch/agent-b")).unwrap();
+        assert_ne!(a.pipe, b.pipe, "two folders, two sockets");
+        assert!(a.pipe.len() <= SOCKET_PATH_MAX, "{}", a.pipe);
+        // The long folder is refused only when the socket goes in the data folder. A runtime
+        // folder gives a short name whatever the data folder is.
+        if runtime_dir().is_none() {
+            let long = format!("/scratch/{}", "x".repeat(120));
+            let refused = Endpoint::in_dir(Path::new(&long)).err().unwrap();
+            assert!(refused.to_string().contains("PDM_AGENT_DATA_DIR"), "{refused}");
+        }
+    }
+
+    #[cfg(unix)]
+    mod unix_socket {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        /// An endpoint in a fresh folder, with the socket under the folder itself. The socket is
+        /// not in `XDG_RUNTIME_DIR`, so these tests never touch a folder that other agents use.
+        fn endpoint(dir: &tempfile::TempDir) -> Endpoint {
+            let data = dir.path().join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            Endpoint { pipe: data.join("run").join("agent.sock").display().to_string(), data_dir: data }
+        }
+
+        #[test]
+        fn a_client_and_the_agent_exchange_one_line() {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = endpoint(&dir);
+            let token = "t".repeat(64);
+            std::fs::write(ep.token_file(), &token).unwrap();
+            let mut listener = Listener::create(&ep).ok().unwrap();
+            let server_token = token.clone();
+            let server = std::thread::spawn(move || {
+                let mut s = listener.accept().unwrap();
+                let mode = server_handshake(&mut s, &server_token, &json!({ "pid": 1 }), |_| Ok(()));
+                assert_eq!(mode.ok(), Some(Mode::Control));
+                let line = s.read_line_by(Instant::now() + Duration::from_secs(3), MAX_SMALL_LINE).unwrap();
+                s.write_json(&json!({ "ok": true, "got": line })).unwrap();
+            });
+            let mut c = connect(&ep, Duration::from_secs(2)).unwrap();
+            let hello = client_handshake(&mut c, &token, Mode::Control).unwrap();
+            assert_eq!(hello["ok"], json!(true));
+            c.write_json(&json!({ "cmd": "status" })).unwrap();
+            let answer: Value = serde_json::from_str(&c.read_line_by(Instant::now() + Duration::from_secs(3), MAX_SMALL_LINE).unwrap()).unwrap();
+            assert!(answer["got"].as_str().unwrap_or("").contains("\"cmd\":\"status\""), "{answer}");
+            server.join().unwrap();
+        }
+
+        fn mode_of(path: &Path) -> u32 {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        #[test]
+        fn a_new_data_folder_and_token_are_private() {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            prepare_data_dir(&data).unwrap();
+            assert_eq!(mode_of(&data), 0o700);
+            let ep = Endpoint { pipe: data.join("run").join("agent.sock").display().to_string(), data_dir: data.clone() };
+            write_token(&ep, "abc").unwrap();
+            assert_eq!(mode_of(&ep.token_file()), 0o600);
+            assert_eq!(ep.read_token().unwrap(), "abc");
+        }
+
+        #[test]
+        fn an_existing_wide_data_folder_of_this_user_is_narrowed() {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+            prepare_data_dir(&data).unwrap();
+            assert_eq!(mode_of(&data), 0o700);
+        }
+
+        #[test]
+        fn an_existing_wide_token_file_is_narrowed_before_the_write() {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = endpoint(&dir);
+            std::fs::write(ep.token_file(), "old").unwrap();
+            std::fs::set_permissions(ep.token_file(), std::fs::Permissions::from_mode(0o644)).unwrap();
+            write_token(&ep, "new").unwrap();
+            assert_eq!(mode_of(&ep.token_file()), 0o600);
+            assert_eq!(ep.read_token().unwrap(), "new");
+        }
+
+        #[test]
+        fn a_second_listener_is_refused_while_the_first_runs() {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = endpoint(&dir);
+            let _first = Listener::create(&ep).ok().unwrap();
+            assert!(matches!(Listener::create(&ep), Err(CreateError::InUse)));
+        }
+
+        #[test]
+        fn a_stale_socket_does_not_stop_a_new_listener() {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = endpoint(&dir);
+            let parent = Path::new(&ep.pipe).parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&parent).unwrap();
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+            drop(UnixListener::bind(&ep.pipe).unwrap());
+            assert!(std::fs::symlink_metadata(&ep.pipe).is_ok(), "the stale socket file is still there");
+            let _l = Listener::create(&ep).ok().unwrap();
+        }
+
+        #[test]
+        fn a_folder_open_to_other_users_is_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = endpoint(&dir);
+            let parent = Path::new(&ep.pipe).parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&parent).unwrap();
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(matches!(Listener::create(&ep), Err(CreateError::Io(_))));
+        }
+
+        #[test]
+        fn connect_with_no_agent_says_not_running() {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = endpoint(&dir);
+            assert!(matches!(connect(&ep, Duration::from_millis(200)), Err(ConnectError::NotRunning)));
+        }
+
+        #[test]
+        fn the_socket_file_is_private_and_goes_with_the_listener() {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = endpoint(&dir);
+            {
+                let _l = Listener::create(&ep).ok().unwrap();
+                let mode = std::fs::metadata(&ep.pipe).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "the socket file is owner-only");
+            }
+            assert!(std::fs::symlink_metadata(&ep.pipe).is_err(), "the listener removed its socket file");
+        }
     }
 }

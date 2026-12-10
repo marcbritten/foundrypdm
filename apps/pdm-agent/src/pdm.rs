@@ -1,22 +1,23 @@
-//! The PDM commands: add, check out, check in, undo a check-out, get the latest, status, items.
+//! The PDM commands: add, check out, check in, undo a check-out, take over a check-out, get the latest, status, items.
 //!
 //! They run against the PDM server (the configuration's `[server]`, milestone M6), or, with
 //! `--dev-server DIR`, against a development server kept in a folder. That one keeps the server's
 //! rules (leases, kept versions, no stale base) but it isn't the PDM server.
 
-use crate::{Failure, registry};
+use crate::mcp_server::Approver;
+use crate::{Failure, cam_queue, registry};
 use pdm_agent_core::cam::{CamRecords, post_job, push_to_cam, refresh_jobs, shop_news};
 use pdm_agent_core::config::AgentConfig;
 use pdm_agent_core::connector::{Connector, Operation};
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::registry::Registry;
 use pdm_agent_core::server::{Holder, MemoryServer, Server};
-use pdm_agent_core::workspace::{CheckIn, LocalState, Workspace};
+use pdm_agent_core::workspace::{CheckIn, LeaseSeen, LocalState, Workspace};
 use std::path::{Path, PathBuf};
 
-pub const COMMANDS: [&str; 16] = [
-    "add", "checkout", "checkin", "undo-checkout", "get", "status", "items", "split", "mcp", "cam-push", "cam-jobs", "cam-refresh", "cam-status",
-    "cam-post", "cam-programs", "cam-pull",
+pub const COMMANDS: [&str; 20] = [
+    "add", "checkout", "checkin", "undo-checkout", "take-over", "get", "status", "items", "split", "mcp", "cam-push", "cam-jobs", "cam-refresh", "cam-status",
+    "cam-post", "cam-programs", "cam-pull", "cam-queue", "cam-queue-sheet", "cam-queued",
 ];
 
 /// Remove a flag from `args`; whether it was there.
@@ -36,6 +37,12 @@ pub fn report_renewals(renewals: &[pdm_agent_core::workspace::Renewal]) {
     for r in renewals {
         match r {
             Renewal::Renewed(_) => {}
+            Renewal::Ended(path) => eprintln!(
+                "note: the check-out of {path} ended on the server (undone in the web portal, or it lapsed); the local copy is read-only again"
+            ),
+            Renewal::TakenBack(path) => {
+                eprintln!("note: the check-out of {path} ended on the server; your edits are kept, so this PC checked it out again")
+            }
             Renewal::Lost { path, holder } => eprintln!(
                 "warning: your check-out of {path} lapsed and {holder} has it now; your local edits are kept, but checking in will be refused until it's given back"
             ),
@@ -82,6 +89,8 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
     let replace = take_flag(&mut args, "--replace");
     let out_file = crate::take_option(&mut args, "--out").map_err(|()| Failure::Usage)?.map(PathBuf::from);
     let connector = crate::take_option(&mut args, "--connector").map_err(|()| Failure::Usage)?;
+    let pool_opt = crate::take_option(&mut args, "--pool").map_err(|()| Failure::Usage)?;
+    let post_opt = crate::take_option(&mut args, "--post").map_err(|()| Failure::Usage)?;
     let root = root
         .or_else(|| config.local_root.clone())
         .ok_or_else(|| Failure::Other("no local root: set local_root in the configuration, or pass --root DIR".into()))?;
@@ -168,6 +177,19 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                 Some(kept) => println!("check-out of {path} undone, local changes discarded (your copy is in {})", kept.display()),
                 None => println!("check-out of {path} undone{}", if discard { ", local changes discarded" } else { "" }),
             }
+        }
+        Some("take-over") => {
+            let path = target(&ws, &args)?;
+            let from = match ws.lease_seen(&path) {
+                Ok(LeaseSeen::SameAccountElsewhere(h)) => Some(h),
+                _ => None,
+            };
+            let question = crate::daemon::take_over_question(ws.server(), &path, from.as_ref());
+            if !ask_on_terminal(&question) {
+                return Err(Failure::Other(format!("take-over of {path} canceled: nothing changed")));
+            }
+            ws.take_over(&path).map_err(err)?;
+            println!("checked out {path} here");
         }
         Some("get") => {
             let path = target(&ws, &args)?;
@@ -373,6 +395,29 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                 println!("{}  {}  v{}{lease}", item.id, item.path, item.current.number);
             }
         }
+        Some("cam-queue") => {
+            let piece = target(&ws, &args)?;
+            let pool = cam_queue::pick_pool(pool_opt.as_deref(), config.cam.as_ref().and_then(|c| c.runner_pool.as_deref())).map_err(Failure::Other)?;
+            let job = cam_queue::queue_build(&ws, &pool, &piece, post_opt.as_deref()).map_err(Failure::Other)?;
+            println!("queued {} ({}) for {piece} on pool {pool}; a CAM PC's runner claims it", job.id, job.kind);
+        }
+        Some("cam-queue-sheet") => {
+            let file = args.get(1).filter(|_| args.len() == 2).ok_or(Failure::Usage)?;
+            let text = std::fs::read_to_string(file).map_err(|e| Failure::Other(format!("{file}: {e}")))?;
+            let plan: serde_json::Value = serde_json::from_str(&text).map_err(|e| Failure::Other(format!("{file}: {e}")))?;
+            let pool = cam_queue::pick_pool(pool_opt.as_deref(), config.cam.as_ref().and_then(|c| c.runner_pool.as_deref())).map_err(Failure::Other)?;
+            let job = cam_queue::queue_sheet(&ws, &pool, plan, post_opt.as_deref()).map_err(Failure::Other)?;
+            println!("queued {} ({}) on pool {pool}; a CAM PC's runner claims it", job.id, job.kind);
+        }
+        Some("cam-queued") if args.len() == 1 => {
+            let rows = cam_queue::read_all(ws.server(), ws.root()).map_err(Failure::Other)?;
+            if rows.is_empty() {
+                println!("no CAM jobs queued from this PC");
+            }
+            for (q, job) in &rows {
+                println!("{}", cam_queue::describe(q, job.as_ref()));
+            }
+        }
         Some("split") => {
             let design = target(&ws, &args)?;
             let cli = pdm_agent_solidcraft::split::flow::InstalledCli::new(solidcraft_cli(&config));
@@ -384,15 +429,38 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
     Ok(())
 }
 
+/// The approver for a change that this terminal's user starts: the Yes/No dialog, or none when
+/// `PDM_AGENT_APPROVAL=deny`.
+fn terminal_approver() -> Box<dyn Approver> {
+    use crate::mcp_server::{DenyAll, Dialog};
+    match std::env::var("PDM_AGENT_APPROVAL").as_deref() {
+        Ok("deny") => Box::new(DenyAll),
+        _ => Box::new(Dialog),
+    }
+}
+
+/// A question for the user who typed the command, answered on the terminal with y or n. No answer
+/// is no. `PDM_AGENT_APPROVAL=deny` answers no without asking.
+fn ask_on_terminal(question: &str) -> bool {
+    use std::io::{BufRead, Write};
+    if std::env::var("PDM_AGENT_APPROVAL").as_deref() == Ok("deny") {
+        return false;
+    }
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().lock().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
 /// `pdm-agent mcp`: serve the PDM's MCP tools on stdio until the client closes it. Change tools
 /// ask the user in a dialog; `PDM_AGENT_APPROVAL=deny` refuses them all (for computers with no one
 /// at the screen, and for tests). There is no setting that allows them all.
 fn serve_mcp(config: &AgentConfig, ws: &mut Workspace) -> Result<(), Failure> {
-    use crate::mcp_server::{Approver, DenyAll, Dialog, PdmTools};
-    let approver: Box<dyn Approver> = match std::env::var("PDM_AGENT_APPROVAL").as_deref() {
-        Ok("deny") => Box::new(DenyAll),
-        _ => Box::new(Dialog),
-    };
+    use crate::mcp_server::PdmTools;
+    let approver = terminal_approver();
     let mut reg = registry(config);
     let cam_jobs_dir = config.cam_jobs_dir.as_deref().and_then(|d| ProjectPath::new(d).ok());
     let shop_dir = config.shop_dir.as_deref().and_then(|d| ProjectPath::new(d).ok());
@@ -404,6 +472,7 @@ fn serve_mcp(config: &AgentConfig, ws: &mut Workspace) -> Result<(), Failure> {
         shop_dir,
         floor_dir: config.floor_dir.clone(),
         solidcraft_cli: solidcraft_cli(config),
+        cam_pool: config.cam.as_ref().and_then(|c| c.runner_pool.clone()),
     };
     let stdin = std::io::stdin();
     pdm_agent_mcp_lite::server::serve(&mut tools, std::io::BufReader::new(stdin.lock()), std::io::stdout().lock())

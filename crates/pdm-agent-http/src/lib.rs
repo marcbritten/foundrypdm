@@ -19,7 +19,9 @@ pub mod tokens;
 use pdm_agent_core::config::is_loopback_url;
 use pdm_agent_core::hash::sha256_bytes;
 use pdm_agent_core::paths::ProjectPath;
-use pdm_agent_core::server::{CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, Lease, Link, NestInfo, Result, Server, ServerError, Version};
+use pdm_agent_core::server::{
+    AgentJob, AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, Lease, Link, NestInfo, Result, Server, ServerError, Version,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
@@ -521,6 +523,36 @@ impl Server for HttpServer {
         Ok(())
     }
 
+    fn release_forced(&self, item: &str, holder: &Holder) -> Result<()> {
+        let host = self.acting(holder)?;
+        self.json_call("DELETE", &format!("/items/{}/checkout?workstation={}&force=true", seg(item)?, query(host)), Body::Empty)?;
+        Ok(())
+    }
+
+    fn audit_since(&self, since: Option<i64>) -> Result<AuditPage> {
+        let path = match since {
+            None => "/audit?since=0&limit=1".to_string(),
+            Some(id) => format!("/audit?since={id}&limit=200"),
+        };
+        let reply = self.send("GET", &path, Body::Empty)?;
+        if reply.no_route() {
+            return Err(ServerError::NoRoute(format!("GET {path}")));
+        }
+        if !reply.ok() {
+            return Err(refusal(&reply));
+        }
+        let answer = reply.json();
+        match since {
+            // Only the newest row id is wanted: the watch starts at now.
+            None => Ok(AuditPage { rows: Vec::new(), next: audit_cursor_from(&answer["last_id"])?, more: false }),
+            Some(_) => audit_page_from(&answer),
+        }
+    }
+
+    fn portal_host(&self) -> Option<String> {
+        host_of_address(&self.base)
+    }
+
     fn check_in(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool) -> Result<Version> {
         let host = self.acting(holder)?;
         // The item's own list, not `GET /versions/{id}`: that answer has no `item_id`, so only
@@ -734,6 +766,52 @@ impl Server for HttpServer {
             }
         }
         Ok(out)
+    }
+
+    fn offers(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
+
+    fn queue_job(&self, kind: &str, pool: &str, payload: &Value) -> Result<AgentJob> {
+        let v = self.cam_call("POST", "/jobs", Body::Json(json!({"kind": kind, "pool": pool, "payload": payload})))?;
+        agent_job_from(&v["job"])
+    }
+
+    fn claim_job(&self, pool: &str, kinds: &[String], lease_seconds: u32) -> Result<Option<AgentJob>> {
+        let v = self.cam_call("POST", "/jobs/claim", Body::Json(json!({"pool": pool, "kinds": kinds, "lease_seconds": lease_seconds})))?;
+        if v["job"].is_null() { Ok(None) } else { agent_job_from(&v["job"]).map(Some) }
+    }
+
+    fn job_progress(&self, id: &str, progress: Option<u8>, note: Option<&str>, lease_seconds: u32) -> Result<bool> {
+        let mut body = json!({"lease_seconds": lease_seconds});
+        if let Some(p) = progress {
+            body["progress"] = json!(p);
+        }
+        if let Some(n) = note {
+            body["note"] = json!(n);
+        }
+        let v = self.cam_call("POST", &format!("/jobs/{}/progress", seg(id)?), Body::Json(body))?;
+        Ok(v["cancel_requested"].as_bool().unwrap_or(false))
+    }
+
+    fn finish_job(&self, id: &str, ok: bool, result: Option<&Value>, error: Option<&str>) -> Result<AgentJob> {
+        let mut body = json!({"ok": ok});
+        if let Some(r) = result {
+            body["result"] = r.clone();
+        }
+        if let Some(e) = error {
+            body["error"] = json!(e);
+        }
+        let v = self.cam_call("POST", &format!("/jobs/{}/finish", seg(id)?), Body::Json(body))?;
+        agent_job_from(&v["job"])
+    }
+
+    fn job(&self, id: &str) -> Result<AgentJob> {
+        let reply = self.send("GET", &format!("/jobs/{}", seg(id)?), Body::Empty)?;
+        if reply.status == 404 {
+            return Err(ServerError::NotFound(format!("job {id}")));
+        }
+        if reply.ok() { agent_job_from(&reply.json()["job"]) } else { Err(refusal(&reply)) }
     }
 
     /// `/me` again, within [`CHECK_WITHIN`]: a revoked or expired token is
@@ -1152,6 +1230,29 @@ fn refusal(reply: &Reply) -> ServerError {
     }
 }
 
+/// One job from the server's Job JSON. Missing text is empty. A null is none.
+pub fn agent_job_from(v: &Value) -> Result<AgentJob> {
+    if !v.is_object() {
+        return Err(ServerError::Other("the server's answer has no job".into()));
+    }
+    let text_of = |key: &str| v[key].as_str().unwrap_or_default().to_string();
+    let optional_text = |key: &str| v[key].as_str().map(str::to_string);
+    Ok(AgentJob {
+        id: text(v, "id")?,
+        kind: text_of("kind"),
+        pool: text_of("pool"),
+        payload: v["payload"].clone(),
+        status: text_of("status"),
+        progress: v["progress"].as_u64().and_then(|n| u8::try_from(n).ok()),
+        progress_note: text_of("progress_note"),
+        last_error: text_of("last_error"),
+        result: if v["result"].is_null() { None } else { Some(v["result"].clone()) },
+        requested_by: optional_text("requested_by"),
+        claimed_by: optional_text("claimed_by"),
+        attempts: v["attempts"].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+    })
+}
+
 /// A string field, or an error naming it.
 fn text(v: &Value, key: &str) -> Result<String> {
     v[key].as_str().map(str::to_string).ok_or_else(|| ServerError::Other(format!("the server's answer has no `{key}`")))
@@ -1209,6 +1310,40 @@ fn lease_from(v: &Value) -> Result<Option<Lease>> {
         holder: Holder { user: email.to_string(), host: text(v, "workstation")? },
         since: unix_seconds(&text(v, "acquired_at")?)?,
     }))
+}
+
+/// An answer of `GET /audit`: its events as rows, and the cursor and `has_more` for the next call.
+fn audit_page_from(answer: &Value) -> Result<AuditPage> {
+    let events = answer["events"].as_array().ok_or_else(|| ServerError::Other("the audit answer has no `events`".into()))?;
+    let rows = events.iter().map(audit_row_from).collect::<Result<Vec<_>>>()?;
+    Ok(AuditPage { rows, next: audit_cursor_from(&answer["next"])?, more: answer["has_more"].as_bool().unwrap_or(false) })
+}
+
+/// One audit event. Its item is the object id, for an item row only.
+fn audit_row_from(event: &Value) -> Result<AuditRow> {
+    let id = audit_cursor_from(&event["id"])?;
+    let item = if event["object_type"].as_str() == Some("item") { event["object_id"].as_str().map(str::to_string) } else { None };
+    Ok(AuditRow { id, action: text(event, "action")?, item })
+}
+
+/// An audit row id or cursor, as a number.
+fn audit_cursor_from(v: &Value) -> Result<i64> {
+    v.as_i64().ok_or_else(|| ServerError::Other("the audit answer has no row id".into()))
+}
+
+/// The host name of a server address, without the port (`[::1]` keeps its brackets). None when
+/// the address has no host, or carries user information.
+fn host_of_address(base: &str) -> Option<String> {
+    let rest = base.strip_prefix("https://").or_else(|| base.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return None;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => format!("[{}]", v6.split(']').next().unwrap_or_default()),
+        None => authority.split(':').next().unwrap_or_default().to_string(),
+    };
+    (!host.is_empty()).then_some(host)
 }
 
 /// Links as the server takes them: each version once, with how many times it is used.
@@ -1585,6 +1720,41 @@ mod tests {
     }
 
     #[test]
+    fn an_audit_answer_maps_item_rows_and_keeps_the_cursor() {
+        let v = json!({
+            "events": [
+                {"id": 7, "action": "item.checkout", "object_type": "item", "object_id": "5f1c2d3e-0000-4000-8000-000000000001", "at": "2026-12-10T09:00:00Z"},
+                {"id": 8, "action": "project.create", "object_type": "project", "object_id": "5f1c2d3e-0000-4000-8000-000000000002", "at": "2026-12-10T09:01:00Z"},
+                {"id": 9, "action": "settings.update", "object_type": null, "object_id": null, "at": "2026-12-10T09:02:00Z"}
+            ],
+            "last_id": 9,
+            "has_more": true,
+            "next": 9
+        });
+        let page = audit_page_from(&v).unwrap();
+        assert_eq!(page.rows.len(), 3);
+        assert_eq!(page.rows[0], AuditRow { id: 7, action: "item.checkout".into(), item: Some("5f1c2d3e-0000-4000-8000-000000000001".into()) });
+        assert_eq!(page.rows[1].item, None, "a row about a project is no item row");
+        assert_eq!(page.rows[2].item, None);
+        assert_eq!((page.next, page.more), (9, true));
+    }
+
+    #[test]
+    fn an_audit_answer_without_events_is_refused() {
+        assert!(audit_page_from(&json!({"next": 3, "has_more": false})).is_err());
+        assert!(audit_page_from(&json!({"events": [], "has_more": false})).is_err(), "the cursor is needed");
+    }
+
+    #[test]
+    fn the_host_of_a_server_address_has_no_port() {
+        assert_eq!(host_of_address("https://pdm.example.test:8443/api").as_deref(), Some("pdm.example.test"));
+        assert_eq!(host_of_address("http://127.0.0.1:18090").as_deref(), Some("127.0.0.1"));
+        assert_eq!(host_of_address("http://[::1]:18090").as_deref(), Some("[::1]"));
+        assert_eq!(host_of_address("ftp://pdm.example.test"), None);
+        assert_eq!(host_of_address("https://user@pdm.example.test"), None);
+    }
+
+    #[test]
     fn null_thickness_and_material_stay_none() {
         let v = json!({"detail": {
             "nest": {"id": "n-2", "name": "Panel B", "status": "completed", "thickness_mm": null, "material": null},
@@ -1634,5 +1804,57 @@ mod tests {
     #[test]
     fn two_checked_shop_files_are_named_in_the_plural() {
         assert_eq!(checked_shop_files(2), "Checked 2 shop files.");
+    }
+
+    #[test]
+    fn a_full_job_answer_maps_to_an_agent_job() {
+        let v = json!({"job": {
+            "id": "9b1f0c3e-2d4a-4e6b-8f7a-1c2d3e4f5a6b", "kind": "cam.build", "pool": "cam",
+            "payload": {"piece": "Parts/Box.sc", "version": 3},
+            "status": "done", "progress": 100, "progress_note": "Posted",
+            "last_error": "", "result": {"job": "CAM/Parts/Box/Box.camproj"},
+            "requested_by": "designer@example.test", "claimed_by": "runner@example.test",
+            "attempts": 2, "max_attempts": 3, "cancel_requested": false, "runner": "agent",
+            "lease_until": null, "created_at": "2026-12-10T08:00:00Z"
+        }});
+        let job = agent_job_from(&v["job"]).unwrap();
+        assert_eq!(job.id, "9b1f0c3e-2d4a-4e6b-8f7a-1c2d3e4f5a6b");
+        assert_eq!((job.kind.as_str(), job.pool.as_str(), job.status.as_str()), ("cam.build", "cam", "done"));
+        assert_eq!(job.payload, json!({"piece": "Parts/Box.sc", "version": 3}));
+        assert_eq!(job.progress, Some(100));
+        assert_eq!(job.progress_note, "Posted");
+        assert_eq!(job.result, Some(json!({"job": "CAM/Parts/Box/Box.camproj"})));
+        assert_eq!(job.requested_by.as_deref(), Some("designer@example.test"));
+        assert_eq!(job.claimed_by.as_deref(), Some("runner@example.test"));
+        assert_eq!(job.attempts, 2);
+        assert!(job.is_final());
+    }
+
+    #[test]
+    fn a_job_answer_with_nulls_keeps_none_and_empty_text() {
+        let v = json!({"job": {
+            "id": "7c", "kind": "cam.sheet", "pool": "cam", "payload": {},
+            "status": "queued", "progress": null, "progress_note": null, "last_error": null,
+            "result": null, "requested_by": null, "claimed_by": null, "attempts": 0
+        }});
+        let job = agent_job_from(&v["job"]).unwrap();
+        assert_eq!(job.progress, None);
+        assert_eq!((job.progress_note.as_str(), job.last_error.as_str()), ("", ""));
+        assert_eq!(job.result, None);
+        assert_eq!((job.requested_by.as_deref(), job.claimed_by.as_deref()), (None, None));
+        assert!(!job.is_final());
+    }
+
+    #[test]
+    fn a_job_answer_without_an_id_is_refused() {
+        assert!(agent_job_from(&json!({"kind": "cam.build", "status": "queued"})).is_err());
+        assert!(agent_job_from(&Value::Null).is_err());
+    }
+
+    #[test]
+    fn a_progress_number_out_of_range_is_not_kept() {
+        let v = json!({"id": "x", "progress": 300, "attempts": -1});
+        let job = agent_job_from(&v).unwrap();
+        assert_eq!((job.progress, job.attempts), (None, 0));
     }
 }

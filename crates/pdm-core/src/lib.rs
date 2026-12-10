@@ -1770,6 +1770,30 @@ pub struct Job {
     /// Set while a running job's end request waits for the worker to kill its
     /// work; cleared when the job settles to `cancelled`.
     pub cancel_requested: bool,
+    /// Who runs the job: `server` (the worker) or `agent` (a desktop agent).
+    #[serde(default)]
+    #[sqlx(default)]
+    pub runner: String,
+    /// The agent pool that may claim an agent job. Empty for server jobs.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub pool: String,
+    /// When a running agent job's lease ends, unless the agent renews it.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub lease_until: Option<DateTime<Utc>>,
+    /// The user who queued an agent job.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub requested_by: Option<Uuid>,
+    /// The user whose agent claimed an agent job.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub claimed_by: Option<Uuid>,
+    /// What the agent reported on success, as a JSON object.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub result: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

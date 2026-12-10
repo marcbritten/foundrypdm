@@ -27,11 +27,36 @@ pub struct Holder {
 }
 
 impl Holder {
-    /// The signed-in user on this computer, from the environment.
+    /// The signed-in user on this computer, from the environment. The computer's name comes from
+    /// the system when the environment has none, as for a systemd service.
     pub fn this_computer() -> Holder {
         let var = |names: &[&str]| names.iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty())).unwrap_or_default();
-        Holder { user: var(&["USERNAME", "USER", "LOGNAME"]), host: var(&["COMPUTERNAME", "HOSTNAME"]) }
+        Holder { user: var(&["USERNAME", "USER", "LOGNAME"]), host: host_or(var(&["COMPUTERNAME", "HOSTNAME"]), system_host_name) }
     }
+}
+
+/// The host name from the environment, else the one `system` gives.
+fn host_or(from_env: String, system: impl FnOnce() -> String) -> String {
+    if from_env.trim().is_empty() { system() } else { from_env }
+}
+
+/// The computer's name, as the system gives it. Empty when the system gives none.
+#[cfg(unix)]
+fn system_host_name() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its whole length, and gethostname writes at most that many bytes.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).trim().to_string()
+}
+
+/// Windows always sets COMPUTERNAME.
+#[cfg(not(unix))]
+fn system_host_name() -> String {
+    String::new()
 }
 
 /// "user on computer", or the user only when the computer name is empty.
@@ -275,6 +300,58 @@ pub struct NestInfo {
     pub sheets: Vec<u32>,
 }
 
+/// A job the server runs on a desktop agent (`/jobs`). It is queued, then running, then done,
+/// failed or cancelled.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentJob {
+    pub id: String,
+    pub kind: String,
+    pub pool: String,
+    pub payload: serde_json::Value,
+    /// `queued`, `running`, `done`, `failed` or `cancelled`.
+    pub status: String,
+    /// 0 to 100, when the runner reported one.
+    pub progress: Option<u8>,
+    pub progress_note: String,
+    pub last_error: String,
+    pub result: Option<serde_json::Value>,
+    pub requested_by: Option<String>,
+    pub claimed_by: Option<String>,
+    pub attempts: u32,
+}
+
+impl AgentJob {
+    /// Done, failed or cancelled: the job will not change again.
+    pub fn is_final(&self) -> bool {
+        matches!(self.status.as_str(), "done" | "failed" | "cancelled")
+    }
+}
+
+/// One row of the server's audit log, as the agent reads it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditRow {
+    /// Rows count up from 1 on the server.
+    pub id: i64,
+    /// For example `item.checkout`, `item.undo_checkout` or `item.checkin`.
+    pub action: String,
+    /// The item the row is about, when it is an item row.
+    pub item: Option<String>,
+}
+
+/// The most audit rows one page holds.
+const AUDIT_PAGE: usize = 200;
+
+/// A page of audit rows after a cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditPage {
+    /// Oldest first.
+    pub rows: Vec<AuditRow>,
+    /// The cursor for the next call.
+    pub next: i64,
+    /// More rows wait after `next`.
+    pub more: bool,
+}
+
 /// The PDM server, as the agent uses it.
 pub trait Server: Send + Sync {
     fn item(&self, id: &str) -> Result<Item>;
@@ -348,6 +425,55 @@ pub trait Server: Send + Sync {
     fn properties(&self, _item: &str) -> Result<BTreeMap<String, serde_json::Value>> {
         Ok(BTreeMap::new())
     }
+    /// Whether the server offers an optional feature (`GET /capabilities`). A server that does not
+    /// say has none.
+    fn offers(&self, _feature: &str) -> bool {
+        false
+    }
+    /// Queue a job for a desktop agent in `pool`, with its payload.
+    fn queue_job(&self, _kind: &str, _pool: &str, _payload: &serde_json::Value) -> Result<AgentJob> {
+        Err(ServerError::NoRoute("agent jobs".into()))
+    }
+    /// Claim the oldest queued job of `pool` whose kind is in `kinds`, for this account. `None`
+    /// when there is none.
+    fn claim_job(&self, _pool: &str, _kinds: &[String], _lease_seconds: u32) -> Result<Option<AgentJob>> {
+        Err(ServerError::NoRoute("agent jobs".into()))
+    }
+    /// Report progress on a job this account runs. Returns whether an end was asked
+    /// (`cancel_requested`).
+    fn job_progress(&self, _id: &str, _progress: Option<u8>, _note: Option<&str>, _lease_seconds: u32) -> Result<bool> {
+        Err(ServerError::NoRoute("agent jobs".into()))
+    }
+    /// Finish a job this account runs: done or failed, or cancelled when an end was asked.
+    fn finish_job(&self, _id: &str, _ok: bool, _result: Option<&serde_json::Value>, _error: Option<&str>) -> Result<AgentJob> {
+        Err(ServerError::NoRoute("agent jobs".into()))
+    }
+    /// One job, by id.
+    fn job(&self, _id: &str) -> Result<AgentJob> {
+        Err(ServerError::NoRoute("agent jobs".into()))
+    }
+    /// Audit rows after the cursor `since`, oldest first, at most 200 (`GET /audit`). `None` gives
+    /// no rows and the newest row id as `next`, so a watcher starts at now. A server with no
+    /// audit route says so with [`ServerError::NoRoute`].
+    fn audit_since(&self, _since: Option<i64>) -> Result<AuditPage> {
+        Err(ServerError::NoRoute("GET /audit".into()))
+    }
+    /// Give back a lease that this account holds on another computer (`force=true`). A lease of
+    /// another account is refused as [`Server::release`] refuses it.
+    fn release_forced(&self, _item: &str, _holder: &Holder) -> Result<()> {
+        Err(ServerError::NoRoute("DELETE /items/{id}/checkout?force=true".into()))
+    }
+    /// The host name of the server's address, without the port, when the agent knows it.
+    fn portal_host(&self) -> Option<String> {
+        None
+    }
+}
+
+/// A job as the server keeps it in memory: the job, and whether an end was asked.
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredJob {
+    job: AgentJob,
+    cancel_requested: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -371,6 +497,18 @@ struct Inner {
     /// Item properties, by item id, then by key.
     #[serde(default)]
     properties: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    /// Agent jobs, oldest first.
+    #[serde(default)]
+    jobs: Vec<StoredJob>,
+    /// The account that job claims and reports answer as (tests). None means `agent`.
+    #[serde(skip)]
+    account: Option<String>,
+    /// Test switch: the server has no agent jobs (no feature, no routes).
+    #[serde(skip)]
+    no_agent_jobs: bool,
+    /// The audit log: check-outs, undos and check-ins, oldest first. A row's id is its place + 1.
+    #[serde(default)]
+    audit: Vec<AuditRow>,
     /// The account role this development server answers with (tests); none: no restriction.
     #[serde(skip)]
     role: Option<String>,
@@ -409,6 +547,38 @@ impl Default for MemoryServer {
 impl MemoryServer {
     pub fn new() -> MemoryServer {
         MemoryServer { inner: Mutex::new(Inner::default()), dir: None }
+    }
+
+    /// Test helper: the item's lease is `holder`'s from now, as a check-out on another computer
+    /// would leave it. Writes an `item.checkout` row.
+    pub fn lease_as(&self, item_id: &str, holder: &Holder) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(record) = inner.items.get_mut(item_id) {
+                record.lease = Some(Lease { holder: holder.clone(), since: now_secs() });
+            } else {
+                return;
+            }
+            Self::audit(&mut inner, "item.checkout", item_id);
+            let _ = self.persist(&inner, None);
+        }
+    }
+
+    /// Test helper: the item has no lease, as after an undo in the web portal. Writes an
+    /// `item.undo_checkout` row when there was a lease.
+    pub fn drop_lease(&self, item_id: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            let had_lease = inner.items.get_mut(item_id).and_then(|r| r.lease.take()).is_some();
+            if had_lease {
+                Self::audit(&mut inner, "item.undo_checkout", item_id);
+                let _ = self.persist(&inner, None);
+            }
+        }
+    }
+
+    /// Keep an audit row for `action` on the item `item`.
+    fn audit(inner: &mut Inner, action: &str, item: &str) {
+        let id = i64::try_from(inner.audit.len()).unwrap_or(i64::MAX) + 1;
+        inner.audit.push(AuditRow { id, action: action.to_string(), item: Some(item.to_string()) });
     }
 
     /// Any kept version, by id, from any item.
@@ -473,6 +643,34 @@ impl MemoryServer {
         if let Ok(mut i) = self.inner.lock() {
             i.refused_adds = Some(text.to_string());
         }
+    }
+
+    /// Test switch: the server has no agent jobs, so every job route is missing.
+    pub fn set_agent_jobs(&self, on: bool) {
+        if let Ok(mut i) = self.inner.lock() {
+            i.no_agent_jobs = !on;
+        }
+    }
+
+    /// Test switch: the account that claims and reports jobs.
+    pub fn set_account(&self, user: &str) {
+        if let Ok(mut i) = self.inner.lock() {
+            i.account = Some(user.to_string());
+        }
+    }
+
+    /// Test: an end asked for a job. A queued job is cancelled at once. A running job gets
+    /// `cancel_requested`, which its runner sees on its next progress report.
+    pub fn cancel_job(&self, id: &str) -> Result<()> {
+        let mut inner = self.lock()?;
+        let stored = inner.jobs.iter_mut().find(|s| s.job.id == id).ok_or_else(|| ServerError::NotFound(format!("job {id}")))?;
+        let status = stored.job.status.clone();
+        match status.as_str() {
+            "queued" => stored.job.status = "cancelled".into(),
+            "running" => stored.cancel_requested = true,
+            other => return Err(ServerError::Other(format!("the job is {other}; only a queued or running job can be cancelled"))),
+        }
+        self.persist(&inner, None)
     }
 
     /// Answer as an account with this role (tests of what viewers may do); none: no restriction.
@@ -559,6 +757,20 @@ impl MemoryServer {
             links: links.to_vec(),
         }
     }
+}
+
+/// The account job claims answer as: the test account, else `agent`.
+fn account_of(inner: &Inner) -> String {
+    inner.account.clone().unwrap_or_else(|| "agent".into())
+}
+
+/// A job this account runs. Another status, or another claimer, is refused.
+fn running_job<'a>(inner: &'a mut Inner, id: &str, account: &str) -> Result<&'a mut StoredJob> {
+    let stored = inner.jobs.iter_mut().find(|s| s.job.id == id).ok_or_else(|| ServerError::NotFound(format!("job {id}")))?;
+    if stored.job.status != "running" || stored.job.claimed_by.as_deref() != Some(account) {
+        return Err(ServerError::Other(format!("the job is {}, or another runner holds it", stored.job.status)));
+    }
+    Ok(stored)
 }
 
 impl Server for MemoryServer {
@@ -676,6 +888,91 @@ impl Server for MemoryServer {
         Ok(inner.properties.get(item).cloned().unwrap_or_default())
     }
 
+    fn offers(&self, feature: &str) -> bool {
+        feature == "agent_jobs" && self.lock().is_ok_and(|i| !i.no_agent_jobs)
+    }
+
+    fn queue_job(&self, kind: &str, pool: &str, payload: &serde_json::Value) -> Result<AgentJob> {
+        let mut inner = self.lock()?;
+        if inner.no_agent_jobs {
+            return Err(ServerError::NoRoute("agent jobs".into()));
+        }
+        inner.next_id += 1;
+        let job = AgentJob {
+            id: format!("job{}", inner.next_id),
+            kind: kind.into(),
+            pool: pool.into(),
+            payload: payload.clone(),
+            status: "queued".into(),
+            progress: None,
+            progress_note: String::new(),
+            last_error: String::new(),
+            result: None,
+            requested_by: Some(account_of(&inner)),
+            claimed_by: None,
+            attempts: 0,
+        };
+        inner.jobs.push(StoredJob { job: job.clone(), cancel_requested: false });
+        self.persist(&inner, None)?;
+        Ok(job)
+    }
+
+    fn claim_job(&self, pool: &str, kinds: &[String], _lease_seconds: u32) -> Result<Option<AgentJob>> {
+        let mut inner = self.lock()?;
+        if inner.no_agent_jobs {
+            return Err(ServerError::NoRoute("agent jobs".into()));
+        }
+        let account = account_of(&inner);
+        // No lease expiry here: a claimed job stays with its runner until it reports.
+        let Some(stored) = inner.jobs.iter_mut().find(|s| s.job.status == "queued" && s.job.pool == pool && kinds.contains(&s.job.kind)) else {
+            return Ok(None);
+        };
+        stored.job.status = "running".into();
+        stored.job.claimed_by = Some(account);
+        stored.job.attempts += 1;
+        let out = stored.job.clone();
+        self.persist(&inner, None)?;
+        Ok(Some(out))
+    }
+
+    fn job_progress(&self, id: &str, progress: Option<u8>, note: Option<&str>, _lease_seconds: u32) -> Result<bool> {
+        let mut inner = self.lock()?;
+        let account = account_of(&inner);
+        let stored = running_job(&mut inner, id, &account)?;
+        if let Some(p) = progress {
+            stored.job.progress = Some(p.min(100));
+        }
+        if let Some(n) = note {
+            stored.job.progress_note = n.to_string();
+        }
+        let cancel = stored.cancel_requested;
+        self.persist(&inner, None)?;
+        Ok(cancel)
+    }
+
+    fn finish_job(&self, id: &str, ok: bool, result: Option<&serde_json::Value>, error: Option<&str>) -> Result<AgentJob> {
+        let mut inner = self.lock()?;
+        let account = account_of(&inner);
+        let stored = running_job(&mut inner, id, &account)?;
+        stored.job.status = if stored.cancel_requested {
+            "cancelled"
+        } else if ok {
+            "done"
+        } else {
+            "failed"
+        }
+        .into();
+        stored.job.result = result.cloned();
+        stored.job.last_error = error.unwrap_or_default().to_string();
+        let out = stored.job.clone();
+        self.persist(&inner, None)?;
+        Ok(out)
+    }
+
+    fn job(&self, id: &str) -> Result<AgentJob> {
+        self.lock()?.jobs.iter().find(|s| s.job.id == id).map(|s| s.job.clone()).ok_or_else(|| ServerError::NotFound(format!("job {id}")))
+    }
+
     fn item(&self, id: &str) -> Result<Item> {
         self.lock()?.items.get(id).and_then(ItemRecord::item).ok_or_else(|| ServerError::NotFound(format!("item {id}")))
     }
@@ -720,13 +1017,18 @@ impl Server for MemoryServer {
     fn check_out(&self, item: &str, holder: &Holder) -> Result<Lease> {
         let mut inner = self.lock()?;
         let record = inner.items.get_mut(item).ok_or_else(|| ServerError::NotFound(format!("item {item}")))?;
-        match &record.lease {
-            Some(l) if &l.holder == holder => return Ok(l.clone()),
-            Some(l) => return Err(ServerError::LeasedByOther(l.clone())),
-            None => {}
-        }
-        let lease = Lease { holder: holder.clone(), since: now_secs() };
-        record.lease = Some(lease.clone());
+        let lease = match record.lease.clone() {
+            // A renewal by the holder keeps the lease's start, as the server does.
+            Some(l) if &l.holder == holder => l,
+            Some(l) => return Err(ServerError::LeasedByOther(l)),
+            None => {
+                let lease = Lease { holder: holder.clone(), since: now_secs() };
+                record.lease = Some(lease.clone());
+                lease
+            }
+        };
+        // The server writes a check-out row on each renewal too.
+        Self::audit(&mut inner, "item.checkout", item);
         self.persist(&inner, None)?;
         Ok(lease)
     }
@@ -738,10 +1040,38 @@ impl Server for MemoryServer {
             Some(l) if &l.holder != holder => Err(ServerError::LeasedByOther(l.clone())),
             Some(_) => {
                 record.lease = None;
+                Self::audit(&mut inner, "item.undo_checkout", item);
                 self.persist(&inner, None)
             }
             None => Ok(()),
         }
+    }
+
+    fn release_forced(&self, item: &str, holder: &Holder) -> Result<()> {
+        let mut inner = self.lock()?;
+        let record = inner.items.get_mut(item).ok_or_else(|| ServerError::NotFound(format!("item {item}")))?;
+        match record.lease.clone() {
+            // The same account may end its own lease from any computer.
+            Some(l) if !l.holder.user.eq_ignore_ascii_case(&holder.user) => Err(ServerError::LeasedByOther(l)),
+            Some(_) => {
+                record.lease = None;
+                Self::audit(&mut inner, "item.undo_checkout", item);
+                self.persist(&inner, None)
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn audit_since(&self, since: Option<i64>) -> Result<AuditPage> {
+        let inner = self.lock()?;
+        let Some(after) = since else {
+            let next = inner.audit.last().map_or(0, |r| r.id);
+            return Ok(AuditPage { rows: Vec::new(), next, more: false });
+        };
+        let waiting = inner.audit.iter().filter(|r| r.id > after).count();
+        let rows: Vec<AuditRow> = inner.audit.iter().filter(|r| r.id > after).take(AUDIT_PAGE).cloned().collect();
+        let next = rows.last().map_or(after, |r| r.id);
+        Ok(AuditPage { more: waiting > rows.len(), rows, next })
     }
 
     fn check_in(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool) -> Result<Version> {
@@ -769,6 +1099,7 @@ impl Server for MemoryServer {
         if !keep_lease && let Some(r) = inner.items.get_mut(item) {
             r.lease = None;
         }
+        Self::audit(&mut inner, "item.checkin", item);
         self.persist(&inner, Some((&version.sha256, bytes)))?;
         Ok(version)
     }
@@ -786,6 +1117,19 @@ impl Server for MemoryServer {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_host_name_comes_from_the_system_when_the_environment_has_none() {
+        assert_eq!(host_or(String::new(), || "box1".into()), "box1");
+        assert_eq!(host_or("  ".into(), || "box1".into()), "box1");
+        assert_eq!(host_or("PC1".into(), || "box1".into()), "PC1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_system_gives_a_host_name() {
+        assert!(!system_host_name().is_empty());
+    }
 
     fn me() -> Holder {
         Holder { user: "designer".into(), host: "PC1".into() }
@@ -936,5 +1280,117 @@ mod tests {
                 format!("version 2 was checked in by {shown} after the version you started from ({v1}); get it and merge your changes")
             );
         }
+    }
+
+    fn kinds(list: &[&str]) -> Vec<String> {
+        list.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[test]
+    fn a_job_is_claimed_once_by_its_pool_and_kind() {
+        let s = MemoryServer::new();
+        let payload = serde_json::json!({"piece": "Parts/Box.sc"});
+        let queued = s.queue_job("cam.build", "cam", &payload).unwrap();
+        assert_eq!(queued.status, "queued");
+        assert_eq!(queued.requested_by.as_deref(), Some("agent"));
+        // Another pool, or a kind not listed, gets nothing.
+        assert!(s.claim_job("sheets", &kinds(&["cam.build"]), 300).unwrap().is_none());
+        assert!(s.claim_job("cam", &kinds(&["cam.sheet"]), 300).unwrap().is_none());
+        let claimed = s.claim_job("cam", &kinds(&["cam.build", "cam.sheet"]), 300).unwrap().unwrap();
+        assert_eq!((claimed.id.as_str(), claimed.status.as_str(), claimed.claimed_by.as_deref()), (queued.id.as_str(), "running", Some("agent")));
+        assert_eq!(claimed.attempts, 1);
+        assert_eq!(claimed.payload, payload);
+        assert!(s.claim_job("cam", &kinds(&["cam.build"]), 300).unwrap().is_none(), "a running job is not claimed again");
+    }
+
+    #[test]
+    fn the_oldest_queued_job_is_claimed_first() {
+        let s = MemoryServer::new();
+        let first = s.queue_job("cam.build", "cam", &serde_json::json!({})).unwrap();
+        let second = s.queue_job("cam.build", "cam", &serde_json::json!({})).unwrap();
+        assert_eq!(s.claim_job("cam", &kinds(&["cam.build"]), 300).unwrap().unwrap().id, first.id);
+        assert_eq!(s.claim_job("cam", &kinds(&["cam.build"]), 300).unwrap().unwrap().id, second.id);
+    }
+
+    #[test]
+    fn progress_and_finish_need_the_running_job_and_its_claimer() {
+        let s = MemoryServer::new();
+        let job = s.queue_job("cam.build", "cam", &serde_json::json!({})).unwrap();
+        // Not running yet.
+        let e = s.job_progress(&job.id, Some(5), None, 300).unwrap_err();
+        assert_eq!(e.to_string(), "the job is queued, or another runner holds it");
+        assert!(s.finish_job(&job.id, true, None, None).is_err());
+        s.claim_job("cam", &kinds(&["cam.build"]), 300).unwrap();
+        // Another runner cannot report on it.
+        s.set_account("other");
+        assert!(s.job_progress(&job.id, Some(5), None, 300).is_err());
+        assert!(s.finish_job(&job.id, true, None, None).is_err());
+        s.set_account("agent");
+        let cancel = s.job_progress(&job.id, Some(50), Some("Built"), 300).unwrap();
+        assert!(!cancel);
+        let seen = s.job(&job.id).unwrap();
+        assert_eq!((seen.progress, seen.progress_note.as_str()), (Some(50), "Built"));
+        let done = s.finish_job(&job.id, true, Some(&serde_json::json!({"posted": []})), None).unwrap();
+        assert_eq!(done.status, "done");
+        assert_eq!(done.result, Some(serde_json::json!({"posted": []})));
+        assert!(done.is_final());
+        assert!(s.finish_job(&job.id, true, None, None).is_err(), "a finished job takes no more reports");
+    }
+
+    #[test]
+    fn a_failed_finish_keeps_its_error() {
+        let s = MemoryServer::new();
+        let job = s.queue_job("cam.build", "cam", &serde_json::json!({})).unwrap();
+        s.claim_job("cam", &kinds(&["cam.build"]), 300).unwrap();
+        let failed = s.finish_job(&job.id, false, None, Some("the piece has a newer version")).unwrap();
+        assert_eq!((failed.status.as_str(), failed.last_error.as_str()), ("failed", "the piece has a newer version"));
+        assert!(failed.is_final());
+    }
+
+    #[test]
+    fn a_cancelled_queued_job_never_runs() {
+        let s = MemoryServer::new();
+        let job = s.queue_job("cam.build", "cam", &serde_json::json!({})).unwrap();
+        s.cancel_job(&job.id).unwrap();
+        assert_eq!(s.job(&job.id).unwrap().status, "cancelled");
+        assert!(s.claim_job("cam", &kinds(&["cam.build"]), 300).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_cancelled_running_job_is_asked_to_end_and_ends_cancelled() {
+        let s = MemoryServer::new();
+        let job = s.queue_job("cam.build", "cam", &serde_json::json!({})).unwrap();
+        s.claim_job("cam", &kinds(&["cam.build"]), 300).unwrap();
+        s.cancel_job(&job.id).unwrap();
+        assert_eq!(s.job(&job.id).unwrap().status, "running", "the runner is still on it");
+        assert!(s.job_progress(&job.id, Some(60), None, 300).unwrap(), "the runner sees the end");
+        let ended = s.finish_job(&job.id, false, None, Some("ended")).unwrap();
+        assert_eq!(ended.status, "cancelled");
+        assert!(s.cancel_job(&job.id).is_err(), "a finished job cannot be cancelled");
+    }
+
+    #[test]
+    fn a_server_without_agent_jobs_says_so() {
+        let s = MemoryServer::new();
+        assert!(s.offers("agent_jobs"));
+        s.set_agent_jobs(false);
+        assert!(!s.offers("agent_jobs"));
+        assert_eq!(s.queue_job("cam.build", "cam", &serde_json::json!({})).unwrap_err(), ServerError::NoRoute("agent jobs".into()));
+        assert!(matches!(s.claim_job("cam", &kinds(&["cam.build"]), 300), Err(ServerError::NoRoute(_))));
+        assert!(matches!(MemoryServer::new().job("nope"), Err(ServerError::NotFound(_))));
+    }
+
+    #[test]
+    fn a_folder_server_keeps_its_jobs_after_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = MemoryServer::open_dir(dir.path()).unwrap();
+        let job = s.queue_job("cam.sheet", "cam", &serde_json::json!({"post": false})).unwrap();
+        s.claim_job("cam", &kinds(&["cam.sheet"]), 300).unwrap();
+        drop(s);
+        let s = MemoryServer::open_dir(dir.path()).unwrap();
+        assert_eq!(s.job(&job.id).unwrap().status, "running");
+        s.finish_job(&job.id, true, None, None).unwrap();
+        let next = s.queue_job("cam.build", "cam", &serde_json::json!({})).unwrap();
+        assert_ne!(next.id, job.id, "ids keep counting after a reopen");
     }
 }

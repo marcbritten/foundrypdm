@@ -206,14 +206,15 @@ fn check_outs_are_renewed_and_a_taken_one_is_reported(bed: &Bed) {
     let expected = {
         let mut e = vec![
             Renewal::Renewed(kept.clone()),
-            Renewal::Renewed(lapsed.clone()),
+            Renewal::Ended(lapsed.clone()),
             Renewal::Lost { path: taken.clone(), holder: bed.engineer.clone() },
         ];
         e.sort_by_key(|r| format!("{r:?}"));
         e
     };
     assert_eq!(renewals, expected);
-    assert_eq!(bed.a().item(&ids[1]).unwrap().lease.unwrap().holder, bed.designer, "a lapsed lease nobody took is taken back");
+    assert!(bed.a().item(&ids[1]).unwrap().lease.is_none(), "a free lease on an unchanged check-out ends it here");
+    assert!(is_read_only(&a.local_path(&lapsed)).unwrap(), "the ended check-out's file is read-only");
     assert_eq!(bed.a().item(&ids[2]).unwrap().lease.unwrap().holder, bed.engineer, "a taken lease is left with its new holder");
     assert_eq!(std::fs::read(a.local_path(&taken)).unwrap(), b"a's edits", "local edits are never touched");
 

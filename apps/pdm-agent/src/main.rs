@@ -16,7 +16,7 @@
 //! PDM commands, against the PDM server (the configuration's [server]) or a development server in a folder:
 //! pdm-agent [--config FILE] [--root DIR] [--dev-server DIR]
 //!     add <file> | checkout <file> | checkin <file> [--keep] [--saved] [--other-design]
-//!     | undo-checkout <file> [--discard] | get <file> | status | items
+//!     | undo-checkout <file> [--discard] | take-over <file> | get <file> | status | items
 //!     | mcp                                 serve the PDM's MCP tools on stdio
 //!     | cam-push <piece> [--connector ID]   pin the checked-in version, build its CAM job
 //!     | cam-jobs | cam-refresh <piece>      list jobs; bring a piece's jobs to its current version
@@ -58,7 +58,8 @@
 //! The agent asks the user in a dialog before any MCP tool that changes something (the always-running
 //! agent's comes from its tray window, and counts as No after 5 minutes). With
 //! `PDM_AGENT_APPROVAL=deny` it refuses them all instead; nothing allows them all. The agent's
-//! pipe, token file and log are in `%LOCALAPPDATA%\pdm-agent`, or `PDM_AGENT_DATA_DIR`.
+//! pipe, token file and log are in `%LOCALAPPDATA%\pdm-agent` on Windows, `~/.local/share/pdm-agent`
+//! elsewhere, or `PDM_AGENT_DATA_DIR`.
 //!
 //! With no `--config`, the agent reads `PDM_AGENT_CONFIG` if set, else uses SolidCraft only.
 //! `--root` overrides the configuration's `local_root`. A `<file>` is a local path or a project
@@ -82,6 +83,7 @@ use std::time::{Duration, Instant};
 
 mod actions;
 mod activity;
+mod cam_queue;
 mod capabilities;
 mod daemon;
 mod folder_setup;
@@ -98,13 +100,15 @@ mod tray;
 // Off Windows only `register` is used, because the tray is Windows only.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod toast;
+// Off Windows only `status_text` is used. The menu, tooltip and icon parts are for the tray.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod view;
 #[cfg(test)] mod e2e_sheet_jobs;
 
 const USAGE: &str = "usage: pdm-agent [--config FILE] connectors | watch <folder> [--seconds N] | open <file> [--read-only] | check-config
        pdm-agent channel-status | follow [--seconds N] | hash <file>
        pdm-agent [--config FILE] [--root DIR] [--dev-server DIR] add <file> | checkout <file> | checkin <file> [--keep] [--saved] [--other-design]
-           | undo-checkout <file> [--discard] | get <file> | status | items | mcp --in-process | serve [--renew-secs N] [--no-tray]
+           | undo-checkout <file> [--discard] | take-over <file> | get <file> | status | items | mcp --in-process | serve [--renew-secs N] [--no-tray]
            | cam-push <piece> [--connector ID] | cam-jobs | cam-refresh <piece> | cam-status <job> | cam-post <job> --out FILE
            | cam-programs [<job>] | cam-pull <record> [--out FILE] [--replace]
            | split <design>

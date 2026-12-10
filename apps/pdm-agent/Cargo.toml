@@ -44,6 +44,10 @@ windows-sys = { version = "0.59", features = [
 # WinRT toasts for the tray (spec C, 2026-12-07).
 windows = { version = "0.101", default-features = false, features = ["std", "Data_Xml_Dom", "UI_Notifications"] }
 
+# The agent's Unix socket: poll, FIONREAD, the peer's user id and the effective user id.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"
 toml = "0.8"

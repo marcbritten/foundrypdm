@@ -12,7 +12,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 fn main() {
@@ -64,11 +63,7 @@ fn start() -> Result<(), String> {
 
 /// Append to the agent's log, where the agent writes too.
 fn note(text: &str) {
-    let dir = std::env::var_os("PDM_AGENT_DATA_DIR")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("pdm-agent")));
-    let Some(dir) = dir else { return };
+    let Ok(dir) = pdm_agent_core::paths::default_data_dir() else { return };
     let _ = std::fs::create_dir_all(&dir);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("agent.log")) {
         let _ = writeln!(f, "{} pdm-agent-login: {text}", pdm_agent_core::lock::utc_now());

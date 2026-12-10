@@ -2,7 +2,7 @@
 //!
 //! It drives the agent's own MCP tools (`PdmTools`, through the same `Handler::call` path the MCP
 //! server uses) against a throwaway PDM server and the installed CamCraft. The test returns at once
-//! unless `PDM_E2E_PHASE` is `seed`, `run` or `floor`. Each phase writes `<phase>.json` into
+//! unless `PDM_E2E_PHASE` names a phase: `seed`, `run`, `queue`, `collect` or `floor`. Each phase writes `<phase>.json` into
 //! `PDM_E2E_OUT` (its steps, its asks, and the failure if any) before it asserts.
 //!
 //! The shop values come from the TOML file that `PDM_E2E_SETTINGS` names: `template` (the sheet
@@ -18,6 +18,12 @@
 //! the file. The harness then pulls that program again under a name with its nest folder in front.
 //! Each collision is recorded. The end state must show one read-only file per released program.
 //!
+//! Phase `queue` (the engineer's PC, after `run`) queues each sheet job on the server for a CAM PC.
+//! Between `queue` and `collect`, the CAM PC runs `pdm-agent serve` with a `[runner]` section. That
+//! agent claims the jobs, builds and posts them, and sends the CAM records. Phase `collect` waits for
+//! the jobs, checks each result, and compares its program with the local flow's copy. `PDM_E2E_POOL`
+//! names the queue pool (default `cam`). `PDM_E2E_WAIT_SECONDS` is how long `collect` waits (default 1800).
+//!
 //! Nothing here changes product code. Every ask is allowed, and the ask texts are kept as evidence.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -26,7 +32,7 @@ use crate::mcp_server::{Approver, PdmTools};
 use pdm_agent_core::config::AgentConfig;
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::registry::Registry;
-use pdm_agent_core::server::Holder;
+use pdm_agent_core::server::{AgentJob, Holder, Server};
 use pdm_agent_core::workspace::Workspace;
 use pdm_agent_mcp_lite::server::Handler;
 use serde_json::{Map, Value, json};
@@ -34,7 +40,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PHASE_VAR: &str = "PDM_E2E_PHASE";
 /// The configuration's `cam_jobs_dir` and `shop_dir`, as project folders.
@@ -102,11 +108,11 @@ impl Approver for Recording {
 #[test]
 fn e2e_sheet_jobs() {
     let Ok(phase) = std::env::var(PHASE_VAR) else {
-        eprintln!("skipped: set {PHASE_VAR} to seed, run or floor to run the sheet-jobs harness");
+        eprintln!("skipped: set {PHASE_VAR} to seed, run, queue, collect or floor to run the sheet-jobs harness");
         return;
     };
-    if !matches!(phase.as_str(), "seed" | "run" | "floor") {
-        panic!("{PHASE_VAR} is `{phase}`: expected seed, run or floor");
+    if !matches!(phase.as_str(), "seed" | "run" | "queue" | "collect" | "floor") {
+        panic!("{PHASE_VAR} is `{phase}`: expected seed, run, queue, collect or floor");
     }
     let env = match read_env() {
         Ok(env) => env,
@@ -116,6 +122,8 @@ fn e2e_sheet_jobs() {
     let outcome = match phase.as_str() {
         "seed" => seed(&env, &mut ev),
         "run" => run(&env, &mut ev),
+        "queue" => queue(&env, &mut ev),
+        "collect" => collect(&env, &mut ev),
         _ => floor(&env, &mut ev),
     };
     if let Err(e) = ev.finish(&env, &phase, outcome) {
@@ -252,7 +260,7 @@ fn workspace<'s>(env: &Env, server: &'s pdm_agent_http::HttpServer) -> Result<Wo
 }
 
 /// The agent's MCP tools over this workspace and registry, as `mcp --in-process` builds them.
-fn tool_set<'w, 's>(ws: &'w mut Workspace<'s>, reg: &'w mut Registry, env: &Env, asks: &Rc<RefCell<Vec<String>>>) -> Result<PdmTools<'w, 's>, String> {
+fn tool_set<'w, 's>(ws: &'w mut Workspace<'s>, reg: &'w mut Registry, env: &Env, asks: &Rc<RefCell<Vec<String>>>, cam_pool: Option<String>) -> Result<PdmTools<'w, 's>, String> {
     Ok(PdmTools {
         workspace: ws,
         registry: reg,
@@ -261,6 +269,7 @@ fn tool_set<'w, 's>(ws: &'w mut Workspace<'s>, reg: &'w mut Registry, env: &Env,
         shop_dir: Some(project(SHOP)?),
         floor_dir: env.floor.clone(),
         solidcraft_cli: std::env::var_os("PDM_SOLIDCRAFT_CLI").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("solidcraft-cli")),
+        cam_pool,
     })
 }
 
@@ -290,10 +299,28 @@ fn is_item(t: &mut PdmTools<'_, '_>, path: &str) -> Result<bool, String> {
     }
 }
 
-fn read_run(env: &Env) -> Result<Value, String> {
-    let path = env.out.join("run.json");
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e} (the run phase writes it)", path.display()))?;
+/// The evidence of an earlier phase, `<name>.json` in the output folder.
+fn read_phase(env: &Env, name: &str) -> Result<Value, String> {
+    let path = env.out.join(format!("{name}.json"));
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e} (the {name} phase writes it)", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn read_run(env: &Env) -> Result<Value, String> {
+    read_phase(env, "run")
+}
+
+/// The CAM pool the queue phase uses: `PDM_E2E_POOL`, or `cam`.
+fn pool_name() -> String {
+    std::env::var("PDM_E2E_POOL").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "cam".to_string())
+}
+
+/// How long the collect phase waits for the jobs: `PDM_E2E_WAIT_SECONDS`, or 1800.
+fn wait_limit() -> Result<Duration, String> {
+    match std::env::var("PDM_E2E_WAIT_SECONDS") {
+        Err(_) => Ok(Duration::from_secs(1800)),
+        Ok(text) => text.trim().parse::<u64>().map(Duration::from_secs).map_err(|_| format!("PDM_E2E_WAIT_SECONDS is `{text}`: expected whole seconds")),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -307,7 +334,7 @@ fn seed(env: &Env, ev: &mut Evidence) -> Result<(), String> {
     let mut reg = crate::registry(&config);
     ws.set_lock_conventions(reg.lock_conventions());
     ws.set_design_stamp(config.design_stamp_key.clone(), reg.design_stamps());
-    let mut t = tool_set(&mut ws, &mut reg, env, &ev.asks)?;
+    let mut t = tool_set(&mut ws, &mut reg, env, &ev.asks, None)?;
 
     // The shop files and the template are already in the shop folder: add each one not yet an item.
     let shop_files = files_in(&env.root.join(SHOP), None)?;
@@ -592,7 +619,7 @@ fn run(env: &Env, ev: &mut Evidence) -> Result<(), String> {
     let mut reg = crate::registry(&config);
     ws.set_lock_conventions(reg.lock_conventions());
     ws.set_design_stamp(config.design_stamp_key.clone(), reg.design_stamps());
-    let mut t = tool_set(&mut ws, &mut reg, env, &ev.asks)?;
+    let mut t = tool_set(&mut ws, &mut reg, env, &ev.asks, None)?;
 
     let mut posted = Vec::new();
     let mut nest_steps = Vec::new();
@@ -657,6 +684,216 @@ fn run(env: &Env, ev: &mut Evidence) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Phase queue: the engineer's agent queues each sheet job on the server, for a CAM PC to run.
+// ---------------------------------------------------------------------------------------------
+
+/// Queues each sheet of the run phase as a CAM job. The job file sits in a `runner` folder beside
+/// the local flow's, so the two programs can be compared. Each queued job is recorded at once.
+fn queue(env: &Env, ev: &mut Evidence) -> Result<(), String> {
+    let run_doc = read_run(env)?;
+    check(run_doc["result"].as_str() == Some("passed"), "run.json did not pass: fix the run phase, then run it again".to_string())?;
+    let pool = pool_name();
+    let server = connect(env)?;
+    let config = config(env)?;
+    let mut ws = workspace(env, &server)?;
+    let mut reg = crate::registry(&config);
+    ws.set_lock_conventions(reg.lock_conventions());
+    ws.set_design_stamp(config.design_stamp_key.clone(), reg.design_stamps());
+    let mut t = tool_set(&mut ws, &mut reg, env, &ev.asks, Some(pool.clone()))?;
+
+    let mut queued: Vec<Value> = Vec::new();
+    for nest in run_doc["steps"]["nests"].as_array().cloned().unwrap_or_default() {
+        let nest_id = nest["nest"].as_str().unwrap_or_default().to_owned();
+        for s in nest["sheets"].as_array().cloned().unwrap_or_default() {
+            let n = s["sheet"].as_u64().ok_or_else(|| format!("nest {nest_id}: a run sheet has no number"))?;
+            let what = format!("nest {nest_id} sheet {n}");
+            let mut plan = s["plan"].clone();
+            let dxf = plan["dxf"].as_str().ok_or_else(|| format!("{what}: the run plan has no dxf"))?.to_owned();
+            let folder = dxf.rsplit_once('/').map(|(folder, _)| folder.to_owned()).ok_or_else(|| format!("{what}: the DXF is not in a folder"))?;
+            let job = format!("{folder}/Sheet {n} runner/Sheet {n}.camproj");
+            plan["job"] = json!(job);
+            let program = format!("Sheet {n}.sbp");
+            let answer = call(&mut t, "pdm_cam_queue_sheet", json!({"plan": plan, "pool": pool, "post_out": program}))
+                .map_err(|e| format!("{what}: queueing {job}: {e}"))?;
+            let id = answer["id"].as_str().ok_or_else(|| format!("{what}: the queue gave no job id: {answer}"))?;
+            queued.push(json!({
+                "nest": nest_id, "sheet": n, "job_id": id, "job": job, "program": program,
+                "local_copy": s["copy"], "local_sha256": s["sha256"],
+            }));
+            ev.steps.insert("queued".into(), Value::Array(queued.clone()));
+        }
+    }
+    check(!queued.is_empty(), "no sheet was queued: the run phase has no sheets".to_string())?;
+    let listing = call(&mut t, "pdm_cam_queued", json!({}))?;
+    ev.steps.insert("queued_listing".into(), listing);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase collect: the queued jobs are run by the CAM PC. Their results and programs are checked.
+// ---------------------------------------------------------------------------------------------
+
+/// The job id of one queued entry.
+fn queued_id(q: &Value) -> Result<String, String> {
+    q["job_id"].as_str().map(str::to_owned).ok_or_else(|| format!("a queued job has no job_id: {q}"))
+}
+
+/// One line for an open job: its status, progress and note, or that the server gave no answer.
+fn describe_open(id: &str, job: Option<&AgentJob>) -> String {
+    match job {
+        None => format!("{id}: no answer from the server"),
+        Some(j) => format!("{id}: status {}, progress {}, note {:?}", j.status, j.progress.map_or("none".to_string(), |p| p.to_string()), j.progress_note),
+    }
+}
+
+/// Polls the server every 10 seconds until each queued job is final, or the time limit passes.
+/// Each poll prints the count of final jobs.
+fn wait_for_jobs(server: &dyn Server, queued: &[Value], latest: &mut BTreeMap<String, AgentJob>, limit: Duration) -> Result<(), String> {
+    let ids: Vec<String> = queued.iter().map(queued_id).collect::<Result<_, _>>()?;
+    let started = Instant::now();
+    loop {
+        for id in &ids {
+            if latest.get(id).is_some_and(AgentJob::is_final) {
+                continue;
+            }
+            let job = server.job(id).map_err(|e| format!("job {id}: {e}"))?;
+            latest.insert(id.clone(), job);
+        }
+        let open: Vec<String> = ids.iter().filter(|id| !latest.get(*id).is_some_and(AgentJob::is_final)).cloned().collect();
+        eprintln!("collect: {} of {} jobs final", ids.len() - open.len(), ids.len());
+        if open.is_empty() {
+            return Ok(());
+        }
+        if started.elapsed() >= limit {
+            let described: Vec<String> = open.iter().map(|id| describe_open(id, latest.get(id))).collect();
+            return Err(format!("{} job(s) still open after {} s: {}", open.len(), limit.as_secs(), described.join("; ")));
+        }
+        std::thread::sleep(Duration::from_secs(10));
+    }
+}
+
+/// The queue entry with the job's answer from the server added.
+fn job_entry(q: &Value, job: &AgentJob) -> Value {
+    let mut entry = q.clone();
+    entry["status"] = json!(job.status);
+    entry["attempts"] = json!(job.attempts);
+    entry["requested_by"] = json!(job.requested_by);
+    entry["claimed_by"] = json!(job.claimed_by);
+    entry["last_error"] = json!(job.last_error);
+    entry["progress_note"] = json!(job.progress_note);
+    entry["result"] = json!(job.result);
+    entry
+}
+
+/// Checks each queued job, one at a time, and records it in `out`. A job's posted program is
+/// fetched from the server, written to the output folder, and compared with the local flow's copy.
+fn check_jobs(server: &dyn Server, env: &Env, queued: &[Value], latest: &BTreeMap<String, AgentJob>, out: &mut Vec<Value>) -> Result<(), String> {
+    for q in queued {
+        let id = queued_id(q)?;
+        let nest = q["nest"].as_str().unwrap_or_default();
+        let sheet = q["sheet"].as_u64().unwrap_or_default();
+        let what = format!("nest {nest} sheet {sheet}");
+        let job = latest.get(&id).ok_or_else(|| format!("{what}: the server gave no answer for job {id}"))?;
+        out.push(job_entry(q, job));
+        let at = out.len() - 1;
+
+        check(job.status == "done", format!("{what}: job {id} is {}, not done: {}", job.status, job.last_error))?;
+        let claimed = job.claimed_by.as_deref().unwrap_or_default();
+        check(
+            !claimed.is_empty() && Some(claimed) != job.requested_by.as_deref(),
+            format!("{what}: job {id} was claimed by {claimed:?}, not by the CAM PC (requested by {:?})", job.requested_by),
+        )?;
+        let result = job.result.as_ref().ok_or_else(|| format!("{what}: job {id} has no result"))?;
+        let posted = result["posted"].as_array().cloned().unwrap_or_default();
+        check(posted.len() == 1, format!("{what}: the result lists {} posted program(s), expected one", posted.len()))?;
+        let posted_sha = posted[0]["sha256"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| format!("{what}: the posted program has no sha256"))?.to_owned();
+        check(result["records"]["waiting"].as_u64() == Some(0), format!("{what}: {} CAM record(s) still waiting", result["records"]["waiting"]))?;
+        check(result["records"]["error"].is_null(), format!("{what}: the CAM records failed: {}", result["records"]["error"]))?;
+
+        // The program as the server keeps it, matched by its hash.
+        let job_path = result["job"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| format!("{what}: the result gives no job path"))?;
+        let programs = server.cam_programs(Some(job_path)).map_err(|e| format!("{what}: listing the programs of {job_path}: {e}"))?;
+        let program = programs.iter().find(|p| p.sha256 == posted_sha).ok_or_else(|| format!("{what}: the server keeps no program with sha256 {posted_sha} for {job_path}"))?;
+        let bytes = server.cam_program_file(&program.id).map_err(|e| format!("{what}: program {}: {e}", program.id))?;
+        let name = format!("{nest}-Sheet {sheet}-runner.sbp");
+        let path = env.out.join(&name);
+        std::fs::create_dir_all(&env.out).map_err(|e| format!("{}: {e}", env.out.display()))?;
+        std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (sha, _) = pdm_agent_core::hash::sha256_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        check(sha == posted_sha, format!("{what}: {name} hashes to {sha}, the posted program to {posted_sha}"))?;
+
+        // The local flow's copy of the same sheet, compared line by line.
+        let local_name = q["local_copy"].as_str().unwrap_or_default();
+        let local = std::fs::read_to_string(env.out.join(local_name)).map_err(|e| format!("{what}: the local copy {local_name}: {e}"))?;
+        let runner = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let compare = compare_programs(&local, &runner);
+        out[at]["compare"] = json!(match &compare {
+            Ok(outcome) => outcome.to_string(),
+            Err(e) => format!("differs: {e}"),
+        });
+        compare.map_err(|e| format!("{what}: the runner's program differs from the local copy {local_name}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn collect(env: &Env, ev: &mut Evidence) -> Result<(), String> {
+    let queue_doc = read_phase(env, "queue")?;
+    check(queue_doc["result"].as_str() == Some("passed"), "queue.json did not pass: fix the queue phase, then run it again".to_string())?;
+    let queued: Vec<Value> = queue_doc["steps"]["queued"].as_array().cloned().unwrap_or_default();
+    check(!queued.is_empty(), "queue.json lists no queued job: run the queue phase first".to_string())?;
+    let limit = wait_limit()?;
+    let server = connect(env)?;
+    let config = config(env)?;
+    let mut ws = workspace(env, &server)?;
+    let mut reg = crate::registry(&config);
+    ws.set_lock_conventions(reg.lock_conventions());
+    ws.set_design_stamp(config.design_stamp_key.clone(), reg.design_stamps());
+    let mut t = tool_set(&mut ws, &mut reg, env, &ev.asks, None)?;
+
+    let mut latest: BTreeMap<String, AgentJob> = BTreeMap::new();
+    let mut jobs: Vec<Value> = Vec::new();
+    let outcome = match wait_for_jobs(&server, &queued, &mut latest, limit) {
+        Ok(()) => check_jobs(&server, env, &queued, &latest, &mut jobs),
+        Err(e) => {
+            // Keep what the server said about each job, so a timeout shows its state.
+            for q in &queued {
+                if let Some(job) = queued_id(q).ok().and_then(|id| latest.get(&id)) {
+                    jobs.push(job_entry(q, job));
+                }
+            }
+            Err(e)
+        }
+    };
+    ev.steps.insert("jobs".into(), Value::Array(jobs));
+    outcome?;
+
+    let listing = call(&mut t, "pdm_cam_queued", json!({}))?;
+    ev.steps.insert("queued_listing".into(), listing);
+    Ok(())
+}
+
+/// Compares the local flow's program with the runner's. Equal text is identical. Text that matches
+/// once the OpenSBP comment lines are left out is identical apart from comments. Otherwise the error
+/// names the first differing line, counted without the comment lines.
+fn compare_programs(local: &str, runner: &str) -> Result<&'static str, String> {
+    if local == runner {
+        return Ok("identical");
+    }
+    let plain = |text: &str| -> Vec<String> { text.lines().filter(|l| !l.trim_start().starts_with('\'')).map(str::to_owned).collect() };
+    let (a, b) = (plain(local), plain(runner));
+    if a == b {
+        return Ok("identical apart from comments");
+    }
+    let first = a.iter().zip(b.iter()).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+    Err(format!("line {} differs (comment lines left out): local {}, runner {}", first + 1, line_at(&a, first), line_at(&b, first)))
+}
+
+/// The line at `i` (0-based), quoted, or a note that there is none.
+fn line_at(lines: &[String], i: usize) -> String {
+    lines.get(i).map_or_else(|| "(no line)".to_string(), |l| format!("{l:?}"))
+}
+
+// ---------------------------------------------------------------------------------------------
 // Phase floor: the viewer sees the released programs and pulls them to the floor folder.
 // ---------------------------------------------------------------------------------------------
 
@@ -672,7 +909,7 @@ fn floor(env: &Env, ev: &mut Evidence) -> Result<(), String> {
     let mut reg = crate::registry(&config);
     ws.set_lock_conventions(reg.lock_conventions());
     ws.set_design_stamp(config.design_stamp_key.clone(), reg.design_stamps());
-    let mut t = tool_set(&mut ws, &mut reg, env, &ev.asks)?;
+    let mut t = tool_set(&mut ws, &mut reg, env, &ev.asks, None)?;
 
     let programs = call(&mut t, "pdm_cam_programs", json!({}))?;
     let listed = programs["programs"].as_array().cloned().unwrap_or_default();
@@ -807,4 +1044,26 @@ units = "in"
     let camcraft = &config.connectors[0];
     assert_eq!(camcraft.settings["sheet"]["units"], "in");
     assert!(camcraft.settings["sheet"]["template"].as_str().unwrap().ends_with("Router Sheet.camproj"));
+}
+
+#[test]
+fn programs_that_differ_only_in_comments_compare_as_identical_apart_from_comments() {
+    let local = "' Sheet 1 from the local flow\nMS,1,1\n  ' a comment\nJ2,0,0\n";
+    let runner = "MS,1,1\nJ2,0,0\n";
+    assert_eq!(compare_programs(local, runner), Ok("identical apart from comments"));
+}
+
+#[test]
+fn identical_programs_compare_as_identical() {
+    let text = "' note\nMS,1,1\nJ2,0,0\n";
+    assert_eq!(compare_programs(text, text), Ok("identical"));
+}
+
+#[test]
+fn a_changed_move_is_a_difference_with_its_line() {
+    let local = "' note\nMS,1,1\nJ2,0,0\nMZ,-1\n";
+    let runner = "MS,1,1\nJ2,0,0.5\nMZ,-1\n";
+    let err = compare_programs(local, runner).unwrap_err();
+    assert!(err.contains("line 2"), "{err}");
+    assert!(err.contains("J2,0,0.5"), "{err}");
 }

@@ -160,6 +160,15 @@ impl Worker {
             let mut cfg = self.cfg.clone();
             cfg.concurrency = usize::try_from(max_tasks).unwrap_or(1);
             cfg.cpu_cores = cpu_cores;
+            // Agent jobs whose lease ran out go back to the queue or fail. Record each change.
+            match pdm_db::settle_expired_agent_leases(&self.pool, None).await {
+                Ok(settled) => {
+                    for job in &settled {
+                        pdm_db::record_lease_settle_event(&self.pool, job, None).await;
+                    }
+                }
+                Err(e) => warn!(error = %e, "agent job leases not settled"),
+            }
             let claimed = match pdm_db::claim_jobs(&self.pool, "inline", cfg.batch_size, max_tasks).await
             {
                 Ok(j) => j,
@@ -2667,6 +2676,12 @@ exit 4
             progress: None,
             progress_note: String::new(),
             cancel_requested: false,
+            runner: "server".to_string(),
+            pool: String::new(),
+            lease_until: None,
+            requested_by: None,
+            claimed_by: None,
+            result: None,
         }
     }
 
