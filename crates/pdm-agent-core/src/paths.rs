@@ -215,6 +215,8 @@ mod tests {
         Some(std::ffi::OsString::from(s))
     }
 
+    // The Unix rule reads Unix paths. On Windows, `/x` has no drive, so `is_absolute` is false.
+    #[cfg(not(windows))]
     #[test]
     fn the_data_folder_rule_on_unix() {
         let unix = |agent: Option<&str>, xdg: Option<&str>, home: Option<&str>| {
