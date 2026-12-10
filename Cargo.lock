@@ -2364,6 +2364,7 @@ dependencies = [
 name = "pdm-agent-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "notify",
  "pdm-agent-http",
  "serde",
