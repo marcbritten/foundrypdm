@@ -99,6 +99,8 @@ mod tray;
 // Off Windows only `register` is used, because the tray is Windows only.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod toast;
+// Off Windows only `status_text` is used. The menu, tooltip and icon parts are for the tray.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod view;
 #[cfg(test)] mod e2e_sheet_jobs;
 

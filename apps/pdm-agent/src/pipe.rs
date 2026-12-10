@@ -8,8 +8,9 @@
 //!   the user), and the socket file is mode 0600. Each connection also checks the peer's user id.
 //!   A socket file that another user made is never used.
 //! - **Proof both ways:** the agent writes a fresh random token to a file in the user's data
-//!   folder (`%LOCALAPPDATA%\pdm-agent` on Windows, `~/.local/share/pdm-agent` elsewhere, or `PDM_AGENT_DATA_DIR`). Each side proves it can read
-//!   that file with an HMAC-SHA256 over the other side's random nonce. The token itself never
+//!   folder (`PDM_AGENT_DATA_DIR`, else `%LOCALAPPDATA%\pdm-agent` on Windows and
+//!   `~/.local/share/pdm-agent` elsewhere). Each side proves it can read that file with an
+//!   HMAC-SHA256 over the other side's random nonce. The token itself never
 //!   crosses the pipe, so a program squatting on the name learns nothing, and the bridge refuses
 //!   to talk to it.
 //! - **No impersonation:** a client opens the pipe at the identification level only, so whatever
