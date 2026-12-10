@@ -160,10 +160,88 @@ pub fn for_display(path: &Path) -> String {
     path.display().to_string()
 }
 
+/// The agent's data folder: the pipe token, the log, the sign-in file and the folder setup.
+///
+/// The rule: `PDM_AGENT_DATA_DIR` when it is set and not empty. Else on Windows
+/// `%LOCALAPPDATA%\pdm-agent`. Elsewhere `$XDG_DATA_HOME/pdm-agent` when `XDG_DATA_HOME` is set
+/// to an absolute path, else `$HOME/.local/share/pdm-agent`. The error names the variable to set.
+pub fn default_data_dir() -> Result<PathBuf, String> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    data_dir_from(DataDirInputs {
+        agent: var("PDM_AGENT_DATA_DIR"),
+        local_app_data: var("LOCALAPPDATA"),
+        xdg_data_home: var("XDG_DATA_HOME"),
+        home: var("HOME"),
+        windows: cfg!(windows),
+    })
+}
+
+/// The values the data folder rule reads, as the environment gives them.
+#[derive(Default)]
+pub struct DataDirInputs {
+    pub agent: Option<std::ffi::OsString>,
+    pub local_app_data: Option<std::ffi::OsString>,
+    pub xdg_data_home: Option<std::ffi::OsString>,
+    pub home: Option<std::ffi::OsString>,
+    pub windows: bool,
+}
+
+/// [`default_data_dir`]'s rule on given values, so a test can check it without the environment.
+pub fn data_dir_from(v: DataDirInputs) -> Result<PathBuf, String> {
+    if let Some(dir) = v.agent.filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    if v.windows {
+        return match v.local_app_data.filter(|d| !d.is_empty()) {
+            Some(local) => Ok(PathBuf::from(local).join("pdm-agent")),
+            None => Err("LOCALAPPDATA isn't set; set PDM_AGENT_DATA_DIR".into()),
+        };
+    }
+    if let Some(xdg) = v.xdg_data_home.map(PathBuf::from).filter(|p| p.is_absolute()) {
+        return Ok(xdg.join("pdm-agent"));
+    }
+    match v.home.map(PathBuf::from) {
+        Some(home) => Ok(home.join(".local").join("share").join("pdm-agent")),
+        None => Err("HOME isn't set; set PDM_AGENT_DATA_DIR".into()),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn os(s: &str) -> Option<std::ffi::OsString> {
+        Some(std::ffi::OsString::from(s))
+    }
+
+    // The Unix rule reads Unix paths. On Windows, `/x` has no drive, so `is_absolute` is false.
+    #[cfg(not(windows))]
+    #[test]
+    fn the_data_folder_rule_on_unix() {
+        let unix = |agent: Option<&str>, xdg: Option<&str>, home: Option<&str>| {
+            data_dir_from(DataDirInputs { agent: agent.and_then(os), xdg_data_home: xdg.and_then(os), home: home.and_then(os), ..Default::default() })
+        };
+        assert_eq!(unix(Some("/var/pdm-test"), Some("/x"), Some("/h")).unwrap(), PathBuf::from("/var/pdm-test"), "the agent variable wins");
+        assert_eq!(unix(Some(""), Some("/x"), Some("/h")).unwrap(), PathBuf::from("/x/pdm-agent"), "an empty variable is not set");
+        assert_eq!(unix(None, Some("/x"), Some("/h")).unwrap(), PathBuf::from("/x/pdm-agent"));
+        assert_eq!(unix(None, Some("relative"), Some("/h")).unwrap(), PathBuf::from("/h/.local/share/pdm-agent"), "a relative XDG_DATA_HOME is ignored");
+        assert_eq!(unix(None, Some(""), Some("/h")).unwrap(), PathBuf::from("/h/.local/share/pdm-agent"));
+        assert_eq!(unix(None, None, Some("/h")).unwrap(), PathBuf::from("/h/.local/share/pdm-agent"));
+        let e = unix(None, None, None).unwrap_err();
+        assert!(e.contains("PDM_AGENT_DATA_DIR"), "{e}");
+    }
+
+    #[test]
+    fn the_data_folder_rule_on_windows() {
+        let win = |agent: Option<&str>, local: Option<&str>| {
+            data_dir_from(DataDirInputs { agent: agent.and_then(os), local_app_data: local.and_then(os), windows: true, ..Default::default() })
+        };
+        assert_eq!(win(None, Some(r"C:\Users\pe\AppData\Local")).unwrap(), PathBuf::from(r"C:\Users\pe\AppData\Local").join("pdm-agent"));
+        assert_eq!(win(Some(r"D:\pdm"), Some(r"C:\x")).unwrap(), PathBuf::from(r"D:\pdm"));
+        let e = win(None, None).unwrap_err();
+        assert_eq!(e, "LOCALAPPDATA isn't set; set PDM_AGENT_DATA_DIR");
+    }
 
     #[test]
     fn project_paths_are_checked_and_normalised() {

@@ -139,6 +139,11 @@ impl Server for Flaky {
     }
 }
 
+/// The full path of the machine file CamCraft reports: a drive path on Windows, else a Unix path.
+fn machine_label() -> &'static str {
+    if cfg!(windows) { "C:/Shop/router.mch" } else { "/srv/Shop/router.mch" }
+}
+
 fn p(s: &str) -> ProjectPath {
     ProjectPath::new(s).unwrap()
 }
@@ -217,7 +222,7 @@ impl Bed {
             })
             .collect();
         *self.files.lock().unwrap() =
-            json!({"format": 78, "posts": posts, "machines": [{"setup": null, "label": "C:/Shop/router.mch", "embedded": machine}], "problems": []});
+            json!({"format": 78, "posts": posts, "machines": [{"setup": null, "label": machine_label(), "embedded": machine}], "problems": []});
     }
 }
 
@@ -263,7 +268,7 @@ fn a_job_is_built_and_posted_from_current_shop_files_and_recorded() {
     assert!(out.is_file());
     let check = done.shop.unwrap();
     assert!(check.warnings.is_empty());
-    assert_eq!(check.machines, ["C:/Shop/router.mch"]);
+    assert_eq!(check.machines, [machine_label()]);
     let posted = &CamRecords::load(bed.root.path()).unwrap().posted[0];
     assert!(posted.shop_checked && posted.number == Some(1) && posted.out == out.display().to_string());
     assert_eq!(posted.posts.iter().map(ToString::to_string).collect::<Vec<_>>(), ["Shop/Router.cps v1"]);
@@ -491,7 +496,6 @@ fn a_post_other_than_the_one_allowed_is_refused_even_when_current() {
 
 /// Each job built, program posted and job re-pinned reaches the server as a record, the program
 /// with its exact bytes; nothing waits afterwards and the program copies are gone.
-#[cfg(windows)] // Windows paths and the Windows-only agent pipe
 #[test]
 fn records_reach_the_server_with_the_program_as_posted() {
     let bed = Bed::new();

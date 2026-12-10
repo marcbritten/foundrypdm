@@ -27,7 +27,8 @@ use std::time::Duration;
 /// How long an Allow prompt waits before it counts as No.
 pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// One Allow question for the window, and where its answer goes.
+/// One Allow question for the window, and where its answer goes. Only the Windows window reads it.
+#[cfg_attr(not(windows), allow(dead_code))]
 struct Ask {
     question: String,
     /// The user clicked an item (a tray or Explorer action), not an MCP client.
@@ -63,8 +64,9 @@ impl Approver for TrayApprover {
     }
 }
 
-/// What the tray needs besides the agent's pipe.
+/// What the tray needs besides the agent's pipe. Only the Windows tray reads it.
 #[derive(Clone)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct TraySetup {
     pub root: std::path::PathBuf,
     /// floor_dir is set: the menu offers Pull released programs.
@@ -77,8 +79,9 @@ pub struct TraySetup {
     pub config: Option<std::path::PathBuf>,
 }
 
-/// The server a sign-in is made to.
+/// The server a sign-in is made to. Only the Windows tray reads it.
 #[derive(Clone)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct SignIn {
     pub url: String,
     pub timeout: Duration,
@@ -88,7 +91,8 @@ pub struct SignIn {
 pub struct Tray {
     hwnd: isize,
     asks: Sender<Ask>,
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Only the Windows tests read it.
+    #[cfg_attr(not(all(test, windows)), allow(dead_code))]
     thread_id: u32,
     handle: Option<std::thread::JoinHandle<()>>,
 }

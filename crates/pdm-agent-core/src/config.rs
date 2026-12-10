@@ -541,10 +541,15 @@ command = ["C:/Tools/router-pdm-plugin.exe", "--stdio"]
 extensions = ["crv"]
 "#;
 
-    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
+    /// The shop text with its absolute paths in this system's form: `C:/` on Windows, `/srv/`
+    /// elsewhere.
+    fn shop_for_this_system() -> String {
+        SHOP.replace("C:/", if cfg!(windows) { "C:/" } else { "/srv/" })
+    }
+
     #[test]
     fn a_full_shop_configuration_reads() {
-        let c = AgentConfig::from_toml(SHOP).unwrap();
+        let c = AgentConfig::from_toml(&shop_for_this_system()).unwrap();
         assert_eq!(c.connectors.len(), 5);
         assert_eq!(c.connectors[0].effective_extensions(), vec!["sc", "solidcraft"]);
         assert_eq!(c.connectors[1].effective_extensions(), vec!["camproj"]);
@@ -575,10 +580,9 @@ extensions = ["crv"]
         AgentConfig::from_toml(text).unwrap_err().problems
     }
 
-    #[cfg(windows)] // Windows paths and the Windows-only agent pipe
     #[test]
     fn a_tilde_is_the_users_own_folder() {
-        let home = Path::new(r"C:\Users\pe");
+        let home = if cfg!(windows) { Path::new(r"C:\Users\pe") } else { Path::new("/home/pe") };
         let c = AgentConfig::from_toml_with_home(
             r#"
 local_root = "~/PDM"
@@ -600,8 +604,9 @@ coolant = "off"
         assert_eq!(c.connectors[0].settings["sheet"]["template"], home.join("PDM").join("Shop").join("Router Sheet.camproj").display().to_string());
         assert_eq!(c.connectors[0].settings["sheet"]["coolant"], "off", "other text is left alone");
         // A ~ in the middle is just a character; with no user folder known, each ~ path is named.
-        let c = AgentConfig::from_toml_with_home("local_root = 'C:/a~b'", Some(home)).unwrap();
-        assert_eq!(c.local_root.as_deref(), Some(Path::new("C:/a~b")));
+        let odd = if cfg!(windows) { "C:/a~b" } else { "/srv/a~b" };
+        let c = AgentConfig::from_toml_with_home(&format!("local_root = '{odd}'"), Some(home)).unwrap();
+        assert_eq!(c.local_root.as_deref(), Some(Path::new(odd)));
         let e = AgentConfig::from_toml_with_home("local_root = '~/PDM'\nfloor_dir = '~/F'", None).unwrap_err().problems.join("\n");
         assert!(e.contains("local_root") && e.contains("floor_dir") && e.contains("USERPROFILE"), "{e}");
     }

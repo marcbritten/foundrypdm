@@ -12,7 +12,8 @@
 
 use std::path::Path;
 
-/// The setup script, the one in `install/`.
+/// The setup script, the one in `install/`. Only Windows runs it.
+#[cfg(windows)]
 const SCRIPT: &str = include_str!("../install/Setup-PdmFolder.ps1");
 /// The root last set up, in the agent's data folder.
 const MARKER: &str = "pdm-folder-setup.txt";

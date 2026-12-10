@@ -20,6 +20,10 @@ rustls = { version = "0.23", default-features = false, features = ["std"] }
 # The sign-in token's place: the Windows Credential Manager.
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Security_Credentials"] }
 
+[target.'cfg(unix)'.dependencies]
+# The sign-in file's owner and the no-follow open (Unix).
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"
 pdm-agent-solidcraft = { path = "../pdm-agent-solidcraft" }

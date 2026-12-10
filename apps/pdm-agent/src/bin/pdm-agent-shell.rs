@@ -22,7 +22,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 /// The message when the agent does not come up in time (also when it is not running after a start).
-const NOT_STARTED_TEXT: &str = "The PDM agent did not start within 30 seconds. Look in its log, agent.log, in %LOCALAPPDATA%\\pdm-agent.";
+const NOT_STARTED_TEXT: &str = "The PDM agent did not start within 30 seconds. Look in its log, agent.log, in %LOCALAPPDATA%\\pdm-agent on Windows or ~/.local/share/pdm-agent elsewhere.";
 
 /// What the helper does next, decided from the agent's answer. Pure, so it is unit tested.
 #[derive(Debug, PartialEq)]

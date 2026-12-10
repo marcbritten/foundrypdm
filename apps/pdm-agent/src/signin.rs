@@ -25,13 +25,24 @@ pub fn timeout(sc: &ServerConfig) -> Duration {
     Duration::from_secs(sc.timeout_secs.unwrap_or(60))
 }
 
+/// The sign-in file in the agent's data folder (Unix).
+#[cfg(unix)]
+fn file_store() -> Result<pdm_agent_http::tokens::FileTokenStore, Failure> {
+    let dir = pdm_agent_core::paths::default_data_dir().map_err(Failure::Other)?;
+    Ok(pdm_agent_http::tokens::FileTokenStore::new(dir))
+}
+
 /// This computer's credential store.
 fn store() -> Result<Box<dyn TokenStore>, Failure> {
     #[cfg(windows)]
     {
         Ok(Box::new(pdm_agent_http::tokens::WindowsCredentialStore))
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        Ok(Box::new(file_store()?))
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         Err(Failure::Other("signing in keeps the token in the Windows Credential Manager; this agent runs on Windows".into()))
     }
@@ -43,7 +54,11 @@ pub fn token_store() -> Result<std::sync::Arc<dyn TokenStore + Send + Sync>, Fai
     {
         Ok(std::sync::Arc::new(pdm_agent_http::tokens::WindowsCredentialStore))
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        Ok(std::sync::Arc::new(file_store()?))
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         Ok(std::sync::Arc::new(pdm_agent_http::tokens::MemoryTokenStore::default()))
     }
@@ -179,9 +194,36 @@ pub(crate) fn open_in_browser(address: &str) {
             eprintln!("couldn't open the browser; open the address above yourself");
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        start_quietly("open", address);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // xdg-open needs a screen. Without one the address on screen is all there is.
+        let has_screen = ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()));
+        if has_screen {
+            start_quietly("xdg-open", address);
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = address;
+    }
+}
+
+/// Start `program` with the address, with no shell and no output, and do not wait for it. A
+/// failure to start prints one line; the address is already on screen.
+#[cfg(unix)]
+fn start_quietly(program: &str, address: &str) {
+    let started = std::process::Command::new(program)
+        .arg(address)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if started.is_err() {
+        eprintln!("couldn't open the browser; open the address above yourself");
     }
 }
 

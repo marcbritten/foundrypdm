@@ -65,7 +65,7 @@ fn log(bed: &Bed) -> String {
     std::fs::read_to_string(bed.data.path().join("agent.log")).unwrap_or_default()
 }
 
-#[cfg(windows)] // Windows paths and the Windows-only agent pipe
+#[cfg(any(windows, unix))] // The agent's pipe on Windows, its socket on Unix
 #[test]
 fn the_always_running_agent_end_to_end() {
     let bed = Bed { data: tempfile::tempdir().unwrap(), root: tempfile::tempdir().unwrap(), server: tempfile::tempdir().unwrap() };
@@ -154,7 +154,7 @@ fn the_always_running_agent_end_to_end() {
 /// The Explorer helper, as a real process: with no agent it asks, and the answer No starts nothing;
 /// with the agent running, an action runs and a failure shows as a box. `PDM_AGENT_SHELL_TEST=1`
 /// turns boxes into stdout lines.
-#[cfg(windows)] // Windows paths and the Windows-only agent pipe
+#[cfg(windows)] // The Explorer helper and its message boxes are Windows only
 #[test]
 fn the_explorer_helper_runs_actions_and_offers_to_start_the_agent() {
     let bed = Bed { data: tempfile::tempdir().unwrap(), root: tempfile::tempdir().unwrap(), server: tempfile::tempdir().unwrap() };
@@ -239,7 +239,7 @@ fn ready(bed: &Bed) -> bool {
 
 /// Every shutdown and sign-in ends the agent without `stop`: killed, it starts again cleanly
 /// (the pipe name, its token file and the local root's lock are taken again).
-#[cfg(windows)] // Windows paths and the Windows-only agent pipe
+#[cfg(any(windows, unix))] // The agent's pipe on Windows, its socket on Unix
 #[test]
 fn a_killed_agent_starts_again() {
     let bed = Bed { data: tempfile::tempdir().unwrap(), root: tempfile::tempdir().unwrap(), server: tempfile::tempdir().unwrap() };
@@ -270,7 +270,7 @@ fn a_killed_agent_starts_again() {
 
 /// The sign-in launcher starts `serve` with what it was given and ends at once; the agent runs on.
 /// A launcher with no agent beside it, and a `serve` that can't start, say why in the log.
-#[cfg(windows)] // Windows paths and the Windows-only agent pipe
+#[cfg(windows)] // The login launcher (pdm-agent-login.exe) is Windows only
 #[test]
 fn the_login_launcher_starts_the_agent_and_failures_reach_the_log() {
     let bed = Bed { data: tempfile::tempdir().unwrap(), root: tempfile::tempdir().unwrap(), server: tempfile::tempdir().unwrap() };

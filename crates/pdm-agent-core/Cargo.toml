@@ -13,6 +13,10 @@ sha2 = "0.10"
 notify = "6.1"
 toml = "0.8"
 
+# The computer's name when the environment has none (a systemd service).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"
 # The live variants of tests/workspace_flows.rs run against the PDM server.

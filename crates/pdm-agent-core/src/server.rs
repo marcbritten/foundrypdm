@@ -27,11 +27,36 @@ pub struct Holder {
 }
 
 impl Holder {
-    /// The signed-in user on this computer, from the environment.
+    /// The signed-in user on this computer, from the environment. The computer's name comes from
+    /// the system when the environment has none, as for a systemd service.
     pub fn this_computer() -> Holder {
         let var = |names: &[&str]| names.iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty())).unwrap_or_default();
-        Holder { user: var(&["USERNAME", "USER", "LOGNAME"]), host: var(&["COMPUTERNAME", "HOSTNAME"]) }
+        Holder { user: var(&["USERNAME", "USER", "LOGNAME"]), host: host_or(var(&["COMPUTERNAME", "HOSTNAME"]), system_host_name) }
     }
+}
+
+/// The host name from the environment, else the one `system` gives.
+fn host_or(from_env: String, system: impl FnOnce() -> String) -> String {
+    if from_env.trim().is_empty() { system() } else { from_env }
+}
+
+/// The computer's name, as the system gives it. Empty when the system gives none.
+#[cfg(unix)]
+fn system_host_name() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its whole length, and gethostname writes at most that many bytes.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).trim().to_string()
+}
+
+/// Windows always sets COMPUTERNAME.
+#[cfg(not(unix))]
+fn system_host_name() -> String {
+    String::new()
 }
 
 /// "user on computer", or the user only when the computer name is empty.
@@ -786,6 +811,19 @@ impl Server for MemoryServer {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_host_name_comes_from_the_system_when_the_environment_has_none() {
+        assert_eq!(host_or(String::new(), || "box1".into()), "box1");
+        assert_eq!(host_or("  ".into(), || "box1".into()), "box1");
+        assert_eq!(host_or("PC1".into(), || "box1".into()), "PC1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_system_gives_a_host_name() {
+        assert!(!system_host_name().is_empty());
+    }
 
     fn me() -> Holder {
         Holder { user: "designer".into(), host: "PC1".into() }

@@ -168,9 +168,11 @@ mod platform {
     pub fn get_string(_: &str, _: &str) -> Result<Option<String>, String> {
         Err(NO.into())
     }
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub fn get_binary(_: &str, _: &str) -> Result<Option<Vec<u8>>, String> {
         Err(NO.into())
     }
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub fn delete_value(_: &str, _: &str) -> Result<bool, String> {
         Err(NO.into())
     }
