@@ -219,24 +219,41 @@ function placeToasts(leaving){
 }
 
 // ── thumbnails (auth-gated → fetch with the token, cache object URLs) ────
+const THUMB_GEN = new Map();
 async function thumbUrl(src){
   if (!src) return null;
   if (THUMB_CACHE.has(src)) return THUMB_CACHE.get(src);
+  const gen = THUMB_GEN.get(src) || 0;
   try {
     const r = await fetch(src, { cache:"no-store", headers: { "Authorization": "Bearer " + TOKEN } });
     if (!r.ok) return null;
     const u = URL.createObjectURL(await r.blob());
+    // A save can drop this path while the fetch is still running. Keep the new image.
+    if ((THUMB_GEN.get(src) || 0) !== gen){ URL.revokeObjectURL(u); return THUMB_CACHE.get(src) || null; }
     THUMB_CACHE.set(src, u);
     return u;
   } catch(e){ return null; }
 }
+function dropThumb(src){
+  THUMB_GEN.set(src, (THUMB_GEN.get(src) || 0) + 1);
+  const old = THUMB_CACHE.get(src);
+  if (old){ URL.revokeObjectURL(old); THUMB_CACHE.delete(src); }
+}
 async function attachThumbs(root){
-  await Promise.all([...root.querySelectorAll("[data-thumb]")].map(async el => {
+  const thumbs = [...root.querySelectorAll("[data-thumb]")].map(async el => {
     const src = el.getAttribute("data-thumb");
     if (!src || el.querySelector("img")) return;
     const u = await thumbUrl(src);
     if (u) el.innerHTML = "<img src='" + u + "' alt='' loading='lazy'>";
-  }));
+  });
+  // Project covers are their own small files (data-cover), not bytes inside the project list.
+  const covers = [...root.querySelectorAll("[data-cover]")].map(async img => {
+    const src = img.getAttribute("data-cover");
+    if (!src || img.getAttribute("src")) return;
+    const u = await thumbUrl(src);
+    if (u) img.src = u;
+  });
+  await Promise.all(thumbs.concat(covers));
 }
 
 // ── organization branding ────────────────────────────────────────────────
@@ -3048,36 +3065,46 @@ async function doArchiveProject(id, project){
 function loadImg(src){ return new Promise((res, rej) => { const im = new Image();
   im.onload = () => res(im); im.onerror = () => rej(new Error("could not load image")); im.src = src; }); }
 function drawJpeg(img, w, h, q){ const c = document.createElement("canvas"); c.width = w; c.height = h;
-  c.getContext("2d").drawImage(img, 0, 0, w, h); return c.toDataURL("image/jpeg", q); }
-// Resize to a cover-sized JPEG data URL, staying under the 400 KB server limit.
-async function coverFromFile(file, maxDim){
-  const target = 300000;
+  const g = c.getContext("2d");
+  // JPEG has no transparency. White is the matte of the file, not a theme color.
+  g.fillStyle = "white"; g.fillRect(0, 0, w, h); g.drawImage(img, 0, 0, w, h);
+  return c.toDataURL("image/jpeg", q); }
+// Fit inside the project card at 2× (about 400×100 CSS px). Same frame as the server.
+// Never upscales. Keep this in step with COVER_MAX_W / COVER_MAX_H in project_image.rs.
+function coverFitSize(w, h){
+  w = w || 1; h = h || 1;
+  const s = Math.min(1, 800 / w, 200 / h);
+  return { w: Math.max(1, Math.round(w * s)), h: Math.max(1, Math.round(h * s)) };
+}
+async function coverFromFile(file){
+  const target = 80000;
   const url = URL.createObjectURL(file);
   let img;
   try { img = await loadImg(url); } finally { URL.revokeObjectURL(url); }
-  let w = img.naturalWidth || 1, h = img.naturalHeight || 1;
-  const s = Math.min(1, (maxDim || 800) / Math.max(w, h));
-  w = Math.max(1, Math.round(w * s)); h = Math.max(1, Math.round(h * s));
-  for (let q = 0.85; q >= 0.3; q -= 0.13) {
-    const data = drawJpeg(img, w, h, q);
+  let size = coverFitSize(img.naturalWidth, img.naturalHeight);
+  for (let q = 0.8; q >= 0.35; q -= 0.15) {
+    const data = drawJpeg(img, size.w, size.h, q);
     if (data.length <= target) return data;
   }
-  return drawJpeg(img, Math.max(1, Math.round(w * 0.7)), Math.max(1, Math.round(h * 0.7)), 0.7);
+  size = coverFitSize(Math.round(size.w * 0.6), Math.round(size.h * 0.6));
+  const data = drawJpeg(img, size.w, size.h, 0.5);
+  if (data.length > target) throw new Error("image is still too large after resizing");
+  return data;
 }
 async function doEditProject(id){
   const p = PMAP[id];
-  let coverData = p ? (p.image_data || null) : null;
+  let coverData = null;
   let coverDirty = false;
+  const hasCover = !!(p && p.has_image);
   const coverHtml =
     "<div class='modal-field' style='margin-bottom:12px'>" +
       "<label>Cover image</label>" +
       "<div class='coverpick'>" +
-        "<img id='covprev' class='cover-prev' alt='' " +
-          (coverData ? "src='" + esc(coverData) + "'" : "style='display:none'") + ">" +
+        "<img id='covprev' class='cover-prev' alt='' style='display:none'>" +
         "<div class='cover-actions'>" +
-          "<input type='file' id='covfile' accept='image/*'>" +
+          "<input type='file' id='covfile' accept='image/png,image/jpeg,image/webp,image/gif'>" +
           "<button type='button' id='covrm' class='link' " +
-            (coverData ? "" : "style='display:none'") + ">Remove</button>" +
+            (hasCover ? "" : "style='display:none'") + ">Remove</button>" +
         "</div>" +
       "</div>" +
     "</div>";
@@ -3092,17 +3119,25 @@ async function doEditProject(id){
     // The dialog holds its fields while the request runs. The cover controls are held here.
     const held = [fileIn, rmBtn].filter(c => c && !c.disabled);
     for (const c of held) c.disabled = true;
-    try { await api("PATCH", "/projects/" + id, body); }
+    try {
+      await api("PATCH", "/projects/" + id, body);
+      if (coverDirty) dropThumb("/projects/" + id + "/cover");
+    }
     finally { for (const c of held) c.disabled = false; }
   } }, coverHtml);
   const prev = $("covprev"), fileIn = $("covfile"), rmBtn = $("covrm");
-  const show = src => { if (src){ prev.src = src; prev.style.display = ""; } else prev.style.display = "none"; };
+  const show = src => {
+    if (!prev) return;
+    if (src){ prev.src = src; prev.style.display = ""; }
+    else { prev.removeAttribute("src"); prev.style.display = "none"; }
+  };
   if (prev){
+    if (hasCover) thumbUrl("/projects/" + id + "/cover").then(u => { if (u && !coverDirty) show(u); });
     prev.onerror = () => show(null);
     fileIn.onchange = async () => {
       const file = fileIn.files[0]; if (!file) return;
       fileIn.disabled = true;
-      try { coverData = await coverFromFile(file, 800); coverDirty = true; show(coverData);
+      try { coverData = await coverFromFile(file); coverDirty = true; show(coverData);
         rmBtn.style.display = ""; }
       catch(e){ toast("Image: " + e.message, "err"); }
       finally { fileIn.disabled = false; }
@@ -3143,16 +3178,30 @@ async function doDeleteProject(id){
 }
 
 // ── project main assembly ───────────────────────────────────────────────
-// The project cover: the main assembly's rendered thumbnail when one is set
-// (fetched live from /items/{id}/thumbnail), otherwise the chosen cover image.
+// The project cover, in order: the main assembly's thumbnail, the uploaded cover,
+// then a collage of a few item thumbnails. At most four, matching PROJECT_COLS in pdm-db.
 // `cls` is the sizing class (explorer-cover / pcard-cover).
 function projectCover(p, cls){
   if (!p) return "";
   if (p.main_assembly_id)
     return "<span class='" + cls + " pcov' data-thumb='/items/" + p.main_assembly_id + "/thumbnail'></span>";
-  if (p.image_data)
-    return "<img class='" + cls + "' src='" + esc(p.image_data) + "' alt='' loading='lazy'>";
-  return "";
+  if (p.has_image)
+    return "<img class='" + cls + "' alt='' loading='lazy' data-cover='/projects/" + p.id + "/cover'>";
+  const ids = [];
+  if (Array.isArray(p.cover_item_ids)){
+    for (const id of p.cover_item_ids){
+      if (ids.length >= 4) break;
+      if (typeof id === "string" &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) &&
+          !ids.includes(id))
+        ids.push(id);
+    }
+  }
+  if (!ids.length) return "";
+  const cells = ids.map(id =>
+    "<span class='pcov-cell' data-thumb='/items/" + id + "/thumbnail'></span>").join("");
+  return "<span class='" + cls + " pcov pcov-collage' data-n='" + ids.length + "' aria-hidden='true'>" +
+    cells + "</span>";
 }
 async function setMainAssembly(pid, itemId){
   if (!pid){ toast("Open a project first", "err"); return; }
@@ -4971,7 +5020,7 @@ function apprMiniTable(list){
 // The words people see for the worker's job kinds. An unknown kind shows in plain words (humanize).
 const JOB_KINDS = { "preview.render":"Preview", "cad.convert":"CAD conversion", "cad.solidcraft":"SolidCraft import",
   "design.analyze":"Design analysis", "sheet.flat-pattern":"Flat pattern", "laser.nest":"Nest",
-  "onshape.import":"Onshape import" };
+  "onshape.import":"Onshape import", "onshape.folder-sync":"Onshape folder sync" };
 // Job states in words. "dead" is a job that failed on its last attempt;
 // "cancelled" is one the org ended (queued or running).
 const JOB_STATES = { dead:"Failed, no retries left", cancelled:"Ended" };
@@ -4980,10 +5029,13 @@ function jobKindLabel(kind){ const k = ownEntry(JOB_KINDS, String(kind || "")); 
 const JOB_NAMES = {
   "laser.nest":"Nest", "design.analyze":"Measure design", "preview.render":"Preview",
   "cad.convert":"Convert CAD", "cad.solidcraft":"SolidCraft conversion",
-  "sheet.flat-pattern":"Flat pattern", "onshape.import":"Onshape import"
+  "sheet.flat-pattern":"Flat pattern", "onshape.import":"Onshape import",
+  "onshape.folder-sync":"Onshape folder sync"
 };
 function jobName(j){
   const kind = j && j.kind;
+  // A SolidCraft conversion the worker routes through Dutchman is named for it.
+  if (kind === "cad.solidcraft" && j.payload && j.payload.converter === "dutchman") return "Dutchman conversion";
   return ownEntry(JOB_NAMES, kind) || kind || "Task";
 }
 function jobDetail(j){
@@ -5056,9 +5108,13 @@ function taskDropHtml(jobs){
 function jobProgressHtml(j){
   if (!j) return "";
   if (j.status === "queued") return "<span class='dim'>Queued</span>";
-  if (j.status === "failed" || j.status === "dead") return "<span class='dim'>Stopped</span>";
+  if (j.status === "failed" || j.status === "dead"){
+    const note = j.kind === "onshape.folder-sync" && j.progress_note ? " · " + esc(j.progress_note) : "";
+    return "<span class='dim'>Stopped" + note + "</span>";
+  }
   if (j.status === "cancelled") return "<span class='dim'>Ended</span>";
-  if (j.status === "done") return progressBarHtml(100, false, false);
+  if (j.status === "done") return progressBarHtml(100, false, false) +
+    (j.progress_note && j.progress_note !== "Done" ? " <span class='dim'>" + esc(j.progress_note) + "</span>" : "");
   const known = typeof j.progress === "number";
   return progressBarHtml(known ? j.progress : 0, !known, false) +
     (j.progress_note ? " <span class='dim'>" + esc(j.progress_note) + "</span>" : "");
@@ -5071,7 +5127,8 @@ function jobsTable(list){
   const endBtn = j => (j.status === "queued" || j.status === "running") && isRole("editor")
     ? "<button class='small' data-jend='" + esc(j.id) + "' title='End this task'>End</button>" : "";
   return "<table><thead><tr><th>Job</th><th>Status</th><th>Progress</th><th>Attempts</th><th>Since</th><th>Error</th><th></th></tr></thead><tbody>" +
-    list.map(j => "<tr data-jid='" + esc(j.id) + "'><td title='" + esc(j.kind) + "'>" + esc(jobKindLabel(j.kind)) + "</td>" +
+    list.map(j => "<tr data-jid='" + esc(j.id) + "'><td title='" + esc(j.kind) + "'>" + esc(jobKindLabel(j.kind)) +
+      (j.kind === "onshape.folder-sync" && j.payload && j.payload.name ? "<div class='dim'>" + esc(j.payload.name) + "</div>" : "") + "</td>" +
       "<td><span class='jobstat " + stat(j.status) + "'>" + esc(jobStateLabel(j.status)) + "</span></td>" +
       "<td>" + jobProgressHtml(j) + "</td>" +
       "<td class='muted'>" + j.attempts + "/" + j.max_attempts + "</td>" +
@@ -8850,7 +8907,11 @@ async function projectSettingsTab(box){
     };
     const run = $("os-folder-run");
     if (run) run.onclick = async () => {
-      try { await api("POST", "/projects/" + pid + "/onshape-folder/sync", {}); await renderProjectTab(); }
+      try {
+        await api("POST", "/projects/" + pid + "/onshape-folder/sync", {});
+        refreshTasks();
+        await renderProjectTab();
+      }
       catch(e){ toast("Onshape sync: " + e.message, "err"); }
     };
     const endSync = $("os-folder-end");

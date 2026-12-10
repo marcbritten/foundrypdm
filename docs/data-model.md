@@ -40,9 +40,14 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
 - **groups / roles / permissions / memberships** — full RBAC model (schema present, Phase-1 uses `users.role`).
 
 ## Catalog
-- **projects** — `org_id`, `name`, `description`, `image_data` (cover `data:image` URL),
-  `main_assembly_id` (FK → `items`; the project's main assembly — the BOM root and the source of the
-  project's cover image, `0017_main_assembly.sql`).
+- **projects** — `org_id`, `name`, `description`, `image_data` (optional cover: a JPEG `data:` URL
+  fitted inside 800×200 px, no upscaling; list and get queries do not read the bytes — `has_image`
+  is computed from `image_data IS NOT NULL`, and `GET /projects/{id}/cover` serves the file),
+  `main_assembly_id` (FK → `items`; the project's main assembly — the BOM root and, when set, the
+  source of the project's cover image, `0017_main_assembly.sql`). List and get also return
+  `cover_item_ids`, which is not a column: up to four live item ids in that project whose head
+  version has a thumbnail, newest first, and only when `main_assembly_id` and `image_data` are
+  both null. The portal draws those thumbnails as a collage. The query reads no thumbnail bytes.
 - **folders** — `org_id`, `project_id`, `parent_id` (nested), `name`.
 - **items** — a part/document: `org_id`, `project_id`, `folder_id`, `part_number`, `classification`,
   `description`, `owner_id`, `lifecycle_state`.

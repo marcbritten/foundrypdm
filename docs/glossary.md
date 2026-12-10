@@ -20,7 +20,7 @@ Not: company, tenant.
 
 ### Project
 
-A named group of items in an organization. A project has folders, a cover image and, as an option, a main assembly.
+A named group of items in an organization. A project has folders, a cover image and, as an option, a main assembly. With no cover image and no main assembly, the portal shows a few of the project's item thumbnails together.
 
 Not: none found.
 

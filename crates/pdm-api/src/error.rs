@@ -192,8 +192,14 @@ mod tests {
         let (status, code, _) = AppError(PdmError::Db(sqlx::Error::RowNotFound)).parts();
         assert_eq!((status, code), (StatusCode::NOT_FOUND, "not_found"));
         let (status, code, _) = AppError(PdmError::Db(sqlx::Error::PoolTimedOut)).parts();
-        assert_eq!((status, code), (StatusCode::INTERNAL_SERVER_ERROR, "db_error"));
+        assert_eq!(
+            (status, code),
+            (StatusCode::INTERNAL_SERVER_ERROR, "db_error")
+        );
         let (status, code, message) = AppError(PdmError::Conflict("x".into())).parts();
-        assert_eq!((status, code, message.as_str()), (StatusCode::CONFLICT, "conflict", "conflict: x"));
+        assert_eq!(
+            (status, code, message.as_str()),
+            (StatusCode::CONFLICT, "conflict", "conflict: x")
+        );
     }
 }

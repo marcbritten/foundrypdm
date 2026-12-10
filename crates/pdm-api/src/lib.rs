@@ -34,6 +34,7 @@ pub mod oidc_link;
 pub mod oidc_routes;
 mod outside;
 mod portal;
+mod project_image;
 pub mod public_url;
 mod reading_font;
 mod release_approval;

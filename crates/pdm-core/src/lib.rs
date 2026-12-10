@@ -54,6 +54,8 @@ pub enum PdmError {
     /// The org ended the task before it finished. Not a failure: no retry.
     #[error("task ended")]
     Cancelled,
+    #[error("{0}")]
+    RateLimited(String),
     #[error("database error: {0}")]
     Db(#[source] sqlx::Error),
     #[error("storage error: {0}")]
@@ -106,6 +108,7 @@ impl PdmError {
             Self::IntegrityMismatch { .. } => 422,
             Self::Validation(_) => 422,
             Self::Cancelled => 409,
+            Self::RateLimited(_) => 429,
             Self::Db(_) => 500,
             Self::Storage(_) => 502,
             Self::Internal(_) => 500,
@@ -126,6 +129,7 @@ impl PdmError {
             Self::IntegrityMismatch { .. } => "integrity_mismatch",
             Self::Validation(_) => "validation",
             Self::Cancelled => "cancelled",
+            Self::RateLimited(_) => "rate_limited",
             Self::Db(_) => "db_error",
             Self::Storage(_) => "storage_error",
             Self::Internal(_) => "internal",
@@ -504,11 +508,22 @@ pub struct Project {
     pub created_at: DateTime<Utc>,
     /// Soft-delete marker: `Some(_)` when the project is archived, `None` when live.
     pub archived_at: Option<DateTime<Utc>>,
-    /// Optional cover image as a `data:image/...` URL (resized JPEG from the web UI).
+    /// Cover image as a JPEG `data:` URL fitted to the project card.
+    /// Left out of JSON: list responses would otherwise carry every cover.
+    /// [`has_image`] says one is stored; `GET /projects/{id}/cover` serves the bytes.
+    #[serde(skip_serializing, default)]
     pub image_data: Option<String>,
+    /// Whether a cover image is stored. Set without reading the image bytes.
+    #[serde(default)]
+    pub has_image: bool,
     /// The main assembly of the project: the root item the bill of materials is
     /// built off. Its rendered thumbnail is also used as the project cover image.
     pub main_assembly_id: Option<Uuid>,
+    /// Up to four live items whose head version has a thumbnail, newest first.
+    /// Empty when a main assembly or an uploaded cover is set, because those win.
+    /// Ids only, so a project list does not carry thumbnail bytes.
+    #[serde(default)]
+    pub cover_item_ids: Vec<Uuid>,
 }
 
 /// One external ID of a project: the ID that an outside system (`system`) uses for it.

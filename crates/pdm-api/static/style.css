@@ -328,7 +328,7 @@ h2.sec { font-size:var(--fs-sm); color:var(--dim);
 h2.sec:first-child { margin-top:0; }
 .head { display:flex; align-items:center; gap:var(--sp-2-5); margin-bottom:var(--sp-2-5); flex-wrap:wrap; }
 .head h2 { margin:0; font-size:var(--fs-lg); font-weight:600; }
-.explorer-cover { width:48px; height:48px; object-fit:cover; border-radius:8px;
+.explorer-cover { width:48px; height:48px; object-fit:contain; border-radius:8px;
   border:1px solid var(--line); flex:0 0 auto; background:var(--panel); }
 /* Cover rendered from the main assembly's thumbnail (a live /items/{id}/thumbnail):
    the span carries the size class; the inner img fills it and is clipped. */
@@ -472,8 +472,17 @@ td.pn { color:var(--fg); white-space:nowrap; }
   position:relative; }
 .pcard:hover { border-color:var(--acc); }
 .pcard.archived { opacity:.72; border-style:dashed; }
-.pcard-cover { width:100%; height:100px; object-fit:cover; border-radius:8px;
+.pcard-cover { width:100%; height:100px; object-fit:contain; border-radius:8px;
   border:1px solid var(--line); display:block; margin-bottom:8px; background:var(--panel); }
+/* No cover and no main assembly: a strip of item thumbnails on the card, a 2×2 in the
+   square explorer mark. Tiles use .pcov img (object-fit: cover) so each cell is filled. */
+.pcov-collage { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:var(--sp-0-5); }
+.pcov-collage[data-n="1"] { grid-template-columns:minmax(0, 1fr); }
+.pcov-collage[data-n="2"] { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+.pcov-collage[data-n="3"] { grid-template-columns:repeat(3, minmax(0, 1fr)); }
+.pcov-collage .pcov-cell { min-width:0; min-height:0; overflow:hidden; background:var(--panel2); }
+.explorer-cover.pcov-collage[data-n="3"], .explorer-cover.pcov-collage[data-n="4"] {
+  grid-template-columns:repeat(2, minmax(0, 1fr)); grid-template-rows:repeat(2, minmax(0, 1fr)); }
 .pcard .t { font-weight:600; font-size:var(--fs-base); white-space:nowrap; overflow:hidden;
   text-overflow:ellipsis; padding-right:28px; }
 .pcard .m { font-size:var(--fs-sm); color:var(--dim); }
@@ -568,7 +577,7 @@ dialog.modal-backdrop::backdrop { background:transparent; }
 .modal-field [aria-invalid="true"] { border-color:var(--err); }
 .modal-err { color:var(--err); white-space:pre-wrap; }
 .coverpick { display:flex; gap:10px; align-items:flex-start; }
-.cover-prev { width:84px; height:56px; object-fit:cover; border-radius:6px;
+.cover-prev { width:84px; height:56px; object-fit:contain; border-radius:6px;
   border:1px solid var(--line); flex:0 0 auto; background:var(--panel); }
 .cover-actions { display:flex; flex-direction:column; gap:6px; flex:1; min-width:0; }
 .cover-actions input[type="file"] { width:100%; font-size:var(--fs-sm); color:var(--dim); }

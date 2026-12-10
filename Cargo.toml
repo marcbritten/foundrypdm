@@ -79,6 +79,10 @@ clap = { version = "4", features = ["derive"] }
 # archives (the CAD CLI tarball, the SolidCraft web release zip)
 zip = "4"
 
+# project cover images: decode the upload, fit it to the card, encode a small JPEG
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+base64 = "0.22"
+
 # profile
 [profile.dev.package."*"]
 opt-level = 2
