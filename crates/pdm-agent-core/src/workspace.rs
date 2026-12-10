@@ -17,6 +17,7 @@ use crate::fsutil::{replace_file, replace_file_keeping_old, set_read_only};
 use crate::hash::{sha256_bytes, sha256_file};
 use crate::lock::{LockConvention, LockState, now_secs};
 use crate::paths::{ProjectPath, same_file};
+use crate::props::DesignProperties;
 use crate::registry::Registry;
 use crate::server::{Holder, Item, Link, Server, ServerError, Version};
 use crate::stamp::{DesignStamp, StampRead};
@@ -25,6 +26,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+mod design_props;
+pub use design_props::{KeyView, PropertiesView, PropertyNote};
 
 /// The folder under `.pdm-agent/` that keeps the changed files a discard moved aside.
 pub const RECOVERED_DIR: &str = "recovered";
@@ -136,6 +140,8 @@ pub struct CheckedOut {
     /// The local file held changes made on version `n`, older than the current one. They were
     /// kept, and check-in will be refused as a stale base until they are merged.
     pub kept_changes_from: Option<u32>,
+    /// What the design property step did.
+    pub properties: PropertyNote,
 }
 
 /// What a check-in did.
@@ -279,6 +285,10 @@ pub struct Status {
     pub server_number: Option<u32>,
     /// Someone else holds the lease.
     pub leased_by: Option<Holder>,
+    /// Design property keys whose design text waits to go to the server.
+    pub properties_to_send: Vec<String>,
+    /// Design property keys whose server text waits to go into the design.
+    pub properties_to_write: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,6 +313,8 @@ pub struct Workspace<'s> {
     /// The design stamp key and the connectors' stamp readers and writers ([`crate::stamp`]).
     stamp_key: Option<String>,
     stamps: Vec<Arc<dyn DesignStamp>>,
+    /// The design property readers and writers ([`design_props`]). Empty when the step is off.
+    design_props: Vec<Arc<dyn DesignProperties>>,
 }
 
 /// How often a long-running agent (the MCP server) renews its leases. The server's leases last
@@ -372,6 +384,7 @@ impl<'s> Workspace<'s> {
             last_renewal: None,
             stamp_key: None,
             stamps: Vec::new(),
+            design_props: Vec::new(),
         })
     }
 
@@ -443,7 +456,7 @@ impl<'s> Workspace<'s> {
     /// record, or no local file, means no edits.
     pub fn has_local_edits(&self, path: &ProjectPath) -> Result<bool> {
         let Some(lf) = self.state.get(path) else { return Ok(false) };
-        Ok(self.local_sha(path)?.is_some_and(|sha| sha != lf.sha256))
+        Ok(self.local_sha(path)?.is_some_and(|sha| Self::user_edit(lf, &sha)))
     }
 
     /// End a check-out that the server no longer holds (undone in the web portal, or lapsed). The
@@ -459,10 +472,17 @@ impl<'s> Workspace<'s> {
             return Err(WorkspaceError::LeaseRefused { path: path.clone(), why: "has local edits".into() });
         }
         let local = self.local_path(path);
+        // Only the agent's own pull differs from the version: the version goes back first.
+        if local.is_file() && self.local_sha(path)?.is_some_and(|sha| sha != lf.sha256) {
+            let version = self.server.version_of(&lf.item, &lf.version)?;
+            self.download_to(path, &version, false)?;
+            self.placed_again(path);
+        }
         if local.is_file() {
             set_read_only(&local, true)?;
         }
-        self.state.put(LocalFile { checked_out: false, ..lf });
+        let current = self.state.get(path).cloned().unwrap_or_else(|| lf.clone());
+        self.state.put(LocalFile { checked_out: false, ..current });
         self.save_state()?;
         self.get_latest(path)
     }
@@ -526,17 +546,6 @@ impl<'s> Workspace<'s> {
     /// Whether files like `path` get the PDM's design stamp.
     pub fn stamps(&self, path: &ProjectPath) -> bool {
         self.stamper(path).is_some()
-    }
-
-    /// The stamp in the local copy of `path`, as a record.
-    fn design_of_local(&self, path: &ProjectPath) -> DesignRecord {
-        match self.stamper(path) {
-            Some((key, stamp)) => match std::fs::read(self.local_path(path)) {
-                Ok(bytes) => stamp.read(&bytes, &key).into(),
-                Err(_) => DesignRecord::Unknown,
-            },
-            None => DesignRecord::Unknown,
-        }
     }
 
     /// Write `id` into the local design and check it reads back.
@@ -677,8 +686,12 @@ impl<'s> Workspace<'s> {
     /// Record the local copy of `path` as `version` (the file is that version now), with the
     /// design stamp it carries.
     fn record(&mut self, path: &ProjectPath, version: &Version, checked_out: bool) {
-        let design = self.design_of_local(path);
-        let properties = self.state.get(path).map(|f| f.properties.clone()).unwrap_or_default();
+        let bytes = std::fs::read(self.local_path(path)).ok();
+        let design = match (self.stamper(path), bytes.as_deref()) {
+            (Some((key, stamp)), Some(bytes)) => stamp.read(bytes, &key).into(),
+            _ => DesignRecord::Unknown,
+        };
+        let properties = self.recorded_properties(path, bytes.as_deref());
         self.state.put(LocalFile {
             path: path.clone(),
             item: version.item.clone(),
@@ -799,7 +812,7 @@ impl<'s> Workspace<'s> {
                 if lf.checked_out {
                     return Err(WorkspaceError::CheckedOut(path.clone()));
                 }
-                if self.local_sha(path)?.is_some_and(|sha| sha != lf.sha256) {
+                if self.local_sha(path)?.is_some_and(|sha| Self::user_edit(&lf, &sha)) {
                     return Err(WorkspaceError::ChangedWithoutCheckOut(path.clone()));
                 }
             }
@@ -815,6 +828,7 @@ impl<'s> Workspace<'s> {
             self.download_to(path, &item.current, true)?;
         }
         self.record(path, &item.current, false);
+        self.after_get_latest(path);
         self.fetch_links(&item.current, &mut BTreeSet::new())?;
         self.save_state()?;
         Ok(item.current)
@@ -828,7 +842,7 @@ impl<'s> Workspace<'s> {
         let changed = matches!((&existing, &local_sha), (Some(lf), Some(sha)) if *sha != lf.sha256);
         if let Some(lf) = &existing
             && !lf.checked_out
-            && changed
+            && local_sha.as_deref().is_some_and(|sha| Self::user_edit(lf, sha))
         {
             return Err(WorkspaceError::ChangedWithoutCheckOut(path.clone()));
         }
@@ -864,9 +878,10 @@ impl<'s> Workspace<'s> {
                 self.record(path, &item.current, true);
             }
         }
+        let properties = self.after_check_out(path);
         self.fetch_links(&item.current, &mut BTreeSet::new())?;
         self.save_state()?;
-        Ok(CheckedOut { path: local, number: item.current.number, kept_changes_from })
+        Ok(CheckedOut { path: local, number: item.current.number, kept_changes_from, properties })
     }
 
     /// Upload the local file as a new version and make it read-only again (unless `keep`).
@@ -929,6 +944,13 @@ impl<'s> Workspace<'s> {
                 set_read_only(&self.local_path(path), true)?;
                 None
             }
+            // Only the agent's own pull changed it: the version goes back, with no recovered copy.
+            Some(sha) if lf.properties.pulled_sha.as_deref() == Some(sha.as_str()) => {
+                let version = self.server.version_of(&lf.item, &lf.version)?;
+                self.download_to(path, &version, true)?;
+                self.placed_again(path);
+                None
+            }
             Some(_) if !discard => return Err(WorkspaceError::LocalChanges(path.clone())),
             Some(_) => {
                 self.ensure_not_open(path)?;
@@ -943,11 +965,13 @@ impl<'s> Workspace<'s> {
                     }
                     return Err(e.into());
                 }
+                self.placed_again(path);
                 Some(keep_to)
             }
             None => {
                 let version = self.server.version_of(&lf.item, &lf.version)?;
                 self.download_to(path, &version, true)?;
+                self.placed_again(path);
                 None
             }
         };
@@ -963,7 +987,8 @@ impl<'s> Workspace<'s> {
     /// Give the lease back and record the file as not checked out. Saves the state.
     fn release_and_forget(&mut self, lf: &LocalFile) -> Result<()> {
         self.server.release(&lf.item, &self.holder)?;
-        self.state.put(LocalFile { checked_out: false, ..lf.clone() });
+        let current = self.state.get(&lf.path).cloned().unwrap_or_else(|| lf.clone());
+        self.state.put(LocalFile { checked_out: false, ..current });
         self.save_state()?;
         Ok(())
     }
@@ -992,6 +1017,8 @@ impl<'s> Workspace<'s> {
                 number: lf.number,
                 server_number,
                 leased_by,
+                properties_to_send: lf.properties.push.keys().cloned().collect(),
+                properties_to_write: lf.properties.pull.keys().cloned().collect(),
             });
         }
         Ok(out)
