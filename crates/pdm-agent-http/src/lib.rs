@@ -19,7 +19,9 @@ pub mod tokens;
 use pdm_agent_core::config::is_loopback_url;
 use pdm_agent_core::hash::sha256_bytes;
 use pdm_agent_core::paths::ProjectPath;
-use pdm_agent_core::server::{CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, Lease, Link, NestInfo, Result, Server, ServerError, Version};
+use pdm_agent_core::server::{
+    AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, Lease, Link, NestInfo, Result, Server, ServerError, Version,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
@@ -519,6 +521,36 @@ impl Server for HttpServer {
         let host = self.acting(holder)?;
         self.json_call("DELETE", &format!("/items/{}/checkout?workstation={}", seg(item)?, query(host)), Body::Empty)?;
         Ok(())
+    }
+
+    fn release_forced(&self, item: &str, holder: &Holder) -> Result<()> {
+        let host = self.acting(holder)?;
+        self.json_call("DELETE", &format!("/items/{}/checkout?workstation={}&force=true", seg(item)?, query(host)), Body::Empty)?;
+        Ok(())
+    }
+
+    fn audit_since(&self, since: Option<i64>) -> Result<AuditPage> {
+        let path = match since {
+            None => "/audit?since=0&limit=1".to_string(),
+            Some(id) => format!("/audit?since={id}&limit=200"),
+        };
+        let reply = self.send("GET", &path, Body::Empty)?;
+        if reply.no_route() {
+            return Err(ServerError::NoRoute(format!("GET {path}")));
+        }
+        if !reply.ok() {
+            return Err(refusal(&reply));
+        }
+        let answer = reply.json();
+        match since {
+            // Only the newest row id is wanted: the watch starts at now.
+            None => Ok(AuditPage { rows: Vec::new(), next: audit_cursor_from(&answer["last_id"])?, more: false }),
+            Some(_) => audit_page_from(&answer),
+        }
+    }
+
+    fn portal_host(&self) -> Option<String> {
+        host_of_address(&self.base)
     }
 
     fn check_in(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool) -> Result<Version> {
@@ -1211,6 +1243,40 @@ fn lease_from(v: &Value) -> Result<Option<Lease>> {
     }))
 }
 
+/// An answer of `GET /audit`: its events as rows, and the cursor and `has_more` for the next call.
+fn audit_page_from(answer: &Value) -> Result<AuditPage> {
+    let events = answer["events"].as_array().ok_or_else(|| ServerError::Other("the audit answer has no `events`".into()))?;
+    let rows = events.iter().map(audit_row_from).collect::<Result<Vec<_>>>()?;
+    Ok(AuditPage { rows, next: audit_cursor_from(&answer["next"])?, more: answer["has_more"].as_bool().unwrap_or(false) })
+}
+
+/// One audit event. Its item is the object id, for an item row only.
+fn audit_row_from(event: &Value) -> Result<AuditRow> {
+    let id = audit_cursor_from(&event["id"])?;
+    let item = if event["object_type"].as_str() == Some("item") { event["object_id"].as_str().map(str::to_string) } else { None };
+    Ok(AuditRow { id, action: text(event, "action")?, item })
+}
+
+/// An audit row id or cursor, as a number.
+fn audit_cursor_from(v: &Value) -> Result<i64> {
+    v.as_i64().ok_or_else(|| ServerError::Other("the audit answer has no row id".into()))
+}
+
+/// The host name of a server address, without the port (`[::1]` keeps its brackets). None when
+/// the address has no host, or carries user information.
+fn host_of_address(base: &str) -> Option<String> {
+    let rest = base.strip_prefix("https://").or_else(|| base.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return None;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => format!("[{}]", v6.split(']').next().unwrap_or_default()),
+        None => authority.split(':').next().unwrap_or_default().to_string(),
+    };
+    (!host.is_empty()).then_some(host)
+}
+
 /// Links as the server takes them: each version once, with how many times it is used.
 fn collapse(links: &[Link]) -> Value {
     let mut counted: Vec<(&str, u64)> = Vec::new();
@@ -1582,6 +1648,41 @@ mod tests {
         assert_eq!(info.material.as_deref(), Some("Birch ply"));
         // Sheet 0 has no DXF, so it is left out; the rest come out ascending.
         assert_eq!(info.sheets, vec![1, 2]);
+    }
+
+    #[test]
+    fn an_audit_answer_maps_item_rows_and_keeps_the_cursor() {
+        let v = json!({
+            "events": [
+                {"id": 7, "action": "item.checkout", "object_type": "item", "object_id": "5f1c2d3e-0000-4000-8000-000000000001", "at": "2026-12-10T09:00:00Z"},
+                {"id": 8, "action": "project.create", "object_type": "project", "object_id": "5f1c2d3e-0000-4000-8000-000000000002", "at": "2026-12-10T09:01:00Z"},
+                {"id": 9, "action": "settings.update", "object_type": null, "object_id": null, "at": "2026-12-10T09:02:00Z"}
+            ],
+            "last_id": 9,
+            "has_more": true,
+            "next": 9
+        });
+        let page = audit_page_from(&v).unwrap();
+        assert_eq!(page.rows.len(), 3);
+        assert_eq!(page.rows[0], AuditRow { id: 7, action: "item.checkout".into(), item: Some("5f1c2d3e-0000-4000-8000-000000000001".into()) });
+        assert_eq!(page.rows[1].item, None, "a row about a project is no item row");
+        assert_eq!(page.rows[2].item, None);
+        assert_eq!((page.next, page.more), (9, true));
+    }
+
+    #[test]
+    fn an_audit_answer_without_events_is_refused() {
+        assert!(audit_page_from(&json!({"next": 3, "has_more": false})).is_err());
+        assert!(audit_page_from(&json!({"events": [], "has_more": false})).is_err(), "the cursor is needed");
+    }
+
+    #[test]
+    fn the_host_of_a_server_address_has_no_port() {
+        assert_eq!(host_of_address("https://pdm.example.test:8443/api").as_deref(), Some("pdm.example.test"));
+        assert_eq!(host_of_address("http://127.0.0.1:18090").as_deref(), Some("127.0.0.1"));
+        assert_eq!(host_of_address("http://[::1]:18090").as_deref(), Some("[::1]"));
+        assert_eq!(host_of_address("ftp://pdm.example.test"), None);
+        assert_eq!(host_of_address("https://user@pdm.example.test"), None);
     }
 
     #[test]

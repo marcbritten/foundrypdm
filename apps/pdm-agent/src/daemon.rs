@@ -537,12 +537,17 @@ fn log_renewals(renewals: &[Renewal], status: &Shared, log: &Log) {
                 renewed += 1;
                 continue;
             }
+            Renewal::Ended(path) => format!(
+                "the check-out of {path} ended on the server (undone in the web portal, or it lapsed); the local copy is read-only again"
+            ),
+            Renewal::TakenBack(path) => format!("the check-out of {path} ended on the server; your edits are kept, so this PC checked it out again"),
             Renewal::Lost { path, holder } => format!("lost the check-out of {path}: {holder} has it now; local edits are kept"),
             Renewal::Failed { path, why } => format!("couldn't renew the check-out of {path}: {why}"),
         };
         log.line(&warning);
-        if matches!(r, Renewal::Lost { .. }) {
-            notify(status, Note { warning: true, title: "Check-out lost".into(), text: warning.clone() });
+        if matches!(r, Renewal::Lost { .. } | Renewal::Ended(_) | Renewal::TakenBack(_)) {
+            let title = if matches!(r, Renewal::Lost { .. }) { "Check-out lost" } else { "Check-out ended" };
+            notify(status, Note { warning: true, title: title.into(), text: warning.clone() });
         }
         warn(status, warning);
     }

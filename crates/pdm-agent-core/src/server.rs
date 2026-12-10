@@ -300,6 +300,31 @@ pub struct NestInfo {
     pub sheets: Vec<u32>,
 }
 
+/// One row of the server's audit log, as the agent reads it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditRow {
+    /// Rows count up from 1 on the server.
+    pub id: i64,
+    /// For example `item.checkout`, `item.undo_checkout` or `item.checkin`.
+    pub action: String,
+    /// The item the row is about, when it is an item row.
+    pub item: Option<String>,
+}
+
+/// The most audit rows one page holds.
+const AUDIT_PAGE: usize = 200;
+
+/// A page of audit rows after a cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditPage {
+    /// Oldest first.
+    pub rows: Vec<AuditRow>,
+    /// The cursor for the next call.
+    pub next: i64,
+    /// More rows wait after `next`.
+    pub more: bool,
+}
+
 /// The PDM server, as the agent uses it.
 pub trait Server: Send + Sync {
     fn item(&self, id: &str) -> Result<Item>;
@@ -373,6 +398,21 @@ pub trait Server: Send + Sync {
     fn properties(&self, _item: &str) -> Result<BTreeMap<String, serde_json::Value>> {
         Ok(BTreeMap::new())
     }
+    /// Audit rows after the cursor `since`, oldest first, at most 200 (`GET /audit`). `None` gives
+    /// no rows and the newest row id as `next`, so a watcher starts at now. A server with no
+    /// audit route says so with [`ServerError::NoRoute`].
+    fn audit_since(&self, _since: Option<i64>) -> Result<AuditPage> {
+        Err(ServerError::NoRoute("GET /audit".into()))
+    }
+    /// Give back a lease that this account holds on another computer (`force=true`). A lease of
+    /// another account is refused as [`Server::release`] refuses it.
+    fn release_forced(&self, _item: &str, _holder: &Holder) -> Result<()> {
+        Err(ServerError::NoRoute("DELETE /items/{id}/checkout?force=true".into()))
+    }
+    /// The host name of the server's address, without the port, when the agent knows it.
+    fn portal_host(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -396,6 +436,9 @@ struct Inner {
     /// Item properties, by item id, then by key.
     #[serde(default)]
     properties: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    /// The audit log: check-outs, undos and check-ins, oldest first. A row's id is its place + 1.
+    #[serde(default)]
+    audit: Vec<AuditRow>,
     /// The account role this development server answers with (tests); none: no restriction.
     #[serde(skip)]
     role: Option<String>,
@@ -434,6 +477,38 @@ impl Default for MemoryServer {
 impl MemoryServer {
     pub fn new() -> MemoryServer {
         MemoryServer { inner: Mutex::new(Inner::default()), dir: None }
+    }
+
+    /// Test helper: the item's lease is `holder`'s from now, as a check-out on another computer
+    /// would leave it. Writes an `item.checkout` row.
+    pub fn lease_as(&self, item_id: &str, holder: &Holder) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(record) = inner.items.get_mut(item_id) {
+                record.lease = Some(Lease { holder: holder.clone(), since: now_secs() });
+            } else {
+                return;
+            }
+            Self::audit(&mut inner, "item.checkout", item_id);
+            let _ = self.persist(&inner, None);
+        }
+    }
+
+    /// Test helper: the item has no lease, as after an undo in the web portal. Writes an
+    /// `item.undo_checkout` row when there was a lease.
+    pub fn drop_lease(&self, item_id: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            let had_lease = inner.items.get_mut(item_id).and_then(|r| r.lease.take()).is_some();
+            if had_lease {
+                Self::audit(&mut inner, "item.undo_checkout", item_id);
+                let _ = self.persist(&inner, None);
+            }
+        }
+    }
+
+    /// Keep an audit row for `action` on the item `item`.
+    fn audit(inner: &mut Inner, action: &str, item: &str) {
+        let id = i64::try_from(inner.audit.len()).unwrap_or(i64::MAX) + 1;
+        inner.audit.push(AuditRow { id, action: action.to_string(), item: Some(item.to_string()) });
     }
 
     /// Any kept version, by id, from any item.
@@ -745,13 +820,18 @@ impl Server for MemoryServer {
     fn check_out(&self, item: &str, holder: &Holder) -> Result<Lease> {
         let mut inner = self.lock()?;
         let record = inner.items.get_mut(item).ok_or_else(|| ServerError::NotFound(format!("item {item}")))?;
-        match &record.lease {
-            Some(l) if &l.holder == holder => return Ok(l.clone()),
-            Some(l) => return Err(ServerError::LeasedByOther(l.clone())),
-            None => {}
-        }
-        let lease = Lease { holder: holder.clone(), since: now_secs() };
-        record.lease = Some(lease.clone());
+        let lease = match record.lease.clone() {
+            // A renewal by the holder keeps the lease's start, as the server does.
+            Some(l) if &l.holder == holder => l,
+            Some(l) => return Err(ServerError::LeasedByOther(l)),
+            None => {
+                let lease = Lease { holder: holder.clone(), since: now_secs() };
+                record.lease = Some(lease.clone());
+                lease
+            }
+        };
+        // The server writes a check-out row on each renewal too.
+        Self::audit(&mut inner, "item.checkout", item);
         self.persist(&inner, None)?;
         Ok(lease)
     }
@@ -763,10 +843,38 @@ impl Server for MemoryServer {
             Some(l) if &l.holder != holder => Err(ServerError::LeasedByOther(l.clone())),
             Some(_) => {
                 record.lease = None;
+                Self::audit(&mut inner, "item.undo_checkout", item);
                 self.persist(&inner, None)
             }
             None => Ok(()),
         }
+    }
+
+    fn release_forced(&self, item: &str, holder: &Holder) -> Result<()> {
+        let mut inner = self.lock()?;
+        let record = inner.items.get_mut(item).ok_or_else(|| ServerError::NotFound(format!("item {item}")))?;
+        match record.lease.clone() {
+            // The same account may end its own lease from any computer.
+            Some(l) if !l.holder.user.eq_ignore_ascii_case(&holder.user) => Err(ServerError::LeasedByOther(l)),
+            Some(_) => {
+                record.lease = None;
+                Self::audit(&mut inner, "item.undo_checkout", item);
+                self.persist(&inner, None)
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn audit_since(&self, since: Option<i64>) -> Result<AuditPage> {
+        let inner = self.lock()?;
+        let Some(after) = since else {
+            let next = inner.audit.last().map_or(0, |r| r.id);
+            return Ok(AuditPage { rows: Vec::new(), next, more: false });
+        };
+        let waiting = inner.audit.iter().filter(|r| r.id > after).count();
+        let rows: Vec<AuditRow> = inner.audit.iter().filter(|r| r.id > after).take(AUDIT_PAGE).cloned().collect();
+        let next = rows.last().map_or(after, |r| r.id);
+        Ok(AuditPage { more: waiting > rows.len(), rows, next })
     }
 
     fn check_in(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool) -> Result<Version> {
@@ -794,6 +902,7 @@ impl Server for MemoryServer {
         if !keep_lease && let Some(r) = inner.items.get_mut(item) {
             r.lease = None;
         }
+        Self::audit(&mut inner, "item.checkin", item);
         self.persist(&inner, Some((&version.sha256, bytes)))?;
         Ok(version)
     }

@@ -36,6 +36,12 @@ pub fn report_renewals(renewals: &[pdm_agent_core::workspace::Renewal]) {
     for r in renewals {
         match r {
             Renewal::Renewed(_) => {}
+            Renewal::Ended(path) => eprintln!(
+                "note: the check-out of {path} ended on the server (undone in the web portal, or it lapsed); the local copy is read-only again"
+            ),
+            Renewal::TakenBack(path) => {
+                eprintln!("note: the check-out of {path} ended on the server; your edits are kept, so this PC checked it out again")
+            }
             Renewal::Lost { path, holder } => eprintln!(
                 "warning: your check-out of {path} lapsed and {holder} has it now; your local edits are kept, but checking in will be refused until it's given back"
             ),
