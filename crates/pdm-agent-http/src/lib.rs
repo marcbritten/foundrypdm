@@ -19,7 +19,7 @@ pub mod tokens;
 use pdm_agent_core::config::is_loopback_url;
 use pdm_agent_core::hash::sha256_bytes;
 use pdm_agent_core::paths::ProjectPath;
-use pdm_agent_core::server::{CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, Lease, Link, NestInfo, Result, Server, ServerError, Version};
+use pdm_agent_core::server::{AgentJob, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, Lease, Link, NestInfo, Result, Server, ServerError, Version};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
@@ -736,6 +736,52 @@ impl Server for HttpServer {
         Ok(out)
     }
 
+    fn offers(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
+
+    fn queue_job(&self, kind: &str, pool: &str, payload: &Value) -> Result<AgentJob> {
+        let v = self.cam_call("POST", "/jobs", Body::Json(json!({"kind": kind, "pool": pool, "payload": payload})))?;
+        agent_job_from(&v["job"])
+    }
+
+    fn claim_job(&self, pool: &str, kinds: &[String], lease_seconds: u32) -> Result<Option<AgentJob>> {
+        let v = self.cam_call("POST", "/jobs/claim", Body::Json(json!({"pool": pool, "kinds": kinds, "lease_seconds": lease_seconds})))?;
+        if v["job"].is_null() { Ok(None) } else { agent_job_from(&v["job"]).map(Some) }
+    }
+
+    fn job_progress(&self, id: &str, progress: Option<u8>, note: Option<&str>, lease_seconds: u32) -> Result<bool> {
+        let mut body = json!({"lease_seconds": lease_seconds});
+        if let Some(p) = progress {
+            body["progress"] = json!(p);
+        }
+        if let Some(n) = note {
+            body["note"] = json!(n);
+        }
+        let v = self.cam_call("POST", &format!("/jobs/{}/progress", seg(id)?), Body::Json(body))?;
+        Ok(v["cancel_requested"].as_bool().unwrap_or(false))
+    }
+
+    fn finish_job(&self, id: &str, ok: bool, result: Option<&Value>, error: Option<&str>) -> Result<AgentJob> {
+        let mut body = json!({"ok": ok});
+        if let Some(r) = result {
+            body["result"] = r.clone();
+        }
+        if let Some(e) = error {
+            body["error"] = json!(e);
+        }
+        let v = self.cam_call("POST", &format!("/jobs/{}/finish", seg(id)?), Body::Json(body))?;
+        agent_job_from(&v["job"])
+    }
+
+    fn job(&self, id: &str) -> Result<AgentJob> {
+        let reply = self.send("GET", &format!("/jobs/{}", seg(id)?), Body::Empty)?;
+        if reply.status == 404 {
+            return Err(ServerError::NotFound(format!("job {id}")));
+        }
+        if reply.ok() { agent_job_from(&reply.json()["job"]) } else { Err(refusal(&reply)) }
+    }
+
     /// `/me` again, within [`CHECK_WITHIN`]: a revoked or expired token is
     /// [`ServerError::SignInRefused`], a dead server [`ServerError::Unavailable`].
     fn check(&self) -> Result<()> {
@@ -1150,6 +1196,29 @@ fn refusal(reply: &Reply) -> ServerError {
         (status, _) if message.is_empty() => ServerError::Other(format!("the PDM server answered {status}")),
         _ => ServerError::Other(message),
     }
+}
+
+/// One job from the server's Job JSON. Missing text is empty. A null is none.
+pub fn agent_job_from(v: &Value) -> Result<AgentJob> {
+    if !v.is_object() {
+        return Err(ServerError::Other("the server's answer has no job".into()));
+    }
+    let text_of = |key: &str| v[key].as_str().unwrap_or_default().to_string();
+    let optional_text = |key: &str| v[key].as_str().map(str::to_string);
+    Ok(AgentJob {
+        id: text(v, "id")?,
+        kind: text_of("kind"),
+        pool: text_of("pool"),
+        payload: v["payload"].clone(),
+        status: text_of("status"),
+        progress: v["progress"].as_u64().and_then(|n| u8::try_from(n).ok()),
+        progress_note: text_of("progress_note"),
+        last_error: text_of("last_error"),
+        result: if v["result"].is_null() { None } else { Some(v["result"].clone()) },
+        requested_by: optional_text("requested_by"),
+        claimed_by: optional_text("claimed_by"),
+        attempts: v["attempts"].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+    })
 }
 
 /// A string field, or an error naming it.
@@ -1634,5 +1703,57 @@ mod tests {
     #[test]
     fn two_checked_shop_files_are_named_in_the_plural() {
         assert_eq!(checked_shop_files(2), "Checked 2 shop files.");
+    }
+
+    #[test]
+    fn a_full_job_answer_maps_to_an_agent_job() {
+        let v = json!({"job": {
+            "id": "9b1f0c3e-2d4a-4e6b-8f7a-1c2d3e4f5a6b", "kind": "cam.build", "pool": "cam",
+            "payload": {"piece": "Parts/Box.sc", "version": 3},
+            "status": "done", "progress": 100, "progress_note": "Posted",
+            "last_error": "", "result": {"job": "CAM/Parts/Box/Box.camproj"},
+            "requested_by": "designer@example.test", "claimed_by": "runner@example.test",
+            "attempts": 2, "max_attempts": 3, "cancel_requested": false, "runner": "agent",
+            "lease_until": null, "created_at": "2026-12-10T08:00:00Z"
+        }});
+        let job = agent_job_from(&v["job"]).unwrap();
+        assert_eq!(job.id, "9b1f0c3e-2d4a-4e6b-8f7a-1c2d3e4f5a6b");
+        assert_eq!((job.kind.as_str(), job.pool.as_str(), job.status.as_str()), ("cam.build", "cam", "done"));
+        assert_eq!(job.payload, json!({"piece": "Parts/Box.sc", "version": 3}));
+        assert_eq!(job.progress, Some(100));
+        assert_eq!(job.progress_note, "Posted");
+        assert_eq!(job.result, Some(json!({"job": "CAM/Parts/Box/Box.camproj"})));
+        assert_eq!(job.requested_by.as_deref(), Some("designer@example.test"));
+        assert_eq!(job.claimed_by.as_deref(), Some("runner@example.test"));
+        assert_eq!(job.attempts, 2);
+        assert!(job.is_final());
+    }
+
+    #[test]
+    fn a_job_answer_with_nulls_keeps_none_and_empty_text() {
+        let v = json!({"job": {
+            "id": "7c", "kind": "cam.sheet", "pool": "cam", "payload": {},
+            "status": "queued", "progress": null, "progress_note": null, "last_error": null,
+            "result": null, "requested_by": null, "claimed_by": null, "attempts": 0
+        }});
+        let job = agent_job_from(&v["job"]).unwrap();
+        assert_eq!(job.progress, None);
+        assert_eq!((job.progress_note.as_str(), job.last_error.as_str()), ("", ""));
+        assert_eq!(job.result, None);
+        assert_eq!((job.requested_by.as_deref(), job.claimed_by.as_deref()), (None, None));
+        assert!(!job.is_final());
+    }
+
+    #[test]
+    fn a_job_answer_without_an_id_is_refused() {
+        assert!(agent_job_from(&json!({"kind": "cam.build", "status": "queued"})).is_err());
+        assert!(agent_job_from(&Value::Null).is_err());
+    }
+
+    #[test]
+    fn a_progress_number_out_of_range_is_not_kept() {
+        let v = json!({"id": "x", "progress": 300, "attempts": -1});
+        let job = agent_job_from(&v).unwrap();
+        assert_eq!((job.progress, job.attempts), (None, 0));
     }
 }

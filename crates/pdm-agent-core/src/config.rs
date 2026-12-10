@@ -103,6 +103,68 @@ pub struct AgentConfig {
     /// The PDM server (milestone M6). Without it, the PDM commands need `--dev-server DIR`.
     #[serde(default)]
     pub server: Option<ServerConfig>,
+    /// CAM jobs queued on the server (`[cam]`).
+    #[serde(default)]
+    pub cam: Option<CamQueueConfig>,
+    /// This PC claims and runs CAM jobs from the server (`[runner]`).
+    #[serde(default)]
+    pub runner: Option<RunnerConfig>,
+}
+
+/// The job kinds a CAM runner may claim.
+pub const CAM_JOB_KINDS: [&str; 2] = ["cam.build", "cam.sheet"];
+
+/// The `[cam]` section: how queued CAM jobs are sent.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CamQueueConfig {
+    /// The pool `cam-queue` uses when no `--pool` is given.
+    #[serde(default)]
+    pub runner_pool: Option<String>,
+}
+
+/// The `[runner]` section: this PC claims and runs CAM jobs. It needs `cam_jobs_dir`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerConfig {
+    /// The pool this PC claims from.
+    pub pool: String,
+    /// The job kinds it claims. Default: both CAM kinds.
+    #[serde(default = "default_runner_kinds")]
+    pub kinds: Vec<String>,
+    /// Seconds between asks for a job, 5 to 3600. Default 15.
+    #[serde(default = "default_every_seconds")]
+    pub every_seconds: u64,
+    /// Seconds a claimed job is held without a report, 60 to 3600. Default 1800.
+    #[serde(default = "default_lease_seconds")]
+    pub lease_seconds: u32,
+}
+
+fn default_runner_kinds() -> Vec<String> {
+    CAM_JOB_KINDS.iter().map(|k| k.to_string()).collect()
+}
+
+fn default_every_seconds() -> u64 {
+    15
+}
+
+fn default_lease_seconds() -> u32 {
+    1800
+}
+
+/// A pool name the server takes: 1 to 64 characters of a to z, 0 to 9, `.`, `-` and `_`, starting
+/// with a letter or digit.
+pub fn valid_pool(pool: &str) -> Result<(), String> {
+    if pool.is_empty() || pool.len() > 64 {
+        return Err(format!("`{pool}` must have 1 to 64 characters"));
+    }
+    let chars_ok = pool.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_'));
+    let starts_ok = pool.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    if chars_ok && starts_ok {
+        Ok(())
+    } else {
+        Err(format!("`{pool}` may hold only a to z, 0 to 9, `.`, `-` and `_`, and must start with a letter or digit"))
+    }
 }
 
 /// Where the PDM server is. The sign-in token is never in this file: `pdm-agent sign-in` puts it
@@ -267,6 +329,8 @@ impl AgentConfig {
             post_dir: None,
             program_extension: None,
             server: None,
+            cam: None,
+            runner: None,
             connectors: vec![ConnectorConfig {
                 id: "solidcraft".into(),
                 kind: ConnectorKind::Solidcraft,
@@ -377,6 +441,33 @@ impl AgentConfig {
             && !(server.url.starts_with("https://") || is_loopback_url(&server.url))
         {
             problems.push(format!("server.url `{}` must start with https://, or be http:// on this computer", server.url));
+        }
+        if let Some(pool) = self.cam.as_ref().and_then(|c| c.runner_pool.as_ref())
+            && let Err(e) = valid_pool(pool)
+        {
+            problems.push(format!("[cam] runner_pool: {e}"));
+        }
+        if let Some(runner) = &self.runner {
+            if let Err(e) = valid_pool(&runner.pool) {
+                problems.push(format!("[runner] pool: {e}"));
+            }
+            if runner.kinds.is_empty() {
+                problems.push("[runner] kinds needs at least one kind: cam.build or cam.sheet".into());
+            }
+            for kind in &runner.kinds {
+                if !CAM_JOB_KINDS.contains(&kind.as_str()) {
+                    problems.push(format!("[runner] kinds: `{kind}` is not a kind this runner does; use cam.build or cam.sheet"));
+                }
+            }
+            if !(5..=3600).contains(&runner.every_seconds) {
+                problems.push(format!("[runner] every_seconds {} must be from 5 to 3600", runner.every_seconds));
+            }
+            if !(60..=3600).contains(&runner.lease_seconds) {
+                problems.push(format!("[runner] lease_seconds {} must be from 60 to 3600", runner.lease_seconds));
+            }
+            if self.cam_jobs_dir.is_none() {
+                problems.push("[runner] needs cam_jobs_dir: this PC builds the CAM jobs in that folder".into());
+            }
         }
         let mut ids = BTreeSet::new();
         let mut owners: BTreeMap<String, String> = BTreeMap::new();
@@ -567,6 +658,52 @@ extensions = ["crv"]
         assert_eq!(c.program_extension.as_deref(), Some("sbp"));
         let none = AgentConfig::default_config();
         assert!(none.post_dir.is_none() && none.program_extension.is_none());
+    }
+
+    #[test]
+    fn the_cam_queue_and_runner_sections_read_with_their_defaults() {
+        let c = AgentConfig::from_toml("cam_jobs_dir = \"CAM\"\n[cam]\nrunner_pool = \"cam\"\n[runner]\npool = \"cam\"\n").unwrap();
+        assert_eq!(c.cam.unwrap().runner_pool.as_deref(), Some("cam"));
+        let runner = c.runner.unwrap();
+        assert_eq!(runner.pool, "cam");
+        assert_eq!(runner.kinds, vec!["cam.build", "cam.sheet"]);
+        assert_eq!((runner.every_seconds, runner.lease_seconds), (15, 1800));
+        let c = AgentConfig::from_toml("cam_jobs_dir = \"CAM\"\n[runner]\npool = \"cam\"\nkinds = [\"cam.sheet\"]\nevery_seconds = 30\nlease_seconds = 600\n").unwrap();
+        let runner = c.runner.unwrap();
+        assert_eq!((runner.kinds, runner.every_seconds, runner.lease_seconds), (vec!["cam.sheet".to_string()], 30, 600));
+        assert!(AgentConfig::from_toml("cam_jobs_dir = \"CAM\"\n").unwrap().runner.is_none());
+    }
+
+    #[test]
+    fn the_runner_needs_a_cam_folder_and_known_kinds_and_ranges() {
+        let no_folder = problems("[runner]\npool = \"cam\"\n");
+        assert!(no_folder.iter().any(|p| p.contains("[runner] needs cam_jobs_dir")), "{no_folder:?}");
+        let text = |extra: &str| format!("cam_jobs_dir = \"CAM\"\n[runner]\npool = \"cam\"\n{extra}\n");
+        for (extra, want) in [
+            ("kinds = [\"cam.post\"]", "`cam.post` is not a kind"),
+            ("kinds = []", "needs at least one kind"),
+            ("every_seconds = 4", "every_seconds 4 must be from 5 to 3600"),
+            ("every_seconds = 3601", "every_seconds 3601"),
+            ("lease_seconds = 59", "lease_seconds 59 must be from 60 to 3600"),
+        ] {
+            let got = problems(&text(extra));
+            assert!(got.iter().any(|p| p.contains(want)), "{extra}: {got:?}");
+        }
+        let bad_pool = problems("cam_jobs_dir = \"CAM\"\n[runner]\npool = \"-cam\"\n");
+        assert!(bad_pool.iter().any(|p| p.contains("[runner] pool")), "{bad_pool:?}");
+        assert!(problems("cam_jobs_dir = \"CAM\"\n[cam]\nrunner_pool = \"Cam Pool\"\n").iter().any(|p| p.contains("[cam] runner_pool")));
+        assert!(AgentConfig::from_toml("cam_jobs_dir = \"CAM\"\n[runner]\npool = \"cam\"\nkinds = [\"cam.build\"]\nmystery = 1\n").is_err());
+    }
+
+    #[test]
+    fn pool_names_follow_the_server_rules() {
+        for ok in ["cam", "cam-1", "shop.cam_2", "0cam"] {
+            assert!(valid_pool(ok).is_ok(), "{ok}");
+        }
+        assert!(valid_pool(&"a".repeat(64)).is_ok());
+        for bad in ["", "-cam", ".cam", "CAM", "cam pool", "cam/1", &"a".repeat(65)] {
+            assert!(valid_pool(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

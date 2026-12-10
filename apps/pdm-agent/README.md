@@ -106,6 +106,40 @@ pdm-agent [--config FILE] mcp-tools <connector> | mcp-call <connector> <tool> [<
 
 `pdm-agent call <method> [<json params>]` sends one request to SolidCraft's control channel. It can change the open design, so it is only in a build with the `dev-commands` feature: `cargo build -p pdm-agent --features dev-commands`.
 
+## CAM runner
+
+An engineer's PC can queue a CAM job on the PDM server. A CAM PC runs the job and reports the result. The flow is: engineer's agent, then the PDM server, then the CAM PC's agent.
+
+- `cam-queue <piece> [--pool P] [--post OUT]` queues a build of the piece's checked-in version. With `--post`, the runner posts the program too.
+- `cam-queue-sheet <plan.json> [--pool P] [--post OUT]` queues a sheet job from a plan file, as `pdm_cam_sheet_job` takes it.
+- `cam-queued` lists the jobs this PC queued, with their status read again from the server.
+- The MCP tools are `pdm_cam_queue`, `pdm_cam_queue_sheet` and `pdm_cam_queued`.
+
+The queue needs a server that lists `agent_jobs` in its features. Without it, the queue refuses and says to build the job here with `cam-push`.
+
+Settings:
+
+```toml
+cam_jobs_dir = "CAM"            # on the CAM PC, the folder CAM jobs go in
+
+[cam]
+runner_pool = "cam"             # the pool cam-queue uses with no --pool
+
+[runner]                        # only on a CAM PC: this agent claims and runs CAM jobs
+pool = "cam"
+kinds = ["cam.build", "cam.sheet"]   # default: both
+every_seconds = 15              # how often to ask for a job, 5 to 3600
+lease_seconds = 1800            # 60 to 3600
+```
+
+A pool name has 1 to 64 characters: a to z, 0 to 9, `.`, `-` and `_`, starting with a letter or digit. A `[runner]` section needs `cam_jobs_dir`. A job with a post also needs `shop_dir` on the CAM PC, because the agent checks the posts against the PDM shop files before it posts.
+
+The CAM PC's account needs the editor role on the server, because posting and recording need it.
+
+The runner runs only these tools for a job: `pdm_cam_push`, `pdm_cam_refresh`, `pdm_cam_sheet_job`, `pdm_cam_post`, and `pdm_get_latest`. Before each job, the runner brings the files under `shop_dir` to their current versions. For a sheet job it also brings in the sheet DXF and its nest file, which must be in the PDM. The payload never names a tool. A build fails when the piece has a newer version than the queued one. The engineer then queues it again.
+
+The CAM job file stays on the CAM PC. Posted programs and CAM records go to the server. The runner never releases a program. The engineer releases it on the server, and the shop floor pulls it from there.
+
 ## Build and test
 
 ```
