@@ -1,12 +1,14 @@
 //! The design property step of the workspace flows ([`crate::props`]): which side changed, the
 //! writes into the design, and what the user sees.
 
-use super::{Result, Workspace, WorkspaceError};
+use super::{Chooser, Item, Result, Workspace, WorkspaceError};
 use crate::hash::sha256_bytes;
 use crate::paths::ProjectPath;
-use crate::props::{self, Agreed, DESCRIPTION, DesignProperties, DesignValues, PART_NUMBER, SYNCED, Step};
-use crate::server::ServerError;
-use crate::store::{LocalFile, PropertyRecord};
+use crate::props::{self, Agreed, Conflict, DESCRIPTION, DesignProperties, DesignValues, PART_NUMBER, SYNCED, Side, Step};
+use crate::server::{ItemFields, ServerError};
+use crate::fsutil::set_read_only;
+use crate::stamp::{DesignStamp, StampRead};
+use crate::store::{LocalFile, PropertyRecord, WaitingPush};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -149,6 +151,26 @@ pub(super) fn step_for(rec: &PropertyRecord, key: &str, design: &str, server: &s
     props::three_way(design, server, rec.placed.as_ref().map(|m| text_of(m, key)), rec.agreed.get(key), version)
 }
 
+/// The design property step of one check-in, made before the upload.
+#[derive(Default)]
+pub(super) struct CheckInPlan {
+    /// The step ran: the design and the server were read.
+    on: bool,
+    /// The file's bytes after the agent wrote the server's text into it.
+    pub(super) bytes: Option<Vec<u8>>,
+    /// Keys to send after the upload: (design text, server text before).
+    pushes: BTreeMap<String, (String, String)>,
+    /// Keys whose text is the same on both sides after the upload.
+    agrees: BTreeMap<String, String>,
+    /// Server text that waits to go into the design.
+    pull_waits: BTreeMap<String, String>,
+    /// Keys where the user kept the server's text but it waits: their design text.
+    kept_server: BTreeMap<String, String>,
+    design_part_number: Option<String>,
+    item_part_number: Option<String>,
+    pub(super) note: PropertyNote,
+}
+
 impl Workspace<'_> {
     /// Copy design properties with these readers and writers (from `Registry::design_properties`). An empty list turns the step off.
     pub fn set_design_properties(&mut self, readers: Vec<Arc<dyn DesignProperties>>) {
@@ -243,6 +265,11 @@ impl Workspace<'_> {
     pub(super) fn after_check_out(&mut self, path: &ProjectPath) -> PropertyNote {
         let mut note = PropertyNote::default();
         let Some(p) = self.props_for(path) else { return note };
+        if self.state.get(path).is_none() {
+            return note;
+        }
+        // Waiting design text goes first; the record is read again after it.
+        note.absorb(self.send_waiting_for(path));
         let Some(lf) = self.state.get(path).cloned() else { return note };
         let bytes = match std::fs::read(self.local_path(path)) {
             Ok(b) => b,
@@ -282,7 +309,11 @@ impl Workspace<'_> {
                     pulls.insert(key.to_string(), s.clone());
                 }
                 Step::Push => {}
-                Step::Conflict => note.conflicts.push(key.to_string()),
+                Step::Conflict => {
+                    // A conflict is not a value that waits to be written: the check-in asks.
+                    rec.pull.remove(key);
+                    note.conflicts.push(key.to_string());
+                }
             }
         }
         if !pulls.is_empty() {
@@ -347,6 +378,415 @@ impl Workspace<'_> {
             }
         }
         self.state.put(LocalFile { properties: rec, ..lf });
+    }
+
+    /// Send one key's text to the item: the description, or a property.
+    pub(super) fn send_property(&self, item: &str, key: &str, text: &str) -> std::result::Result<(), ServerError> {
+        if key == DESCRIPTION {
+            return self.server.set_description(item, text);
+        }
+        self.server.set_property(item, key, &serde_json::Value::String(text.to_string()))
+    }
+
+    /// Send the waiting design text of `path` whose server text is still the one it waited over.
+    /// A key whose server text changed since then is a conflict, and the check-in asks. The record
+    /// is put back, not saved.
+    pub(super) fn send_waiting_for(&mut self, path: &ProjectPath) -> PropertyNote {
+        let mut note = PropertyNote::default();
+        if self.props_for(path).is_none() {
+            return note;
+        }
+        let Some(lf) = self.state.get(path).cloned() else { return note };
+        if lf.properties.push.is_empty() {
+            return note;
+        }
+        let server = match self.server_side(&lf.item) {
+            Ok(s) => s,
+            Err(e) => {
+                note.notes.push(format!("The waiting design values were not sent: {e}."));
+                return note;
+            }
+        };
+        let mut rec = lf.properties.clone();
+        let mut failed_once = false;
+        for (key, w) in &lf.properties.push {
+            let Some(s) = server.values.get(key.as_str()) else { continue };
+            if s == &w.value {
+                rec.agreed.insert(key.clone(), Agreed { value: w.value.clone(), version: w.version });
+                rec.push.remove(key);
+            } else if s == &w.over {
+                match self.send_property(&lf.item, key, &w.value) {
+                    Ok(()) => {
+                        rec.agreed.insert(key.clone(), Agreed { value: w.value.clone(), version: w.version });
+                        rec.push.remove(key);
+                        note.pushed.push(key.clone());
+                    }
+                    Err(e) => {
+                        note.push_waits.push(key.clone());
+                        if !failed_once {
+                            note.notes.push(format!("The server did not take the design's values: {e}. The agent sends them again."));
+                            failed_once = true;
+                        }
+                    }
+                }
+            } else {
+                note.conflicts.push(key.clone());
+            }
+        }
+        self.state.put(LocalFile { properties: rec, ..lf });
+        note
+    }
+
+    /// Send the design values that wait for the server (the always-running agent calls this on each tick).
+    pub fn send_waiting_properties(&mut self) -> Result<Vec<(ProjectPath, PropertyNote)>> {
+        let paths: Vec<ProjectPath> =
+            self.state.files.values().filter(|lf| !lf.properties.push.is_empty()).map(|lf| lf.path.clone()).collect();
+        let mut out = Vec::new();
+        for path in &paths {
+            let note = self.send_waiting_for(path);
+            if !note.is_empty() {
+                out.push((path.clone(), note));
+            }
+        }
+        if !paths.is_empty() {
+            self.save_state()?;
+        }
+        Ok(out)
+    }
+
+    /// The design property step of one check-in, made before the upload. `choose` settles the keys
+    /// that changed on both sides. A generated part never asks and never writes into its bytes.
+    pub(super) fn plan_check_in(
+        &mut self,
+        path: &ProjectPath,
+        bytes: &[u8],
+        generated: bool,
+        choose: &mut Chooser<'_>,
+    ) -> Result<CheckInPlan> {
+        let mut plan = CheckInPlan::default();
+        let Some(p) = self.props_for(path) else { return Ok(plan) };
+        plan.note.absorb(self.send_waiting_for(path));
+        let Some(lf) = self.state.get(path).cloned() else { return Ok(plan) };
+        let design = match p.read(bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                plan.note.notes.push(format!("The design properties don't read: {e}. They were not copied."));
+                return Ok(plan);
+            }
+        };
+        let server = match self.server_side(&lf.item) {
+            Ok(s) => s,
+            Err(e) => {
+                plan.note.notes.push(format!("The server's properties were not read: {e}. The agent copies them at the next check-in."));
+                return Ok(plan);
+            }
+        };
+        plan.on = true;
+        plan.note.skipped = server.skipped.clone();
+        plan.design_part_number = Some(design.get(PART_NUMBER).to_string());
+        plan.item_part_number = server.part_number.clone();
+        let mut pulls: BTreeMap<String, String> = BTreeMap::new();
+        let mut conflicts: Vec<Conflict> = Vec::new();
+        for key in SYNCED {
+            let Some(s) = server.values.get(key) else { continue };
+            let d = design.get(key);
+            match step_for(&lf.properties, key, d, s, lf.number) {
+                Step::Agree => {
+                    plan.agrees.insert(key.to_string(), d.to_string());
+                }
+                Step::Push => {
+                    plan.pushes.insert(key.to_string(), (d.to_string(), s.clone()));
+                }
+                Step::Pull => {
+                    pulls.insert(key.to_string(), s.clone());
+                }
+                Step::Conflict => conflicts.push(Conflict { key: key.to_string(), design: d.to_string(), server: s.clone() }),
+            }
+        }
+        if generated {
+            // The server keeps its text: the agent writes nothing into a generated part.
+            if !conflicts.is_empty() {
+                let keys: Vec<String> = conflicts.iter().map(|c| c.key.clone()).collect();
+                plan.note.notes.push(format!("The server's values were kept for: {}.", keys.join(", ")));
+                plan.note.conflicts = keys;
+            }
+            return Ok(plan);
+        }
+        // Server text that the user keeps: its design text, for the waiting case below.
+        let mut chose_server: BTreeMap<String, String> = BTreeMap::new();
+        if !conflicts.is_empty() {
+            let choice = choose(path, &conflicts);
+            let Some(choice) = choice.filter(|m| conflicts.iter().all(|c| m.contains_key(&c.key))) else {
+                return Err(WorkspaceError::PropertyConflict { path: path.clone(), conflicts });
+            };
+            for c in conflicts {
+                match choice[&c.key] {
+                    Side::Design => {
+                        plan.pushes.insert(c.key, (c.design, c.server));
+                    }
+                    Side::Server => {
+                        pulls.insert(c.key.clone(), c.server.clone());
+                        chose_server.insert(c.key, c.design);
+                    }
+                }
+            }
+        }
+        if !pulls.is_empty() {
+            let keys: Vec<String> = pulls.keys().cloned().collect();
+            let waits = match self.ensure_not_open(path) {
+                Err(e) => {
+                    plan.note.notes.push(format!("{e}. The server's values wait, and the agent writes them at the next check-out or check-in."));
+                    true
+                }
+                Ok(()) => match self.write_pulls(&p, path, &pulls) {
+                    Ok(_) => {
+                        let written = std::fs::read(self.local_path(path))?;
+                        // A file that held no edit of the user's still holds none: if the upload
+                        // fails, an undo puts the version back.
+                        let before = sha256_bytes(bytes);
+                        if before == lf.sha256 || lf.properties.pulled_sha.as_deref() == Some(before.as_str()) {
+                            let mut kept = lf.clone();
+                            kept.properties.pulled_sha = Some(sha256_bytes(&written));
+                            self.state.put(kept);
+                            self.save_state()?;
+                        }
+                        plan.bytes = Some(written);
+                        for (key, s) in &pulls {
+                            plan.agrees.insert(key.clone(), s.clone());
+                        }
+                        plan.note.pulled = keys.clone();
+                        false
+                    }
+                    Err(e) => {
+                        plan.note.notes.push(format!("The server's values could not be written into the design: {e}. They wait."));
+                        true
+                    }
+                },
+            };
+            if waits {
+                plan.note.pull_waits = keys;
+                for key in pulls.keys() {
+                    if let Some(design_text) = chose_server.get(key) {
+                        plan.kept_server.insert(key.clone(), design_text.clone());
+                    }
+                }
+                plan.pull_waits = pulls;
+            }
+        }
+        Ok(plan)
+    }
+
+    /// The record after a check-in's upload: what agreed, what was sent, and what waits. Returns
+    /// what the user should know. The record is put back, not saved.
+    pub(super) fn finish_check_in(&mut self, path: &ProjectPath, plan: CheckInPlan, version: u32) -> PropertyNote {
+        let mut note = plan.note;
+        if !plan.on {
+            return note;
+        }
+        let Some(lf) = self.state.get(path).cloned() else { return note };
+        let mut rec = lf.properties.clone();
+        for (key, value) in &plan.agrees {
+            rec.agreed.insert(key.clone(), Agreed { value: value.clone(), version });
+            rec.push.remove(key);
+            rec.pull.remove(key);
+        }
+        let mut failed_once = false;
+        for (key, (design, over)) in &plan.pushes {
+            match self.send_property(&lf.item, key, design) {
+                Ok(()) => {
+                    rec.agreed.insert(key.clone(), Agreed { value: design.clone(), version });
+                    rec.push.remove(key);
+                    rec.pull.remove(key);
+                    note.pushed.push(key.clone());
+                }
+                Err(e) => {
+                    rec.push.insert(key.clone(), WaitingPush { value: design.clone(), over: over.clone(), version });
+                    rec.pull.remove(key);
+                    note.push_waits.push(key.clone());
+                    if !failed_once {
+                        note.notes.push(format!("The server did not take the design's values: {e}. The agent sends them again."));
+                        failed_once = true;
+                    }
+                }
+            }
+        }
+        for (key, server_text) in &plan.pull_waits {
+            rec.pull.insert(key.clone(), server_text.clone());
+        }
+        // The user kept the server's text, so the design's text counts as old: the next check-out
+        // writes the server's.
+        for (key, design_text) in &plan.kept_server {
+            rec.agreed.insert(key.clone(), Agreed { value: design_text.clone(), version });
+        }
+        match (plan.design_part_number.as_deref(), plan.item_part_number.as_deref()) {
+            (Some(d), Some(i)) if !i.is_empty() && d != i => {
+                if d.is_empty() {
+                    note.notes.push(format!(
+                        "The design has no part number, and the item's is \"{i}\". The agent sets a part number only when it adds a design."
+                    ));
+                } else {
+                    note.notes.push(format!(
+                        "The design's part number is \"{d}\", and the item's is \"{i}\". The agent sets a part number only when it adds a design."
+                    ));
+                }
+            }
+            _ => {}
+        }
+        self.state.put(LocalFile { properties: rec, ..lf });
+        note
+    }
+
+    /// [`Workspace::add`] for a design that has properties: its part number and description go into
+    /// the create call, the stamp and the part number go into version 1 in one write, and the
+    /// properties go to the server after the add.
+    pub(super) fn add_copying(&mut self, path: &ProjectPath, p: Arc<dyn DesignProperties>) -> Result<(Item, PropertyNote)> {
+        self.ensure_not_open(path)?;
+        let local = self.local_path(path);
+        let bytes = std::fs::read(&local)?;
+        let design = p
+            .read(&bytes)
+            .map_err(|why| WorkspaceError::Io(format!("{path}: the design properties don't read ({why}), so it was not added")))?;
+        let stamp: Option<(String, Arc<dyn DesignStamp>, String)> = self.stamper(path).map(|(key, s)| (key, s, crate::stamp::new_design_id()));
+        let mut note = PropertyNote::default();
+        let mut fields = ItemFields::default();
+        let description = design.get(DESCRIPTION);
+        if !description.is_empty() {
+            fields.description = Some(description.to_string());
+        }
+        let expression = design.part_number_expression;
+        let own = design.get(PART_NUMBER).to_string();
+        // Whether the server's number goes into the design with the stamp.
+        let mut write_number = false;
+        if own.is_empty() {
+            write_number = !expression;
+        } else {
+            match self.server.part_number_taken(&own) {
+                Ok(true) if expression => return Err(WorkspaceError::PartNumberTaken { path: path.clone(), number: own }),
+                Ok(true) => {
+                    write_number = true;
+                    note.notes.push(format!("Part number {own} is another item's, so the server numbered this item."));
+                }
+                _ => fields.part_number = Some(own),
+            }
+        }
+        // Without the number in the design, the stamp goes in now, before version 1 is uploaded.
+        if let Some((key, s, id)) = stamp.as_ref().filter(|_| !write_number) {
+            self.stamp_local(path, key, s, id)?;
+        }
+        let stamp_for_first = stamp.as_ref().filter(|_| write_number).map(|(key, _, id)| (key.as_str(), id.as_str()));
+        let server = self.server;
+        let holder = self.holder.clone();
+        let mut first = |number: &str| self.first_version(path, &p, write_number, stamp_for_first, number);
+        let item = match server.add_numbered(path, &holder, &[], &fields, &mut first) {
+            Ok(item) => item,
+            Err(e) => {
+                // The part number was taken after the check: retry once with the server's number,
+                // unless it follows an expression.
+                let Some(number) = fields.part_number.clone() else { return Err(e.into()) };
+                if matches!(e, ServerError::Exists(_)) || !matches!(self.server.part_number_taken(&number), Ok(true)) {
+                    return Err(e.into());
+                }
+                if expression {
+                    return Err(WorkspaceError::PartNumberTaken { path: path.clone(), number });
+                }
+                note.notes.push(format!("Part number {number} is another item's, so the server numbered this item."));
+                fields.part_number = None;
+                let mut retry = |n: &str| self.first_version(path, &p, true, None, n);
+                server.add_numbered(path, &holder, &[], &fields, &mut retry)?
+            }
+        };
+        self.record(path, &item.current, false);
+        set_read_only(&self.local_path(path), true)?;
+        let after = std::fs::read(&local)?;
+        let number = p.read(&after).ok().map(|d| d.get(PART_NUMBER).to_string()).unwrap_or_default();
+        if write_number && !number.is_empty() {
+            note.notes.push(format!("The server numbered the item {number}, and the agent wrote it into the design."));
+        }
+        note.absorb(self.after_add(path, item.current.number, false));
+        self.save_state()?;
+        Ok((item, note))
+    }
+
+    /// The bytes of version 1 of a design that is being added. With `write_number`, the server's
+    /// part number and the stamp go into the design in one write, and each is read back.
+    fn first_version(
+        &self,
+        path: &ProjectPath,
+        p: &Arc<dyn DesignProperties>,
+        write_number: bool,
+        stamp: Option<(&str, &str)>,
+        number: &str,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let local = self.local_path(path);
+        if write_number && (!number.is_empty() || stamp.is_some()) {
+            let mut values = BTreeMap::new();
+            if !number.is_empty() {
+                values.insert(PART_NUMBER.to_string(), number.to_string());
+            }
+            p.write(&local, &values, stamp)?;
+            let bytes = std::fs::read(&local).map_err(|e| e.to_string())?;
+            if !number.is_empty() && p.read(&bytes)?.get(PART_NUMBER) != number {
+                return Err("the part number didn't read back after the write".into());
+            }
+            if let Some((key, id)) = stamp {
+                let read = self.stamper(path).map(|(_, s)| s.read(&bytes, key));
+                if !matches!(&read, Some(StampRead::Stamped(s)) if s.as_str() == id) {
+                    return Err("the PDM stamp didn't read back after the write".into());
+                }
+            }
+        }
+        std::fs::read(&local).map_err(|e| e.to_string())
+    }
+
+    /// The design property step after a design was added as version `version`. A design is the
+    /// source: its values go to the server, and an empty server value takes the design's text
+    /// unless the item is generated. Returns what the user should know. The record is put back.
+    pub(super) fn after_add(&mut self, path: &ProjectPath, version: u32, generated: bool) -> PropertyNote {
+        let mut note = PropertyNote::default();
+        let Some(lf) = self.state.get(path).cloned() else { return note };
+        let Some(placed) = lf.properties.placed.clone() else { return note };
+        let mut rec = lf.properties.clone();
+        let server = match self.server_side(&lf.item) {
+            Ok(s) => s,
+            Err(e) => {
+                for (key, value) in &placed {
+                    rec.push.insert(key.clone(), WaitingPush { value: value.clone(), over: String::new(), version });
+                    note.push_waits.push(key.clone());
+                }
+                note.notes.push(format!("The server's properties were not read: {e}. The agent sends the design's values later."));
+                self.state.put(LocalFile { properties: rec, ..lf });
+                return note;
+            }
+        };
+        let mut failed_once = false;
+        for key in SYNCED {
+            let Some(s) = server.values.get(key) else { continue };
+            let d = text_of(&placed, key).to_string();
+            if &d == s {
+                rec.agreed.insert(key.to_string(), Agreed { value: d, version });
+            } else if d.is_empty() {
+                if !generated {
+                    rec.pull.insert(key.to_string(), s.clone());
+                }
+            } else {
+                match self.send_property(&lf.item, key, &d) {
+                    Ok(()) => {
+                        rec.agreed.insert(key.to_string(), Agreed { value: d, version });
+                        note.pushed.push(key.to_string());
+                    }
+                    Err(e) => {
+                        rec.push.insert(key.to_string(), WaitingPush { value: d, over: s.clone(), version });
+                        note.push_waits.push(key.to_string());
+                        if !failed_once {
+                            note.notes.push(format!("The server did not take the design's values: {e}. The agent sends them again."));
+                            failed_once = true;
+                        }
+                    }
+                }
+            }
+        }
+        self.state.put(LocalFile { properties: rec, ..lf });
+        note
     }
 
     /// The design and the server side by side, for each copied key.

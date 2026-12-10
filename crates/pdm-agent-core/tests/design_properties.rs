@@ -8,9 +8,11 @@
 
 use pdm_agent_core::lock::{LockConvention, LockInfo, LockState, now_secs};
 use pdm_agent_core::paths::ProjectPath;
-use pdm_agent_core::props::{DesignProperties, DesignValues, SYNCED, Step};
-use pdm_agent_core::server::{Holder, MemoryServer, Server};
-use pdm_agent_core::workspace::{LocalState, Renewal, Workspace};
+use pdm_agent_core::props::{Conflict, DesignProperties, DesignValues, SYNCED, Side, Step};
+use pdm_agent_core::registry::Registry;
+use pdm_agent_core::server::{Holder, ItemFields, MemoryServer, Server};
+use pdm_agent_core::stamp::{DesignStamp, StampRead};
+use pdm_agent_core::workspace::{CheckIn, Chooser, Generated, LocalState, PropertyNote, Renewal, Workspace, WorkspaceError};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,6 +33,7 @@ fn split(bytes: &[u8]) -> Result<(Value, String), String> {
     Ok((meta, body))
 }
 
+#[derive(Clone)]
 struct Fake {
     writes: Arc<AtomicUsize>,
     fail: Arc<AtomicBool>,
@@ -49,11 +52,18 @@ impl DesignProperties for Fake {
                 values.insert(key.to_string(), text.to_string());
             }
         }
-        let part_number_expression = meta.get("part_number").and_then(Value::as_str).is_some_and(|t| !t.is_empty());
+        let part_number_expression = meta.get("part_number_expression").and_then(Value::as_str).is_some_and(|t| !t.is_empty());
         Ok(DesignValues { values, part_number_expression })
     }
 
     fn write(&self, file: &Path, values: &BTreeMap<String, String>, stamp: Option<(&str, &str)>) -> Result<(), String> {
+        self.edit(file, values, stamp)
+    }
+}
+
+impl Fake {
+    /// One write of the design: the values, and the stamp when given. Both kinds of write count.
+    fn edit(&self, file: &Path, values: &BTreeMap<String, String>, stamp: Option<(&str, &str)>) -> Result<(), String> {
         if self.fail.load(Ordering::SeqCst) {
             return Err("the test write fails".into());
         }
@@ -73,6 +83,39 @@ impl DesignProperties for Fake {
         }
         std::fs::write(file, format!("{meta}\n{body}")).map_err(|e| e.to_string())
     }
+}
+
+impl DesignStamp for Fake {
+    fn extensions(&self) -> Vec<String> {
+        vec!["dsn".into()]
+    }
+
+    fn read(&self, bytes: &[u8], key: &str) -> StampRead {
+        let (meta, _) = match split(bytes) {
+            Ok(m) => m,
+            Err(why) => return StampRead::Unreadable(why),
+        };
+        match meta.get(key) {
+            None => StampRead::NotStamped,
+            Some(v) => match v.get("design").and_then(Value::as_str) {
+                Some(id) => StampRead::Stamped(id.to_string()),
+                None => StampRead::Unreadable("the stamp has no design id".into()),
+            },
+        }
+    }
+
+    fn write(&self, file: &Path, key: &str, id: &str) -> Result<(), String> {
+        self.edit(file, &BTreeMap::new(), Some((key, id)))
+    }
+}
+
+/// The stamp key the tests use.
+const KEY: &str = "com.example.pdm-test";
+
+/// The design id in a design's stamp, when it has one.
+fn stamp_in(bytes: &[u8]) -> Option<String> {
+    let (meta, _) = split(bytes).ok()?;
+    meta.get(KEY)?.get("design")?.as_str().map(str::to_string)
 }
 
 fn design(meta: Value, body: &str) -> Vec<u8> {
@@ -146,6 +189,27 @@ impl Lab {
             path,
             id: item.id,
         }
+    }
+
+    /// This root and an empty server: nothing is in the PDM yet, at `A/New.dsn`.
+    fn blank() -> Lab {
+        Lab {
+            root: tempfile::tempdir().unwrap(),
+            server: MemoryServer::new(),
+            writes: Arc::new(AtomicUsize::new(0)),
+            open: Arc::new(AtomicBool::new(false)),
+            fail: Arc::new(AtomicBool::new(false)),
+            path: p("A/New.dsn"),
+            id: String::new(),
+        }
+    }
+
+    /// [`Lab::ws`], with the design stamp on under [`KEY`].
+    fn ws_stamped(&self) -> Workspace<'_> {
+        let mut ws = self.ws();
+        let stamp: Arc<dyn DesignStamp> = Arc::new(Fake { writes: Arc::clone(&self.writes), fail: Arc::clone(&self.fail) });
+        ws.set_design_stamp(Some(KEY.into()), vec![stamp]);
+        ws
     }
 
     /// This computer's workspace, with the design property step on.
@@ -380,4 +444,417 @@ fn with_the_step_off_nothing_is_read_or_written() {
     assert!(out.properties.is_empty());
     assert_eq!(lab.writes(), 0);
     assert_eq!(meta_of(&lab.path.to_local(root.path()))["material"], "Oak");
+}
+
+/// A design file on this computer, not yet in the PDM, with `meta`.
+fn new_design(meta: Value) -> Lab {
+    let lab = Lab::blank();
+    let file = lab.file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, design(meta, "body")).unwrap();
+    lab
+}
+
+/// Another computer's item at `path`, with this part number (`None`: the server numbers it).
+fn other_item(lab: &Lab, path: &str, number: Option<&str>) {
+    let other = Holder { user: "designer".into(), host: "PC2".into() };
+    let fields = ItemFields { part_number: number.map(str::to_string), description: None };
+    let mut first = |_: &str| Ok::<Vec<u8>, String>(design(json!({}), "other"));
+    lab.server.add_numbered(&p(path), &other, &[], &fields, &mut first).unwrap();
+}
+
+/// The check-in of a workspace with no connectors: nothing is open, and the user confirms the file is saved.
+fn check_in_plain(ws: &mut Workspace<'_>, path: &ProjectPath, choose: &mut Chooser<'_>) -> Result<pdm_agent_core::workspace::CheckedIn, WorkspaceError> {
+    let mut reg = Registry::new(Vec::new());
+    ws.check_in_choosing(path, &mut reg, &mut |_: &Path, _: &str| true, false, choose)
+}
+
+#[test]
+fn an_add_sends_the_part_number_description_and_properties() {
+    let lab = new_design(json!({"part_number": "ACME-1", "description": "Bracket", "material": "Oak"}));
+    let mut ws = lab.ws_stamped();
+    let (item, note) = ws.add_with_note(&lab.path).unwrap();
+
+    let fields = lab.server.item_fields(&item.id).unwrap();
+    assert_eq!(fields.part_number.as_deref(), Some("ACME-1"));
+    assert_eq!(fields.description.as_deref(), Some("Bracket"));
+    assert_eq!(lab.server.properties(&item.id).unwrap()["material"], "Oak");
+    assert_eq!(lab.writes(), 1);
+    let v1 = lab.server.download(&item.current.id).unwrap();
+    assert!(stamp_in(&v1).is_some());
+    assert_eq!(stamp_in(&v1), stamp_in(&std::fs::read(lab.file()).unwrap()));
+    assert!(ws.status().unwrap()[0].properties_to_send.is_empty());
+    assert!(note.pushed.contains(&"material".to_string()), "{note:?}");
+}
+
+#[test]
+fn an_add_with_no_part_number_writes_the_servers_in_one_run() {
+    let lab = new_design(json!({"description": "Plate"}));
+    let mut ws = lab.ws_stamped();
+    let (item, _) = ws.add_with_note(&lab.path).unwrap();
+
+    assert_eq!(lab.writes(), 1);
+    let number = lab.server.item_fields(&item.id).unwrap().part_number.unwrap();
+    assert!(number.starts_with("PN-"), "{number}");
+    let v1 = lab.server.download(&item.current.id).unwrap();
+    assert_eq!(split(&v1).unwrap().0["part_number"], json!(number));
+    assert!(stamp_in(&v1).is_some());
+}
+
+#[test]
+fn a_taken_part_number_gets_the_servers_number() {
+    let lab = new_design(json!({"part_number": "ACME-1"}));
+    other_item(&lab, "A/Other.dsn", Some("ACME-1"));
+    let mut ws = lab.ws();
+    let (item, note) = ws.add_with_note(&lab.path).unwrap();
+
+    let number = lab.server.item_fields(&item.id).unwrap().part_number.unwrap();
+    assert!(number.starts_with("PN-"), "{number}");
+    assert_eq!(meta_of(&lab.file())["part_number"], json!(number));
+    assert!(note.notes.iter().any(|n| n.contains("ACME-1")), "{note:?}");
+}
+
+#[test]
+fn a_taken_part_number_with_an_expression_stops_the_add() {
+    let lab = new_design(json!({"part_number": "ACME-1", "part_number_expression": "'ACME-' + n"}));
+    other_item(&lab, "A/Other.dsn", Some("ACME-1"));
+    let mut ws = lab.ws();
+    let err = ws.add_with_note(&lab.path).err().unwrap();
+
+    assert!(matches!(&err, WorkspaceError::PartNumberTaken { number, .. } if number == "ACME-1"), "{err:?}");
+    assert!(lab.server.find(&lab.path).unwrap().is_none());
+    assert_eq!(lab.writes(), 0);
+}
+
+#[test]
+fn an_expression_is_never_overwritten() {
+    let lab = new_design(json!({"part_number": "ACME-9", "part_number_expression": "x"}));
+    let mut ws = lab.ws();
+    let (item, _) = ws.add_with_note(&lab.path).unwrap();
+    assert_eq!(lab.server.item_fields(&item.id).unwrap().part_number.as_deref(), Some("ACME-9"));
+    drop(ws);
+
+    let lab2 = new_design(json!({"part_number_expression": "x"}));
+    let mut ws2 = lab2.ws();
+    let (item2, _) = ws2.add_with_note(&lab2.path).unwrap();
+    let number = lab2.server.item_fields(&item2.id).unwrap().part_number.unwrap();
+    assert!(number.starts_with("PN-"), "{number}");
+    assert_eq!(lab2.writes(), 0);
+    assert!(meta_of(&lab2.file()).get("part_number").is_none());
+}
+
+#[test]
+fn a_check_in_sends_the_designs_changes() {
+    let lab = Lab::new(json!({"material": "Oak", "finish": "Matt", "description": "Bracket"}), "body");
+    lab.set("material", "Oak");
+    lab.set("finish", "Matt");
+    lab.server.set_description(&lab.id, "Bracket").unwrap();
+    let mut ws = lab.ws();
+    ws.get_latest(&lab.path).unwrap();
+    ws.check_out(&lab.path).unwrap();
+    std::fs::write(lab.file(), design(json!({"material": "Oak", "finish": "Oil", "description": "Bracket, left"}), "body")).unwrap();
+
+    let out = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).unwrap();
+    assert!(matches!(out.result, CheckIn::NewVersion(_)));
+    assert!(out.properties.pushed.contains(&"finish".to_string()), "{:?}", out.properties);
+    assert!(out.properties.pushed.contains(&"description".to_string()), "{:?}", out.properties);
+    assert_eq!(lab.server.properties(&lab.id).unwrap()["finish"], "Oil");
+    assert_eq!(lab.server.item_fields(&lab.id).unwrap().description.as_deref(), Some("Bracket, left"));
+}
+
+/// A checked-out design whose material is agreed "Oak", then "Ash" in the design and "Maple" on the server.
+fn clash(lab: &Lab) -> Workspace<'_> {
+    lab.set("material", "Oak");
+    let mut ws = lab.ws();
+    ws.get_latest(&lab.path).unwrap();
+    ws.check_out(&lab.path).unwrap();
+    std::fs::write(lab.file(), design(json!({"material": "Ash"}), "body")).unwrap();
+    lab.set("material", "Maple");
+    ws
+}
+
+#[test]
+fn a_conflict_stops_the_check_in_until_the_user_chooses() {
+    let lab = Lab::new(json!({"material": "Oak"}), "body");
+    let mut ws = clash(&lab);
+    let version_before = lab.server.item(&lab.id).unwrap().current.number;
+
+    let stop = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).err().unwrap();
+    let WorkspaceError::PropertyConflict { conflicts, .. } = stop else { panic!("expected a property conflict") };
+    assert_eq!(conflicts, vec![Conflict { key: "material".into(), design: "Ash".into(), server: "Maple".into() }]);
+    assert_eq!(lab.server.item(&lab.id).unwrap().current.number, version_before);
+    assert!(ws.state().get(&lab.path).unwrap().checked_out);
+
+    let keep_design = BTreeMap::from([("material".to_string(), Side::Design)]);
+    let out = check_in_plain(&mut ws, &lab.path, &mut |_, _| Some(keep_design.clone())).unwrap();
+    assert!(matches!(out.result, CheckIn::NewVersion(_)));
+    assert_eq!(lab.server.properties(&lab.id).unwrap()["material"], "Ash");
+
+    // The same clash, kept on the server's side: the new version holds the server's text.
+    let lab2 = Lab::new(json!({"material": "Oak"}), "body");
+    let mut ws2 = clash(&lab2);
+    let keep_server = BTreeMap::from([("material".to_string(), Side::Server)]);
+    let out = check_in_plain(&mut ws2, &lab2.path, &mut |_, _| Some(keep_server.clone())).unwrap();
+    let CheckIn::NewVersion(v) = out.result else { panic!("expected a new version") };
+    assert_eq!(split(&lab2.server.download(&v.id).unwrap()).unwrap().0["material"], "Maple");
+}
+
+#[test]
+fn a_chooser_that_leaves_a_key_out_stops_the_check_in() {
+    let lab = Lab::new(json!({"material": "Oak"}), "body");
+    let mut ws = clash(&lab);
+
+    let left_out = check_in_plain(&mut ws, &lab.path, &mut |_, _| Some(BTreeMap::new())).err().unwrap();
+    assert!(matches!(left_out, WorkspaceError::PropertyConflict { .. }), "{left_out:?}");
+    let refused = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).err().unwrap();
+    assert!(matches!(refused, WorkspaceError::PropertyConflict { .. }), "{refused:?}");
+    assert_eq!(lab.server.properties(&lab.id).unwrap().get("material"), Some(&json!("Maple")));
+    assert_eq!(meta_of(&lab.file())["material"], "Ash");
+}
+
+/// A checked-out design with finish "Matt", changed to "Oil" in the design, with the server
+/// refusing property writes. The check-in succeeds and the push waits.
+fn waiting_push(lab: &Lab) -> Workspace<'_> {
+    lab.set("finish", "Matt");
+    let mut ws = lab.ws();
+    ws.get_latest(&lab.path).unwrap();
+    ws.check_out(&lab.path).unwrap();
+    std::fs::write(lab.file(), design(json!({"finish": "Oil"}), "body")).unwrap();
+    lab.server.refuse_property_writes(true);
+    let out = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).unwrap();
+    assert!(matches!(out.result, CheckIn::NewVersion(_)));
+    assert_eq!(out.properties.push_waits, vec!["finish".to_string()]);
+    ws
+}
+
+#[test]
+fn a_failed_push_waits_and_goes_later() {
+    let lab = Lab::new(json!({"finish": "Matt"}), "body");
+    let mut ws = waiting_push(&lab);
+    assert_eq!(ws.status().unwrap()[0].properties_to_send, vec!["finish".to_string()]);
+
+    lab.server.refuse_property_writes(false);
+    let sent = ws.send_waiting_properties().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1.pushed, vec!["finish".to_string()]);
+    assert_eq!(lab.server.properties(&lab.id).unwrap()["finish"], "Oil");
+    assert!(ws.status().unwrap()[0].properties_to_send.is_empty());
+}
+
+#[test]
+fn a_waiting_push_is_not_sent_over_a_newer_server_value() {
+    let lab = Lab::new(json!({"finish": "Matt"}), "body");
+    let mut ws = waiting_push(&lab);
+
+    lab.server.refuse_property_writes(false);
+    lab.set("finish", "Wax");
+    let sent = ws.send_waiting_properties().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1.conflicts, vec!["finish".to_string()]);
+    assert_eq!(lab.server.properties(&lab.id).unwrap()["finish"], "Wax");
+    assert_eq!(ws.status().unwrap()[0].properties_to_send, vec!["finish".to_string()]);
+}
+
+#[test]
+fn a_waiting_push_is_not_pulled_back() {
+    let lab = Lab::new(json!({"finish": "Matt"}), "body");
+    let mut ws = waiting_push(&lab);
+
+    let out = ws.check_out(&lab.path).unwrap();
+    assert!(out.properties.pulled.is_empty(), "{:?}", out.properties);
+    assert_eq!(meta_of(&lab.file())["finish"], "Oil");
+    assert_eq!(ws.status().unwrap()[0].properties_to_send, vec!["finish".to_string()]);
+}
+
+#[test]
+fn an_empty_value_removes_on_both_sides() {
+    let lab = Lab::new(json!({"material": "Oak", "finish": "Matt"}), "body");
+    lab.set("material", "Oak");
+    lab.set("finish", "Matt");
+    let mut ws = lab.ws();
+    ws.get_latest(&lab.path).unwrap();
+    ws.check_out(&lab.path).unwrap();
+
+    std::fs::write(lab.file(), design(json!({"finish": "Matt"}), "body")).unwrap();
+    check_in_plain(&mut ws, &lab.path, &mut |_, _| None).unwrap();
+    assert_eq!(lab.server.properties(&lab.id).unwrap()["material"], "");
+
+    lab.set("finish", "");
+    ws.check_out(&lab.path).unwrap();
+    assert!(meta_of(&lab.file()).get("finish").is_none());
+}
+
+/// A design checked out while the server's material changes to "Maple" and the design is open
+/// in its program: the pull waits.
+fn waiting_pull(lab: &Lab) -> Workspace<'_> {
+    lab.set("material", "Oak");
+    let mut ws = lab.ws();
+    ws.get_latest(&lab.path).unwrap();
+    lab.set("material", "Maple");
+    lab.open.store(true, Ordering::SeqCst);
+    let out = ws.check_out(&lab.path).unwrap();
+    assert_eq!(out.properties.pull_waits, vec!["material".to_string()]);
+    lab.open.store(false, Ordering::SeqCst);
+    ws
+}
+
+#[test]
+fn a_waiting_pull_is_written_at_check_in() {
+    let lab = Lab::new(json!({"material": "Oak"}), "body");
+    let mut ws = waiting_pull(&lab);
+    std::fs::write(lab.file(), design(json!({"material": "Oak"}), "new body")).unwrap();
+
+    let out = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).unwrap();
+    let CheckIn::NewVersion(v) = out.result else { panic!("expected a new version") };
+    assert_eq!(split(&lab.server.download(&v.id).unwrap()).unwrap().0["material"], "Maple");
+    assert_eq!(out.properties.pulled, vec!["material".to_string()]);
+}
+
+#[test]
+fn an_unchanged_check_in_with_a_waiting_pull_makes_a_new_version() {
+    let lab = Lab::new(json!({"material": "Oak"}), "body");
+    let mut ws = waiting_pull(&lab);
+
+    let out = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).unwrap();
+    let CheckIn::NewVersion(v) = out.result else { panic!("expected a new version") };
+    assert_eq!(split(&lab.server.download(&v.id).unwrap()).unwrap().0["material"], "Maple");
+}
+
+#[test]
+fn a_newer_version_from_elsewhere_goes_to_the_server() {
+    let lab = Lab::new(json!({"material": "Oak"}), "body");
+    lab.set("material", "Oak");
+    let mut ws = lab.ws();
+    ws.get_latest(&lab.path).unwrap();
+
+    // Another computer checks in version 2, with Teak in its design.
+    let other = Holder { user: "designer".into(), host: "PC2".into() };
+    let current = lab.server.item(&lab.id).unwrap().current;
+    lab.server.check_out(&lab.id, &other).unwrap();
+    lab.server.check_in(&lab.id, &current.id, &design(json!({"material": "Teak"}), "body"), &other, &[], false).unwrap();
+
+    ws.get_latest(&lab.path).unwrap();
+    let view = ws.properties_view(&lab.path).unwrap();
+    let material = view.keys.iter().find(|k| k.key == "material").unwrap();
+    assert_eq!(material.step, Some(Step::Push));
+
+    let out = ws.check_out(&lab.path).unwrap();
+    assert!(out.properties.pulled.is_empty());
+    assert_eq!(lab.writes(), 0);
+
+    std::fs::write(lab.file(), design(json!({"material": "Teak"}), "mine")).unwrap();
+    let out = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).unwrap();
+    assert!(matches!(out.result, CheckIn::NewVersion(_)));
+    assert_eq!(lab.server.properties(&lab.id).unwrap()["material"], "Teak");
+}
+
+#[test]
+fn a_generated_part_sends_its_values_and_never_takes_the_servers() {
+    let lab = Lab::blank();
+    let mut ws = lab.ws();
+    let first = design(json!({"part_number": "P-1", "description": "Leg", "material": "Oak"}), "leg");
+    let Generated::Added(item) = ws.put_generated(&lab.path, &first, &[]).unwrap() else { panic!("expected an add") };
+
+    let fields = lab.server.item_fields(&item.id).unwrap();
+    assert_eq!(fields.part_number.as_deref(), Some("P-1"));
+    assert_eq!(fields.description.as_deref(), Some("Leg"));
+    assert_eq!(lab.server.properties(&item.id).unwrap()["material"], "Oak");
+
+    lab.server.set_property(&item.id, "material", &json!("Maple")).unwrap();
+    let second = design(json!({"material": "Oak", "finish": "Oil"}), "leg two");
+    let Generated::NewVersion(v) = ws.put_generated(&lab.path, &second, &[]).unwrap() else { panic!("expected a new version") };
+    assert_eq!(lab.server.download(&v.id).unwrap(), second);
+    assert_eq!(lab.server.properties(&item.id).unwrap()["finish"], "Oil");
+    assert_eq!(lab.server.properties(&item.id).unwrap()["material"], "Maple");
+}
+
+#[test]
+fn a_part_number_that_differs_is_reported_at_check_in() {
+    let lab = new_design(json!({"part_number": "ACME-1"}));
+    let mut ws = lab.ws();
+    ws.add_with_note(&lab.path).unwrap();
+    let id = lab.server.find(&lab.path).unwrap().unwrap().id;
+    ws.check_out(&lab.path).unwrap();
+    std::fs::write(lab.file(), design(json!({"part_number": "ACME-2"}), "body2")).unwrap();
+
+    let out = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).unwrap();
+    assert!(matches!(out.result, CheckIn::NewVersion(_)));
+    assert!(out.properties.notes.iter().any(|n| n.contains("ACME-2") && n.contains("ACME-1")), "{:?}", out.properties);
+    assert_eq!(lab.server.item_fields(&id).unwrap().part_number.as_deref(), Some("ACME-1"));
+}
+
+#[test]
+fn a_failed_write_at_check_out_waits() {
+    let lab = Lab::new(json!({"material": "Oak"}), "body");
+    lab.set("material", "Oak");
+    let mut ws = lab.ws();
+    ws.get_latest(&lab.path).unwrap();
+    lab.set("material", "Maple");
+    let before = std::fs::read(lab.file()).unwrap();
+
+    lab.fail.store(true, Ordering::SeqCst);
+    let out = ws.check_out(&lab.path).unwrap();
+    assert_eq!(out.properties.pull_waits, vec!["material".to_string()]);
+    assert!(out.properties.notes.iter().any(|n| n.contains("the test write fails")), "{:?}", out.properties);
+    assert_eq!(std::fs::read(lab.file()).unwrap(), before);
+
+    lab.fail.store(false, Ordering::SeqCst);
+    let done = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).unwrap();
+    assert_eq!(done.properties.pulled, vec!["material".to_string()]);
+    assert_eq!(meta_of(&lab.file())["material"], "Maple");
+}
+
+#[test]
+fn a_failed_write_at_add_adds_nothing_new() {
+    let lab = new_design(json!({"description": "Plate"}));
+    let before = std::fs::read(lab.file()).unwrap();
+    let mut ws = lab.ws_stamped();
+
+    lab.fail.store(true, Ordering::SeqCst);
+    let err = ws.add_with_note(&lab.path).err().unwrap();
+    assert!(err.to_string().contains("the test write fails"), "{err}");
+    assert!(lab.server.find(&lab.path).unwrap().is_none());
+    assert_eq!(std::fs::read(lab.file()).unwrap(), before);
+}
+
+#[test]
+fn the_note_says_what_happened() {
+    let note = PropertyNote {
+        pushed: vec!["a".into()],
+        pulled: vec!["b".into()],
+        push_waits: vec!["c".into()],
+        pull_waits: vec!["d".into()],
+        conflicts: vec!["e".into()],
+        skipped: vec![("f".into(), "it is not text".into())],
+        notes: vec!["g.".into()],
+    };
+    let lines = note.lines();
+    assert_eq!(lines.len(), 7, "{lines:?}");
+    assert!(lines[0].starts_with("Wrote the server's values into the design: b."));
+    assert!(lines[1].starts_with("Sent the design's values to the server: a."));
+    assert!(lines[2].starts_with("The server's values wait to go into the design: d."));
+    assert!(lines[3].starts_with("The design's values wait to go to the server: c."));
+    assert!(lines[4].starts_with("Changed in the design and on the server: e."));
+    assert_eq!(lines[5], "f is not copied: it is not text.");
+    assert_eq!(lines[6], "g.");
+
+    let mut joined = PropertyNote { pushed: vec!["x".into()], ..Default::default() };
+    joined.absorb(PropertyNote { pushed: vec!["y".into()], notes: vec!["z".into()], ..Default::default() });
+    assert_eq!(joined.pushed, vec!["x".to_string(), "y".to_string()]);
+    assert_eq!(joined.notes, vec!["z".to_string()]);
+}
+
+#[test]
+fn a_second_check_out_after_a_pull_is_not_kept_changes() {
+    let lab = Lab::new(json!({"material": "Oak"}), "body");
+    lab.set("material", "Oak");
+    let mut ws = lab.ws();
+    ws.get_latest(&lab.path).unwrap();
+    lab.set("material", "Maple");
+    let first = ws.check_out(&lab.path).unwrap();
+    assert_eq!(first.properties.pulled, vec!["material".to_string()]);
+
+    let again = ws.check_out(&lab.path).unwrap();
+    assert_eq!(again.kept_changes_from, None);
+    assert_eq!(meta_of(&lab.file())["material"], "Maple");
 }
