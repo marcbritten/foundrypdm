@@ -18,8 +18,9 @@
 //! - **Limits:** the handshake must finish within [`HANDSHAKE_WITHIN`]; lines are capped.
 //!
 //! The pipe name comes from the user's SID and the data folder only, never the configuration.
-//! On Unix the socket path comes from the data folder and `XDG_RUNTIME_DIR`, never the
-//! configuration either.
+//! On Unix the socket path comes from the data folder, never the configuration. It is
+//! `<data folder>/run/agent.sock` when that path is short enough. Only a longer data folder uses
+//! `XDG_RUNTIME_DIR`. One agent serves each data folder: `serve` holds `<data folder>/run/serve.lock`.
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -44,8 +45,8 @@ const PROTOCOL: u64 = 1;
 #[derive(Clone, Debug)]
 pub struct Endpoint {
     /// On Windows: `\\.\pipe\pdm-agent-<SID>-<hash of the data folder>`.
-    /// On Unix: the socket file, either `<XDG_RUNTIME_DIR>/pdm-agent/<hash>.sock` or
-    /// `<data folder>/run/agent.sock`.
+    /// On Unix: the socket file, `<data folder>/run/agent.sock` when it fits the path limit, else
+    /// `<XDG_RUNTIME_DIR>/pdm-agent/<hash>.sock`.
     pub pipe: String,
     pub data_dir: PathBuf,
 }
@@ -57,24 +58,13 @@ impl Endpoint {
         Endpoint::in_dir(&dir)
     }
 
-    /// On Unix the socket goes in `XDG_RUNTIME_DIR` when that folder is private to the user,
-    /// else in the data folder. The name is a hash of the data folder, as on Windows.
+    /// On Unix the socket is in the data folder when that path is short enough. A longer one goes
+    /// in `XDG_RUNTIME_DIR` when that folder is private to the user. The fallback name is a hash of
+    /// the data folder, as on Windows.
     #[cfg(unix)]
     pub fn in_dir(dir: &Path) -> io::Result<Endpoint> {
-        let key = dir.to_str().ok_or_else(|| io::Error::other(format!("{}: the data folder path must be UTF-8 on Unix", dir.display())))?;
-        let digest = Sha256::digest(key.as_bytes());
-        let short = hex(&digest[..8]);
-        let socket = match runtime_dir() {
-            Some(runtime) => runtime.join("pdm-agent").join(format!("{short}.sock")),
-            None => dir.join("run").join("agent.sock"),
-        };
+        let socket = socket_path(dir, runtime_dir())?;
         let pipe = socket.to_str().ok_or_else(|| io::Error::other("the agent's socket path must be UTF-8"))?.to_string();
-        if pipe.len() > SOCKET_PATH_MAX {
-            return Err(io::Error::other(format!(
-                "the agent's socket path is {} bytes, over the {SOCKET_PATH_MAX} byte limit; set a shorter PDM_AGENT_DATA_DIR",
-                pipe.len()
-            )));
-        }
         Ok(Endpoint { pipe, data_dir: dir.to_path_buf() })
     }
 
@@ -106,6 +96,36 @@ impl Endpoint {
 pub fn effective_uid() -> u32 {
     // SAFETY: geteuid takes no arguments and cannot fail.
     unsafe { libc::geteuid() }
+}
+
+/// The socket path for a data folder. The path under the data folder is used when it fits. Only a
+/// longer one takes `runtime`, the `XDG_RUNTIME_DIR` the caller passes in. A normal data folder
+/// therefore gives the same path whatever the environment says.
+#[cfg(unix)]
+fn socket_path(dir: &Path, runtime: Option<PathBuf>) -> io::Result<PathBuf> {
+    let inside = dir.join("run").join("agent.sock");
+    let socket = if inside.as_os_str().len() <= SOCKET_PATH_MAX {
+        inside
+    } else {
+        match runtime {
+            Some(runtime) => {
+                let key = dir.to_str().ok_or_else(|| io::Error::other(format!("{}: the data folder path must be UTF-8 on Unix", dir.display())))?;
+                // A trailing slash is the same folder, so it is not part of the name.
+                let trimmed = key.trim_end_matches('/');
+                let key = if trimmed.is_empty() { key } else { trimmed };
+                let short = hex(&Sha256::digest(key.as_bytes())[..8]);
+                runtime.join("pdm-agent").join(format!("{short}.sock"))
+            }
+            None => inside,
+        }
+    };
+    if socket.as_os_str().len() > SOCKET_PATH_MAX {
+        return Err(io::Error::other(format!(
+            "the agent's socket path is {} bytes, over the {SOCKET_PATH_MAX} byte limit; set a shorter PDM_AGENT_DATA_DIR",
+            socket.as_os_str().len()
+        )));
+    }
+    Ok(socket)
 }
 
 /// `XDG_RUNTIME_DIR`, when it is absolute, owned by this user and has mode 0700.
@@ -168,8 +188,57 @@ pub fn write_token(ep: &Endpoint, token: &str) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+    // O_NOFOLLOW: a link that appears after the check above is an error, not a write elsewhere.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)?;
     file.write_all(token.as_bytes())
+}
+
+/// The lock that allows one agent per data folder. `serve` holds it for its whole life. Only the
+/// holder may remove a stale socket, so a second `serve` never takes a live agent's socket.
+#[cfg(unix)]
+pub struct ServeLock {
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl ServeLock {
+    /// Take the lock, or `None` when another agent holds it. The lock file is `run/serve.lock` in
+    /// the data folder, private to the user, whatever the socket's place.
+    pub fn take(ep: &Endpoint) -> io::Result<Option<ServeLock>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let run = ep.data_dir.join("run");
+        sys::prepare_dir(&run)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(run.join("serve.lock"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(ServeLock { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
+/// Windows has no such lock. The pipe's first instance already allows one agent only.
+#[cfg(not(unix))]
+pub struct ServeLock;
+
+#[cfg(not(unix))]
+impl ServeLock {
+    pub fn take(_: &Endpoint) -> io::Result<Option<ServeLock>> {
+        Ok(Some(ServeLock))
+    }
 }
 
 /// Write the token the running agent and its clients share.
@@ -749,7 +818,7 @@ mod sys {
     }
 
     /// The folder holds the socket. It must be ours and private (mode 0700), or it is made so.
-    fn prepare_dir(dir: &Path) -> io::Result<()> {
+    pub(super) fn prepare_dir(dir: &Path) -> io::Result<()> {
         match fs::symlink_metadata(dir) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -778,7 +847,8 @@ mod sys {
     }
 
     impl Listener {
-        /// Create the socket. [`CreateError::InUse`] when a live agent answers at the path.
+        /// Create the socket. [`CreateError::InUse`] when a live agent answers at the path. The
+        /// caller must hold the [`ServeLock`] of this data folder, because a stale socket is removed.
         pub fn create(ep: &Endpoint) -> Result<Listener, CreateError> {
             let path = PathBuf::from(&ep.pipe);
             let dir = path.parent().ok_or_else(|| CreateError::Io(io::Error::other("the socket path has no folder")))?;
@@ -937,13 +1007,33 @@ mod tests {
         let b = Endpoint::in_dir(Path::new("/scratch/agent-b")).unwrap();
         assert_ne!(a.pipe, b.pipe, "two folders, two sockets");
         assert!(a.pipe.len() <= SOCKET_PATH_MAX, "{}", a.pipe);
-        // The long folder is refused only when the socket goes in the data folder. A runtime
-        // folder gives a short name whatever the data folder is.
-        if runtime_dir().is_none() {
-            let long = format!("/scratch/{}", "x".repeat(120));
-            let refused = Endpoint::in_dir(Path::new(&long)).err().unwrap();
-            assert!(refused.to_string().contains("PDM_AGENT_DATA_DIR"), "{refused}");
-        }
+        // A long folder with no runtime folder is refused. With one, it gets a short name.
+        let long = format!("/scratch/{}", "x".repeat(120));
+        let refused = socket_path(Path::new(&long), None).err().unwrap();
+        assert!(refused.to_string().contains("PDM_AGENT_DATA_DIR"), "{refused}");
+        let runtime = socket_path(Path::new(&long), Some(PathBuf::from("/run/user/1000"))).unwrap();
+        assert!(runtime.starts_with("/run/user/1000/pdm-agent/"), "{}", runtime.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_socket_path_does_not_depend_on_xdg_runtime_dir() {
+        // The environment is not changed here. The runtime folder is passed in as a value.
+        let dir = Path::new("/scratch/agent-a");
+        let with = socket_path(dir, Some(PathBuf::from("/run/user/1000"))).unwrap();
+        let without = socket_path(dir, None).unwrap();
+        assert_eq!(with, without);
+        assert_eq!(with, Path::new("/scratch/agent-a/run/agent.sock"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_trailing_slash_gives_the_same_fallback_socket() {
+        let long = format!("/{}", "x".repeat(120));
+        let runtime = Some(PathBuf::from("/run/user/1000"));
+        let plain = socket_path(Path::new(&long), runtime.clone()).unwrap();
+        let slashed = socket_path(Path::new(&format!("{long}/")), runtime).unwrap();
+        assert_eq!(plain, slashed);
     }
 
     #[cfg(unix)]
@@ -1027,6 +1117,18 @@ mod tests {
             let ep = endpoint(&dir);
             let _first = Listener::create(&ep).ok().unwrap();
             assert!(matches!(Listener::create(&ep), Err(CreateError::InUse)));
+        }
+
+        #[test]
+        fn a_second_serve_on_one_data_folder_is_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = endpoint(&dir);
+            // A second endpoint for the same folder, as a second `serve` would make.
+            let again = Endpoint { pipe: ep.pipe.clone(), data_dir: ep.data_dir.clone() };
+            let Some(first) = ServeLock::take(&ep).unwrap() else { panic!("the first serve gets the lock") };
+            assert!(ServeLock::take(&again).unwrap().is_none(), "the second serve is refused");
+            drop(first);
+            assert!(ServeLock::take(&again).unwrap().is_some(), "the lock is free once the first serve ends");
         }
 
         #[test]

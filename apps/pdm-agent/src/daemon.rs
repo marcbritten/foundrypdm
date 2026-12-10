@@ -20,7 +20,7 @@ use crate::Failure;
 use crate::activity::{Activity, Local, Note};
 use crate::cam_queue;
 use crate::mcp_server::{Approver, NotReady, PdmTools};
-use crate::pipe::{self, ConnectError, CreateError, Endpoint, Listener, Mode, PipeStream};
+use crate::pipe::{self, ConnectError, CreateError, Endpoint, Listener, Mode, PipeStream, ServeLock};
 use pdm_agent_core::config::{AgentConfig, RunnerConfig};
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::server::{Holder, MemoryServer, Server, ServerError};
@@ -208,21 +208,31 @@ pub enum Started {
     AlreadyRunning(Value),
 }
 
+/// The answer when another agent already serves this data folder: its status, or a refusal when
+/// the answer can't be read.
+fn already_running(ep: &Endpoint) -> Result<Option<Started>, Failure> {
+    match control(ep, "status") {
+        Ok(status) => Ok(Some(Started::AlreadyRunning(status))),
+        Err(why) => Err(Failure::Other(format!("another program holds the PDM agent's pipe name and isn't the agent ({why}); not starting"))),
+    }
+}
+
 /// Run the agent until `stop`. `Ok(Some(..))` when one was already running.
 pub fn serve(ep: &Endpoint, opts: Options) -> Result<Option<Started>, Failure> {
+    pipe::prepare_data_dir(&ep.data_dir).map_err(|e| Failure::Other(format!("{}: {e}", ep.data_dir.display())))?;
+    // One agent per data folder. The lock is held until this function ends, and it is taken before
+    // the socket is touched, so only this agent can remove a stale socket. It is declared before the
+    // listener, so the listener's socket file goes first.
+    let _serve_lock = match ServeLock::take(ep) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return already_running(ep),
+        Err(e) => return Err(Failure::Other(format!("can't lock the PDM agent's data folder: {e}"))),
+    };
     let mut listener = match Listener::create(ep) {
         Ok(l) => l,
-        Err(CreateError::InUse) => {
-            return match control(ep, "status") {
-                Ok(status) => Ok(Some(Started::AlreadyRunning(status))),
-                Err(why) => Err(Failure::Other(format!(
-                    "another program holds the PDM agent's pipe name and isn't the agent ({why}); not starting"
-                ))),
-            };
-        }
+        Err(CreateError::InUse) => return already_running(ep),
         Err(CreateError::Io(e)) => return Err(Failure::Other(format!("can't create the PDM agent's pipe: {e}"))),
     };
-    pipe::prepare_data_dir(&ep.data_dir).map_err(|e| Failure::Other(format!("{}: {e}", ep.data_dir.display())))?;
     let token = Arc::new(pipe::random_hex(32).map_err(|e| Failure::Other(e.to_string()))?);
     pipe::write_token(ep, &token).map_err(|e| Failure::Other(format!("{}: {e}", ep.token_file().display())))?;
     let log = Log::open(&ep.log_file());
