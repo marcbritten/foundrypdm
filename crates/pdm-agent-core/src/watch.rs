@@ -151,6 +151,23 @@ pub fn same_lock(a: &LockState, b: &LockState, now: u64) -> bool {
     }
 }
 
+/// Every file under `dir`, hidden folders aside. The watcher classifies them.
+fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let hidden = entry.file_name().to_string_lossy().starts_with('.');
+            match entry.file_type() {
+                Ok(t) if t.is_dir() && !hidden => folders.push(path),
+                Ok(t) if t.is_file() => out.push(path),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// How many times a document that can't be read yet is tried again before it is an error.
 const READ_RETRIES: u32 = 5;
 
@@ -176,6 +193,8 @@ pub struct SaveWatcher {
     options: WatchOptions,
     documents: Debouncer,
     locks: Debouncer,
+    /// New folders, read in full once they are quiet.
+    folders: Debouncer,
     /// The last content reported (or primed) for each document.
     known: HashMap<PathBuf, String>,
     retries: HashMap<PathBuf, u32>,
@@ -197,6 +216,7 @@ impl SaveWatcher {
             options,
             documents: Debouncer::default(),
             locks: Debouncer::default(),
+            folders: Debouncer::default(),
             known: HashMap::new(),
             retries: HashMap::new(),
             locks_seen: HashMap::new(),
@@ -244,7 +264,14 @@ impl SaveWatcher {
             match self.rx.recv_timeout(left.min(tick)) {
                 Ok(Ok(event)) => {
                     let now = Instant::now();
+                    let created = matches!(event.kind, notify::EventKind::Create(_));
                     for path in event.paths {
+                        // On Linux a new folder can be filled before the OS watch reaches it, so
+                        // no event comes for its files. It is read again once it is quiet.
+                        if created && path.is_dir() {
+                            self.folders.touch(path, now);
+                            continue;
+                        }
                         match self.options.classify(&path) {
                             PathKind::Document => self.documents.touch(path, now),
                             PathKind::Lock(_) => self.locks.touch(path, now),
@@ -272,6 +299,17 @@ impl SaveWatcher {
 
     fn flush(&mut self, now: Instant, out: &mut Vec<FolderEvent>) {
         let quiet = self.options.quiet;
+        for folder in self.folders.due(now, quiet) {
+            let mut found = Vec::new();
+            files_under(&folder, &mut found);
+            for path in found {
+                match self.options.classify(&path) {
+                    PathKind::Document => self.documents.touch(path, now),
+                    PathKind::Lock(_) => self.locks.touch(path, now),
+                    PathKind::Ignored => {}
+                }
+            }
+        }
         for path in self.documents.due(now, quiet) {
             if !path.is_file() {
                 self.retries.remove(&path);

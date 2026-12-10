@@ -2330,6 +2330,7 @@ dependencies = [
 name = "pdm-agent"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "pdm-agent-camcraft",
  "pdm-agent-core",
  "pdm-agent-http",

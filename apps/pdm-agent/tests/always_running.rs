@@ -65,7 +65,7 @@ fn log(bed: &Bed) -> String {
     std::fs::read_to_string(bed.data.path().join("agent.log")).unwrap_or_default()
 }
 
-#[cfg(windows)] // Windows paths and the Windows-only agent pipe
+#[cfg(any(windows, unix))] // The agent's pipe on Windows, its socket on Unix
 #[test]
 fn the_always_running_agent_end_to_end() {
     let bed = Bed { data: tempfile::tempdir().unwrap(), root: tempfile::tempdir().unwrap(), server: tempfile::tempdir().unwrap() };
@@ -239,7 +239,7 @@ fn ready(bed: &Bed) -> bool {
 
 /// Every shutdown and sign-in ends the agent without `stop`: killed, it starts again cleanly
 /// (the pipe name, its token file and the local root's lock are taken again).
-#[cfg(windows)] // Windows paths and the Windows-only agent pipe
+#[cfg(any(windows, unix))] // The agent's pipe on Windows, its socket on Unix
 #[test]
 fn a_killed_agent_starts_again() {
     let bed = Bed { data: tempfile::tempdir().unwrap(), root: tempfile::tempdir().unwrap(), server: tempfile::tempdir().unwrap() };
