@@ -46,8 +46,8 @@ pub trait DesignProperties: Send + Sync {
     /// The design's own properties (never those of the parts it holds), from its bytes.
     fn read(&self, bytes: &[u8]) -> Result<DesignValues, String>;
     /// In one run, write each of `values` into the design at `file` ("" removes the key), and the
-    /// design stamp `(key, id)` when given. Nothing else in the design changes. On failure the
-    /// file is as it was.
+    /// design stamp `(key, id)` when given (the workspace writes the stamp on its own today). Nothing
+    /// else in the design changes. On failure the file is as it was.
     fn write(&self, file: &Path, values: &BTreeMap<String, String>, stamp: Option<(&str, &str)>) -> Result<(), String>;
 }
 

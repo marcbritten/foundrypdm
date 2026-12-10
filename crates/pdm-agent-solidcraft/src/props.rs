@@ -5,8 +5,9 @@
 //! - **Where:** the design's own top-level `metadata` object in `document.json`. A key holds text.
 //!   A key that holds something else reads as absent, as SolidCraft reads it. Components carry
 //!   their own metadata, which is never read here.
-//! - **Writing** runs `document.metadata.set` with `values` (all or nothing, in one run), through
-//!   the same CLI run as the design stamp ([`crate::stamp`]). An empty text removes a key. A text
+//! - **Writing** runs `document.metadata.set` with `values` (all or nothing, in one run), with the
+//!   same CLI run code as the design stamp ([`crate::stamp`]). The write can carry the stamp too.
+//!   The workspace writes the stamp on its own today. An empty text removes a key. A text
 //!   `part_number` ends a `part_number_expression`, so the caller never sends one for such a design.
 //! - SolidCraft 0.50.0 and later have every key the agent copies.
 
