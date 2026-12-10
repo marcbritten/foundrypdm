@@ -371,8 +371,12 @@ impl Workspace<'_> {
                     rec.agreed.insert(key.to_string(), Agreed { value: s.clone(), version: lf.number });
                     rec.pull.remove(key);
                 }
-                Step::Pull | Step::Conflict => {
+                Step::Pull => {
                     rec.pull.insert(key.to_string(), s.clone());
+                }
+                // A conflict is not a value that waits to be written: the check-in asks.
+                Step::Conflict => {
+                    rec.pull.remove(key);
                 }
                 Step::Push => {}
             }
@@ -614,9 +618,10 @@ impl Workspace<'_> {
             rec.pull.insert(key.clone(), server_text.clone());
         }
         // The user kept the server's text, so the design's text counts as old: the next check-out
-        // writes the server's.
+        // writes the server's. A push of the design's older text that waits goes too.
         for (key, design_text) in &plan.kept_server {
             rec.agreed.insert(key.clone(), Agreed { value: design_text.clone(), version });
+            rec.push.remove(key);
         }
         match (plan.design_part_number.as_deref(), plan.item_part_number.as_deref()) {
             (Some(d), Some(i)) if !i.is_empty() && d != i => {

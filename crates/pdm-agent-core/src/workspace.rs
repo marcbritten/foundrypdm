@@ -748,8 +748,13 @@ impl<'s> Workspace<'s> {
         if !local.is_file() {
             return Err(WorkspaceError::Missing(path.clone()));
         }
+        let mut note = PropertyNote::default();
         if let Some(p) = self.props_for(path) {
-            return self.add_copying(path, p);
+            // A design whose properties don't read is added as before, without them.
+            match p.read(&std::fs::read(&local)?) {
+                Ok(_) => return self.add_copying(path, p),
+                Err(why) => note.notes.push(format!("The design properties don't read ({why}). The design was added without them.")),
+            }
         }
         // A new item is a new design: a new stamp, replacing any a Save As copied in. Written
         // before the upload, so version 1 carries it.
@@ -761,7 +766,7 @@ impl<'s> Workspace<'s> {
         self.record(path, &item.current, false);
         set_read_only(&local, true)?;
         self.save_state()?;
-        Ok((item, PropertyNote::default()))
+        Ok((item, note))
     }
 
     /// Put a file that the agent makes (a part of a model split) into the PDM at `path`, with

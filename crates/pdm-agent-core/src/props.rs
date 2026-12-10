@@ -104,7 +104,8 @@ pub enum Step {
 /// - `version`: the version number that the local file started from.
 ///
 /// With no agreement, an empty side takes the other side's text, and two different texts are a
-/// conflict. With one, a side changed when it differs from its own last known text (`placed` for
+/// conflict. A design that changed since the agent placed it is never overwritten: against server
+/// text it is a conflict. With an agreement, a side changed when it differs from its own last known text (`placed` for
 /// the design, the agreed text for the server). When neither changed but the two differ, a
 /// version newer than the agreement wins, and else the server's text wins.
 pub fn three_way(design: &str, server: &str, placed: Option<&str>, agreed: Option<&Agreed>, version: u32) -> Step {
@@ -112,8 +113,13 @@ pub fn three_way(design: &str, server: &str, placed: Option<&str>, agreed: Optio
         return Step::Agree;
     }
     let Some(a) = agreed else {
+        // A design that changed since the agent put it in place is the user's edit: it never
+        // takes the server's text without a question.
+        let design_changed = placed.is_some_and(|p| design != p);
         return if server.is_empty() {
             Step::Push
+        } else if design_changed {
+            Step::Conflict
         } else if design.is_empty() {
             Step::Pull
         } else {
@@ -172,6 +178,10 @@ mod tests {
         assert_eq!(three_way("Oak", "", None, None, 1), Step::Push);
         assert_eq!(three_way("", "Oak", None, None, 1), Step::Pull);
         assert_eq!(three_way("Oak", "Maple", None, None, 1), Step::Conflict);
+        // The user cleared the design since the agent placed it: ask, never pull.
+        assert_eq!(three_way("", "Bob", Some("Ann"), None, 1), Step::Conflict);
+        assert_eq!(three_way("", "Bob", Some(""), None, 1), Step::Pull);
+        assert_eq!(three_way("Cy", "", Some("Ann"), None, 1), Step::Push);
     }
 
     #[test]

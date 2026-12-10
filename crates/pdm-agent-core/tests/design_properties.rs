@@ -858,3 +858,68 @@ fn a_second_check_out_after_a_pull_is_not_kept_changes() {
     assert_eq!(again.kept_changes_from, None);
     assert_eq!(meta_of(&lab.file())["material"], "Maple");
 }
+
+#[test]
+fn a_server_choice_clears_a_waiting_push() {
+    let lab = Lab::new(json!({"finish": "Matt"}), "body");
+    let mut ws = waiting_push(&lab);
+    lab.server.refuse_property_writes(false);
+    lab.set("finish", "Wax");
+
+    // The waiting push and the new server text clash. The design is open, so the server's text
+    // that the user keeps has to wait.
+    ws.check_out(&lab.path).unwrap();
+    lab.open.store(true, Ordering::SeqCst);
+    let keep_server = BTreeMap::from([("finish".to_string(), Side::Server)]);
+    check_in_plain(&mut ws, &lab.path, &mut |_, _| Some(keep_server.clone())).unwrap();
+    let status = ws.status().unwrap();
+    assert!(status[0].properties_to_send.is_empty(), "the push of the older design text is gone");
+    assert_eq!(status[0].properties_to_write, vec!["finish".to_string()]);
+    assert_eq!(lab.server.properties(&lab.id).unwrap()["finish"], "Wax");
+
+    // Closed again: the next check-out writes the kept server text, with no question.
+    lab.open.store(false, Ordering::SeqCst);
+    let out = ws.check_out(&lab.path).unwrap();
+    assert_eq!(out.properties.pulled, vec!["finish".to_string()]);
+    assert_eq!(meta_of(&lab.file())["finish"], "Wax");
+}
+
+#[test]
+fn a_cleared_design_value_is_asked_not_overwritten() {
+    // Made before this feature: the two sides differ and never agreed.
+    let lab = Lab::new(json!({"author": "Ann"}), "body");
+    lab.set("author", "Bob");
+    let mut ws = lab.ws();
+    ws.get_latest(&lab.path).unwrap();
+    ws.check_out(&lab.path).unwrap();
+    assert_eq!(meta_of(&lab.file())["author"], "Ann", "a conflict writes nothing at check-out");
+
+    // The user clears the author: the check-in asks, and never writes the server's text.
+    std::fs::write(lab.file(), design(json!({}), "body, edited")).unwrap();
+    let stop = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).err().unwrap();
+    let WorkspaceError::PropertyConflict { conflicts, .. } = stop else { panic!("expected a property conflict") };
+    assert_eq!(conflicts, vec![Conflict { key: "author".into(), design: String::new(), server: "Bob".into() }]);
+    assert_eq!(lab.writes(), 0);
+}
+
+#[test]
+fn a_design_whose_properties_dont_read_is_added_without_them() {
+    let lab = Lab::blank();
+    let file = lab.file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"not a metadata line\nbody").unwrap();
+    let mut ws = lab.ws();
+    let (item, note) = ws.add_with_note(&lab.path).unwrap();
+    assert!(note.notes.iter().any(|n| n.contains("don't read")), "{note:?}");
+    assert_eq!(lab.server.find(&lab.path).unwrap().map(|i| i.id), Some(item.id));
+    assert_eq!(lab.writes(), 0);
+}
+
+#[test]
+fn a_conflict_at_get_latest_is_not_a_value_that_waits() {
+    let lab = Lab::new(json!({"material": "Ash"}), "body");
+    lab.set("material", "Oak");
+    let mut ws = lab.ws();
+    ws.get_latest(&lab.path).unwrap();
+    assert!(ws.status().unwrap()[0].properties_to_write.is_empty());
+}
