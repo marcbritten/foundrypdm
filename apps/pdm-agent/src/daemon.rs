@@ -26,9 +26,10 @@ use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::server::{Holder, MemoryServer, Server, ServerError};
 use pdm_agent_core::store::State;
 use pdm_agent_core::watch::{FolderEvent, SaveWatcher, WatchOptions};
-use pdm_agent_core::workspace::{Renewal, Workspace};
+use pdm_agent_core::workspace::{LeaseSeen, Renewal, Workspace};
 use serde_json::{Value, json};
 use pdm_agent_http::tokens::TokenStore;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -533,24 +534,36 @@ fn connect_source(opts: &Options) -> Result<Connected, String> {
 fn log_renewals(renewals: &[Renewal], status: &Shared, log: &Log) {
     let mut renewed = 0;
     for r in renewals {
-        let warning = match r {
-            Renewal::Renewed(_) => {
-                renewed += 1;
-                continue;
-            }
-            Renewal::Lost { path, holder } => format!("lost the check-out of {path}: {holder} has it now; local edits are kept"),
-            Renewal::Failed { path, why } => format!("couldn't renew the check-out of {path}: {why}"),
-        };
-        log.line(&warning);
-        if matches!(r, Renewal::Lost { .. }) {
-            notify(status, Note { warning: true, title: "Check-out lost".into(), text: warning.clone() });
+        if matches!(r, Renewal::Renewed(_)) {
+            renewed += 1;
+            continue;
         }
-        warn(status, warning);
+        tell_renewal(r, status, log);
     }
     if renewed > 0 {
         log.line(&format!("renewed {renewed} check-out(s)"));
     }
     with(status, |s| s.last_renewal = Some(utc_now()));
+}
+
+/// Tell about one check-out's change: the log, and the tray for a lost, ended or taken-back one.
+/// Used by the renewal and by the lease watch, so both say the same.
+fn tell_renewal(r: &Renewal, status: &Shared, log: &Log) {
+    let warning = match r {
+        Renewal::Renewed(_) => return,
+        Renewal::Ended(path) => format!(
+            "the check-out of {path} ended on the server (undone in the web portal, or it lapsed); the local copy is read-only again"
+        ),
+        Renewal::TakenBack(path) => format!("the check-out of {path} ended on the server; your edits are kept, so this PC checked it out again"),
+        Renewal::Lost { path, holder } => format!("lost the check-out of {path}: {holder} has it now; local edits are kept"),
+        Renewal::Failed { path, why } => format!("couldn't renew the check-out of {path}: {why}"),
+    };
+    log.line(&warning);
+    if matches!(r, Renewal::Lost { .. } | Renewal::Ended(_) | Renewal::TakenBack(_)) {
+        let title = if matches!(r, Renewal::Lost { .. }) { "Check-out lost" } else { "Check-out ended" };
+        notify(status, Note { warning: true, title: title.into(), text: warning.clone() });
+    }
+    warn(status, warning);
 }
 
 /// Not ready: answer every request with `why` until the next tick, or until the kept sign-in
@@ -675,6 +688,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
         let mut warned_withdrawn = std::collections::HashSet::new();
         let mut cam_asks = CamAsks::default();
         warn_withdrawn(&ws, &mut warned_withdrawn, status, log);
+        let mut lease = LeaseWatch::default();
         log_floor_edits(&ws, floor_settle(opts.tick), log);
         let shop_dir = opts.config.shop_dir.as_deref().and_then(|d| ProjectPath::new(d).ok());
         let mut tools = PdmTools {
@@ -776,6 +790,9 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
                         send_waiting_cam_records(tools.workspace, log);
                         warn_withdrawn(tools.workspace, &mut warned_withdrawn, status, log);
                         cam_duties(&mut tools, opts.config.runner.as_ref(), &mut cam_asks, status, log);
+                        if opts.config.lease_watch {
+                            lease_watch(tools.workspace, &mut lease, status, log);
+                        }
                     }
                     Err(ServerError::SignInRefused) => {
                         log.line("the server refused the sign-in; opening again");
@@ -922,6 +939,169 @@ fn log_floor_edits(ws: &Workspace, settle: Duration, log: &Log) {
         }
         Err(e) => log.line(&format!("couldn't check the pulled programs for floor edits: {e}")),
     }
+}
+
+/// The lease watch's state, kept by the worker for one open workspace.
+#[derive(Default)]
+struct LeaseWatch {
+    /// The newest audit row read. `None` until the first call.
+    cursor: Option<i64>,
+    /// The holder text last noticed, by item id. An entry is removed when the lease is this PC's
+    /// or free, so a later holder is noticed again.
+    seen: BTreeMap<String, String>,
+    /// The server has no audit route: the watch is off until the agent starts again.
+    no_route_logged: bool,
+    /// The first call has read the leases of the check-outs and the edited files.
+    started: bool,
+}
+
+/// The audit actions that change who holds a lease.
+const LEASE_ACTIONS: [&str; 3] = ["item.checkout", "item.undo_checkout", "item.checkin"];
+
+/// Audit pages read on one tick, at most.
+const AUDIT_PAGES_PER_TICK: usize = 5;
+
+/// The lease watch, on the worker's tick with the server answering. The first call reads the
+/// leases of the check-outs here and of the edited files. Later calls read the audit log since the
+/// last call, and each tracked item it names gets one lease read. What the user is told is in
+/// [`check_lease`].
+fn lease_watch(ws: &mut Workspace, watch: &mut LeaseWatch, status: &Shared, log: &Log) {
+    if watch.no_route_logged {
+        return;
+    }
+    if !watch.started {
+        match ws.server().audit_since(None) {
+            Ok(page) => watch.cursor = Some(page.next),
+            Err(e) => {
+                audit_failed(&e, watch, log);
+                return;
+            }
+        }
+        for (path, item) in records(ws) {
+            let here = ws.state().get(&path).is_some_and(|lf| lf.checked_out);
+            match ws.has_local_edits(&path) {
+                Ok(edited) if here || edited => check_lease(ws, &path, &item, watch, status, log),
+                Ok(_) => {}
+                Err(e) => log.line(&format!("the lease of {path} couldn't be checked: {e}")),
+            }
+        }
+        watch.started = true;
+        return;
+    }
+    let mut cursor = watch.cursor;
+    let mut changed: BTreeSet<String> = BTreeSet::new();
+    for _ in 0..AUDIT_PAGES_PER_TICK {
+        let page = match ws.server().audit_since(cursor) {
+            Ok(page) => page,
+            Err(e) => {
+                audit_failed(&e, watch, log);
+                return;
+            }
+        };
+        changed.extend(page.rows.iter().filter(|r| LEASE_ACTIONS.contains(&r.action.as_str())).filter_map(|r| r.item.clone()));
+        cursor = Some(page.next);
+        if !page.more {
+            break;
+        }
+    }
+    watch.cursor = cursor;
+    for (path, item) in records(ws) {
+        if changed.contains(&item) {
+            check_lease(ws, &path, &item, watch, status, log);
+        }
+    }
+}
+
+/// Every record's path and item id.
+fn records(ws: &Workspace) -> Vec<(ProjectPath, String)> {
+    ws.state().files.values().map(|lf| (lf.path.clone(), lf.item.clone())).collect()
+}
+
+/// An audit read that failed. No route means an older server: the watch stops, with one line. Any
+/// other error is logged, and the next tick tries again.
+fn audit_failed(e: &ServerError, watch: &mut LeaseWatch, log: &Log) {
+    if matches!(e, ServerError::NoRoute(_)) {
+        watch.no_route_logged = true;
+        log.line("this PDM server has no audit route; the lease watch is off");
+    } else {
+        log.line(&format!("the lease watch couldn't read the audit log: {e}"));
+    }
+}
+
+/// Read one tracked file's lease and act on it:
+/// - Held by this account on another computer, and not checked out here: one notice to check the
+///   check-out in the web portal or on that PC, or to take it over here.
+/// - Held elsewhere, and checked out here: the check-out is lost, as the renewal says.
+/// - Free, and checked out here: the check-out ends here, or the lease is taken back when the local
+///   copy has edits, as the renewal does.
+/// - Held here, or held by another account on a file not checked out here: nothing.
+///
+/// A holder is noticed once: the same holder text on the next tick says nothing.
+fn check_lease(ws: &mut Workspace, path: &ProjectPath, item: &str, watch: &mut LeaseWatch, status: &Shared, log: &Log) {
+    let seen = match ws.lease_seen(path) {
+        Ok(seen) => seen,
+        Err(e) => {
+            log.line(&format!("the lease of {path} couldn't be read: {e}"));
+            return;
+        }
+    };
+    let here = ws.state().get(path).is_some_and(|lf| lf.checked_out);
+    let holder = match &seen {
+        LeaseSeen::SameAccountElsewhere(h) | LeaseSeen::OtherAccount(h) => h.clone(),
+        LeaseSeen::Here | LeaseSeen::Free => {
+            watch.seen.remove(item);
+            if seen == LeaseSeen::Free && here {
+                free_check_out(ws, path, status, log);
+            }
+            return;
+        }
+    };
+    let text = holder.to_string();
+    if watch.seen.get(item) == Some(&text) {
+        return;
+    }
+    watch.seen.insert(item.to_string(), text);
+    if here {
+        tell_renewal(&Renewal::Lost { path: path.clone(), holder }, status, log);
+    } else if matches!(seen, LeaseSeen::SameAccountElsewhere(_)) {
+        let place = if is_portal(ws.server(), &holder) { "in the web portal".to_string() } else { format!("on {}", holder.host) };
+        let text = format!(
+            "You checked out {path} {place}. This PC can't check it in until that check-out ends. Run `pdm-agent take-over {path}` to take it over here."
+        );
+        log.line(&text);
+        notify(status, Note { warning: false, title: "Checked out elsewhere".into(), text });
+    }
+}
+
+/// A check-out here whose lease is free on the server. Without local edits, it ends here. With
+/// local edits, the lease is taken back, and the edits are kept.
+fn free_check_out(ws: &mut Workspace, path: &ProjectPath, status: &Shared, log: &Log) {
+    match ws.has_local_edits(path) {
+        Ok(true) => match ws.take_over(path) {
+            Ok(_) => tell_renewal(&Renewal::TakenBack(path.clone()), status, log),
+            Err(e) => log.line(&format!("the check-out of {path} couldn't be taken back: {e}")),
+        },
+        Ok(false) => match ws.end_check_out_here(path) {
+            Ok(_) => tell_renewal(&Renewal::Ended(path.clone()), status, log),
+            Err(e) => log.line(&format!("the check-out of {path} couldn't be ended here: {e}")),
+        },
+        Err(e) => log.line(&format!("the check-out of {path} couldn't be checked: {e}")),
+    }
+}
+
+/// Whether `holder` is the web portal: the server's own host name, as the portal reports it.
+fn is_portal(server: &dyn Server, holder: &Holder) -> bool {
+    server.portal_host().is_some_and(|host| host.eq_ignore_ascii_case(&holder.host))
+}
+
+/// The question before a take-over, naming where the check-out is now.
+pub fn take_over_question(server: &dyn Server, path: &ProjectPath, from: Option<&Holder>) -> String {
+    let place = match from {
+        Some(h) if is_portal(server, h) => "the web portal".to_string(),
+        Some(h) => h.host.clone(),
+        None => "another computer".to_string(),
+    };
+    format!("Take over your check-out of {path} from {place}? Unsaved work there is not checked in.")
 }
 
 /// Decided 2026-11-25: when a program pulled to this PC is withdrawn, warn at once (a tray notice
@@ -1956,5 +2136,156 @@ mod tests {
         let second = second.join().unwrap();
         assert_eq!(second["title"], "The PDM agent stopped", "{second}");
         assert!(h.join().unwrap(), "serve ended cleanly");
+    }
+
+    fn lease_watch_me() -> Holder {
+        Holder { user: "pe".into(), host: "PE-PC".into() }
+    }
+
+    /// The same account, on the web portal's browser.
+    fn lease_watch_portal() -> Holder {
+        Holder { user: "pe".into(), host: "browser-pc".into() }
+    }
+
+    /// Adds `name` to the PDM from this PC, and returns its path and item id.
+    fn lease_watch_add(ws: &mut Workspace, name: &str) -> (ProjectPath, String) {
+        let path = ProjectPath::new(name).unwrap();
+        std::fs::write(ws.local_path(&path), b"v1").unwrap();
+        let item = ws.add(&path).unwrap();
+        (path, item.id)
+    }
+
+    fn lease_watch_notices(status: &Shared, title: &str) -> Vec<String> {
+        with(status, |s| s.notices.iter().filter(|n| n.note.title == title).map(|n| n.note.text.clone()).collect())
+    }
+
+    fn lease_watch_status() -> Shared {
+        Arc::new(Mutex::new(Status::default()))
+    }
+
+    /// A server with no audit route, as an older PDM server has. Everything else is the memory
+    /// server's.
+    struct NoAudit(MemoryServer);
+
+    impl Server for NoAudit {
+        fn item(&self, id: &str) -> pdm_agent_core::server::Result<pdm_agent_core::server::Item> {
+            self.0.item(id)
+        }
+        fn find(&self, path: &ProjectPath) -> pdm_agent_core::server::Result<Option<pdm_agent_core::server::Item>> {
+            self.0.find(path)
+        }
+        fn version_of(&self, item: &str, id: &str) -> pdm_agent_core::server::Result<pdm_agent_core::server::Version> {
+            self.0.version_of(item, id)
+        }
+        fn download(&self, version: &str) -> pdm_agent_core::server::Result<Vec<u8>> {
+            self.0.download(version)
+        }
+        fn add(
+            &self,
+            path: &ProjectPath,
+            bytes: &[u8],
+            by: &Holder,
+            links: &[pdm_agent_core::server::Link],
+        ) -> pdm_agent_core::server::Result<pdm_agent_core::server::Item> {
+            self.0.add(path, bytes, by, links)
+        }
+        fn check_out(&self, item: &str, holder: &Holder) -> pdm_agent_core::server::Result<pdm_agent_core::server::Lease> {
+            self.0.check_out(item, holder)
+        }
+        fn release(&self, item: &str, holder: &Holder) -> pdm_agent_core::server::Result<()> {
+            self.0.release(item, holder)
+        }
+        fn check_in(
+            &self,
+            item: &str,
+            base: &str,
+            bytes: &[u8],
+            holder: &Holder,
+            links: &[pdm_agent_core::server::Link],
+            keep_lease: bool,
+        ) -> pdm_agent_core::server::Result<pdm_agent_core::server::Version> {
+            self.0.check_in(item, base, bytes, holder, links, keep_lease)
+        }
+        fn items(&self) -> pdm_agent_core::server::Result<Vec<pdm_agent_core::server::Item>> {
+            self.0.items()
+        }
+        fn versions(&self, item: &str) -> pdm_agent_core::server::Result<Vec<pdm_agent_core::server::Version>> {
+            self.0.versions(item)
+        }
+    }
+
+    #[test]
+    fn a_portal_check_out_gives_one_notice() {
+        let (root, logs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = MemoryServer::new();
+        let mut ws = Workspace::open(root.path(), &server, lease_watch_me()).unwrap();
+        let (path, item) = lease_watch_add(&mut ws, "Hinge.sc");
+        let (status, log, mut watch) = (lease_watch_status(), Log::open(&logs.path().join("agent.log")), LeaseWatch::default());
+        lease_watch(&mut ws, &mut watch, &status, &log);
+        server.lease_as(&item, &lease_watch_portal());
+        lease_watch(&mut ws, &mut watch, &status, &log);
+        lease_watch(&mut ws, &mut watch, &status, &log);
+        let notes = lease_watch_notices(&status, "Checked out elsewhere");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains(&format!("You checked out {path} on browser-pc")), "{}", notes[0]);
+        assert!(notes[0].contains("pdm-agent take-over Hinge.sc"), "{}", notes[0]);
+        assert!(with(&status, |s| s.notices.iter().all(|n| !n.note.warning)), "the notice is not a warning");
+        assert!(!ws.state().get(&path).unwrap().checked_out);
+    }
+
+    #[test]
+    fn an_undo_elsewhere_ends_an_unchanged_check_out_here() {
+        let (root, logs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = MemoryServer::new();
+        let mut ws = Workspace::open(root.path(), &server, lease_watch_me()).unwrap();
+        let (path, item) = lease_watch_add(&mut ws, "Hinge.sc");
+        ws.check_out(&path).unwrap();
+        let (status, log, mut watch) = (lease_watch_status(), Log::open(&logs.path().join("agent.log")), LeaseWatch::default());
+        lease_watch(&mut ws, &mut watch, &status, &log);
+        server.drop_lease(&item);
+        lease_watch(&mut ws, &mut watch, &status, &log);
+        assert!(!ws.state().get(&path).unwrap().checked_out, "the check-out ended here");
+        assert!(ws.local_path(&path).metadata().unwrap().permissions().readonly(), "the file is read-only again");
+        let notes = lease_watch_notices(&status, "Check-out ended");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("Hinge.sc") && notes[0].contains("read-only again"), "{}", notes[0]);
+    }
+
+    #[test]
+    fn an_undo_elsewhere_keeps_an_edited_check_out() {
+        let (root, logs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = MemoryServer::new();
+        let mut ws = Workspace::open(root.path(), &server, lease_watch_me()).unwrap();
+        let (path, item) = lease_watch_add(&mut ws, "Hinge.sc");
+        ws.check_out(&path).unwrap();
+        std::fs::write(ws.local_path(&path), b"v2 edited here").unwrap();
+        let (status, log, mut watch) = (lease_watch_status(), Log::open(&logs.path().join("agent.log")), LeaseWatch::default());
+        lease_watch(&mut ws, &mut watch, &status, &log);
+        server.drop_lease(&item);
+        lease_watch(&mut ws, &mut watch, &status, &log);
+        assert!(ws.state().get(&path).unwrap().checked_out, "this PC checked it out again");
+        assert!(server.find(&path).unwrap().unwrap().lease.is_some(), "the server holds the lease again");
+        assert_eq!(std::fs::read(ws.local_path(&path)).unwrap(), b"v2 edited here", "the edits are kept");
+        let notes = lease_watch_notices(&status, "Check-out ended");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("your edits are kept"), "{}", notes[0]);
+    }
+
+    #[test]
+    fn the_watch_stays_off_without_an_audit_route() {
+        let (root, logs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = NoAudit(MemoryServer::new());
+        let mut ws = Workspace::open(root.path(), &server, lease_watch_me()).unwrap();
+        let (_path, item) = lease_watch_add(&mut ws, "Hinge.sc");
+        let log_file = logs.path().join("agent.log");
+        let (status, log, mut watch) = (lease_watch_status(), Log::open(&log_file), LeaseWatch::default());
+        for _ in 0..3 {
+            lease_watch(&mut ws, &mut watch, &status, &log);
+        }
+        server.0.lease_as(&item, &lease_watch_portal());
+        lease_watch(&mut ws, &mut watch, &status, &log);
+        assert!(with(&status, |s| s.notices.is_empty()), "no notice without the route");
+        let lines = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(lines.matches("this PDM server has no audit route; the lease watch is off").count(), 1, "{lines}");
     }
 }

@@ -58,6 +58,8 @@ pub enum WorkspaceError {
     /// The design's stamp couldn't be read, or couldn't be written when adding.
     Stamp { path: ProjectPath, why: String },
     Missing(ProjectPath),
+    /// A lease change that the file's state or the lease doesn't allow. Nothing was changed on the server.
+    LeaseRefused { path: ProjectPath, why: String },
     Server(ServerError),
     Io(String),
     /// The undo failed after the changed file was moved aside. The copy is safe at `kept`.
@@ -102,6 +104,7 @@ impl fmt::Display for WorkspaceError {
             }
             NotConfirmedSaved { path, why } => write!(f, "can't tell whether {path} is saved ({why}); save it and confirm"),
             Missing(p) => write!(f, "{p} isn't on this computer"),
+            LeaseRefused { path, why } => write!(f, "{path} {why}"),
             Server(e) => write!(f, "{e}"),
             Io(e) => write!(f, "{e}"),
             KeptCopy { kept, cause } => write!(f, "{cause}. Your changed copy is in {}", kept.display()),
@@ -306,14 +309,31 @@ pub struct Workspace<'s> {
 /// 24 hours by default, so hourly leaves a wide margin.
 pub const RENEW_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// Who holds the lease of an item, as this computer sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaseSeen {
+    /// This account on this computer.
+    Here,
+    /// This account on another computer. The web portal counts as one, with its browser's name.
+    SameAccountElsewhere(Holder),
+    /// Another account.
+    OtherAccount(Holder),
+    /// Nobody holds the lease.
+    Free,
+}
+
 /// What renewing one of this PC's check-outs found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Renewal {
-    /// Still this PC's: the server moved its expiry on. A lease that had lapsed, and that nobody
-    /// else had taken, is taken back the same way.
+    /// Still this PC's: the server moved its expiry on.
     Renewed(ProjectPath),
-    /// Someone else checked it out after it lapsed. The local copy and its edits are untouched;
-    /// checking it in will be refused until they give it back.
+    /// Free on the server, and the local copy has no edits: the check-out ended here (undone in the
+    /// web portal, or lapsed). The file is read-only at the newest version.
+    Ended(ProjectPath),
+    /// Free on the server, with local edits: the lease was taken back here, and the edits are kept.
+    TakenBack(ProjectPath),
+    /// Someone else holds the lease. The local copy and its edits are untouched; checking it in
+    /// will be refused until they give it back.
     Lost { path: ProjectPath, holder: Holder },
     /// The server couldn't be asked, or refused for another reason.
     Failed { path: ProjectPath, why: String },
@@ -355,26 +375,123 @@ impl<'s> Workspace<'s> {
         })
     }
 
-    /// Keep this PC's check-outs alive (decided 2026-11-24): take each lease again, which
-    /// the server treats as its holder renewing it. Leases lapse on the server after a set time
-    /// (24 hours by default), so the agent renews whenever it runs, until the always-running agent
-    /// (M5) does it on a timer.
+    /// Keep this PC's check-outs in step with the server. Leases lapse on the server after a set
+    /// time (24 hours by default), so the agent checks each one whenever it runs. Each check-out's
+    /// lease is read first:
+    /// - Held here: the lease is renewed ([`Renewal::Renewed`]).
+    /// - Free, and the local copy has no edits: the check-out ends here ([`Renewal::Ended`]), as
+    ///   [`Workspace::end_check_out_here`] does.
+    /// - Free, with local edits: the lease is taken back, and the edits are kept
+    ///   ([`Renewal::TakenBack`]).
+    /// - Held by another account, or by this account on another computer: reported as lost, never
+    ///   taken back ([`Renewal::Lost`]).
     ///
-    /// A lease someone else now holds is reported, never taken back, and local files are never
-    /// touched. Taking back a lapsed lease is safe even if a newer version went in meanwhile: the
-    /// check-in is then refused as a stale base.
+    /// Local files are never replaced while they have edits. A server error is reported as
+    /// [`Renewal::Failed`].
     pub fn renew_leases(&mut self) -> Vec<Renewal> {
         self.last_renewal = Some(std::time::Instant::now());
-        self.state
-            .files
-            .values()
-            .filter(|lf| lf.checked_out)
-            .map(|lf| match self.server.check_out(&lf.item, &self.holder) {
-                Ok(_) => Renewal::Renewed(lf.path.clone()),
-                Err(ServerError::LeasedByOther(l)) => Renewal::Lost { path: lf.path.clone(), holder: l.holder },
-                Err(e) => Renewal::Failed { path: lf.path.clone(), why: e.to_string() },
-            })
-            .collect()
+        // Collect the records first, then act on each one.
+        let records: Vec<(ProjectPath, String)> =
+            self.state.files.values().filter(|lf| lf.checked_out).map(|lf| (lf.path.clone(), lf.item.clone())).collect();
+        records.into_iter().map(|(path, item)| self.renew_one(path, &item)).collect()
+    }
+
+    /// One check-out's renewal, as [`Workspace::renew_leases`] describes.
+    fn renew_one(&mut self, path: ProjectPath, item_id: &str) -> Renewal {
+        let item = match self.server.item(item_id) {
+            Ok(item) => item,
+            Err(e) => return Renewal::Failed { path, why: e.to_string() },
+        };
+        match self.seen_in(&item) {
+            LeaseSeen::Here => match self.server.check_out(item_id, &self.holder) {
+                Ok(_) => Renewal::Renewed(path),
+                Err(ServerError::LeasedByOther(l)) => Renewal::Lost { path, holder: l.holder },
+                Err(e) => Renewal::Failed { path, why: e.to_string() },
+            },
+            LeaseSeen::SameAccountElsewhere(holder) | LeaseSeen::OtherAccount(holder) => Renewal::Lost { path, holder },
+            LeaseSeen::Free => match self.has_local_edits(&path) {
+                Ok(true) => match self.check_out(&path) {
+                    Ok(_) => Renewal::TakenBack(path),
+                    Err(e) => Renewal::Failed { why: e.to_string(), path },
+                },
+                Ok(false) => match self.end_check_out_here(&path) {
+                    Ok(_) => Renewal::Ended(path),
+                    Err(e) => Renewal::Failed { why: e.to_string(), path },
+                },
+                Err(e) => Renewal::Failed { why: e.to_string(), path },
+            },
+        }
+    }
+
+    /// Who holds the lease of the item at `path`, as this computer sees it. One server read.
+    pub fn lease_seen(&self, path: &ProjectPath) -> Result<LeaseSeen> {
+        let item = self.server.find(path)?.ok_or_else(|| WorkspaceError::NotInPdm(path.clone()))?;
+        Ok(self.seen_in(&item))
+    }
+
+    /// `item`'s lease, as this account on this computer sees it.
+    fn seen_in(&self, item: &Item) -> LeaseSeen {
+        match &item.lease {
+            None => LeaseSeen::Free,
+            Some(l) if same_computer(&l.holder, &self.holder) => LeaseSeen::Here,
+            Some(l) if l.holder.user.eq_ignore_ascii_case(&self.holder.user) => LeaseSeen::SameAccountElsewhere(l.holder.clone()),
+            Some(l) => LeaseSeen::OtherAccount(l.holder.clone()),
+        }
+    }
+
+    /// Whether the local copy of `path` differs from the version its record started from. No
+    /// record, or no local file, means no edits.
+    pub fn has_local_edits(&self, path: &ProjectPath) -> Result<bool> {
+        let Some(lf) = self.state.get(path) else { return Ok(false) };
+        Ok(self.local_sha(path)?.is_some_and(|sha| sha != lf.sha256))
+    }
+
+    /// End a check-out that the server no longer holds (undone in the web portal, or lapsed). The
+    /// record is no longer checked out, the file is read-only, and the newest version is local.
+    /// Refused, with nothing changed, when the file isn't checked out here or has local edits. The
+    /// server's release is not called: the lease is gone, or it isn't this PC's.
+    pub fn end_check_out_here(&mut self, path: &ProjectPath) -> Result<Version> {
+        let lf = self.state.get(path).cloned().ok_or_else(|| WorkspaceError::NotInPdm(path.clone()))?;
+        if !lf.checked_out {
+            return Err(WorkspaceError::LeaseRefused { path: path.clone(), why: "isn't checked out here".into() });
+        }
+        if self.has_local_edits(path)? {
+            return Err(WorkspaceError::LeaseRefused { path: path.clone(), why: "has local edits".into() });
+        }
+        let local = self.local_path(path);
+        if local.is_file() {
+            set_read_only(&local, true)?;
+        }
+        self.state.put(LocalFile { checked_out: false, ..lf });
+        self.save_state()?;
+        self.get_latest(path)
+    }
+
+    /// Take over a check-out that this account holds on another computer. The user asks first:
+    /// nothing calls this on its own. The server's lease is released by force, then checked out
+    /// here, as [`Workspace::check_out`] does. A free or own lease is checked out as usual.
+    /// Refused, with nothing changed on the server, when another account holds the lease, or
+    /// when the local copy has edits on an older version.
+    pub fn take_over(&mut self, path: &ProjectPath) -> Result<CheckedOut> {
+        let item = self.server.find(path)?.ok_or_else(|| WorkspaceError::NotInPdm(path.clone()))?;
+        match self.seen_in(&item) {
+            LeaseSeen::Free | LeaseSeen::Here => self.check_out(path),
+            LeaseSeen::OtherAccount(holder) => Err(WorkspaceError::LeaseRefused {
+                path: path.clone(),
+                why: format!("is checked out by {holder}. Ask that person to undo the check-out."),
+            }),
+            LeaseSeen::SameAccountElsewhere(_) => {
+                let older = self.has_local_edits(path)? && self.state.get(path).is_some_and(|lf| lf.version != item.current.id);
+                if older {
+                    return Err(WorkspaceError::LeaseRefused {
+                        path: path.clone(),
+                        why: "can't be taken over: the local copy has edits on an older version".into(),
+                    });
+                }
+                self.server.release_forced(&item.id, &self.holder)?;
+                self.check_out(path)
+            }
+        }
     }
 
     /// [`Workspace::renew_leases`], when it hasn't run in this process for `every` (none ran yet
@@ -915,6 +1032,11 @@ impl<'s> Workspace<'s> {
         }
         Ok(())
     }
+}
+
+/// The same account on the same computer. Names are compared without case, as Windows does.
+fn same_computer(a: &Holder, b: &Holder) -> bool {
+    a.user.eq_ignore_ascii_case(&b.user) && a.host.eq_ignore_ascii_case(&b.host)
 }
 
 /// Where a discard keeps the changed file: `<root>/.pdm-agent/recovered/<stamp>/<project path>`,
