@@ -6059,6 +6059,9 @@ pub async fn record_job_attempt(
 // ── Properties ───────────────────────────────────────────────────────────
 
 /// Set a property on one of the organization's items; NotFound for any other item.
+/// Returns the row after the write and the row before it (`None` when the key was new).
+/// The item row is locked for the write, so two writes to one item take turns and the old row
+/// is exact.
 pub async fn upsert_property(
     pool: &PgPool,
     org_id: Uuid,
@@ -6066,11 +6069,30 @@ pub async fn upsert_property(
     key: &str,
     value_type: &str,
     value: &serde_json::Value,
-) -> Result<Property, PdmError> {
-    sqlx::query_as::<_, Property>(
+) -> Result<(Property, Option<Property>), PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM items WHERE id = $1 AND org_id = $2 FOR NO KEY UPDATE")
+            .bind(item_id)
+            .bind(org_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+    if locked.is_none() {
+        return Err(PdmError::NotFound(format!("item {item_id}")));
+    }
+    let old = sqlx::query_as::<_, Property>(
+        "SELECT id, item_id, prop_key, value_type, value, computed, updated_at
+           FROM properties WHERE item_id = $1 AND prop_key = $2",
+    )
+    .bind(item_id)
+    .bind(key)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let new = sqlx::query_as::<_, Property>(
         "INSERT INTO properties (item_id, prop_key, value_type, value)
-         SELECT $1, $2, $3, $4
-          WHERE EXISTS (SELECT 1 FROM items WHERE id = $1 AND org_id = $5)
+         VALUES ($1, $2, $3, $4)
          ON CONFLICT (item_id, prop_key)
          DO UPDATE SET value_type = EXCLUDED.value_type, value = EXCLUDED.value, updated_at = now()
          RETURNING id, item_id, prop_key, value_type, value, computed, updated_at",
@@ -6079,11 +6101,45 @@ pub async fn upsert_property(
     .bind(key)
     .bind(value_type)
     .bind(value)
-    .bind(org_id)
-    .fetch_optional(pool)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok((new, old))
+}
+
+/// Delete one property of one of the organization's items and return the removed row. NotFound
+/// when the item is not the organization's or has no property with this key. The item row is
+/// locked for the delete, as for `upsert_property`.
+pub async fn delete_property(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+    key: &str,
+) -> Result<Property, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM items WHERE id = $1 AND org_id = $2 FOR NO KEY UPDATE")
+            .bind(item_id)
+            .bind(org_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+    if locked.is_none() {
+        return Err(PdmError::NotFound(format!("item {item_id}")));
+    }
+    let removed = sqlx::query_as::<_, Property>(
+        "DELETE FROM properties WHERE item_id = $1 AND prop_key = $2
+         RETURNING id, item_id, prop_key, value_type, value, computed, updated_at",
+    )
+    .bind(item_id)
+    .bind(key)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(PdmError::Db)?
-    .ok_or_else(|| PdmError::NotFound(format!("item {item_id}")))
+    .ok_or_else(|| PdmError::NotFound(format!("property {key}")))?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(removed)
 }
 
 pub async fn list_properties(pool: &PgPool, item_id: Uuid) -> Result<Vec<Property>, PdmError> {
@@ -10578,6 +10634,72 @@ mod tests {
         assert_eq!(pagination(Some(u32::MAX), None), (u32::MAX / 50, 50));
         assert_eq!(pagination(Some(0), None), (1, 50));
         assert_eq!(pagination(None, Some(200)), (1, 200));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn property_writes_report_the_old_row_and_delete_removes_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("prop-delete-{stamp}")).await?;
+        let other = create_org(&pool, &format!("prop-delete-other-{stamp}")).await?;
+        let project = create_project(&pool, org.id, "P", "").await?;
+        let item = create_item(&pool, org.id, project.id, None, "PD-1", "", "BE", None).await?;
+
+        let (first, old) = upsert_property(
+            &pool,
+            org.id,
+            item.id,
+            "material",
+            "text",
+            &serde_json::json!("oak"),
+        )
+        .await?;
+        assert!(old.is_none(), "a new key has no old row");
+        assert_eq!(first.value, serde_json::json!("oak"));
+
+        let (second, old) = upsert_property(
+            &pool,
+            org.id,
+            item.id,
+            "material",
+            "text",
+            &serde_json::json!("ash"),
+        )
+        .await?;
+        let old = old.ok_or("the second write returns the old row")?;
+        assert_eq!(old.value, serde_json::json!("oak"));
+        assert_eq!(second.value, serde_json::json!("ash"));
+
+        let removed = delete_property(&pool, org.id, item.id, "material").await?;
+        assert_eq!(removed.value, serde_json::json!("ash"));
+        let left = list_properties(&pool, item.id).await?;
+        assert!(left.iter().all(|p| p.prop_key != "material"));
+
+        let again = delete_property(&pool, org.id, item.id, "material").await;
+        assert!(matches!(again, Err(PdmError::NotFound(_))), "second delete");
+
+        let r = delete_property(&pool, other.id, item.id, "material").await;
+        assert!(
+            matches!(r, Err(PdmError::NotFound(_))),
+            "delete across orgs"
+        );
+        let r = upsert_property(
+            &pool,
+            other.id,
+            item.id,
+            "material",
+            "text",
+            &serde_json::json!("x"),
+        )
+        .await;
+        assert!(matches!(r, Err(PdmError::NotFound(_))), "write across orgs");
+        Ok(())
     }
 
     #[tokio::test]
