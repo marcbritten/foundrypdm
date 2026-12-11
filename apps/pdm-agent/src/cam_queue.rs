@@ -7,6 +7,7 @@
 
 use crate::activity::Note;
 use crate::mcp_server::{Caller, PdmTools};
+use pdm_agent_core::cam::{CamRecords, refused_program_extension};
 use pdm_agent_core::config::{RunnerConfig, valid_pool};
 use pdm_agent_core::hash::sha256_file;
 use pdm_agent_core::paths::ProjectPath;
@@ -119,6 +120,9 @@ pub fn check_program_name(name: &str) -> Result<(), String> {
     }
     if name.chars().count() > 120 {
         return Err("`out` is longer than 120 characters".into());
+    }
+    if let Some(why) = refused_program_extension(name, None) {
+        return Err(why);
     }
     Ok(())
 }
@@ -280,9 +284,9 @@ fn read_jobs(server: &dyn Server, root: &Path, only_open: bool) -> Result<Vec<(Q
     let mut stored = load(root)?;
     let mut out = Vec::new();
     let mut changed = false;
-    for q in stored.iter_mut() {
+    stored.retain_mut(|q| {
         if only_open && is_final_status(&q.status) {
-            continue;
+            return true;
         }
         match server.job(&q.id) {
             Ok(job) => {
@@ -291,10 +295,19 @@ fn read_jobs(server: &dyn Server, root: &Path, only_open: bool) -> Result<Vec<(Q
                     changed = true;
                 }
                 out.push((q.clone(), Some(job)));
+                true
             }
-            Err(_) => out.push((q.clone(), None)),
+            Err(ServerError::NotFound(_)) => {
+                eprintln!("queued CAM job {} is no longer on the server", q.id);
+                changed = true;
+                false
+            }
+            Err(_) => {
+                out.push((q.clone(), None));
+                true
+            }
         }
-    }
+    });
     if changed {
         save(root, &stored)?;
     }
@@ -412,15 +425,15 @@ pub fn run_claimed(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, job: &Agent
 
 fn run_steps(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, job: &AgentJob, say: &dyn Fn(&str)) -> Result<Value, Stop> {
     progress(tools, cfg, &job.id, 5, "Starting", say)?;
-    bring_in_shop(tools)?;
+    let skipped = bring_in_shop(tools)?;
     match job.kind.as_str() {
         BUILD => {
             let payload = build_payload(&job.payload)?;
-            build(tools, cfg, job, &payload, say)
+            build(tools, cfg, job, &payload, &skipped, say)
         }
         SHEET => {
             let payload = sheet_payload(&job.payload)?;
-            sheet(tools, cfg, job, &payload, say)
+            sheet(tools, cfg, job, &payload, &skipped, say)
         }
         other => Err(Stop::Failed(format!("this runner does not run {other} jobs"))),
     }
@@ -438,19 +451,25 @@ fn progress(tools: &PdmTools<'_, '_>, cfg: &RunnerConfig, id: &str, pct: u8, not
     }
 }
 
-/// Bring the shop files (the PDM items under `shop_dir`) to their current versions here. Returns
-/// how many. Without `shop_dir` there are none.
-fn bring_in_shop(tools: &mut PdmTools<'_, '_>) -> Result<usize, Stop> {
+/// Bring the shop files (the PDM items under `shop_dir`) to their current versions here. A shop
+/// file checked out on this PC is left as it is. Returns the project paths of those files. Without
+/// `shop_dir` there are none.
+fn bring_in_shop(tools: &mut PdmTools<'_, '_>) -> Result<Vec<String>, Stop> {
     let Some(dir) = tools.shop_dir.clone() else {
-        return Ok(0);
+        return Ok(Vec::new());
     };
     let items = tools.workspace.server().items().map_err(|e| Stop::Failed(e.to_string()))?;
     let prefix = format!("{}/", dir.key());
     let shop: Vec<ProjectPath> = items.into_iter().map(|i| i.path).filter(|p| p.key().starts_with(&prefix)).collect();
+    let mut skipped = Vec::new();
     for path in &shop {
+        if tools.workspace.state().get(path).is_some_and(|file| file.checked_out) {
+            skipped.push(path.as_str().to_string());
+            continue;
+        }
         tool(tools, "pdm_get_latest", json!({"path": path.as_str()})).map_err(|why| Stop::Failed(format!("the shop file {path} couldn't be brought in: {why}")))?;
     }
-    Ok(shop.len())
+    Ok(skipped)
 }
 
 /// Run one of the runner's tools as the user, with no prompt. Any other name is refused.
@@ -492,19 +511,20 @@ fn send_records(tools: &PdmTools<'_, '_>) -> Value {
     }
 }
 
-fn result(tools: &PdmTools<'_, '_>, job: Value, connector: Value, version: Value, step_copy: bool, posted: Vec<Value>) -> Value {
+fn result(tools: &PdmTools<'_, '_>, job: Value, connector: Value, version: Value, step_copy: bool, posted: Vec<Value>, shop_checked_out: &[String]) -> Value {
     json!({
         "job": job,
         "connector": connector,
         "version": version,
         "step_copy": step_copy,
         "posted": posted,
+        "shop_checked_out": shop_checked_out,
         "records": send_records(tools),
         "workstation": tools.workspace.holder().host,
     })
 }
 
-fn build(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, job: &AgentJob, p: &BuildPayload, say: &dyn Fn(&str)) -> Result<Value, Stop> {
+fn build(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, job: &AgentJob, p: &BuildPayload, skipped: &[String], say: &dyn Fn(&str)) -> Result<Value, Stop> {
     let item = tools.workspace.server().find(&p.piece).map_err(|e| e.to_string())?.ok_or_else(|| format!("{} isn't in the PDM", p.piece))?;
     if item.current.id != p.version_id {
         return Err(Stop::Failed(format!(
@@ -517,13 +537,17 @@ fn build(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, job: &AgentJob, p: &B
     let (job_path, connector, step_copy) = match tool(tools, "pdm_cam_push", json!({"path": piece})) {
         Ok(v) => (job_project_path(tools, &text_of(&v, "job")?)?, v["connector"].clone(), !v["step_copy"].is_null()),
         Err(why) if why.contains(JOB_EXISTS) => {
+            // Count the piece's jobs before any refresh: a refresh re-imports the model into each.
+            let records = CamRecords::load(tools.workspace.root()).map_err(|e| Stop::Failed(e.to_string()))?;
+            match records.of_piece(&p.piece).len() {
+                0 => return Err(Stop::Failed(format!("the CAM records on this PC do not list a job for {piece}, so the job can't be refreshed"))),
+                1 => {}
+                n => return Err(Stop::Failed(format!("{piece} has {n} CAM jobs on the CAM PC. Refresh and post one of them by hand."))),
+            }
             let v = tool(tools, "pdm_cam_refresh", json!({"path": piece}))?;
             let jobs = v["jobs"].as_array().cloned().unwrap_or_default();
             if jobs.is_empty() {
                 return Err(Stop::Failed(format!("{piece} has no CAM job to refresh")));
-            }
-            if jobs.len() > 1 && p.post {
-                return Err(Stop::Failed(format!("{piece} has {} CAM jobs; post one of them by hand", jobs.len())));
             }
             (job_project_path(tools, &text_of(&jobs[0], "job")?)?, Value::Null, !jobs[0]["step_copy"].is_null())
         }
@@ -535,10 +559,10 @@ fn build(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, job: &AgentJob, p: &B
         posted = post(tools, &job_path, out)?;
         progress(tools, cfg, &job.id, 90, "Posted", say)?;
     }
-    Ok(result(tools, json!(job_path), connector, json!(p.version), step_copy, posted))
+    Ok(result(tools, json!(job_path), connector, json!(p.version), step_copy, posted, skipped))
 }
 
-fn sheet(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, job: &AgentJob, p: &SheetPayload, say: &dyn Fn(&str)) -> Result<Value, Stop> {
+fn sheet(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, job: &AgentJob, p: &SheetPayload, skipped: &[String], say: &dyn Fn(&str)) -> Result<Value, Stop> {
     // The sheet DXF and its nest file must be in the PDM. They are brought to their current
     // versions here, so a sheet checked in again is read as it is now.
     let dxf = text_of(&p.plan, "dxf")?;
@@ -565,7 +589,7 @@ fn sheet(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, job: &AgentJob, p: &S
         posted = post(tools, &job_path, out)?;
         progress(tools, cfg, &job.id, 90, "Posted", say)?;
     }
-    Ok(result(tools, json!(job_path), built["connector"].clone(), built["sheet_version"].clone(), false, posted))
+    Ok(result(tools, json!(job_path), built["connector"].clone(), built["sheet_version"].clone(), false, posted, skipped))
 }
 
 #[cfg(test)]
@@ -574,9 +598,11 @@ mod tests {
     use super::*;
     use crate::mcp_server::DenyAll;
     use pdm_agent_core::connector::{Connector, ConnectorInfo, ConnectorStatus, Operation};
+    use pdm_agent_core::fsutil::set_read_only;
     use pdm_agent_core::registry::Registry;
     use pdm_agent_core::server::{Holder, MemoryServer};
     use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
 
     fn p(s: &str) -> ProjectPath {
         ProjectPath::new(s).unwrap()
@@ -592,11 +618,13 @@ mod tests {
 
     fn quiet(_: &str) {}
 
-    /// Builds a job file, lists a post and a machine for it, and posts by writing a program.
+    /// Builds a job file, lists a post and a machine for it, and posts by writing a program. Each
+    /// call it gets is logged in `calls`.
     struct ShopCam {
         info: ConnectorInfo,
         template: PathBuf,
         post: PathBuf,
+        calls: Arc<Mutex<Vec<String>>>,
     }
 
     impl Connector for ShopCam {
@@ -610,6 +638,7 @@ mod tests {
             ConnectorStatus::Ready
         }
         fn call(&mut self, op: Operation, args: &Value) -> pdm_agent_core::connector::Result<Value> {
+            self.calls.lock().unwrap().push(op.to_string());
             match op {
                 Operation::CamBuildJob => {
                     std::fs::write(args["job"].as_str().unwrap(), b"job").unwrap();
@@ -638,6 +667,11 @@ mod tests {
     /// Runs `f` with the agent's tools for the bed: the shop files checked in, the CAM folder `CAM`
     /// and the shop folder `Shop`.
     fn with_tools<R>(root: &Path, server: &MemoryServer, f: impl FnOnce(&mut PdmTools<'_, '_>) -> R) -> R {
+        with_tools_logged(root, server, Arc::new(Mutex::new(Vec::new())), f)
+    }
+
+    /// As [`with_tools`], with the connector's calls logged in `calls`.
+    fn with_tools_logged<R>(root: &Path, server: &MemoryServer, calls: Arc<Mutex<Vec<String>>>, f: impl FnOnce(&mut PdmTools<'_, '_>) -> R) -> R {
         let mut ws = Workspace::open(root, server, pe()).unwrap();
         std::fs::create_dir_all(root.join("Shop")).unwrap();
         for (file, bytes) in [("Shop/Router.camproj", &b"template"[..]), ("Shop/Router.cps", b"post v1")] {
@@ -652,6 +686,7 @@ mod tests {
             info: ConnectorInfo { id: "cam".into(), kind: "test".into(), extensions: vec!["camproj".into()] },
             template: root.join("Shop").join("Router.camproj"),
             post: root.join("Shop").join("Router.cps"),
+            calls,
         };
         let mut reg = Registry::new(vec![Box::new(cam)]);
         let mut tools = PdmTools {
@@ -663,6 +698,7 @@ mod tests {
             floor_dir: None,
             solidcraft_cli: "solidcraft-cli".into(),
             cam_pool: Some("cam".into()),
+            program_extension: None,
         };
         f(&mut tools)
     }
@@ -835,6 +871,17 @@ mod tests {
     }
 
     #[test]
+    fn a_program_name_with_a_model_type_is_refused_when_queued() {
+        let good = json!({"piece": "Parts/Box.sc", "item_id": "i1", "version_id": "v1", "version": 2, "sha256": "ab", "post": true, "out": "Box.sbp"});
+        for bad in ["Box.sc", "Box.STEP", "Box.camproj", "Box.dxf", "Box.json"] {
+            let mut named = good.clone();
+            named["out"] = json!(bad);
+            let why = build_payload(&named).unwrap_err();
+            assert!(why.contains("the agent keeps"), "{bad}: {why}");
+        }
+    }
+
+    #[test]
     fn a_bad_payload_fails_the_job_with_the_field_named() {
         let root = tempfile::tempdir().unwrap();
         let server = MemoryServer::new();
@@ -938,6 +985,7 @@ mod tests {
             floor_dir: None,
             solidcraft_cli: "solidcraft-cli".into(),
             cam_pool: Some("cam".into()),
+            program_extension: None,
         };
         f(&mut tools)
     }
@@ -989,6 +1037,64 @@ mod tests {
         assert_eq!(std::fs::read(cam_pc.path().join("Shop/a.post")).unwrap(), b"post");
         assert_eq!(std::fs::read(cam_pc.path().join("CAM/Nests/N1/Sheet 1.dxf")).unwrap(), b"dxf");
         assert!(cam_pc.path().join("CAM/Nests/N1").join(&nest).is_file(), "the nest file came in");
+    }
+
+    #[test]
+    fn an_existing_job_with_two_cam_jobs_is_not_refreshed() {
+        let root = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        bed(&server);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        with_tools_logged(root.path(), &server, Arc::clone(&calls), |tools| {
+            tool(tools, "pdm_cam_push", json!({"path": "Parts/Box.sc"})).unwrap();
+            // A second CAM job of the same piece, as the records keep it.
+            let mut records = CamRecords::load(root.path()).unwrap();
+            let first = records.of_piece(&p("Parts/Box.sc"))[0].clone();
+            let mut second = first.clone();
+            second.job = p("CAM/Parts/Box/Second.camproj");
+            second.model = p("CAM/Parts/Box/Second.sc");
+            records.jobs.insert(second.job.key(), second);
+            records.save(root.path()).unwrap();
+            queue_build(tools.workspace, "cam", &p("Parts/Box.sc"), Some("Box.sbp")).unwrap();
+            calls.lock().unwrap().clear();
+            // A refresh would put the checked-in copy back over this change.
+            let model = first.model.to_local(root.path());
+            set_read_only(&model, false).unwrap();
+            std::fs::write(&model, b"changed here").unwrap();
+            let claimed = claim(tools.workspace.server(), &runner_cfg()).unwrap().unwrap();
+            let done = run_claimed(tools, &runner_cfg(), &claimed, &quiet).unwrap();
+            assert_eq!(done.status, "failed", "{}", done.last_error);
+            assert_eq!(done.last_error, "Parts/Box.sc has 2 CAM jobs on the CAM PC. Refresh and post one of them by hand.");
+            assert!(calls.lock().unwrap().is_empty(), "the connector was called: {:?}", calls.lock().unwrap());
+            assert_eq!(std::fs::read(&model).unwrap(), b"changed here", "the model was refreshed");
+        });
+    }
+
+    #[test]
+    fn a_checked_out_shop_file_is_skipped_and_listed() {
+        let root = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        bed(&server);
+        with_tools(root.path(), &server, |tools| {
+            tools.workspace.check_out(&p("Shop/Router.cps")).unwrap();
+            queue_build(tools.workspace, "cam", &p("Parts/Box.sc"), None).unwrap();
+            let claimed = claim(tools.workspace.server(), &runner_cfg()).unwrap().unwrap();
+            let done = run_claimed(tools, &runner_cfg(), &claimed, &quiet).unwrap();
+            assert_eq!(done.status, "done", "{}", done.last_error);
+            let result = done.result.clone().unwrap();
+            assert_eq!(result["shop_checked_out"], json!(["Shop/Router.cps"]), "{result}");
+        });
+    }
+
+    #[test]
+    fn a_queued_job_the_server_lost_is_dropped() {
+        let root = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        remember(root.path(), QueuedJob { id: "gone".into(), kind: BUILD.into(), pool: "cam".into(), what: "Parts/Box.sc".into(), queued_at: now(), status: "queued".into() }).unwrap();
+        assert!(read_all(&server, root.path()).unwrap().is_empty());
+        assert!(load(root.path()).unwrap().is_empty(), "the kept list still has the job");
+        assert!(listing(&server, root.path()).unwrap().as_array().unwrap().is_empty());
+        assert!(finished(&server, root.path()).unwrap().is_empty());
     }
 
     #[test]
