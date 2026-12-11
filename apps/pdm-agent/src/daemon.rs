@@ -215,44 +215,54 @@ enum HeldBy {
     Pipe,
 }
 
-/// The answer when another agent already serves this data folder: its status, or a refusal when
-/// the answer can't be read. Another agent may start at the same moment and not answer yet, so
-/// this retries `status` for up to 10 s.
-fn already_running(ep: &Endpoint, held_by: HeldBy) -> Result<Option<Started>, Failure> {
-    let until = Instant::now() + Duration::from_secs(10);
-    loop {
-        match control(ep, "status") {
-            Ok(status) => return Ok(Some(Started::AlreadyRunning(status))),
-            Err(why) => {
-                if Instant::now() >= until {
-                    return Err(match held_by {
-                        HeldBy::Lock => Failure::Other(format!(
-                            "another PDM agent holds this data folder, but its status did not answer within 10 s ({why}). Not starting."
-                        )),
-                        HeldBy::Pipe => Failure::Other(format!("another program holds the PDM agent's pipe name and isn't the agent ({why}); not starting")),
-                    });
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(50));
+/// Decide what a `serve` that found the other holder does on this pass. `Some` means `serve` must
+/// return that answer: the other agent answered `status`, or the deadline passed. `None` means
+/// keep waiting.
+fn wait_or_report(ep: &Endpoint, until: Instant, held_by: HeldBy) -> Option<Result<Option<Started>, Failure>> {
+    match control(ep, "status") {
+        Ok(status) => Some(Ok(Some(Started::AlreadyRunning(status)))),
+        Err(why) if Instant::now() >= until => Some(Err(match held_by {
+            HeldBy::Lock => Failure::Other(format!(
+                "another PDM agent holds this data folder, but its status did not answer within 10 s ({why}). Not starting."
+            )),
+            HeldBy::Pipe => Failure::Other(format!("another program holds the PDM agent's pipe name and isn't the agent ({why}); not starting")),
+        })),
+        Err(_) => None,
     }
 }
 
 /// Run the agent until `stop`. `Ok(Some(..))` when one was already running.
 pub fn serve(ep: &Endpoint, opts: Options) -> Result<Option<Started>, Failure> {
     pipe::prepare_data_dir(&ep.data_dir).map_err(|e| Failure::Other(format!("{}: {e}", ep.data_dir.display())))?;
+    // One deadline for both waits below. A holder may start at the same moment and not answer yet.
+    let until = Instant::now() + Duration::from_secs(10);
     // One agent per data folder. The lock is held until this function ends, and it is taken before
     // the socket is touched, so only this agent can remove a stale socket. It is declared before the
-    // listener, so the listener's socket file goes first.
-    let _serve_lock = match ServeLock::take(ep) {
-        Ok(Some(lock)) => lock,
-        Ok(None) => return already_running(ep, HeldBy::Lock),
-        Err(e) => return Err(Failure::Other(format!("can't lock the PDM agent's data folder: {e}"))),
+    // listener, so the listener's socket file goes first. A `serve` that waits tries again to take
+    // the lock, so it starts when the other agent dies during its start or ends.
+    let _serve_lock = loop {
+        match ServeLock::take(ep) {
+            Ok(Some(lock)) => break lock,
+            Ok(None) => {
+                if let Some(answer) = wait_or_report(ep, until, HeldBy::Lock) {
+                    return answer;
+                }
+            }
+            Err(e) => return Err(Failure::Other(format!("can't lock the PDM agent's data folder: {e}"))),
+        }
+        std::thread::sleep(Duration::from_millis(50));
     };
-    let mut listener = match Listener::create(ep) {
-        Ok(l) => l,
-        Err(CreateError::InUse) => return already_running(ep, HeldBy::Pipe),
-        Err(CreateError::Io(e)) => return Err(Failure::Other(format!("can't create the PDM agent's pipe: {e}"))),
+    let mut listener = loop {
+        match Listener::create(ep) {
+            Ok(l) => break l,
+            Err(CreateError::InUse) => {
+                if let Some(answer) = wait_or_report(ep, until, HeldBy::Pipe) {
+                    return answer;
+                }
+            }
+            Err(CreateError::Io(e)) => return Err(Failure::Other(format!("can't create the PDM agent's pipe: {e}"))),
+        }
+        std::thread::sleep(Duration::from_millis(50));
     };
     let token = Arc::new(pipe::random_hex(32).map_err(|e| Failure::Other(e.to_string()))?);
     pipe::write_token(ep, &token).map_err(|e| Failure::Other(format!("{}: {e}", ep.token_file().display())))?;
@@ -709,6 +719,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
         let mut monitor = crate::monitor::Monitor::default();
         ws.set_lock_conventions(registry.lock_conventions());
         ws.set_design_stamp(opts.config.design_stamp_key.clone(), registry.design_stamps());
+        ws.set_design_properties(if opts.config.design_properties { registry.design_properties() } else { Vec::new() });
         log_renewals(&ws.renew_leases(), status, log);
         with(status, |s| s.last_check = Some(utc_now()));
         states.set(status, log, "ready".into(), Some(user.clone()));
@@ -822,6 +833,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
                         });
                         states.set(status, log, "ready".into(), Some(user.clone()));
                         send_waiting_cam_records(tools.workspace, log);
+                        send_waiting_properties(tools.workspace, log);
                         warn_withdrawn(tools.workspace, &mut warned_withdrawn, status, log);
                         cam_duties(&mut tools, opts.config.runner.as_ref(), &mut cam_asks, status, log);
                         if opts.config.lease_watch {
@@ -1186,6 +1198,20 @@ fn send_waiting_cam_records(ws: &Workspace, log: &Log) {
     }
 }
 
+/// On the tick, with the server answering: send the design values that wait, and log what went.
+fn send_waiting_properties(ws: &mut Workspace, log: &Log) {
+    match ws.send_waiting_properties() {
+        Ok(sent) => {
+            for (path, note) in sent {
+                if !note.pushed.is_empty() {
+                    log.line(&format!("{path}: sent the design's values to the server: {}", note.pushed.join(", ")));
+                }
+            }
+        }
+        Err(e) => log.line(&format!("the waiting design values could not be sent: {e}")),
+    }
+}
+
 /// When this runner last asked the server for a job, and whether it said the server has no jobs.
 #[derive(Default)]
 struct CamAsks {
@@ -1369,6 +1395,32 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!winner.join().unwrap(), "the agent that started served, then stopped");
+    }
+
+    /// The agent that holds the lock dies before it answers: a waiting serve takes the lock and starts.
+    #[cfg(unix)]
+    #[test]
+    fn a_serve_starts_when_the_holder_dies_during_its_start() {
+        let (data, root, server_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        drop(MemoryServer::open_dir(server_dir.path()).unwrap());
+        let ep = Endpoint::in_dir(data.path()).unwrap();
+        pipe::prepare_data_dir(&ep.data_dir).unwrap();
+        let lock = ServeLock::take(&ep).unwrap().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1000));
+            drop(lock);
+        });
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let opts = options(root.path(), Source::Dev(server_dir.path().to_path_buf()), Arc::new(MemoryTokenStore::default()), &asked);
+        let theirs = ep.clone();
+        let h = std::thread::spawn(move || matches!(serve(&theirs, opts), Ok(None)));
+        let until = Instant::now() + Duration::from_secs(8);
+        while control(&ep, "status").is_err() {
+            assert!(Instant::now() < until, "no agent started within 8 s, although the lock was free after 1 s");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(control(&ep, "stop").unwrap()["stopping"], true);
+        assert!(h.join().unwrap(), "the waiting serve served, then stopped");
     }
 
     /// Through the real pipe: the agent starts, answers MCP, asks before a change, refuses a

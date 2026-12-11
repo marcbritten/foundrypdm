@@ -445,6 +445,7 @@ mod tests {
             sha256: sha256_bytes(bytes),
             checked_out,
             design: pdm_agent_core::store::DesignRecord::Unknown,
+            properties: Default::default(),
         });
     }
 

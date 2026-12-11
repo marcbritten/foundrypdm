@@ -17,14 +17,18 @@ use crate::fsutil::{replace_file, replace_file_keeping_old, set_read_only};
 use crate::hash::{sha256_bytes, sha256_file};
 use crate::lock::{LockConvention, LockState, now_secs};
 use crate::paths::{ProjectPath, same_file};
+use crate::props::{Conflict, DESCRIPTION, DesignProperties, PART_NUMBER, Side};
 use crate::registry::Registry;
-use crate::server::{Holder, Item, Link, Server, ServerError, Version};
+use crate::server::{Holder, Item, ItemFields, Link, Server, ServerError, Version};
 use crate::stamp::{DesignStamp, StampRead};
 use crate::store::{DesignRecord, LocalFile, State};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+mod design_props;
+pub use design_props::{KeyView, PropertiesView, PropertyNote};
 
 /// The folder under `.pdm-agent/` that keeps the changed files a discard moved aside.
 pub const RECOVERED_DIR: &str = "recovered";
@@ -57,6 +61,12 @@ pub enum WorkspaceError {
     OtherDesign { path: ProjectPath, why: String },
     /// The design's stamp couldn't be read, or couldn't be written when adding.
     Stamp { path: ProjectPath, why: String },
+    /// Design properties changed in the design and on the server, and the user did not choose
+    /// which value to keep. Nothing was checked in.
+    PropertyConflict { path: ProjectPath, conflicts: Vec<Conflict> },
+    /// The design's part number is another item's, and it follows an expression, so the agent
+    /// can't change it. Nothing was added.
+    PartNumberTaken { path: ProjectPath, number: String },
     Missing(ProjectPath),
     /// A lease change that the file's state or the lease doesn't allow. Nothing was changed on the
     /// server, with one exception: a take-over released the lease on the other computer, and the
@@ -101,6 +111,19 @@ impl fmt::Display for WorkspaceError {
                 "{path} isn't the design it was checked out as: {why}. Nothing was checked in. If it really is the next version of {path}, check it in with `pdm-agent checkin \"{path}\" --other-design`"
             ),
             Stamp { path, why } => write!(f, "{path}: the PDM stamp in the design: {why}"),
+            PropertyConflict { path, conflicts } => {
+                let list: Vec<String> =
+                    conflicts.iter().map(|c| format!("{} (design \"{}\", server \"{}\")", c.key, c.design, c.server)).collect();
+                write!(
+                    f,
+                    "{path}: these design properties changed in the design and on the server: {}. Nothing was checked in. Choose which value to keep, then check in again",
+                    list.join(", ")
+                )
+            }
+            PartNumberTaken { path, number } => write!(
+                f,
+                "{path}: part number {number} is another item's, and the design's part number follows an expression, so the agent can't change it. Change the expression, then add again. Nothing was added"
+            ),
             Unsaved { path, document, connector } => {
                 write!(f, "{path} has unsaved changes in {connector} (\"{document}\"); save it, then check it in")
             }
@@ -138,6 +161,8 @@ pub struct CheckedOut {
     /// The local file held changes made on version `n`, older than the current one. They were
     /// kept, and check-in will be refused as a stale base until they are merged.
     pub kept_changes_from: Option<u32>,
+    /// What the design property step did.
+    pub properties: PropertyNote,
 }
 
 /// What a check-in did.
@@ -146,6 +171,17 @@ pub enum CheckIn {
     NewVersion(Version),
     /// The file was the same as its version: no new version, the lease was given back (unless kept).
     Unchanged,
+}
+
+/// The choice of which side keeps a design property that changed on both sides: it gets the
+/// conflicts, and answers the side to keep for each key (`None` stops the check-in).
+pub type Chooser<'a> = dyn FnMut(&ProjectPath, &[Conflict]) -> Option<BTreeMap<String, Side>> + 'a;
+
+/// What a check-in did, with its design property step.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckedIn {
+    pub result: CheckIn,
+    pub properties: PropertyNote,
 }
 
 /// What [`Workspace::put_generated`] did.
@@ -281,6 +317,10 @@ pub struct Status {
     pub server_number: Option<u32>,
     /// Someone else holds the lease.
     pub leased_by: Option<Holder>,
+    /// Design property keys whose design text waits to go to the server.
+    pub properties_to_send: Vec<String>,
+    /// Design property keys whose server text waits to go into the design.
+    pub properties_to_write: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,6 +345,8 @@ pub struct Workspace<'s> {
     /// The design stamp key and the connectors' stamp readers and writers ([`crate::stamp`]).
     stamp_key: Option<String>,
     stamps: Vec<Arc<dyn DesignStamp>>,
+    /// The design property readers and writers ([`design_props`]). Empty when the step is off.
+    design_props: Vec<Arc<dyn DesignProperties>>,
 }
 
 /// How often a long-running agent (the MCP server) renews its leases. The server's leases last
@@ -376,6 +418,7 @@ impl<'s> Workspace<'s> {
             last_renewal: None,
             stamp_key: None,
             stamps: Vec::new(),
+            design_props: Vec::new(),
         })
     }
 
@@ -448,7 +491,7 @@ impl<'s> Workspace<'s> {
     /// record, or no local file, means no edits.
     pub fn has_local_edits(&self, path: &ProjectPath) -> Result<bool> {
         let Some(lf) = self.state.get(path) else { return Ok(false) };
-        Ok(self.local_sha(path)?.is_some_and(|sha| sha != lf.sha256))
+        Ok(self.local_sha(path)?.is_some_and(|sha| Self::user_edit(lf, &sha)))
     }
 
     /// Whether a check-out that the server no longer holds may end here, as
@@ -486,8 +529,17 @@ impl<'s> Workspace<'s> {
             return Err(WorkspaceError::LeaseRefused { path: path.clone(), why });
         }
         let local = self.local_path(path);
-        set_read_only(&local, true)?;
-        self.state.put(LocalFile { checked_out: false, ..lf });
+        // Only the agent's own pull differs from the version: the version goes back first.
+        if local.is_file() && self.local_sha(path)?.is_some_and(|sha| sha != lf.sha256) {
+            let version = self.server.version_of(&lf.item, &lf.version)?;
+            self.download_to(path, &version, false)?;
+            self.placed_again(path);
+        }
+        if local.is_file() {
+            set_read_only(&local, true)?;
+        }
+        let current = self.state.get(path).cloned().unwrap_or_else(|| lf.clone());
+        self.state.put(LocalFile { checked_out: false, ..current });
         self.save_state()?;
         self.get_latest(path)
     }
@@ -558,17 +610,6 @@ impl<'s> Workspace<'s> {
     /// Whether files like `path` get the PDM's design stamp.
     pub fn stamps(&self, path: &ProjectPath) -> bool {
         self.stamper(path).is_some()
-    }
-
-    /// The stamp in the local copy of `path`, as a record.
-    fn design_of_local(&self, path: &ProjectPath) -> DesignRecord {
-        match self.stamper(path) {
-            Some((key, stamp)) => match std::fs::read(self.local_path(path)) {
-                Ok(bytes) => stamp.read(&bytes, &key).into(),
-                Err(_) => DesignRecord::Unknown,
-            },
-            None => DesignRecord::Unknown,
-        }
     }
 
     /// Write `id` into the local design and check it reads back.
@@ -717,7 +758,12 @@ impl<'s> Workspace<'s> {
     /// Record the local copy of `path` as `version` (the file is that version now), with the
     /// design stamp it carries.
     fn record(&mut self, path: &ProjectPath, version: &Version, checked_out: bool) {
-        let design = self.design_of_local(path);
+        let bytes = std::fs::read(self.local_path(path)).ok();
+        let design = match (self.stamper(path), bytes.as_deref()) {
+            (Some((key, stamp)), Some(bytes)) => stamp.read(bytes, &key).into(),
+            _ => DesignRecord::Unknown,
+        };
+        let properties = self.recorded_properties(path, bytes.as_deref());
         self.state.put(LocalFile {
             path: path.clone(),
             item: version.item.clone(),
@@ -726,17 +772,31 @@ impl<'s> Workspace<'s> {
             sha256: version.sha256.clone(),
             checked_out,
             design,
+            properties,
         });
     }
 
     /// Put a local file under the PDM as a new item, version 1. It becomes read-only.
     pub fn add(&mut self, path: &ProjectPath) -> Result<Item> {
+        self.add_with_note(path).map(|(item, _)| item)
+    }
+
+    /// [`Workspace::add`], with what the design property step did.
+    pub fn add_with_note(&mut self, path: &ProjectPath) -> Result<(Item, PropertyNote)> {
         if self.state.get(path).is_some() || self.server.find(path)?.is_some() {
             return Err(WorkspaceError::AlreadyInPdm(path.clone()));
         }
         let local = self.local_path(path);
         if !local.is_file() {
             return Err(WorkspaceError::Missing(path.clone()));
+        }
+        let mut note = PropertyNote::default();
+        if let Some(p) = self.props_for(path) {
+            // A design whose properties don't read is added as before, without them.
+            match p.read(&std::fs::read(&local)?) {
+                Ok(_) => return self.add_copying(path, p),
+                Err(why) => note.notes.push(format!("The design properties don't read ({why}). The design was added without them.")),
+            }
         }
         // A new item is a new design: a new stamp, replacing any a Save As copied in. Written
         // before the upload, so version 1 carries it.
@@ -748,7 +808,7 @@ impl<'s> Workspace<'s> {
         self.record(path, &item.current, false);
         set_read_only(&local, true)?;
         self.save_state()?;
-        Ok(item)
+        Ok((item, note))
     }
 
     /// Put a file that the agent makes (a part of a model split) into the PDM at `path`, with
@@ -771,10 +831,31 @@ impl<'s> Workspace<'s> {
                 return Err(WorkspaceError::Untracked(path.clone()));
             }
             replace_file(&local, bytes, false)?;
-            return match self.server.add(path, bytes, &self.holder, links) {
+            // The design's description and part number go into the create call, when they are free.
+            let mut fields = ItemFields::default();
+            if let Some(d) = self.props_for(path).and_then(|p| p.read(bytes).ok()) {
+                let description = d.get(DESCRIPTION);
+                if !description.is_empty() {
+                    fields.description = Some(description.to_string());
+                }
+                let number = d.get(PART_NUMBER);
+                if !number.is_empty() && !matches!(self.server.part_number_taken(number), Ok(true)) {
+                    fields.part_number = Some(number.to_string());
+                }
+            }
+            let mut added = self.server.add_numbered(path, &self.holder, links, &fields, &mut |_: &str| Ok::<Vec<u8>, String>(bytes.to_vec()));
+            if let Some(number) = fields.part_number.clone() {
+                let exists = matches!(&added, Err(ServerError::Exists(_)));
+                if added.is_err() && !exists && matches!(self.server.part_number_taken(&number), Ok(true)) {
+                    fields.part_number = None;
+                    added = self.server.add_numbered(path, &self.holder, links, &fields, &mut |_: &str| Ok::<Vec<u8>, String>(bytes.to_vec()));
+                }
+            }
+            return match added {
                 Ok(item) => {
                     self.record(path, &item.current, false);
                     set_read_only(&local, true)?;
+                    self.after_add(path, item.current.number, true);
                     self.save_state()?;
                     Ok(Generated::Added(item))
                 }
@@ -815,6 +896,8 @@ impl<'s> Workspace<'s> {
         if local.exists() {
             self.ensure_not_open(path)?;
         }
+        // A generated part only sends its values: the agent never writes into its bytes.
+        let plan = self.plan_check_in(path, bytes, true, &mut |_, _| None)?;
         self.server.check_out(&item.id, &self.holder)?;
         let version = match self.server.check_in(&item.id, &item.current.id, bytes, &self.holder, links, false) {
             Ok(version) => version,
@@ -825,6 +908,7 @@ impl<'s> Workspace<'s> {
         };
         replace_file(&local, bytes, true)?;
         self.record(path, &version, false);
+        self.finish_check_in(path, plan, version.number);
         self.save_state()?;
         Ok(Generated::NewVersion(version))
     }
@@ -837,7 +921,7 @@ impl<'s> Workspace<'s> {
                 if lf.checked_out {
                     return Err(WorkspaceError::CheckedOut(path.clone()));
                 }
-                if self.local_sha(path)?.is_some_and(|sha| sha != lf.sha256) {
+                if self.local_sha(path)?.is_some_and(|sha| Self::user_edit(&lf, &sha)) {
                     return Err(WorkspaceError::ChangedWithoutCheckOut(path.clone()));
                 }
             }
@@ -853,6 +937,7 @@ impl<'s> Workspace<'s> {
             self.download_to(path, &item.current, true)?;
         }
         self.record(path, &item.current, false);
+        self.after_get_latest(path);
         self.fetch_links(&item.current, &mut BTreeSet::new())?;
         self.save_state()?;
         Ok(item.current)
@@ -861,12 +946,26 @@ impl<'s> Workspace<'s> {
     /// Take the lease and make the local copy writable at the current version.
     pub fn check_out(&mut self, path: &ProjectPath) -> Result<CheckedOut> {
         let item = self.server.find(path)?.ok_or_else(|| WorkspaceError::NotInPdm(path.clone()))?;
+        // The agent's own pull is not a change of the user's: the version goes back, and the pull
+        // runs again below. This stops a false `kept_changes_from`. When the version can't go
+        // back (the design is open), the file stays as it is and counts as kept changes.
+        let local_now = self.local_sha(path)?;
+        let version_back = match (self.state.get(path), local_now.as_deref()) {
+            (Some(lf), Some(sha)) if lf.properties.pulled_sha.as_deref() == Some(sha) && sha != lf.sha256 => Some(lf.clone()),
+            _ => None,
+        };
+        if let Some(lf) = version_back
+            && let Ok(version) = self.server.version_of(&lf.item, &lf.version)
+            && self.download_to(path, &version, !lf.checked_out).is_ok()
+        {
+            self.placed_again(path);
+        }
         let existing = self.state.get(path).cloned();
         let local_sha = self.local_sha(path)?;
         let changed = matches!((&existing, &local_sha), (Some(lf), Some(sha)) if *sha != lf.sha256);
         if let Some(lf) = &existing
             && !lf.checked_out
-            && changed
+            && local_sha.as_deref().is_some_and(|sha| Self::user_edit(lf, sha))
         {
             return Err(WorkspaceError::ChangedWithoutCheckOut(path.clone()));
         }
@@ -902,14 +1001,19 @@ impl<'s> Workspace<'s> {
                 self.record(path, &item.current, true);
             }
         }
+        let properties = self.after_check_out(path, existing.as_ref().is_some_and(|lf| lf.checked_out));
+        self.save_state()?;
         self.fetch_links(&item.current, &mut BTreeSet::new())?;
         self.save_state()?;
-        Ok(CheckedOut { path: local, number: item.current.number, kept_changes_from })
+        Ok(CheckedOut { path: local, number: item.current.number, kept_changes_from, properties })
     }
 
     /// Upload the local file as a new version and make it read-only again (unless `keep`).
     /// `confirm_saved` is asked only when no connector can tell whether the file is saved; it
     /// gets the file and the reason, and answers whether the user confirms it is saved.
+    /// A design property that changed on both sides stops the check-in with
+    /// [`WorkspaceError::PropertyConflict`]: this short form never chooses for the user (see
+    /// [`Workspace::check_in_choosing`]).
     pub fn check_in(
         &mut self,
         path: &ProjectPath,
@@ -917,6 +1021,19 @@ impl<'s> Workspace<'s> {
         confirm_saved: &mut dyn FnMut(&Path, &str) -> bool,
         keep: bool,
     ) -> Result<CheckIn> {
+        self.check_in_choosing(path, registry, confirm_saved, keep, &mut |_, _| None).map(|c| c.result)
+    }
+
+    /// [`Workspace::check_in`], where `choose` settles design properties that changed on both
+    /// sides (`None`, or a map that leaves a key out, stops the check-in, and nothing changes).
+    pub fn check_in_choosing(
+        &mut self,
+        path: &ProjectPath,
+        registry: &mut Registry,
+        confirm_saved: &mut dyn FnMut(&Path, &str) -> bool,
+        keep: bool,
+        choose: &mut Chooser<'_>,
+    ) -> Result<CheckedIn> {
         let lf = self.state.get(path).cloned().ok_or_else(|| WorkspaceError::NotInPdm(path.clone()))?;
         if !lf.checked_out {
             return Err(WorkspaceError::NotCheckedOut(path.clone()));
@@ -934,15 +1051,28 @@ impl<'s> Workspace<'s> {
                 }
             }
         }
-        let bytes = std::fs::read(&local)?;
+        let mut bytes = std::fs::read(&local)?;
+        // Another design copied over the file is refused before the agent asks about its
+        // properties or writes into it.
+        if sha256_bytes(&bytes) != lf.sha256 {
+            self.check_design(path, &lf, &bytes)?;
+        }
+        let plan = self.plan_check_in(path, &bytes, false, choose)?;
+        if let Some(written) = &plan.bytes {
+            bytes = written.clone();
+        }
+        // The plan can change the record, so it is read again.
+        let lf = self.state.get(path).cloned().ok_or_else(|| WorkspaceError::NotInPdm(path.clone()))?;
         if sha256_bytes(&bytes) == lf.sha256 {
             if !keep {
                 self.server.release(&lf.item, &self.holder)?;
                 set_read_only(&local, true)?;
             }
+            let number = lf.number;
             self.state.put(LocalFile { checked_out: keep, ..lf });
+            let properties = self.finish_check_in(path, plan, number);
             self.save_state()?;
-            return Ok(CheckIn::Unchanged);
+            return Ok(CheckedIn { result: CheckIn::Unchanged, properties });
         }
         self.check_design(path, &lf, &bytes)?;
         let version = self.server.check_in(&lf.item, &lf.version, &bytes, &self.holder, &[], keep)?;
@@ -950,8 +1080,9 @@ impl<'s> Workspace<'s> {
         if !keep {
             set_read_only(&local, true)?;
         }
+        let properties = self.finish_check_in(path, plan, version.number);
         self.save_state()?;
-        Ok(CheckIn::NewVersion(version))
+        Ok(CheckedIn { result: CheckIn::NewVersion(version), properties })
     }
 
     /// Give the lease back. Local changes are an error unless `discard`, which puts the version
@@ -965,6 +1096,13 @@ impl<'s> Workspace<'s> {
         let kept = match self.local_sha(path)? {
             Some(sha) if sha == lf.sha256 => {
                 set_read_only(&self.local_path(path), true)?;
+                None
+            }
+            // Only the agent's own pull changed it: the version goes back, with no recovered copy.
+            Some(sha) if lf.properties.pulled_sha.as_deref() == Some(sha.as_str()) => {
+                let version = self.server.version_of(&lf.item, &lf.version)?;
+                self.download_to(path, &version, true)?;
+                self.placed_again(path);
                 None
             }
             Some(_) if !discard => return Err(WorkspaceError::LocalChanges(path.clone())),
@@ -981,11 +1119,13 @@ impl<'s> Workspace<'s> {
                     }
                     return Err(e.into());
                 }
+                self.placed_again(path);
                 Some(keep_to)
             }
             None => {
                 let version = self.server.version_of(&lf.item, &lf.version)?;
                 self.download_to(path, &version, true)?;
+                self.placed_again(path);
                 None
             }
         };
@@ -1001,7 +1141,8 @@ impl<'s> Workspace<'s> {
     /// Give the lease back and record the file as not checked out. Saves the state.
     fn release_and_forget(&mut self, lf: &LocalFile) -> Result<()> {
         self.server.release(&lf.item, &self.holder)?;
-        self.state.put(LocalFile { checked_out: false, ..lf.clone() });
+        let current = self.state.get(&lf.path).cloned().unwrap_or_else(|| lf.clone());
+        self.state.put(LocalFile { checked_out: false, ..current });
         self.save_state()?;
         Ok(())
     }
@@ -1030,6 +1171,8 @@ impl<'s> Workspace<'s> {
                 number: lf.number,
                 server_number,
                 leased_by,
+                properties_to_send: lf.properties.push.keys().cloned().collect(),
+                properties_to_write: lf.properties.pull.keys().cloned().collect(),
             });
         }
         Ok(out)
