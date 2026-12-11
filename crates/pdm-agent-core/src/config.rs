@@ -823,6 +823,16 @@ extensions = ["crv"]
     }
 
     #[test]
+    fn a_file_with_a_byte_order_mark_reads() {
+        // Notepad on Windows can save a UTF-8 file with a byte order mark.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("agent.toml");
+        std::fs::write(&file, "\u{feff}[[connector]]\nid = \"drawings\"\nkind = \"files\"\nextensions = [\"pdf\"]\n").unwrap();
+        let c = AgentConfig::load(&file).unwrap();
+        assert_eq!(c.connectors[0].id, "drawings");
+    }
+
+    #[test]
     fn a_tilde_is_the_users_own_folder() {
         let home = if cfg!(windows) { Path::new(r"C:\Users\pe") } else { Path::new("/home/pe") };
         let c = AgentConfig::from_toml_with_home(
