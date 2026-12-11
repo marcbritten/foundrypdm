@@ -208,12 +208,33 @@ pub enum Started {
     AlreadyRunning(Value),
 }
 
+/// Which check found the other holder: the data folder lock, or the pipe name.
+#[derive(Clone, Copy)]
+enum HeldBy {
+    Lock,
+    Pipe,
+}
+
 /// The answer when another agent already serves this data folder: its status, or a refusal when
-/// the answer can't be read.
-fn already_running(ep: &Endpoint) -> Result<Option<Started>, Failure> {
-    match control(ep, "status") {
-        Ok(status) => Ok(Some(Started::AlreadyRunning(status))),
-        Err(why) => Err(Failure::Other(format!("another program holds the PDM agent's pipe name and isn't the agent ({why}); not starting"))),
+/// the answer can't be read. Another agent may start at the same moment and not answer yet, so
+/// this retries `status` for up to 10 s.
+fn already_running(ep: &Endpoint, held_by: HeldBy) -> Result<Option<Started>, Failure> {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        match control(ep, "status") {
+            Ok(status) => return Ok(Some(Started::AlreadyRunning(status))),
+            Err(why) => {
+                if Instant::now() >= until {
+                    return Err(match held_by {
+                        HeldBy::Lock => Failure::Other(format!(
+                            "another PDM agent holds this data folder, but its status did not answer within 10 s ({why}). Not starting."
+                        )),
+                        HeldBy::Pipe => Failure::Other(format!("another program holds the PDM agent's pipe name and isn't the agent ({why}); not starting")),
+                    });
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -225,12 +246,12 @@ pub fn serve(ep: &Endpoint, opts: Options) -> Result<Option<Started>, Failure> {
     // listener, so the listener's socket file goes first.
     let _serve_lock = match ServeLock::take(ep) {
         Ok(Some(lock)) => lock,
-        Ok(None) => return already_running(ep),
+        Ok(None) => return already_running(ep, HeldBy::Lock),
         Err(e) => return Err(Failure::Other(format!("can't lock the PDM agent's data folder: {e}"))),
     };
     let mut listener = match Listener::create(ep) {
         Ok(l) => l,
-        Err(CreateError::InUse) => return already_running(ep),
+        Err(CreateError::InUse) => return already_running(ep, HeldBy::Pipe),
         Err(CreateError::Io(e)) => return Err(Failure::Other(format!("can't create the PDM agent's pipe: {e}"))),
     };
     let token = Arc::new(pipe::random_hex(32).map_err(|e| Failure::Other(e.to_string()))?);
@@ -1287,6 +1308,59 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(h.join().unwrap(), "serve ended cleanly");
+    }
+
+    /// Four `serve` calls at once: one agent starts, and the other three report it as running.
+    #[cfg(unix)]
+    #[test]
+    fn four_serves_at_once_start_one_agent() {
+        let (data, root, server_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        drop(MemoryServer::open_dir(server_dir.path()).unwrap());
+        let ep = Endpoint::in_dir(data.path()).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let store = Arc::new(MemoryTokenStore::default());
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut threads: Vec<std::thread::JoinHandle<bool>> = Vec::new();
+        for _ in 0..4 {
+            let (theirs, barrier) = (ep.clone(), Arc::clone(&barrier));
+            let opts = options(root.path(), Source::Dev(server_dir.path().to_path_buf()), store.clone(), &asked);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                match serve(&theirs, opts) {
+                    Ok(Some(Started::AlreadyRunning(_))) => true,
+                    Ok(None) => false,
+                    Err(Failure::Other(m)) => panic!("serve failed: {m}"),
+                    Err(_) => panic!("serve failed"),
+                }
+            }));
+        }
+
+        // Wait for the one agent that won, then for the three that lost.
+        let until = Instant::now() + Duration::from_secs(30);
+        while control(&ep, "status").is_err() {
+            assert!(Instant::now() < until, "no agent started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        state_becomes(&ep, |s| s == "ready");
+        let until = Instant::now() + Duration::from_secs(30);
+        while threads.iter().filter(|h| h.is_finished()).count() < 3 {
+            assert!(Instant::now() < until, "three serves didn't return");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(threads.iter().filter(|h| h.is_finished()).count(), 3, "exactly three serves returned");
+        let winner = threads.iter().position(|h| !h.is_finished()).unwrap();
+        let winner = threads.remove(winner);
+        for h in threads {
+            assert!(h.join().unwrap(), "a serve that lost the start reports AlreadyRunning");
+        }
+
+        assert_eq!(control(&ep, "stop").unwrap()["stopping"], true);
+        let until = Instant::now() + Duration::from_secs(30);
+        while !winner.is_finished() {
+            assert!(Instant::now() < until, "the agent didn't stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!winner.join().unwrap(), "the agent that started served, then stopped");
     }
 
     /// Through the real pipe: the agent starts, answers MCP, asks before a change, refuses a

@@ -174,28 +174,32 @@ pub fn prepare_data_dir(dir: &Path) -> io::Result<()> {
 #[cfg(unix)]
 pub fn write_token(ep: &Endpoint, token: &str) -> io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let path = ep.token_file();
     match std::fs::symlink_metadata(&path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(io::Error::other(format!("{} is a link; not writing the token through it", path.display())));
             }
-            if meta.mode() & 0o777 != 0o600 {
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-            }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
     // O_NOFOLLOW: a link that appears after the check above is an error, not a write elsewhere.
+    // The file is not truncated on open. It is cut to length after its mode is set.
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
-        .truncate(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::other(format!("{} isn't a plain file; not writing the token to it", path.display())));
+    }
+    // The mode is set on the opened file, so a link that appears after the check can't have its
+    // target's mode changed.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.set_len(0)?;
     file.write_all(token.as_bytes())
 }
 
@@ -1109,6 +1113,20 @@ mod tests {
             write_token(&ep, "new").unwrap();
             assert_eq!(mode_of(&ep.token_file()), 0o600);
             assert_eq!(ep.read_token().unwrap(), "new");
+        }
+
+        #[test]
+        fn a_token_link_is_refused_and_its_target_keeps_its_mode() {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = endpoint(&dir);
+            let other = tempfile::tempdir().unwrap();
+            let target = other.path().join("target");
+            std::fs::write(&target, "keep").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::os::unix::fs::symlink(&target, ep.token_file()).unwrap();
+            assert!(write_token(&ep, "x").is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+            assert_eq!(mode_of(&target), 0o644);
         }
 
         #[test]
