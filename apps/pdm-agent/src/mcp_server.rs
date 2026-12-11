@@ -21,9 +21,11 @@ use pdm_agent_core::connector::{ConnectorStatus, Operation};
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::registry::Registry;
 use pdm_agent_core::server::Item;
-use pdm_agent_core::workspace::{CheckIn, LocalState, Workspace};
+use pdm_agent_core::props::{Conflict, Side, Step};
+use pdm_agent_core::workspace::{CheckIn, LocalState, PropertiesView, Workspace, WorkspaceError};
 use pdm_agent_mcp_lite::server::{Handler, Tool, ToolOutput};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 /// The note that `pdm_bom` and `pdm_where_used` add when the PDM server keeps no version links.
@@ -253,6 +255,18 @@ impl PdmTools<'_, '_> {
         }
     }
 
+    /// The keys that changed in the design and on the server, with both texts, as the properties view
+    /// shows them. A key with no text on one side is not a conflict to show.
+    fn properties_in_conflict(&self, path: &ProjectPath) -> Result<Vec<Conflict>, String> {
+        let view = self.workspace.properties_view(path).map_err(|e| e.to_string())?;
+        Ok(view
+            .keys
+            .iter()
+            .filter(|k| k.step == Some(Step::Conflict))
+            .filter_map(|k| Some(Conflict { key: k.key.clone(), design: k.design.clone()?, server: k.server.clone()? }))
+            .collect())
+    }
+
     /// Writes each file, then adds it to the PDM, stopping at the first failure. `written` gets every
     /// file this call wrote (before the write, so a partial file counts); `added` gets each item.
     fn write_and_add(&mut self, plan: Vec<(ProjectPath, Vec<u8>)>, written: &mut Vec<ProjectPath>, added: &mut Vec<Item>) -> Result<(), String> {
@@ -293,6 +307,8 @@ impl PdmTools<'_, '_> {
                             "checked_out": s.checked_out,
                             "local": match s.local { LocalState::Unchanged => "unchanged", LocalState::Changed => "changed", LocalState::Missing => "missing" },
                             "checked_out_by_someone_else": s.leased_by.as_ref().map(ToString::to_string),
+                            "properties_to_send": s.properties_to_send,
+                            "properties_to_write": s.properties_to_write,
                         })
                     })
                     .collect();
@@ -313,6 +329,7 @@ impl PdmTools<'_, '_> {
                 v["links"] = json!(item.current.links.len());
                 Ok(v)
             }),
+            "pdm_properties" => self.path(args).and_then(|p| self.workspace.properties_view(&p).map(|view| properties_json(&view)).map_err(|e| e.to_string())),
             "pdm_history" => self.path(args).and_then(|p| {
                 let item = self.item(&p)?;
                 let versions = self.workspace.server().versions(&item.id).map_err(|e| e.to_string())?;
@@ -451,14 +468,19 @@ impl PdmTools<'_, '_> {
         Some(match name {
             "pdm_add" => self.path(args).and_then(|p| {
                 let stamp = if self.workspace.stamps(&p) { " The agent first writes its PDM stamp into the design." } else { "" };
-                self.ask(format!("Add {p} to the PDM as a new item?{stamp}"), by)?;
-                let item = self.workspace.add(&p).map_err(|e| e.to_string())?;
-                Ok(json!({"added": p.as_str(), "item": item.id, "version": 1}))
+                let props = if self.workspace.copies_properties(&p) {
+                    " It sends the design's part number, description and design properties to the server, and writes the server's part number into the design when the design has none."
+                } else {
+                    ""
+                };
+                self.ask(format!("Add {p} to the PDM as a new item?{stamp}{props}"), by)?;
+                let (item, note) = self.workspace.add_with_note(&p).map_err(|e| e.to_string())?;
+                Ok(json!({"added": p.as_str(), "item": item.id, "version": 1, "properties": note.lines()}))
             }),
             "pdm_check_out" => self.path(args).and_then(|p| {
                 self.ask(format!("Check out {p} (it becomes writable, and nobody else can check it in)?"), by)?;
                 let out = self.workspace.check_out(&p).map_err(|e| e.to_string())?;
-                Ok(json!({"checked_out": p.as_str(), "version": out.number, "file": out.path.display().to_string(), "kept_changes_from_version": out.kept_changes_from}))
+                Ok(json!({"checked_out": p.as_str(), "version": out.number, "file": out.path.display().to_string(), "kept_changes_from_version": out.kept_changes_from, "properties": out.properties.lines()}))
             }),
             "pdm_take_over" => self.path(args).and_then(|p| {
                 let from = match self.workspace.lease_seen(&p) {
@@ -472,15 +494,47 @@ impl PdmTools<'_, '_> {
             }),
             "pdm_check_in" => self.path(args).and_then(|p| {
                 let keep = flag("keep_checked_out");
-                self.ask(format!("Check in {p} as a new version{}?", if keep { ", keeping it checked out" } else { "" }), by)?;
+                let choice = match args.get("properties") {
+                    None => None,
+                    Some(Value::String(s)) if s == "design" => Some(Side::Design),
+                    Some(Value::String(s)) if s == "server" => Some(Side::Server),
+                    Some(_) => return Err("`properties` is `design` or `server`".into()),
+                };
+                let mut question = format!("Check in {p} as a new version{}?", if keep { ", keeping it checked out" } else { "" });
+                // An MCP call's Allow prompt shows each key that changed on both sides, with both texts and the side that wins.
+                let shown = if by == Caller::Mcp && choice.is_some() && self.workspace.copies_properties(&p) { self.properties_in_conflict(&p)? } else { Vec::new() };
+                if let (Some(side), false) = (choice, shown.is_empty()) {
+                    let who = if side == Side::Design { "design's" } else { "server's" };
+                    let lines: Vec<String> = shown.iter().map(|c| format!("{}: design \"{}\", server \"{}\"", c.key, c.design, c.server)).collect();
+                    question.push_str(&format!("\n\nDesign properties that changed in both places keep the {who} value:\n{}", lines.join("\n")));
+                }
+                self.ask(question, by)?;
                 let approver = &self.approver;
                 let mut confirm = |file: &Path, why: &str| {
                     let question = format!("Is {} saved?\n\nThe agent can't tell ({why}). Answer Yes only if it is saved.", pdm_agent_core::paths::for_display(file));
                     if by == Caller::User { approver.confirm(&question) } else { approver.approve(&question) }
                 };
-                match self.workspace.check_in(&p, self.registry, &mut confirm, keep).map_err(|e| e.to_string())? {
-                    CheckIn::NewVersion(v) => Ok(json!({"checked_in": p.as_str(), "version": v.number})),
-                    CheckIn::Unchanged => Ok(json!({"checked_in": p.as_str(), "unchanged": true})),
+                let mut choose = |_: &ProjectPath, conflicts: &[Conflict]| -> Option<BTreeMap<String, Side>> {
+                    match by {
+                        Caller::User => choose_on_desktop(approver.as_ref(), &p, conflicts),
+                        Caller::Mcp => mcp_choice(choice, &shown, conflicts),
+                    }
+                };
+                let checked = self.workspace.check_in_choosing(&p, self.registry, &mut confirm, keep, &mut choose).map_err(|e| {
+                    let text = e.to_string();
+                    if by == Caller::Mcp && matches!(e, WorkspaceError::PropertyConflict { .. }) {
+                        format!(
+                            "{}. Call pdm_check_in again with properties: \"design\" or \"server\". Each choice is the user's: ask the user which value to keep.",
+                            text.trim_end_matches('.')
+                        )
+                    } else {
+                        text
+                    }
+                })?;
+                let lines = checked.properties.lines();
+                match checked.result {
+                    CheckIn::NewVersion(v) => Ok(json!({"checked_in": p.as_str(), "version": v.number, "properties": lines})),
+                    CheckIn::Unchanged => Ok(json!({"checked_in": p.as_str(), "unchanged": true, "properties": lines})),
                 }
             }),
             "pdm_undo_check_out" => self.path(args).and_then(|p| {
@@ -759,6 +813,12 @@ pub fn tool_list() -> Vec<Tool> {
         tool("pdm_status", "Every local copy: version, the server's version, checked out, changed.", schema(json!({}), &[]), true),
         tool("pdm_search", "Items whose project path contains the text.", schema(json!({"query": {"type": "string"}}), &[]), true),
         tool("pdm_item", "One item: current version, who has it checked out, the local copy.", schema(p(), &["path"]), true),
+        tool(
+            "pdm_properties",
+            "One item's design properties: the design's text, the server's text, the last agreed text, and what the next check-out or check-in does with each key.",
+            schema(p(), &["path"]),
+            true,
+        ),
         tool("pdm_history", "Every kept version of an item.", schema(p(), &["path"]), true),
         tool("pdm_bom", "What the item's current version uses (linked parts and their versions).", schema(p(), &["path"]), true),
         tool("pdm_where_used", "Items whose current version uses this item.", schema(p(), &["path"]), true),
@@ -903,8 +963,15 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         tool(
             "pdm_check_in",
-            "Check in a checked-out item as a new version. Refused while its program has unsaved changes. Asks the user.",
-            schema(json!({"path": path_arg(), "keep_checked_out": {"type": "boolean"}}), &["path"]),
+            "Check in a checked-out item as a new version. Refused while its program has unsaved changes. Asks the user. If design properties changed in the design and on the server, an MCP call is refused with the keys and both values. Call again with properties.",
+            schema(
+                json!({
+                    "path": path_arg(),
+                    "keep_checked_out": {"type": "boolean"},
+                    "properties": {"type": "string", "enum": ["design", "server"], "description": "For design properties that changed in the design and on the server: keep the design's value or the server's value for every such key. Only after a check-in was refused for them."}
+                }),
+                &["path"],
+            ),
             false,
         ),
         tool(
@@ -978,6 +1045,76 @@ impl Handler for NotReady {
 }
 
 
+/// The step's name in `pdm_properties`: "same", "push", "pull" or "ask".
+fn step_name(step: Step) -> &'static str {
+    match step {
+        Step::Agree => "same",
+        Step::Push => "push",
+        Step::Pull => "pull",
+        Step::Conflict => "ask",
+    }
+}
+
+/// `pdm_properties`' answer for one item's design properties.
+fn properties_json(view: &PropertiesView) -> Value {
+    json!({
+        "path": view.path.as_str(),
+        "on": view.on,
+        "keys": view.keys.iter().map(|k| json!({
+            "key": k.key,
+            "design": k.design,
+            "server": k.server,
+            "agreed": k.agreed,
+            "next": k.step.map(step_name),
+            "waiting_push": k.waiting_push,
+            "waiting_pull": k.waiting_pull,
+            "skipped": k.skipped,
+        })).collect::<Vec<Value>>(),
+        "design_part_number": view.design_part_number,
+        "item_part_number": view.item_part_number,
+        "part_number_expression": view.part_number_expression,
+        "notes": view.notes,
+    })
+}
+
+/// The desktop's questions (a tray or Explorer action) for keys that changed on both sides. For each key,
+/// Yes keeps the design's value. No asks about the server's value: Yes keeps it, and No stops the check-in
+/// with nothing changed. A prompt that fails answers No, so it never picks a side.
+fn choose_on_desktop(approver: &dyn Approver, path: &ProjectPath, conflicts: &[Conflict]) -> Option<BTreeMap<String, Side>> {
+    let list: Vec<String> = conflicts.iter().map(|c| format!("{}: design \"{}\", server \"{}\"", c.key, c.design, c.server)).collect();
+    let list = list.join("\n");
+    let mut chosen = BTreeMap::new();
+    for c in conflicts {
+        let design_question = format!(
+            "{path}: these design properties changed in the design and on the server:\n\n{list}\n\nKeep the design's value of {}, \"{}\"?\n\nYes sends it to the server. No asks about the server's value.",
+            c.key, c.design
+        );
+        if approver.confirm(&design_question) {
+            chosen.insert(c.key.clone(), Side::Design);
+            continue;
+        }
+        let server_question = format!(
+            "{path}: keep the server's value of {}, \"{}\"?\n\nYes writes it into the design before the check-in. No stops the check-in, and nothing changes.",
+            c.key, c.server
+        );
+        if !approver.confirm(&server_question) {
+            return None;
+        }
+        chosen.insert(c.key.clone(), Side::Server);
+    }
+    Some(chosen)
+}
+
+/// The choice of an MCP call that named a side: that side for every conflict, only when the Allow prompt
+/// showed each conflict with the same texts. Else `None`, and the check-in stops.
+fn mcp_choice(choice: Option<Side>, shown: &[Conflict], conflicts: &[Conflict]) -> Option<BTreeMap<String, Side>> {
+    let side = choice?;
+    if conflicts.iter().any(|c| !shown.contains(c)) {
+        return None;
+    }
+    Some(conflicts.iter().map(|c| (c.key.clone(), side)).collect())
+}
+
 /// Send the waiting CAM records; what happened, for a tool's answer.
 fn cam_send_note(ws: &Workspace) -> Value {
     match pdm_agent_core::cam::send_cam_records(ws) {
@@ -992,6 +1129,7 @@ mod tests {
     use super::*;
     use pdm_agent_core::config::AgentConfig;
     use pdm_agent_core::files::FilesConnector;
+    use pdm_agent_core::props::{DesignProperties, DesignValues, SYNCED};
     use pdm_agent_core::server::{Holder, Link, MemoryServer, Server};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1544,6 +1682,287 @@ mod tests {
         let out = tools.call("pdm_split", &json!({"path": "Asm/Box.sc"})).unwrap();
         assert!(out.is_error && out.text.contains("could not list the bodies"), "{}", out.text);
         assert_eq!(asked.borrow().len(), 1, "the split was allowed, then reached");
+    }
+
+    /// A fake design type (`.dsn`): the first line is the design's metadata as JSON, then the body.
+    struct DsnProps;
+
+    /// The metadata object and the body of a `.dsn` file.
+    fn dsn_split(bytes: &[u8]) -> Result<(Value, String), String> {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        let (first, body) = text.split_once('\n').map(|(f, b)| (f.to_string(), b.to_string())).unwrap_or((text.clone(), String::new()));
+        let meta: Value = serde_json::from_str(&first).map_err(|e| e.to_string())?;
+        if !meta.is_object() {
+            return Err("the first line is not a JSON object".into());
+        }
+        Ok((meta, body))
+    }
+
+    impl DesignProperties for DsnProps {
+        fn extensions(&self) -> Vec<String> {
+            vec!["dsn".into()]
+        }
+
+        fn read(&self, bytes: &[u8]) -> Result<DesignValues, String> {
+            let (meta, _) = dsn_split(bytes)?;
+            let mut values = BTreeMap::new();
+            for key in SYNCED.iter().copied().chain(std::iter::once("part_number")) {
+                if let Some(text) = meta.get(key).and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                    values.insert(key.to_string(), text.to_string());
+                }
+            }
+            Ok(DesignValues { values, part_number_expression: false })
+        }
+
+        fn write(&self, file: &Path, values: &BTreeMap<String, String>, stamp: Option<(&str, &str)>) -> Result<(), String> {
+            let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
+            let (mut meta, body) = dsn_split(&bytes)?;
+            let obj = meta.as_object_mut().ok_or("the first line is not a JSON object")?;
+            for (key, text) in values {
+                if text.is_empty() {
+                    obj.remove(key);
+                } else {
+                    obj.insert(key.clone(), json!(text));
+                }
+            }
+            if let Some((key, id)) = stamp {
+                obj.insert(key.to_string(), json!({ "design": id }));
+            }
+            std::fs::write(file, format!("{meta}\n{body}")).map_err(|e| e.to_string())
+        }
+    }
+
+    /// Answers from a script, one answer per question. The "Is ... saved?" question (no program can
+    /// tell) is always Yes, so a script holds the choices only.
+    struct Choices {
+        answers: RefCell<Vec<bool>>,
+        asked: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Approver for Choices {
+        fn approve(&self, q: &str) -> bool {
+            self.asked.borrow_mut().push(q.to_string());
+            if q.starts_with("Is ") {
+                return true;
+            }
+            let mut a = self.answers.borrow_mut();
+            if a.is_empty() { false } else { a.remove(0) }
+        }
+    }
+
+    /// An item `A/Bracket.dsn` on the server, with material Oak there (the server's text) and in its design.
+    fn dsn_item(server: &MemoryServer) -> String {
+        let other = Holder { user: "designer".into(), host: "PC2".into() };
+        let path = ProjectPath::new("A/Bracket.dsn").unwrap();
+        let item = server.add(&path, format!("{}\nbody", json!({"material": "Oak"})).as_bytes(), &other, &[]).unwrap();
+        server.set_property(&item.id, "material", &json!("Oak")).unwrap();
+        item.id
+    }
+
+    /// The item checked out here, its design changed to Ash and the server's text changed to Maple: a conflict.
+    fn clash_here(ws: &mut Workspace<'_>, server: &MemoryServer, id: &str) {
+        let path = ProjectPath::new("A/Bracket.dsn").unwrap();
+        ws.get_latest(&path).unwrap();
+        ws.check_out(&path).unwrap();
+        std::fs::write(ws.local_path(&path), format!("{}\nbody", json!({"material": "Ash"}))).unwrap();
+        server.set_property(id, "material", &json!("Maple")).unwrap();
+    }
+
+    #[test]
+    fn pdm_properties_shows_both_sides() {
+        let root = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        let id = dsn_item(&server);
+        let path = ProjectPath::new("A/Bracket.dsn").unwrap();
+        let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+        ws.set_design_properties(vec![std::sync::Arc::new(DsnProps)]);
+        ws.get_latest(&path).unwrap();
+        server.set_property(&id, "material", &json!("Maple")).unwrap();
+        let mut reg = registry();
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(DenyAll), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+
+        let out = tools.call("pdm_properties", &json!({"path": "A/Bracket.dsn"})).unwrap();
+        assert!(!out.is_error, "{}", out.text);
+        let v = out.structured.unwrap();
+        assert_eq!(v["on"], true);
+        let material = v["keys"].as_array().unwrap().iter().find(|k| k["key"] == "material").unwrap();
+        assert_eq!(material["design"], "Oak");
+        assert_eq!(material["server"], "Maple");
+        assert_eq!(material["next"], "pull");
+    }
+
+    #[test]
+    fn pdm_check_in_refuses_a_conflict_then_takes_the_choice() {
+        let root = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        let id = dsn_item(&server);
+        let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+        ws.set_design_properties(vec![std::sync::Arc::new(DsnProps)]);
+        clash_here(&mut ws, &server, &id);
+        let mut reg = registry();
+        let asked = Rc::new(RefCell::new(Vec::new()));
+
+        // No `properties`: refused, and the error names the key and both values. Nothing is checked in.
+        {
+            let approver = Choices { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
+            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+            let refused = tools.call("pdm_check_in", &json!({"path": "A/Bracket.dsn"})).unwrap();
+            assert!(refused.is_error, "{}", refused.text);
+            assert!(refused.text.contains("material") && refused.text.contains("\"Ash\"") && refused.text.contains("\"Maple\""), "{}", refused.text);
+            assert!(refused.text.contains("then check in again. Call pdm_check_in again with properties: \"design\" or \"server\""), "{}", refused.text);
+        }
+        assert_eq!(server.item(&id).unwrap().current.number, 1, "no new version");
+
+        // `properties: "design"`: the prompt shows the key, both values and the side that wins; the design's value goes to the server.
+        {
+            let approver = Choices { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
+            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+            let out = tools.call("pdm_check_in", &json!({"path": "A/Bracket.dsn", "properties": "design"})).unwrap();
+            assert!(!out.is_error, "{}", out.text);
+        }
+        assert!(
+            asked.borrow().iter().any(|q| q.contains("keep the design's value:\nmaterial: design \"Ash\", server \"Maple\"")),
+            "{:?}",
+            asked.borrow()
+        );
+        assert_eq!(server.item(&id).unwrap().current.number, 2);
+        assert_eq!(server.properties(&id).unwrap()["material"], "Ash");
+    }
+
+    #[test]
+    fn pdm_check_in_of_a_format_2_check_out_takes_the_choice_for_a_cleared_key() {
+        let root = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        let id = dsn_item(&server);
+        let path = ProjectPath::new("A/Bracket.dsn").unwrap();
+        {
+            let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+            ws.set_design_properties(vec![std::sync::Arc::new(DsnProps)]);
+            ws.get_latest(&path).unwrap();
+            ws.check_out(&path).unwrap();
+        }
+        // The state as an agent of state format 2 left it: no property records.
+        let state = root.path().join(".pdm-agent").join("state.json");
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        v["format"] = json!(2);
+        for (_, f) in v["files"].as_object_mut().unwrap() {
+            f.as_object_mut().unwrap().remove("properties");
+        }
+        std::fs::write(&state, v.to_string()).unwrap();
+        // The user clears the material, and the portal sets Maple.
+        std::fs::write(path.to_local(root.path()), format!("{}\nbody 2", json!({}))).unwrap();
+        server.set_property(&id, "material", &json!("Maple")).unwrap();
+
+        let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+        ws.set_design_properties(vec![std::sync::Arc::new(DsnProps)]);
+        let mut reg = registry();
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        {
+            let approver = Choices { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
+            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+            let refused = tools.call("pdm_check_in", &json!({"path": "A/Bracket.dsn"})).unwrap();
+            assert!(refused.is_error && refused.text.contains("material"), "{}", refused.text);
+        }
+        assert_eq!(server.item(&id).unwrap().current.number, 1, "no new version");
+        {
+            let approver = Choices { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
+            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+            let out = tools.call("pdm_check_in", &json!({"path": "A/Bracket.dsn", "properties": "design"})).unwrap();
+            assert!(!out.is_error, "{}", out.text);
+        }
+        assert_eq!(server.item(&id).unwrap().current.number, 2);
+        assert_eq!(server.properties(&id).unwrap()["material"], "", "the design's cleared value went to the server");
+    }
+
+    #[test]
+    fn pdm_check_in_from_the_desktop_asks_for_each_key() {
+        // [No, Yes]: the server's value is kept, and goes into the design before the check-in.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let server = MemoryServer::new();
+            let id = dsn_item(&server);
+            let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+            ws.set_design_properties(vec![std::sync::Arc::new(DsnProps)]);
+            clash_here(&mut ws, &server, &id);
+            let mut reg = registry();
+            let asked = Rc::new(RefCell::new(Vec::new()));
+            let approver = Choices { answers: RefCell::new(vec![false, true]), asked: Rc::clone(&asked) };
+            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+            let out = tools.change_tool("pdm_check_in", &json!({"path": "A/Bracket.dsn"}), Caller::User).unwrap();
+            assert!(out.is_ok(), "{out:?}");
+            assert!(asked.borrow().iter().any(|q| q.contains("Keep the design's value of material, \"Ash\"?")), "{:?}", asked.borrow());
+            assert!(asked.borrow().iter().any(|q| q.contains("keep the server's value of material, \"Maple\"?")), "{:?}", asked.borrow());
+            assert_eq!(server.item(&id).unwrap().current.number, 2);
+            assert_eq!(server.properties(&id).unwrap()["material"], "Maple");
+            let kept = server.download(&server.item(&id).unwrap().current.id).unwrap();
+            assert_eq!(dsn_split(&kept).unwrap().0["material"], "Maple");
+        }
+
+        // [No, No]: the check-in stops, and nothing changes.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let server = MemoryServer::new();
+            let id = dsn_item(&server);
+            let path = ProjectPath::new("A/Bracket.dsn").unwrap();
+            let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+            ws.set_design_properties(vec![std::sync::Arc::new(DsnProps)]);
+            clash_here(&mut ws, &server, &id);
+            let mut reg = registry();
+            let asked = Rc::new(RefCell::new(Vec::new()));
+            {
+                let approver = Choices { answers: RefCell::new(vec![false, false]), asked: Rc::clone(&asked) };
+                let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+                let out = tools.change_tool("pdm_check_in", &json!({"path": "A/Bracket.dsn"}), Caller::User).unwrap();
+                assert!(out.is_err(), "{out:?}");
+            }
+            assert_eq!(server.item(&id).unwrap().current.number, 1, "no new version");
+            assert_eq!(server.properties(&id).unwrap()["material"], "Maple");
+            assert!(ws.state().get(&path).unwrap().checked_out, "still checked out");
+            assert!(std::fs::read_to_string(ws.local_path(&path)).unwrap().contains("Ash"), "the design is unchanged");
+        }
+
+        // A denied prompt stops the check-in too, and nothing changes.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let server = MemoryServer::new();
+            let id = dsn_item(&server);
+            let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+            ws.set_design_properties(vec![std::sync::Arc::new(DsnProps)]);
+            clash_here(&mut ws, &server, &id);
+            let mut reg = registry();
+            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(DenyAll), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+            let out = tools.change_tool("pdm_check_in", &json!({"path": "A/Bracket.dsn"}), Caller::User).unwrap();
+            assert!(out.is_err(), "{out:?}");
+            assert_eq!(server.item(&id).unwrap().current.number, 1, "no new version");
+        }
+    }
+
+    #[test]
+    fn a_denied_or_empty_desktop_answer_never_picks_a_side() {
+        let conflict = [Conflict { key: "material".into(), design: "Ash".into(), server: "Maple".into() }];
+        let path = ProjectPath::new("A/Bracket.dsn").unwrap();
+        assert!(choose_on_desktop(&DenyAll, &path, &conflict).is_none(), "a denied prompt cancels");
+        let no_no = Choices { answers: RefCell::new(vec![false, false]), asked: Rc::new(RefCell::new(Vec::new())) };
+        assert!(choose_on_desktop(&no_no, &path, &conflict).is_none(), "No, then No, cancels");
+        let no_yes = Choices { answers: RefCell::new(vec![false, true]), asked: Rc::new(RefCell::new(Vec::new())) };
+        assert_eq!(choose_on_desktop(&no_yes, &path, &conflict), Some(BTreeMap::from([("material".to_string(), Side::Server)])));
+    }
+
+    #[test]
+    fn a_denied_desktop_check_in_stops_at_the_saved_question_and_changes_nothing() {
+        // No program handles a design here, so the saved question comes first: a denied prompt stops there.
+        let root = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        let id = dsn_item(&server);
+        let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+        ws.set_design_properties(vec![std::sync::Arc::new(DsnProps)]);
+        clash_here(&mut ws, &server, &id);
+        let mut reg = registry();
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(DenyAll), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let out = tools.change_tool("pdm_check_in", &json!({"path": "A/Bracket.dsn"}), Caller::User).unwrap();
+        let Err(text) = out else { panic!("a denied prompt must stop the check-in") };
+        assert!(text.contains("can't tell whether"), "{text}");
+        assert_eq!(server.item(&id).unwrap().current.number, 1, "no new version");
     }
 }
 
