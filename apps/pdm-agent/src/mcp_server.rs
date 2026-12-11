@@ -127,10 +127,10 @@ fn pins_json(pins: &[ShopPin]) -> Vec<String> {
     pins.iter().map(ToString::to_string).collect()
 }
 
-/// The program file `name` in `job`'s own folder: a plain file name with a type, never a path, and
-/// never a CAM project (the job itself). It can't overwrite a file this PC tracks, or the job's
-/// pinned model or STEP copy, and it can't take a type the agent keeps for its own files.
-fn program_path(ws: &Workspace, job: &ProjectPath, name: &str, expected: Option<&str>) -> Result<ProjectPath, String> {
+/// Checks the program file name `name` for the job `job`: a plain file name with a type, never a
+/// path, and never a CAM project (the job itself). It can't take a type the agent keeps for its
+/// own files.
+fn check_program_name(job: &ProjectPath, name: &str, expected: Option<&str>) -> Result<(), String> {
     let name = name.trim();
     let bad = name.is_empty()
         || name.len() > 120
@@ -145,6 +145,14 @@ fn program_path(ws: &Workspace, job: &ProjectPath, name: &str, expected: Option<
     if let Some(why) = refused_program_extension(name, expected) {
         return Err(why);
     }
+    Ok(())
+}
+
+/// The program file `name` in `job`'s own folder. It can't overwrite a file this PC tracks, or the
+/// job's pinned model or STEP copy.
+fn program_path(ws: &Workspace, job: &ProjectPath, name: &str, expected: Option<&str>) -> Result<ProjectPath, String> {
+    check_program_name(job, name, expected)?;
+    let name = name.trim();
     let folder = job.as_str().rsplit_once('/').map(|(f, _)| f).ok_or("the job has no folder")?;
     let out = ProjectPath::new(&format!("{folder}/{name}"))?;
     check_program_target(ws, job, name, &out)?;
@@ -169,13 +177,21 @@ fn check_program_target(ws: &Workspace, job: &ProjectPath, name: &str, out: &Pro
 /// program in the job's folder: the file can't be a file this PC tracks, or the job's pinned model
 /// or STEP copy. The checks use the path as given and its real path, so a link into the local root
 /// is checked too. A `..` part is refused, because the checks can't follow it into a folder that
-/// isn't there yet.
+/// isn't there yet. A link, or (on Unix) a file with other hard links, is refused, because a post
+/// through it could change a tracked file.
 fn program_in_folder(ws: &Workspace, job: &ProjectPath, dir: &str, name: &str) -> Result<PathBuf, String> {
     let dir = Path::new(dir);
     if dir.components().any(|c| c == Component::ParentDir) {
         return Err(format!("the post folder {} has a `..` part. Give the folder's full path.", dir.display()));
     }
     let file = std::path::absolute(dir).map_err(|e| format!("the post folder {}: {e}", dir.display()))?.join(name);
+    if std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("{} is a link. Remove it, or post to another folder.", file.display()));
+    }
+    #[cfg(unix)]
+    if std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && std::os::unix::fs::MetadataExt::nlink(&m) > 1) {
+        return Err(format!("{} has other hard links, so a post could change another file. Remove the other links, or post to another folder.", file.display()));
+    }
     let real = file.canonicalize().ok().or_else(|| {
         let folder = file.parent()?.canonicalize().ok()?;
         Some(folder.join(file.file_name()?))
@@ -616,15 +632,18 @@ impl PdmTools<'_, '_> {
                 }
                 let name = args.get("out").and_then(Value::as_str).ok_or("`out` is required: the program's file name, such as Plate.sbp")?;
                 let named = pdm_agent_core::cam::sheet_program_name(self.workspace, &job, name).map_err(|e| e.to_string())?;
-                let out = program_path(self.workspace, &job, &named, self.program_extension.as_deref())?;
                 // The user's own click may name a folder; an MCP client's out_dir is ignored.
                 let (local_out, posted) = match (by, args.get("out_dir").and_then(Value::as_str)) {
                     (Caller::User, Some(dir)) => {
+                        check_program_name(&job, &named, self.program_extension.as_deref())?;
                         let file = program_in_folder(self.workspace, &job, dir, &named)?;
                         let shown = file.display().to_string();
                         (file, shown)
                     }
-                    _ => (self.workspace.local_path(&out), out.as_str().to_string()),
+                    _ => {
+                        let out = program_path(self.workspace, &job, &named, self.program_extension.as_deref())?;
+                        (self.workspace.local_path(&out), out.as_str().to_string())
+                    }
                 };
                 let check = check_job(self.workspace, self.registry, &shop_dir, &job, None).map_err(|e| e.to_string())?;
                 let replacing = if local_out.exists() { ", replacing the program already there" } else { "" };
@@ -1913,5 +1932,53 @@ mod cam_tools {
         });
         assert_eq!(std::fs::read(root.path().join("Shop/Notes.txt")).unwrap(), b"notes");
         assert!(!root.path().join("Shop/Pinned.sbp").exists());
+    }
+
+    #[test]
+    fn a_post_to_the_users_folder_ignores_a_tracked_file_in_the_job_folder() {
+        let (root, server) = shop_bed();
+        let job = "CAM/Parts/Box/Box.camproj";
+        let elsewhere = tempfile::tempdir().unwrap();
+        posting_tools(root.path(), &server, &[("CAM/Parts/Box/Box.sbp", b"tracked")], |tools| {
+            assert!(!tools.call("pdm_cam_push", &json!({"path": "Parts/Box.sc"})).unwrap().is_error);
+            let v = tools
+                .change_tool("pdm_cam_post", &json!({"path": job, "out": "Box.sbp", "out_dir": elsewhere.path().display().to_string()}), Caller::User)
+                .unwrap()
+                .unwrap();
+            assert_eq!(v["posted"], elsewhere.path().join("Box.sbp").display().to_string());
+            assert!(elsewhere.path().join("Box.sbp").is_file());
+            // An MCP client's post goes to the job folder, so the tracked file still refuses it.
+            let r = tools.call("pdm_cam_post", &json!({"path": job, "out": "Box.sbp"})).unwrap();
+            assert!(r.is_error && r.text.contains("a file this PC tracks"), "{}", r.text);
+        });
+        assert_eq!(std::fs::read(root.path().join("CAM/Parts/Box/Box.sbp")).unwrap(), b"tracked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_link_or_a_link_in_the_users_folder_is_refused() {
+        let (root, server) = shop_bed();
+        let job = "CAM/Parts/Box/Box.camproj";
+        let elsewhere = tempfile::tempdir().unwrap();
+        posting_tools(root.path(), &server, &[("Shop/Notes.txt", b"notes")], |tools| {
+            assert!(!tools.call("pdm_cam_push", &json!({"path": "Parts/Box.sc"})).unwrap().is_error);
+            let notes = root.path().join("Shop").join("Notes.txt");
+            pdm_agent_core::fsutil::set_read_only(&notes, false).unwrap();
+            let post = |tools: &mut PdmTools<'_, '_>, dir: &std::path::Path| {
+                tools.change_tool("pdm_cam_post", &json!({"path": job, "out": "Box.sbp", "out_dir": dir.display().to_string()}), Caller::User).unwrap()
+            };
+            // A hard link to a tracked file is refused.
+            let link = elsewhere.path().join("Box.sbp");
+            std::fs::hard_link(&notes, &link).unwrap();
+            let r = post(tools, elsewhere.path()).unwrap_err();
+            assert!(r.contains("other hard links"), "{r}");
+            // A link to a missing file is refused, even though its target does not exist.
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(root.path().join("Shop").join("Missing.sbp"), &link).unwrap();
+            let r = post(tools, elsewhere.path()).unwrap_err();
+            assert!(r.contains("is a link"), "{r}");
+        });
+        assert_eq!(std::fs::read(root.path().join("Shop/Notes.txt")).unwrap(), b"notes");
+        assert!(!root.path().join("Shop/Missing.sbp").exists());
     }
 }
