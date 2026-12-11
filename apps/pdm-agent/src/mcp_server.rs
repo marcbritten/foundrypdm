@@ -1082,7 +1082,7 @@ mod tests {
     use pdm_agent_core::config::AgentConfig;
     use pdm_agent_core::files::FilesConnector;
     use pdm_agent_core::props::{DesignProperties, DesignValues, SYNCED};
-    use pdm_agent_core::server::{Holder, Link, MemoryServer, Server};
+    use pdm_agent_core::server::{Holder, Link, LinkKind, MemoryServer, Server};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -1115,7 +1115,7 @@ mod tests {
         let server = MemoryServer::new();
         let part = server.add(&ProjectPath::new("Parts/Pin.sc").unwrap(), b"pin", &me(), &[]).unwrap();
         server
-            .add(&ProjectPath::new("Asm/Hinge.sc").unwrap(), b"hinge", &me(), &[Link { item: part.id.clone(), version: part.current.id.clone() }])
+            .add(&ProjectPath::new("Asm/Hinge.sc").unwrap(), b"hinge", &me(), &[Link { item: part.id.clone(), version: part.current.id.clone(), kind: LinkKind::Model }])
             .unwrap();
         let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
         let mut reg = registry();

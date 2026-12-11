@@ -5,7 +5,7 @@ use super::{Chooser, Item, Result, Workspace, WorkspaceError};
 use crate::hash::sha256_bytes;
 use crate::paths::ProjectPath;
 use crate::props::{self, Agreed, Conflict, DESCRIPTION, DesignProperties, DesignValues, PART_NUMBER, SYNCED, Side, Step};
-use crate::server::{ItemFields, ServerError};
+use crate::server::{ItemFields, ServerError, Uses};
 use crate::fsutil::set_read_only;
 use crate::stamp::DesignStamp;
 use crate::store::{LocalFile, PropertyRecord, WaitingPush};
@@ -687,7 +687,7 @@ impl Workspace<'_> {
             sent = number.to_string();
             self.first_version(path, &p, write_number, number, &mut failed)
         };
-        let item = match server.add_numbered(path, &holder, &[], &fields, &mut first) {
+        let item = match server.add_numbered(path, &holder, &Uses::default(), &fields, &mut first) {
             Ok(item) => item,
             Err(e) => {
                 // The part number was taken after the check: retry once with the server's number,
@@ -707,7 +707,7 @@ impl Workspace<'_> {
                     sent = n.to_string();
                     self.first_version(path, &p, true, n, &mut failed)
                 };
-                server.add_numbered(path, &holder, &[], &fields, &mut retry)?
+                server.add_numbered(path, &holder, &Uses::default(), &fields, &mut retry)?
             }
         };
         self.record(path, &item.current, false);

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use pdm_agent_core::hash;
 use pdm_agent_core::paths::ProjectPath;
-use pdm_agent_core::server::{Holder, Link, MemoryServer};
+use pdm_agent_core::server::{Holder, Link, LinkKind, MemoryServer};
 use pdm_agent_core::workspace::Workspace;
 use pdm_agent_solidcraft::split::dxf::{self, Primitive};
 use pdm_agent_solidcraft::split::flow::{SplitCli, SplitError, SplitReport, quantize, split_design};
@@ -363,6 +363,7 @@ fn the_part_item_links_the_design_version_and_has_its_properties() {
         vec![Link {
             item: design_item.id.clone(),
             version: design_item.current.id.clone(),
+            kind: LinkKind::Model,
         }]
     );
 

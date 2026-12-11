@@ -15,7 +15,7 @@ use std::time::Duration;
 use pdm_agent_core::fsutil;
 use pdm_agent_core::hash;
 use pdm_agent_core::paths::ProjectPath;
-use pdm_agent_core::server::{Item, Link, Server, ServerError};
+use pdm_agent_core::server::{Item, Link, LinkKind, Server, ServerError};
 use pdm_agent_core::workspace::{Generated, Workspace};
 use serde_json::{Value, json};
 
@@ -394,6 +394,7 @@ fn split_with_work(
         let links = [Link {
             item: item.id.clone(),
             version: item.current.id.clone(),
+            kind: LinkKind::Model,
         }];
         match ws.put_generated(&path, &bytes, &links) {
             Err(e) => report.reason = Some(e.to_string()),

@@ -70,11 +70,116 @@ impl fmt::Display for Holder {
     }
 }
 
-/// A version of an item another version uses (an assembly's part).
+/// How a version uses a version it links: the `kind` of a server reference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    /// A linked design (a component).
+    #[default]
+    Model,
+    /// A linked assembly. The agent reads it from the server, and does not send it.
+    Assembly,
+    /// A design that a drawing draws.
+    Drawing,
+}
+
+impl LinkKind {
+    /// The text the server uses for this kind.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LinkKind::Model => "model",
+            LinkKind::Assembly => "assembly",
+            LinkKind::Drawing => "drawing",
+        }
+    }
+
+    /// The kind that a server text names. Any other text is a model.
+    pub fn from_text(text: &str) -> LinkKind {
+        match text {
+            "assembly" => LinkKind::Assembly,
+            "drawing" => LinkKind::Drawing,
+            _ => LinkKind::Model,
+        }
+    }
+}
+
+/// A version of an item that another version uses (an assembly's part, or a design that a drawing draws).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Link {
     pub item: String,
     pub version: String,
+    #[serde(default)]
+    pub kind: LinkKind,
+}
+
+/// A file a version uses that the agent could not match to a version in the PDM: the path as the
+/// file holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unresolved {
+    pub name: String,
+    #[serde(default)]
+    pub kind: LinkKind,
+}
+
+/// What a new version uses: the versions in the PDM, and the files that are not.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Uses {
+    pub links: Vec<Link>,
+    pub unresolved: Vec<Unresolved>,
+}
+
+impl Uses {
+    /// Uses that are only versions in the PDM.
+    pub fn links(links: &[Link]) -> Uses {
+        Uses { links: links.to_vec(), unresolved: Vec::new() }
+    }
+
+    /// Whether the version uses nothing.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// How many entries the version uses: its links plus its unresolved files.
+    pub fn len(&self) -> usize {
+        self.links.len() + self.unresolved.len()
+    }
+}
+
+/// Each linked version once, in first-seen order, with how many times it appears. Its kind is the
+/// first kind that is not `Drawing`, else `Drawing`: a design that links a part and also draws it
+/// uses it as a part.
+pub fn collapse_links(links: &[Link]) -> Vec<(Link, u32)> {
+    let mut out: Vec<(Link, u32)> = Vec::new();
+    for link in links {
+        match out.iter_mut().find(|(first, _)| first.version == link.version) {
+            Some((first, n)) => {
+                *n += 1;
+                if first.kind == LinkKind::Drawing {
+                    first.kind = link.kind;
+                }
+            }
+            None => out.push((link.clone(), 1)),
+        }
+    }
+    out
+}
+
+/// Each unresolved file once, in first-seen order, with how many times it appears, by name. Its
+/// kind follows the same rule as [`collapse_links`].
+pub fn collapse_unresolved(list: &[Unresolved]) -> Vec<(Unresolved, u32)> {
+    let mut out: Vec<(Unresolved, u32)> = Vec::new();
+    for entry in list {
+        match out.iter_mut().find(|(first, _)| first.name == entry.name) {
+            Some((first, n)) => {
+                *n += 1;
+                if first.kind == LinkKind::Drawing {
+                    first.kind = entry.kind;
+                }
+            }
+            None => out.push((entry.clone(), 1)),
+        }
+    }
+    out
 }
 
 /// One kept version of an item.
@@ -91,6 +196,9 @@ pub struct Version {
     pub at: u64,
     #[serde(default)]
     pub links: Vec<Link>,
+    /// The files the version uses that are not in the PDM. Only a server that keeps them has any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<Unresolved>,
 }
 
 /// Who has an item checked out, since when (Unix seconds).
@@ -137,6 +245,8 @@ pub enum ServerError {
     Unavailable(String),
     /// The server refused the sign-in: the token expired or was revoked.
     SignInRefused,
+    /// The server refused the references of a check-in (422), so it made no version.
+    ReferencesRefused(String),
     Other(String),
 }
 
@@ -156,6 +266,7 @@ impl fmt::Display for ServerError {
             ServerError::HashMismatch { expected, actual } => write!(f, "content check failed: expected {expected}, got {actual}"),
             ServerError::Unavailable(why) => write!(f, "the PDM server can't be reached: {why}"),
             ServerError::SignInRefused => write!(f, "the PDM server refused the sign-in (expired or revoked); run `pdm-agent sign-in`"),
+            ServerError::ReferencesRefused(why) => write!(f, "the PDM server refused the version's references: {why}"),
             ServerError::Other(why) => write!(f, "{why}"),
         }
     }
@@ -378,6 +489,11 @@ pub trait Server: Send + Sync {
     /// A new version from `base`. Refused when `base` isn't current or `holder` has no lease.
     /// Bytes equal to the current version make no new version. The lease is kept or released.
     fn check_in(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool) -> Result<Version>;
+    /// [`Server::check_in`], also with the files the version uses that are not in the PDM. A
+    /// server that keeps none of them drops `uses.unresolved`.
+    fn check_in_using(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, uses: &Uses, keep_lease: bool) -> Result<Version> {
+        self.check_in(item, base, bytes, holder, &uses.links, keep_lease)
+    }
     /// Every item, for listings.
     fn items(&self) -> Result<Vec<Item>>;
     /// Every kept version of an item, oldest first.
@@ -386,6 +502,10 @@ pub trait Server: Send + Sync {
     /// every version an empty link list. A server that does not know yet says yes.
     fn keeps_links(&self) -> bool {
         true
+    }
+    /// Whether the server keeps the files a version uses that are not in the PDM (`unresolved_references`).
+    fn keeps_unresolved(&self) -> bool {
+        false
     }
     /// A quick check that the server answers and still takes the sign-in, for an agent that runs
     /// for days. A server kept in a folder has nothing to check.
@@ -446,18 +566,18 @@ pub trait Server: Send + Sync {
     }
     /// Add an item at `path`, with `fields` in the create call. The server gives the item's part
     /// number to `first` ("" when it has none), and `first` returns the bytes of version 1. When
-    /// `first` fails, no version is made, and the error says why.
+    /// `first` fails, no version is made, and the error says why. `uses` goes with version 1.
     fn add_numbered(
         &self,
         path: &ProjectPath,
         by: &Holder,
-        links: &[Link],
+        uses: &Uses,
         fields: &ItemFields,
         first: &mut dyn FnMut(&str) -> std::result::Result<Vec<u8>, String>,
     ) -> Result<Item> {
         let _ = fields;
         let bytes = first("").map_err(ServerError::Other)?;
-        self.add(path, &bytes, by, links)
+        self.add(path, &bytes, by, &uses.links)
     }
     /// Whether the server offers an optional feature (`GET /capabilities`). A server that does not
     /// say has none.
@@ -552,6 +672,9 @@ struct Inner {
     /// Test switch: property and description writes fail as if the server could not be reached.
     #[serde(skip)]
     refuse_property_writes: bool,
+    /// Test switch: a check-in or add that sends links or unresolved references is refused.
+    #[serde(skip)]
+    refuse_references: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -693,6 +816,14 @@ impl MemoryServer {
         }
     }
 
+    /// Test switch: a check-in or add that sends links or unresolved references is refused as the
+    /// server's 422 would be.
+    pub fn refuse_references(&self, on: bool) {
+        if let Ok(mut i) = self.inner.lock() {
+            i.refuse_references = on;
+        }
+    }
+
     /// Test switch: the server has no agent jobs, so every job route is missing.
     pub fn set_agent_jobs(&self, on: bool) {
         if let Ok(mut i) = self.inner.lock() {
@@ -790,7 +921,7 @@ impl MemoryServer {
         crate::fsutil::write_atomic(&dir.join("state.json"), &json).map_err(io)
     }
 
-    fn new_version(inner: &mut Inner, item: &str, number: u32, bytes: &[u8], by: &Holder, links: &[Link]) -> Version {
+    fn new_version(inner: &mut Inner, item: &str, number: u32, bytes: &[u8], by: &Holder, uses: &Uses) -> Version {
         inner.next_id += 1;
         let sha256 = sha256_bytes(bytes);
         inner.blobs.entry(sha256.clone()).or_insert_with(|| bytes.to_vec());
@@ -802,9 +933,25 @@ impl MemoryServer {
             size: bytes.len() as u64,
             by: by.clone(),
             at: now_secs(),
-            links: links.to_vec(),
+            links: collapse_links(&uses.links).into_iter().map(|(link, _)| link).collect(),
+            unresolved: collapse_unresolved(&uses.unresolved).into_iter().map(|(entry, _)| entry).collect(),
         }
     }
+}
+
+/// Why the server would refuse these uses (its 422), or none when it would take them.
+fn references_refused(inner: &Inner, uses: &Uses) -> Option<String> {
+    if uses.is_empty() {
+        return None;
+    }
+    if inner.refuse_references {
+        return Some("the test server refuses references".into());
+    }
+    if uses.len() > 5000 {
+        return Some(format!("{} references, more than the 5000 a version takes", uses.len()));
+    }
+    let known = |id: &str| inner.items.values().flat_map(|i| &i.versions).any(|v| v.id == id);
+    uses.links.iter().find(|link| !known(&link.version)).map(|link| format!("version {} is not in the PDM", link.version))
 }
 
 /// The account job claims answer as: the test account, else `agent`.
@@ -877,6 +1024,10 @@ impl Server for MemoryServer {
 
     fn role(&self) -> Option<String> {
         self.lock().ok().and_then(|i| i.role.clone())
+    }
+
+    fn keeps_unresolved(&self) -> bool {
+        true
     }
 
     fn cam_programs(&self, job: Option<&str>) -> Result<Vec<CamProgram>> {
@@ -963,7 +1114,7 @@ impl Server for MemoryServer {
         &self,
         path: &ProjectPath,
         by: &Holder,
-        links: &[Link],
+        uses: &Uses,
         fields: &ItemFields,
         first: &mut dyn FnMut(&str) -> std::result::Result<Vec<u8>, String>,
     ) -> Result<Item> {
@@ -975,6 +1126,9 @@ impl Server for MemoryServer {
             }
             if inner.refused_adds.as_deref().is_some_and(|text| path.as_str().contains(text)) {
                 return Err(ServerError::Other(format!("the test server refuses {path}")));
+            }
+            if let Some(why) = references_refused(&inner, uses) {
+                return Err(ServerError::ReferencesRefused(why));
             }
             match fields.part_number.as_deref().filter(|s| !s.is_empty()) {
                 Some(given) => {
@@ -1002,7 +1156,7 @@ impl Server for MemoryServer {
         }
         inner.next_id += 1;
         let id = format!("i{}", inner.next_id);
-        let v = MemoryServer::new_version(&mut inner, &id, 1, &bytes, by, links);
+        let v = MemoryServer::new_version(&mut inner, &id, 1, &bytes, by, uses);
         let record = ItemRecord {
             id: id.clone(),
             path: path.clone(),
@@ -1126,7 +1280,7 @@ impl Server for MemoryServer {
     }
 
     fn add(&self, path: &ProjectPath, bytes: &[u8], by: &Holder, links: &[Link]) -> Result<Item> {
-        self.add_numbered(path, by, links, &ItemFields::default(), &mut |_| Ok(bytes.to_vec()))
+        self.add_numbered(path, by, &Uses::links(links), &ItemFields::default(), &mut |_| Ok(bytes.to_vec()))
     }
 
     fn check_out(&self, item: &str, holder: &Holder) -> Result<Lease> {
@@ -1190,6 +1344,10 @@ impl Server for MemoryServer {
     }
 
     fn check_in(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool) -> Result<Version> {
+        self.check_in_using(item, base, bytes, holder, &Uses::links(links), keep_lease)
+    }
+
+    fn check_in_using(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, uses: &Uses, keep_lease: bool) -> Result<Version> {
         let mut inner = self.lock()?;
         let record = inner.items.get(item).ok_or_else(|| ServerError::NotFound(format!("item {item}")))?;
         match &record.lease {
@@ -1201,11 +1359,14 @@ impl Server for MemoryServer {
         if current.id != base {
             return Err(ServerError::StaleBase { base: base.to_string(), current: Box::new(current) });
         }
+        if let Some(why) = references_refused(&inner, uses) {
+            return Err(ServerError::ReferencesRefused(why));
+        }
         let sha = sha256_bytes(bytes);
         let version = if sha == current.sha256 {
             current
         } else {
-            let v = MemoryServer::new_version(&mut inner, item, current.number + 1, bytes, holder, links);
+            let v = MemoryServer::new_version(&mut inner, item, current.number + 1, bytes, holder, uses);
             if let Some(r) = inner.items.get_mut(item) {
                 r.versions.push(v.clone());
             }
@@ -1325,7 +1486,7 @@ mod tests {
         let fields = ItemFields { part_number: Some("ACME-1".into()), description: Some("Bracket".into()) };
         let mut seen = String::new();
         let item = s
-            .add_numbered(&p("A/Bracket.sc"), &me(), &[], &fields, &mut |number| {
+            .add_numbered(&p("A/Bracket.sc"), &me(), &Uses::default(), &fields, &mut |number| {
                 seen = number.to_string();
                 Ok(b"two".to_vec())
             })
@@ -1333,7 +1494,7 @@ mod tests {
         assert_eq!(seen, "ACME-1");
         assert_eq!(s.item_fields(&item.id).unwrap(), fields);
 
-        assert!(s.add_numbered(&p("A/Other.sc"), &me(), &[], &fields, &mut |_| Ok(b"x".to_vec())).is_err());
+        assert!(s.add_numbered(&p("A/Other.sc"), &me(), &Uses::default(), &fields, &mut |_| Ok(b"x".to_vec())).is_err());
         assert!(s.part_number_taken("ACME-1").unwrap());
         assert!(!s.part_number_taken("acme-1").unwrap());
     }
@@ -1341,7 +1502,7 @@ mod tests {
     #[test]
     fn a_failed_first_makes_no_item() {
         let s = MemoryServer::new();
-        let err = s.add_numbered(&p("A/Bracket.sc"), &me(), &[], &ItemFields::default(), &mut |_| Err("no".into())).unwrap_err();
+        let err = s.add_numbered(&p("A/Bracket.sc"), &me(), &Uses::default(), &ItemFields::default(), &mut |_| Err("no".into())).unwrap_err();
         assert_eq!(err, ServerError::Other("no".into()));
         assert!(s.find(&p("A/Bracket.sc")).unwrap().is_none());
     }
@@ -1372,7 +1533,7 @@ mod tests {
         let id = {
             let s = MemoryServer::open_dir(dir.path()).unwrap();
             let fields = ItemFields { part_number: Some("ACME-2".into()), description: Some("Plate".into()) };
-            s.add_numbered(&p("A/B.sc"), &me(), &[], &fields, &mut |_| Ok(b"one".to_vec())).unwrap().id
+            s.add_numbered(&p("A/B.sc"), &me(), &Uses::default(), &fields, &mut |_| Ok(b"one".to_vec())).unwrap().id
         };
         let s = MemoryServer::open_dir(dir.path()).unwrap();
         assert_eq!(s.item_fields(&id).unwrap(), ItemFields { part_number: Some("ACME-2".into()), description: Some("Plate".into()) });
@@ -1571,5 +1732,106 @@ mod tests {
         s.finish_job(&job.id, true, None, None).unwrap();
         let next = s.queue_job("cam.build", "cam", &serde_json::json!({})).unwrap();
         assert_ne!(next.id, job.id, "ids keep counting after a reopen");
+    }
+
+    fn lk(item: &str, version: &str, kind: LinkKind) -> Link {
+        Link { item: item.into(), version: version.into(), kind }
+    }
+
+    #[test]
+    fn links_collapse_by_version_in_first_seen_order_with_the_kind_rule() {
+        let got = collapse_links(&[
+            lk("i", "a", LinkKind::Drawing),
+            lk("i", "b", LinkKind::Assembly),
+            lk("i", "a", LinkKind::Model),
+            lk("i", "b", LinkKind::Drawing),
+            lk("i", "a", LinkKind::Assembly),
+            lk("i", "c", LinkKind::Drawing),
+            lk("i", "c", LinkKind::Drawing),
+        ]);
+        // a: a drawing, then a model, so a model. b keeps its assembly kind. c is drawn only.
+        assert_eq!(got, vec![(lk("i", "a", LinkKind::Model), 3), (lk("i", "b", LinkKind::Assembly), 2), (lk("i", "c", LinkKind::Drawing), 2)]);
+        assert!(collapse_links(&[]).is_empty());
+    }
+
+    #[test]
+    fn unresolved_names_collapse_by_name_with_the_same_kind_rule() {
+        let u = |name: &str, kind| Unresolved { name: name.into(), kind };
+        let got = collapse_unresolved(&[u("x.dxf", LinkKind::Drawing), u("y.dxf", LinkKind::Model), u("x.dxf", LinkKind::Model)]);
+        assert_eq!(got, vec![(u("x.dxf", LinkKind::Model), 2), (u("y.dxf", LinkKind::Model), 1)]);
+    }
+
+    #[test]
+    fn a_link_kind_has_its_three_texts_and_anything_else_is_a_model() {
+        for (kind, text) in [(LinkKind::Model, "model"), (LinkKind::Assembly, "assembly"), (LinkKind::Drawing, "drawing")] {
+            assert_eq!(kind.as_str(), text);
+            assert_eq!(LinkKind::from_text(text), kind);
+        }
+        assert_eq!(LinkKind::from_text("Drawing"), LinkKind::Model);
+        assert_eq!(LinkKind::from_text(""), LinkKind::Model);
+    }
+
+    #[test]
+    fn a_check_in_keeps_its_collapsed_links_and_unresolved_names() {
+        let s = MemoryServer::new();
+        let part = s.add(&p("A/Part.sc"), b"part", &me(), &[]).unwrap();
+        let item = s.add(&p("A/Asm.sc"), b"asm", &me(), &[]).unwrap();
+        s.check_out(&item.id, &me()).unwrap();
+        let uses = Uses {
+            links: vec![lk(&part.id, &part.current.id, LinkKind::Model), lk(&part.id, &part.current.id, LinkKind::Model)],
+            unresolved: vec![Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Drawing }, Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Drawing }],
+        };
+        let v2 = s.check_in_using(&item.id, &item.current.id, b"asm two", &me(), &uses, true).unwrap();
+        assert_eq!(v2.links, vec![lk(&part.id, &part.current.id, LinkKind::Model)]);
+        assert_eq!(v2.unresolved, vec![Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Drawing }]);
+        let kept = s.versions(&item.id).unwrap();
+        assert_eq!(kept[1].unresolved, v2.unresolved);
+        assert!(kept[0].unresolved.is_empty());
+    }
+
+    #[test]
+    fn refused_references_make_no_version_and_a_plain_check_in_still_works() {
+        let s = MemoryServer::new();
+        let part = s.add(&p("A/Part.sc"), b"part", &me(), &[]).unwrap();
+        let item = s.add(&p("A/Asm.sc"), b"asm", &me(), &[]).unwrap();
+        s.check_out(&item.id, &me()).unwrap();
+        let uses = Uses::links(&[lk(&part.id, &part.current.id, LinkKind::Model)]);
+        s.refuse_references(true);
+        let e = s.check_in_using(&item.id, &item.current.id, b"two", &me(), &uses, true).unwrap_err();
+        assert!(matches!(e, ServerError::ReferencesRefused(_)), "{e:?}");
+        assert_eq!(s.versions(&item.id).unwrap().len(), 1, "no version is made");
+
+        let v2 = s.check_in_using(&item.id, &item.current.id, b"two", &me(), &Uses::default(), true).unwrap();
+        assert_eq!(v2.number, 2);
+        assert!(v2.links.is_empty());
+    }
+
+    #[test]
+    fn a_link_to_an_unknown_version_is_refused() {
+        let s = MemoryServer::new();
+        let item = s.add(&p("A/Asm.sc"), b"asm", &me(), &[]).unwrap();
+        s.check_out(&item.id, &me()).unwrap();
+        let stray = Uses::links(&[lk(&item.id, "no-such-version", LinkKind::Model)]);
+        let e = s.check_in_using(&item.id, &item.current.id, b"two", &me(), &stray, true).unwrap_err();
+        assert!(matches!(e, ServerError::ReferencesRefused(ref why) if why.contains("no-such-version")), "{e:?}");
+        assert_eq!(s.versions(&item.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_add_with_uses_keeps_them_on_version_one() {
+        let s = MemoryServer::new();
+        let part = s.add(&p("A/Part.sc"), b"part", &me(), &[]).unwrap();
+        let uses = Uses {
+            links: vec![lk(&part.id, &part.current.id, LinkKind::Drawing)],
+            unresolved: vec![Unresolved { name: "x.dxf".into(), kind: LinkKind::Model }],
+        };
+        let item = s.add_numbered(&p("A/Asm.sc"), &me(), &uses, &ItemFields::default(), &mut |_| Ok(b"asm".to_vec())).unwrap();
+        assert_eq!(item.current.links, uses.links);
+        assert_eq!(item.current.unresolved, uses.unresolved);
+
+        s.refuse_references(true);
+        let e = s.add_numbered(&p("A/Other.sc"), &me(), &uses, &ItemFields::default(), &mut |_| Ok(b"x".to_vec())).unwrap_err();
+        assert!(matches!(e, ServerError::ReferencesRefused(_)), "{e:?}");
+        assert!(s.find(&p("A/Other.sc")).unwrap().is_none());
     }
 }

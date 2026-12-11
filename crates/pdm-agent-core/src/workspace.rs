@@ -19,7 +19,7 @@ use crate::lock::{LockConvention, LockState, now_secs};
 use crate::paths::{ProjectPath, same_file};
 use crate::props::{Conflict, DESCRIPTION, DesignProperties, PART_NUMBER, Side};
 use crate::registry::Registry;
-use crate::server::{Holder, Item, ItemFields, Link, Server, ServerError, Version};
+use crate::server::{Holder, Item, ItemFields, Link, Server, ServerError, Uses, Version};
 use crate::stamp::{DesignStamp, StampRead};
 use crate::store::{DesignRecord, LocalFile, State};
 use std::collections::{BTreeMap, BTreeSet};
@@ -801,12 +801,12 @@ impl<'s> Workspace<'s> {
                     fields.part_number = Some(number.to_string());
                 }
             }
-            let mut added = self.server.add_numbered(path, &self.holder, links, &fields, &mut |_: &str| Ok::<Vec<u8>, String>(bytes.to_vec()));
+            let mut added = self.server.add_numbered(path, &self.holder, &Uses::links(links), &fields, &mut |_: &str| Ok::<Vec<u8>, String>(bytes.to_vec()));
             if let Some(number) = fields.part_number.clone() {
                 let exists = matches!(&added, Err(ServerError::Exists(_)));
                 if added.is_err() && !exists && matches!(self.server.part_number_taken(&number), Ok(true)) {
                     fields.part_number = None;
-                    added = self.server.add_numbered(path, &self.holder, links, &fields, &mut |_: &str| Ok::<Vec<u8>, String>(bytes.to_vec()));
+                    added = self.server.add_numbered(path, &self.holder, &Uses::links(links), &fields, &mut |_: &str| Ok::<Vec<u8>, String>(bytes.to_vec()));
                 }
             }
             return match added {

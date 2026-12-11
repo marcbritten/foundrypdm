@@ -20,7 +20,8 @@ use pdm_agent_core::config::is_loopback_url;
 use pdm_agent_core::hash::sha256_bytes;
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::server::{
-    AgentJob, AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, ItemFields, Lease, Link, NestInfo, Result, Server, ServerError, Version,
+    AgentJob, AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, ItemFields, Lease, Link, LinkKind, NestInfo, Result, Server, ServerError, Unresolved, Uses,
+    Version, collapse_links, collapse_unresolved,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -34,6 +35,8 @@ const MAX_BODY: u64 = 2 * 1024 * 1024 * 1024;
 const PAGE: usize = 500;
 /// The capability word for version references (upstream PR 109, with PR 108's `GET /versions/{id}`).
 pub const VERSION_REFERENCES: &str = "version_references";
+/// The capability word for unresolved references: the files a version uses that are not in the PDM.
+pub const UNRESOLVED_REFERENCES: &str = "unresolved_references";
 /// The longest page of `GET /versions/{id}/references` that upstream gives.
 const REFERENCE_PAGE: usize = 1000;
 /// The longest the always-running agent's periodic check may wait, so a dead server doesn't hold
@@ -156,6 +159,11 @@ impl HttpServer {
     /// Whether the server keeps version references (`version_references`).
     fn has_references(&self) -> bool {
         self.features.iter().any(|f| f == VERSION_REFERENCES)
+    }
+
+    /// Whether the server keeps the unresolved references (`unresolved_references`).
+    fn has_unresolved(&self) -> bool {
+        self.features.iter().any(|f| f == UNRESOLVED_REFERENCES)
     }
 
     /// The workstation to send for `holder`, after checking it is the signed-in user.
@@ -324,7 +332,7 @@ impl HttpServer {
         filename: &str,
         bytes: &[u8],
         host: &str,
-        links: &[Link],
+        uses: &Uses,
         keep_lease: bool,
     ) -> Result<Version> {
         let blob = self.json_call("PUT", "/blobs", Body::Bytes(bytes))?;
@@ -340,11 +348,15 @@ impl HttpServer {
             "workstation": host,
             "keep_lease": keep_lease,
         });
-        // Upstream takes the links as `references` only with `version_references`. Without it the
-        // body names none, as upstream expects.
-        if self.has_references() && !links.is_empty() {
-            body["references"] = collapse(links);
+        // Upstream takes the links as `references` only with `version_references`, and the files
+        // that are not in the PDM only with `unresolved_references`. Without them the body names none.
+        if self.has_references() && !uses.links.is_empty() {
+            body["references"] = references_json(&collapse_links(&uses.links));
         }
+        if self.has_unresolved() && !uses.unresolved.is_empty() {
+            body["unresolved_references"] = unresolved_json(&collapse_unresolved(&uses.unresolved));
+        }
+        let names_references = body.get("references").is_some() || body.get("unresolved_references").is_some();
         let reply = self.send("POST", &format!("/items/{}/checkin", seg(item)?), Body::Json(body))?;
         if reply.ok() {
             let answer = reply.json();
@@ -362,12 +374,18 @@ impl HttpServer {
                 size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
                 by: Holder { user: self.email.clone(), host: host.to_string() },
                 at: unix_seconds(&text(&answer["version"], "committed_at")?)?,
-                links: if self.has_references() { distinct(links) } else { Vec::new() },
+                links: if self.has_references() { collapse_links(&uses.links).into_iter().map(|(link, _)| link).collect() } else { Vec::new() },
+                unresolved: if self.has_unresolved() { collapse_unresolved(&uses.unresolved).into_iter().map(|(entry, _)| entry).collect() } else { Vec::new() },
             });
         }
         if reply.status == 409 && reply.reason().as_deref() == Some("stale_base") {
             let current = Box::new(self.item(item)?.current);
             return Err(ServerError::StaleBase { base: base.map(|(id, _)| id.to_string()).unwrap_or_default(), current });
+        }
+        // A 422 on a body that names references: the server refused the references, and made no version.
+        if reply.status == 422 && names_references {
+            let message = reply.json()["error"]["message"].as_str().filter(|m| !m.is_empty()).map(str::to_string);
+            return Err(ServerError::ReferencesRefused(message.unwrap_or_else(|| "the PDM server answered 422".into())));
         }
         Err(refusal(&reply))
     }
@@ -385,7 +403,8 @@ impl HttpServer {
             let v = self.get_json(&format!("/versions/{}/references?offset={offset}&limit={REFERENCE_PAGE}", seg(&id)?))?;
             let rows = v["references"].as_array().cloned().unwrap_or_default();
             for row in &rows {
-                links.push(Link { item: text(row, "item_id")?, version: text(row, "version_id")? });
+                let kind = LinkKind::from_text(row["kind"].as_str().unwrap_or("model"));
+                links.push(Link { item: text(row, "item_id")?, version: text(row, "version_id")?, kind });
             }
             offset += rows.len();
             let total = usize::try_from(v["total"].as_u64().unwrap_or(0)).unwrap_or(usize::MAX);
@@ -493,7 +512,7 @@ impl Server for HttpServer {
         &self,
         path: &ProjectPath,
         by: &Holder,
-        links: &[Link],
+        uses: &Uses,
         fields: &ItemFields,
         first: &mut dyn FnMut(&str) -> std::result::Result<Vec<u8>, String>,
     ) -> Result<Item> {
@@ -530,12 +549,12 @@ impl Server for HttpServer {
         // Nothing is checked out or uploaded when the bytes can't be made.
         let bytes = first(&number).map_err(ServerError::Other)?;
         self.check_out(&item_id, by)?;
-        self.upload_and_check_in(&item_id, None, path.file_name(), &bytes, host, links, false)?;
+        self.upload_and_check_in(&item_id, None, path.file_name(), &bytes, host, uses, false)?;
         self.item(&item_id)
     }
 
     fn add(&self, path: &ProjectPath, bytes: &[u8], by: &Holder, links: &[Link]) -> Result<Item> {
-        self.add_numbered(path, by, links, &ItemFields::default(), &mut |_| Ok(bytes.to_vec()))
+        self.add_numbered(path, by, &Uses::links(links), &ItemFields::default(), &mut |_| Ok(bytes.to_vec()))
     }
 
     fn item_fields(&self, item: &str) -> Result<ItemFields> {
@@ -612,6 +631,10 @@ impl Server for HttpServer {
     }
 
     fn check_in(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool) -> Result<Version> {
+        self.check_in_using(item, base, bytes, holder, &Uses::links(links), keep_lease)
+    }
+
+    fn check_in_using(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, uses: &Uses, keep_lease: bool) -> Result<Version> {
         let host = self.acting(holder)?;
         // The item's own list, not `GET /versions/{id}`: that answer has no `item_id`, so only
         // the list shows that `base` is a version of `item`.
@@ -621,7 +644,7 @@ impl Server for HttpServer {
         }
         let v = self.get_json(&format!("/items/{}", seg(item)?))?;
         let filename = text(&v["file"], "filename")?;
-        self.upload_and_check_in(item, Some((base, base_version.number)), &filename, bytes, host, links, keep_lease)
+        self.upload_and_check_in(item, Some((base, base_version.number)), &filename, bytes, host, uses, keep_lease)
     }
 
     fn items(&self) -> Result<Vec<Item>> {
@@ -750,6 +773,11 @@ impl Server for HttpServer {
     /// Yes when the server lists `version_references`. Without it, upstream keeps no version links.
     fn keeps_links(&self) -> bool {
         self.has_references()
+    }
+
+    /// Yes when the server lists `unresolved_references`.
+    fn keeps_unresolved(&self) -> bool {
+        self.has_unresolved()
     }
 
     fn cam_programs(&self, job: Option<&str>) -> Result<Vec<CamProgram>> {
@@ -1354,6 +1382,7 @@ fn version_from(v: &Value, item: &str) -> Result<Version> {
         },
         at: unix_seconds(&text(v, "committed_at")?)?,
         links: Vec::new(),
+        unresolved: Vec::new(),
     })
 }
 
@@ -1404,27 +1433,14 @@ fn host_of_address(base: &str) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
-/// Links as the server takes them: each version once, with how many times it is used.
-fn collapse(links: &[Link]) -> Value {
-    let mut counted: Vec<(&str, u64)> = Vec::new();
-    for link in links {
-        match counted.iter_mut().find(|(v, _)| *v == link.version) {
-            Some((_, n)) => *n += 1,
-            None => counted.push((&link.version, 1)),
-        }
-    }
-    Value::Array(counted.into_iter().map(|(v, n)| json!({ "version_id": v, "occurrences": n })).collect())
+/// Version references as the server takes them: each version once, with its occurrences and kind.
+fn references_json(links: &[(Link, u32)]) -> Value {
+    Value::Array(links.iter().map(|(l, n)| json!({ "version_id": l.version, "occurrences": n, "kind": l.kind.as_str() })).collect())
 }
 
-/// Each linked version once, in the order given: the links that the server gives back.
-fn distinct(links: &[Link]) -> Vec<Link> {
-    let mut out: Vec<Link> = Vec::new();
-    for link in links {
-        if !out.iter().any(|l| l.version == link.version) {
-            out.push(link.clone());
-        }
-    }
-    out
+/// Unresolved references as the server takes them: each name once, with its occurrences and kind.
+fn unresolved_json(list: &[(Unresolved, u32)]) -> Value {
+    Value::Array(list.iter().map(|(e, n)| json!({ "name": e.name, "occurrences": n, "kind": e.kind.as_str() })).collect())
 }
 
 /// Upstream's limits for CAM records (FoundryPDM `pdm-db`): characters, not bytes.
@@ -1750,10 +1766,10 @@ mod tests {
 
     #[test]
     fn repeated_links_become_occurrences() {
-        let l = |v: &str| Link { item: "i".into(), version: v.into() };
+        let l = |v: &str| Link { item: "i".into(), version: v.into(), kind: LinkKind::Model };
         assert_eq!(
-            collapse(&[l("a"), l("b"), l("a")]),
-            json!([{ "version_id": "a", "occurrences": 2 }, { "version_id": "b", "occurrences": 1 }])
+            references_json(&collapse_links(&[l("a"), l("b"), l("a")])),
+            json!([{ "version_id": "a", "occurrences": 2, "kind": "model" }, { "version_id": "b", "occurrences": 1, "kind": "model" }])
         );
     }
 
