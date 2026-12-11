@@ -189,7 +189,8 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
   A typed production label of the form P and a number (P1, P01) gets `400` with reason `label_kind`. A typed preliminary label must have the form P and a number with no leading zero, and otherwise gets `400` with reason `label_kind`.
   A version gets at most one preliminary release and one production release. A production release ends it: a second release of either kind is `409`. A second pending approval request for the same version is `409`, as before.
   A preliminary release does not change the item's `lifecycle_state`. A production release sets `released`, as before.
-  A production release may name, in `version_id`, an older version that has a preliminary release. It releases that version, the version that was sent out for approval, also when a newer version exists. If a newer version already has a production release, the answer is `409`. Any other version that is not the newest gets `409`.
+  A production release may name, in `version_id`, an older version that has a preliminary release. It releases that version, the version that was sent out for approval, also when a newer version exists. Any other version that is not the newest gets `409`.
+  A production release of a version gets `409` when a newer version already has a production release. This also applies to the approve of an older pending request: before this change that approve released the older version. Reject that request.
 - `GET /items/{id}/revisions` → `{ revisions }` in release order. The list holds both kinds. Each revision has `kind` (`production` or `preliminary`) and `snapshot`: the item's
   `part_number`, `description` and `properties` (each `{ key, value_type, value }`, sorted by key) at the release.
   A release made before snapshots has `snapshot: null`. No route changes a snapshot.

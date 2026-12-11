@@ -548,6 +548,25 @@ async fn approval_flow(c: Client, key: String) -> Result<(), String> {
         v["revision"]["label"] == json!("B") && v["revision"]["version_id"] == json!(v2),
         format!("approved B on v2: {v}"),
     )?;
+
+    // The approved releases are the item.released rows that the approval wrote.
+    if let Ok(url) = std::env::var("PDM_E2E_DATABASE_URL") {
+        let rows = released_outbox(&url, &item).await?;
+        want(
+            rows.iter().any(|p| {
+                !p["approval_request"].is_null() && p["kind"] == json!("preliminary")
+            }),
+            format!("an approved preliminary outbox row: {rows:?}"),
+        )?;
+        want(
+            rows.iter().any(|p| {
+                !p["approval_request"].is_null() && p["kind"] == json!("production")
+            }),
+            format!("an approved production outbox row: {rows:?}"),
+        )?;
+    } else {
+        eprintln!("PDM_E2E_DATABASE_URL not set: the outbox step is skipped");
+    }
     expect_state(&c, &ed, &item, "released").await
 }
 

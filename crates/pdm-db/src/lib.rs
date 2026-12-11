@@ -7171,7 +7171,13 @@ pub async fn decide_approval_request(
                  release.",
             )
             .await?;
-            refuse_older_production(&mut tx, item_id, version_id, kind).await?;
+            // This also refuses the approve of an older pending request after a newer version was released.
+            refuse_older_production(&mut tx, item_id, version_id, kind)
+                .await
+                .map_err(|e| match e {
+                    PdmError::Conflict(m) => PdmError::Conflict(format!("{m} Reject this request.")),
+                    other => other,
+                })?;
             let note = asked_note
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| comment.to_string());
@@ -11386,6 +11392,44 @@ mod tests {
         let (rev, _) = out.released.ok_or("no revision")?;
         assert_eq!((rev.kind.as_str(), rev.label.as_str()), ("production", "A"));
         assert_eq!(lifecycle(&pool, item8).await?, "released");
+
+        // 8. An older pending production request is refused once a newer version is released.
+        let (item9, file9) = new_item(&pool, org.id, project.id, "PR-9", mime).await?;
+        let u1 = version(&pool, org.id, file9, editor.id, None).await?;
+        let u2 = version(&pool, org.id, file9, editor.id, Some(u1)).await?;
+        let ask_u1 = ReleaseAsk {
+            version_id: u1,
+            label: None,
+            note: None,
+            kind: prod,
+        };
+        let ask_u2 = ReleaseAsk {
+            version_id: u2,
+            label: None,
+            note: None,
+            kind: prod,
+        };
+        let r1 = create_approval_request(&pool, org.id, item9, None, &[], Some(&ask_u1)).await?;
+        let r2 = create_approval_request(&pool, org.id, item9, None, &[], Some(&ask_u2)).await?;
+        let out =
+            decide_approval_request(&pool, org.id, r2.id, editor.id, true, "approve", "").await?;
+        let (rev, _) = out.released.ok_or("no revision")?;
+        assert_eq!((rev.label.as_str(), rev.version_id), ("A", u2));
+        assert_eq!(lifecycle(&pool, item9).await?, "released");
+        let r = decide_approval_request(&pool, org.id, r1.id, editor.id, true, "approve", "").await;
+        assert!(
+            matches!(&r, Err(PdmError::Conflict(m))
+                if m.contains("is newer than v1") && m.contains("Reject this request")),
+            "{r:?}"
+        );
+        let status: String = sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1")
+            .bind(r1.id)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(status, "pending");
+        decide_approval_request(&pool, org.id, r1.id, editor.id, true, "reject", "").await?;
+        assert_eq!(lifecycle(&pool, item9).await?, "released");
+        assert_eq!(list_revisions(&pool, item9).await?.len(), 1);
 
         // Items first: their versions, revisions and decisions point at the org's user.
         for sql in [
