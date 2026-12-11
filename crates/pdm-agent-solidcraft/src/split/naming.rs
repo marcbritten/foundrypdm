@@ -73,30 +73,39 @@ pub fn common_word_prefix(names: &[&str]) -> String {
 ///
 /// 1. A group's name is the [`common_word_prefix`] of its body names, through [`safe_name`].
 /// 2. If that prefix is empty, the group takes its first body name (through [`safe_name`]).
-/// 3. If two or more groups have the same name (compared without case), each of those groups
-///    takes its first body name (through [`safe_name`]) in its place.
-/// 4. If two names are still the same (without case), the later ones get " (2)", " (3)" and so
-///    on, in group order.
+/// 3. and 4. See [`resolve_names`].
 pub fn group_names(groups: &[Vec<String>]) -> Vec<String> {
-    let first_names: Vec<String> = groups
+    let candidates: Vec<String> = groups
         .iter()
-        .map(|group| safe_name(group.first().map(String::as_str).unwrap_or("")))
-        .collect();
-    let mut names: Vec<String> = groups
-        .iter()
-        .zip(first_names.iter())
-        .map(|(group, first)| {
+        .map(|group| {
             let refs: Vec<&str> = group.iter().map(String::as_str).collect();
             let prefix = common_word_prefix(&refs);
             if prefix.is_empty() {
-                first.clone()
+                safe_name(group.first().map(String::as_str).unwrap_or(""))
             } else {
                 safe_name(&prefix)
             }
         })
         .collect();
+    let first_bodies: Vec<String> = groups
+        .iter()
+        .map(|group| group.first().cloned().unwrap_or_default())
+        .collect();
+    resolve_names(&candidates, &first_bodies)
+}
 
-    // Step 3: groups that share a name (without case) take their first body name.
+/// The final name of each part, from its candidate name and its first body name, in the same
+/// order.
+///
+/// 1. If two or more parts have the same candidate (without case), each of them takes its first
+///    body name (through [`safe_name`]) in its place.
+/// 2. If two names are still the same (without case), the later ones get " (2)", " (3)" and so
+///    on, in part order.
+pub fn resolve_names(candidates: &[String], first_bodies: &[String]) -> Vec<String> {
+    let first_names: Vec<String> = first_bodies.iter().map(|name| safe_name(name)).collect();
+    let mut names: Vec<String> = candidates.to_vec();
+
+    // Step 1: names that are shared (without case) take their first body name.
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for name in &names {
         *counts.entry(name.to_lowercase()).or_insert(0) += 1;
@@ -107,7 +116,7 @@ pub fn group_names(groups: &[Vec<String>]) -> Vec<String> {
         }
     }
 
-    // Step 4: any name still used (without case) gets " (2)", " (3)" and so on.
+    // Step 2: any name still used (without case) gets " (2)", " (3)" and so on.
     let mut used: HashSet<String> = HashSet::new();
     for name in names.iter_mut() {
         if used.contains(&name.to_lowercase()) {

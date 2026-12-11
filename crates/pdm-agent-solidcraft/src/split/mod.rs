@@ -3,6 +3,7 @@
 //! - [`dxf`] and [`geom`]: a small DXF reader and writer, and plane geometry.
 //! - [`face_rule`]: which face of a panel is up on the router (the face its pockets open from).
 //! - [`straighten`]: turn a flat so that the smallest rectangle around it lies along X.
+//! - [`components`]: the components of a design: owners, left-out parts and bill of materials counts.
 //! - [`part_key`]: whether two flats are the same part, and grouping.
 //! - [`layers`]: the router layers of a flat (`OUTLINE`, `THROUGH`, `DEPTH_<mm>`).
 //! - [`naming`]: the name of each part.
@@ -19,4 +20,5 @@ pub mod geom;
 pub mod layers;
 pub mod naming;
 pub mod part_key;
+pub mod components;
 pub mod straighten;

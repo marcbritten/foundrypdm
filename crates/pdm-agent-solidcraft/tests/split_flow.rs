@@ -13,23 +13,44 @@ use pdm_agent_core::server::{Holder, Link, MemoryServer};
 use pdm_agent_core::workspace::Workspace;
 use pdm_agent_solidcraft::split::dxf::{self, Primitive};
 use pdm_agent_solidcraft::split::flow::{SplitCli, SplitError, SplitReport, quantize, split_design};
+use pdm_agent_solidcraft::split::naming;
 use pdm_agent_solidcraft::split::straighten::straighten;
 use serde_json::{Value, json};
 
 /// One body of the stand-in design.
 struct Body {
     name: String,
+    /// The definition: the name that the sheet commands take. It is the body name for a body that
+    /// is not a placed copy.
+    definition: String,
+    material: String,
     /// The thickness in mm, and the faces: a faces fixture name, or the faces JSON text.
     measure: Result<(f64, String), String>,
     /// The flat fixture name.
     flat: Result<String, String>,
 }
 
-/// The stand-in `solidcraft-cli`: it answers from the bodies it was given.
+/// The component answers of the stand-in: the components of `component.list`, one
+/// `component.metadata` answer for each non-root component, and the rows of `assembly.bom`.
+#[derive(Clone, Default)]
+struct Components {
+    list: Vec<Value>,
+    metadata: Vec<Value>,
+    rows: Vec<Value>,
+}
+
+/// The stand-in `solidcraft-cli`: it answers from the bodies it was given. A run stops at the
+/// first command that fails, as the real CLI does.
 struct StandIn {
     bodies: Vec<Body>,
+    /// None: the design has no components. `component.list` then gives the root only.
+    components: Option<Components>,
+    /// A command name that fails in every run.
+    failing: Option<String>,
     /// The body and the face each `sheet.recognize` was given.
     faces_passed: RefCell<Vec<(String, Option<String>)>>,
+    /// The body name that each sheet or model command was given.
+    bodies_sent: RefCell<Vec<String>>,
     /// The design path that each run got.
     designs_seen: RefCell<Vec<PathBuf>>,
 }
@@ -38,49 +59,141 @@ impl StandIn {
     fn new(bodies: Vec<Body>) -> Self {
         Self {
             bodies,
+            components: None,
+            failing: None,
             faces_passed: RefCell::new(Vec::new()),
+            bodies_sent: RefCell::new(Vec::new()),
             designs_seen: RefCell::new(Vec::new()),
         }
     }
 
-    fn body_named(&self, name: &str) -> Result<&Body, String> {
-        self.bodies
+    /// The same stand-in with these component answers.
+    fn with_components(mut self, components: Components) -> Self {
+        self.components = Some(components);
+        self
+    }
+
+    /// The same stand-in, where the command `command` always fails.
+    fn failing_on(mut self, command: &str) -> Self {
+        self.failing = Some(command.to_string());
+        self
+    }
+
+    /// The body with this bare name, for a sheet command. A placed copy is refused, as the CLI
+    /// refuses it.
+    fn sheet_body(&self, name: &str) -> Result<&Body, String> {
+        let body = self
+            .bodies
             .iter()
             .find(|b| b.name == name)
-            .ok_or_else(|| format!("no body named {name}"))
+            .ok_or_else(|| format!("no body named {name}"))?;
+        if body.definition != body.name {
+            return Err(format!("`{name}` is not a sheet metal body"));
+        }
+        Ok(body)
+    }
+
+    /// The answer to one command.
+    fn answer(&self, command: &Value, work: &Path) -> Result<Value, String> {
+        let name = command["command"].as_str().unwrap_or_default();
+        let params = &command["params"];
+        if self.failing.as_deref() == Some(name) {
+            return Err(format!("the stand-in fails {name}"));
+        }
+        match name {
+            "inspect.measure" if params["names_only"].as_bool() == Some(true) => {
+                let bodies: Vec<Value> = self
+                    .bodies
+                    .iter()
+                    .map(|b| json!({"name": b.name, "definition": b.definition}))
+                    .collect();
+                Ok(json!({"bodies": bodies}))
+            }
+            "inspect.measure" => {
+                let bodies: Vec<Value> = self
+                    .bodies
+                    .iter()
+                    .map(|b| json!({"name": b.name, "material": b.material}))
+                    .collect();
+                Ok(json!({"bodies": bodies, "body_count": bodies.len()}))
+            }
+            "component.list" => {
+                let components = match &self.components {
+                    Some(c) => c.list.clone(),
+                    None => vec![root_component(&[])],
+                };
+                Ok(json!({"active": 0, "active_path": [], "components": components, "pending_moves": []}))
+            }
+            "component.metadata" => {
+                let id = params["component"].as_i64().unwrap_or(-1);
+                self.components
+                    .as_ref()
+                    .and_then(|c| c.metadata.iter().find(|m| m["component"].as_i64() == Some(id)).cloned())
+                    .ok_or_else(|| format!("no component {id}"))
+            }
+            "assembly.bom" => {
+                let rows = self.components.as_ref().map(|c| c.rows.clone()).unwrap_or_default();
+                Ok(json!({"component": 0, "group_by": ["definition"], "rows": rows}))
+            }
+            "sheet.measure_body" => {
+                let body = self.sheet_body(self.note_body(params))?;
+                let (thickness, _) = body.measure.clone()?;
+                Ok(json!({"thickness_mm": thickness}))
+            }
+            "model.faces" => {
+                let body = self.sheet_body(self.note_body(params))?;
+                let (_, faces) = body.measure.clone()?;
+                Ok(json!({"faces": faces_of(&faces)}))
+            }
+            "sheet.recognize" => {
+                let body_name = self.note_body(params).to_string();
+                let face = params["face"].as_str().map(str::to_string);
+                let body = self.sheet_body(&body_name)?;
+                body.flat.clone()?;
+                self.faces_passed.borrow_mut().push((body_name, face));
+                Ok(json!({}))
+            }
+            "sheet.flat_pattern" => {
+                self.sheet_body(self.note_body(params))?;
+                Ok(json!({}))
+            }
+            "sheet.export_dxf" => {
+                let body = self.sheet_body(self.note_body(params))?;
+                let flat = body.flat.clone()?;
+                let dest = params["path"].as_str().unwrap_or_default();
+                std::fs::copy(fixture(&format!("flat-{flat}.dxf")), dest).map_err(|e| e.to_string())?;
+                Ok(json!({}))
+            }
+            other => Err(format!("the stand-in has no answer for {other} in {}", work.display())),
+        }
+    }
+
+    /// The body name of a sheet command, recorded for the tests.
+    fn note_body<'a>(&self, params: &'a Value) -> &'a str {
+        let name = params["body"].as_str().unwrap_or_default();
+        self.bodies_sent.borrow_mut().push(name.to_string());
+        name
     }
 }
 
-fn param_body(commands: &[Value]) -> &str {
-    commands[0]["params"]["body"].as_str().unwrap_or_default()
+/// The names of the placed copies that a sheet command was given. Must be empty.
+fn placement_names_sent(cli: &StandIn) -> Vec<String> {
+    cli.bodies_sent
+        .borrow()
+        .iter()
+        .filter(|name| name.contains(" ("))
+        .cloned()
+        .collect()
 }
 
 impl SplitCli for StandIn {
     fn run(&self, design: &Path, commands: &[Value], work: &Path) -> Result<Vec<Value>, String> {
         self.designs_seen.borrow_mut().push(design.to_path_buf());
-        let command = commands[0]["command"].as_str().unwrap_or_default();
-        match command {
-            "inspect.measure" => {
-                let bodies: Vec<Value> = self.bodies.iter().map(|b| json!({"name": b.name})).collect();
-                Ok(vec![json!({"bodies": bodies})])
-            }
-            "sheet.measure_body" => {
-                let body = self.body_named(param_body(commands))?;
-                let (thickness, faces) = body.measure.clone()?;
-                Ok(vec![json!({"thickness_mm": thickness}), json!({"faces": faces_of(&faces)})])
-            }
-            "sheet.recognize" => {
-                let name = param_body(commands).to_string();
-                let face = commands[0]["params"]["face"].as_str().map(str::to_string);
-                let body = self.body_named(&name)?;
-                self.faces_passed.borrow_mut().push((name.clone(), face));
-                let flat = body.flat.clone()?;
-                let dest = commands[2]["params"]["path"].as_str().unwrap_or_default();
-                std::fs::copy(fixture(&format!("flat-{flat}.dxf")), dest).map_err(|e| e.to_string())?;
-                Ok(vec![json!({}), json!({}), json!({})])
-            }
-            other => Err(format!("the stand-in has no answer for {other} in {}", work.display())),
+        let mut answers = Vec::new();
+        for command in commands {
+            answers.push(self.answer(command, work)?);
         }
+        Ok(answers)
     }
 }
 
@@ -102,14 +215,124 @@ fn faces_of(name: &str) -> Value {
     faces_json(name)["faces"].clone()
 }
 
-/// A body whose measure and flat come from one fixture.
+/// A body whose measure and flat come from one fixture. It is not a placed copy.
 fn body(name: &str, fixture_name: &str) -> Body {
     let thickness = faces_json(fixture_name)["thickness_mm"].as_f64().unwrap();
     Body {
         name: name.to_string(),
+        definition: name.to_string(),
+        material: "Default".to_string(),
         measure: Ok((thickness, fixture_name.to_string())),
         flat: Ok(fixture_name.to_string()),
     }
+}
+
+/// The same body with another material.
+fn with_material(mut body: Body, material: &str) -> Body {
+    body.material = material.to_string();
+    body
+}
+
+/// A placed copy of the definition `definition`. The CLI refuses its body, so its measure and
+/// flat are refused too.
+fn placed(name: &str, definition: &str) -> Body {
+    Body {
+        name: name.to_string(),
+        definition: definition.to_string(),
+        material: "Default".to_string(),
+        measure: Err(format!("`{name}` is not a sheet metal body")),
+        flat: Err(format!("`{name}` is not a sheet metal body")),
+    }
+}
+
+/// The root component with its bodies.
+fn root_component(bodies: &[&str]) -> Value {
+    json!({
+        "bodies": bodies,
+        "children": [],
+        "construction": [],
+        "features": [],
+        "id": 0,
+        "name": "Design",
+        "occurrences": [],
+        "parent": null,
+        "sketches": []
+    })
+}
+
+/// A component with its bodies and its occurrences.
+fn component(id: i64, name: &str, parent: i64, bodies: &[&str], occurrences: Vec<Value>) -> Value {
+    json!({
+        "bodies": bodies,
+        "construction": [],
+        "features": [],
+        "id": id,
+        "name": name,
+        "occurrences": occurrences,
+        "parent": parent,
+        "sketches": []
+    })
+}
+
+/// One occurrence of a component, with its own bom type when it has one.
+fn occurrence(id: i64, name: &str, component: i64, parent: i64, bom_type: Option<&str>) -> Value {
+    let mut value = json!({
+        "component": component,
+        "grounded": false,
+        "id": id,
+        "name": name,
+        "parent": parent,
+        "transform": [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    });
+    if let Some(bom_type) = bom_type {
+        value["bom_type"] = json!(bom_type);
+    }
+    value
+}
+
+/// The `component.metadata` answer of a component.
+fn metadata(component: i64, bom_type: &str, part_number: Option<&str>, material: Option<&str>) -> Value {
+    json!({
+        "bom_quantity": null,
+        "bom_type": bom_type,
+        "component": component,
+        "description": null,
+        "finish": null,
+        "material": material,
+        "metadata": {},
+        "name": format!("C{component}"),
+        "part_number": part_number,
+        "properties": {},
+        "revision": null,
+        "virtual": false
+    })
+}
+
+/// One row of `assembly.bom` grouped by definition. `quantity` is the total and its unit, when
+/// the component has a bom quantity.
+fn bom_row(bom_type: &str, component: i64, count: u64, quantity: Option<(f64, &str)>) -> Value {
+    let mut row = json!({
+        "bom_type": bom_type,
+        "components": [component],
+        "count": count,
+        "description": "",
+        "finish": "",
+        "item": component,
+        "material": "Default",
+        "part_number": "",
+        "properties": {},
+        "revision": ""
+    });
+    if let Some((total, unit)) = quantity {
+        row["quantity"] = json!(total);
+        row["quantity_unit"] = json!(unit);
+    }
+    row
+}
+
+/// The components of a design: `list` holds the root and the other components.
+fn design_components(list: Vec<Value>, metadata: Vec<Value>, rows: Vec<Value>) -> Components {
+    Components { list, metadata, rows }
 }
 
 fn holder() -> Holder {
@@ -137,8 +360,15 @@ fn add_design(ws: &mut Workspace<'_>, bytes: &[u8]) -> ProjectPath {
     design
 }
 
+/// Run the split. Every test checks here that no two parts of the split have the same path.
 fn run_split(ws: &mut Workspace<'_>, design: &ProjectPath, cli: &StandIn) -> SplitReport {
-    split_design(ws, design, cli).unwrap()
+    let report = split_design(ws, design, cli).unwrap();
+    let mut paths: Vec<String> = report.parts.iter().map(|p| p.path.to_lowercase()).collect();
+    let count = paths.len();
+    paths.sort();
+    paths.dedup();
+    assert_eq!(paths.len(), count, "two parts share a path");
+    report
 }
 
 fn has_layer(dxf_text: &str, layer: &str) -> bool {
@@ -190,6 +420,8 @@ fn a_body_that_is_not_a_panel_is_refused() {
     let one_face = r#"{"thickness_mm": 19.0, "faces": [{"name": "F1:+z", "area": 1000.0, "centroid": [0.0, 0.0, 19.0], "plane_normal": [0.0, 0.0, 1.0]}]}"#;
     let cli = StandIn::new(vec![Body {
         name: s("Planar"),
+        definition: s("Planar"),
+        material: s("Default"),
         measure: Ok((19.0, s(one_face))),
         flat: Ok(s("shelf")),
     }]);
@@ -228,6 +460,8 @@ fn one_failed_body_does_not_stop_the_others() {
     let cli = StandIn::new(vec![
         Body {
             name: s("Broken"),
+            definition: s("Broken"),
+            material: s("Default"),
             measure: Err(s("boom")),
             flat: Ok(s("shelf")),
         },
@@ -367,7 +601,10 @@ fn the_part_item_links_the_design_version_and_has_its_properties() {
     );
 
     let props = ws.server().properties(&part.id).unwrap();
-    assert_eq!(props.len(), 7, "properties: {props:?}");
+    assert_eq!(props.len(), 10, "properties: {props:?}");
+    assert_eq!(props["split.part_number"], json!(""));
+    assert_eq!(props["split.material"], json!("Default"));
+    assert_eq!(props["split.components"], json!([]));
     assert_eq!(props["split.thickness_mm"], json!(19.0));
     assert_eq!(props["split.count"], json!(1));
     assert_eq!(props["split.source_path"], json!("Proj/Designs/Stand.sc"));
@@ -477,4 +714,356 @@ fn quantize_removes_float_noise() {
     let clean = dxf::write(&quantize(&straighten(&prims)), None, "STOCK");
     let noisy_out = dxf::write(&quantize(&straighten(&noisy)), None, "STOCK");
     assert_eq!(clean, noisy_out);
+}
+
+/// A fresh PDM with the design checked in, for one split.
+fn split_setup() -> (tempfile::TempDir, MemoryServer) {
+    (tempfile::tempdir().unwrap(), MemoryServer::new())
+}
+
+#[test]
+fn two_placements_of_one_component_are_two_parts() {
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![
+        body("P1", "shelf"),
+        body("P2", "small"),
+        placed("P1 (Pair:2)", "P1"),
+        placed("P2 (Pair:2)", "P2"),
+    ])
+    .with_components(design_components(
+        vec![
+            root_component(&[]),
+            component(
+                1,
+                "Pair",
+                0,
+                &["P1", "P2"],
+                vec![occurrence(2, "Pair:1", 1, 0, None), occurrence(3, "Pair:2", 1, 0, None)],
+            ),
+        ],
+        vec![metadata(1, "normal", None, None)],
+        vec![bom_row("normal", 1, 2, None)],
+    ));
+    let report = run_split(&mut ws, &design, &cli);
+    assert_eq!(report.parts.len(), 2);
+    assert_eq!((report.parts[0].name.as_str(), report.parts[0].count), ("P1", 2));
+    assert_eq!((report.parts[1].name.as_str(), report.parts[1].count), ("P2", 2));
+    assert!(report.bodies.iter().all(|b| b.state == "part"));
+    assert!(placement_names_sent(&cli).is_empty());
+}
+
+#[test]
+fn a_body_in_a_nested_component_counts_its_placements() {
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![body("LeafBody", "shelf"), placed("LeafBody (Sub:2/Leaf:1)", "LeafBody")])
+        .with_components(design_components(
+            vec![
+                root_component(&[]),
+                component(2, "Sub", 0, &[], vec![occurrence(4, "Sub:1", 2, 0, None), occurrence(5, "Sub:2", 2, 0, None)]),
+                component(3, "Leaf", 2, &["LeafBody"], vec![occurrence(6, "Leaf:1", 3, 2, None)]),
+            ],
+            vec![metadata(2, "normal", None, None), metadata(3, "normal", None, None)],
+            vec![bom_row("normal", 3, 2, None)],
+        ));
+    let report = run_split(&mut ws, &design, &cli);
+    assert_eq!(report.parts.len(), 1);
+    assert_eq!(report.parts[0].name, "Leaf");
+    assert_eq!(report.parts[0].count, 2);
+    assert_eq!(report.bodies[1].state, "part");
+    assert!(placement_names_sent(&cli).is_empty());
+}
+
+#[test]
+fn purchased_and_reference_components_make_no_part() {
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![body("Bought", "shelf"), body("Ref", "small")]).with_components(design_components(
+        vec![
+            root_component(&[]),
+            component(1, "Bought", 0, &["Bought"], vec![occurrence(2, "Bought:1", 1, 0, None)]),
+            component(3, "Ref", 0, &["Ref"], vec![occurrence(4, "Ref:1", 3, 0, None)]),
+        ],
+        vec![metadata(1, "purchased", None, None), metadata(3, "reference", None, None)],
+        vec![bom_row("purchased", 1, 1, None)],
+    ));
+    let report = run_split(&mut ws, &design, &cli);
+    assert!(report.parts.is_empty());
+    assert_eq!(report.bodies[0].state, "skipped");
+    assert_eq!(report.bodies[0].reason.as_deref(), Some("purchased part"));
+    assert_eq!(report.bodies[1].state, "skipped");
+    assert_eq!(report.bodies[1].reason.as_deref(), Some("reference part"));
+    assert!(cli.bodies_sent.borrow().iter().all(|n| n != "Bought" && n != "Ref"));
+}
+
+#[test]
+fn a_purchased_occurrence_is_a_skipped_placement() {
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![body("Normal", "shelf"), placed("Normal (Normal:2)", "Normal")]).with_components(
+        design_components(
+            vec![
+                root_component(&[]),
+                component(
+                    1,
+                    "Normal",
+                    0,
+                    &["Normal"],
+                    vec![occurrence(2, "Normal:1", 1, 0, None), occurrence(3, "Normal:2", 1, 0, Some("purchased"))],
+                ),
+            ],
+            vec![metadata(1, "normal", None, None)],
+            vec![bom_row("normal", 1, 1, None), bom_row("purchased", 1, 1, None)],
+        ),
+    );
+    let report = run_split(&mut ws, &design, &cli);
+    assert_eq!(report.parts.len(), 1);
+    assert_eq!((report.parts[0].name.as_str(), report.parts[0].count), ("Normal", 1));
+    assert_eq!(report.bodies[1].state, "skipped");
+    assert_eq!(report.bodies[1].reason.as_deref(), Some("purchased placement"));
+    assert_eq!(report.bodies[1].part.as_deref(), Some("Normal"));
+    assert!(placement_names_sent(&cli).is_empty());
+}
+
+#[test]
+fn equal_shapes_with_part_numbers_are_two_parts() {
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![body("ShelfA", "shelf"), body("ShelfB", "shelf_copy")]).with_components(
+        design_components(
+            vec![
+                root_component(&[]),
+                component(1, "ShelfA", 0, &["ShelfA"], vec![occurrence(2, "ShelfA:1", 1, 0, None)]),
+                component(3, "ShelfB", 0, &["ShelfB"], vec![occurrence(4, "ShelfB:1", 3, 0, None)]),
+            ],
+            vec![metadata(1, "normal", Some("SH-1"), None), metadata(3, "normal", Some("SH-2"), None)],
+            vec![bom_row("normal", 1, 1, None), bom_row("normal", 3, 1, None)],
+        ),
+    );
+    let report = run_split(&mut ws, &design, &cli);
+    assert_eq!(report.parts.len(), 2);
+    assert_eq!((report.parts[0].name.as_str(), report.parts[0].count), ("SH-1", 1));
+    assert_eq!((report.parts[1].name.as_str(), report.parts[1].count), ("SH-2", 1));
+    assert_eq!(report.parts[0].part_number.as_deref(), Some("SH-1"));
+}
+
+#[test]
+fn equal_shapes_with_different_materials_are_two_parts() {
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![body("ShelfA", "shelf"), with_material(body("ShelfB", "shelf_copy"), "Steel")])
+        .with_components(design_components(
+            vec![
+                root_component(&[]),
+                component(1, "ShelfA", 0, &["ShelfA"], vec![occurrence(2, "ShelfA:1", 1, 0, None)]),
+                component(3, "ShelfB", 0, &["ShelfB"], vec![occurrence(4, "ShelfB:1", 3, 0, None)]),
+            ],
+            vec![metadata(1, "normal", None, None), metadata(3, "normal", None, None)],
+            vec![bom_row("normal", 1, 1, None), bom_row("normal", 3, 1, None)],
+        ));
+    let report = run_split(&mut ws, &design, &cli);
+    assert_eq!(report.parts.len(), 2);
+    assert_eq!(report.parts[0].material, "Default");
+    assert_eq!(report.parts[1].material, "Steel");
+}
+
+#[test]
+fn equal_shapes_with_equal_materials_are_one_part_of_two() {
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![body("Side L", "shelf"), body("Side R", "shelf_copy")]).with_components(
+        design_components(
+            vec![
+                root_component(&[]),
+                component(1, "Side L", 0, &["Side L"], vec![occurrence(2, "Side L:1", 1, 0, None)]),
+                component(3, "Side R", 0, &["Side R"], vec![occurrence(4, "Side R:1", 3, 0, None)]),
+            ],
+            vec![metadata(1, "normal", None, None), metadata(3, "normal", None, None)],
+            vec![bom_row("normal", 1, 1, None), bom_row("normal", 3, 1, None)],
+        ),
+    );
+    let report = run_split(&mut ws, &design, &cli);
+    assert_eq!(report.parts.len(), 1);
+    assert_eq!(report.parts[0].count, 2);
+    assert_eq!(report.parts[0].components, vec![s("Side L"), s("Side R")]);
+}
+
+#[test]
+fn a_mirrored_instance_is_the_same_part() {
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![body("Ell", "ell"), placed("Ell (Ell:2)", "Ell")]).with_components(design_components(
+        vec![
+            root_component(&[]),
+            component(
+                1,
+                "Ell",
+                0,
+                &["Ell"],
+                vec![occurrence(2, "Ell:1", 1, 0, None), occurrence(3, "Ell:2", 1, 0, None)],
+            ),
+        ],
+        vec![metadata(1, "normal", None, None)],
+        vec![bom_row("normal", 1, 2, None)],
+    ));
+    let report = run_split(&mut ws, &design, &cli);
+    assert_eq!(report.parts.len(), 1);
+    assert_eq!((report.parts[0].name.as_str(), report.parts[0].count), ("Ell", 2));
+    assert_eq!(report.parts[0].mirror_of, None);
+    assert!(placement_names_sent(&cli).is_empty());
+}
+
+#[test]
+fn an_opposite_hand_copy_is_a_second_part_named_by_its_component() {
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![body("Ell", "ell"), body("Ell (2)", "ell_mirror")]).with_components(design_components(
+        vec![
+            root_component(&[]),
+            component(1, "Ell", 0, &["Ell"], vec![occurrence(2, "Ell:1", 1, 0, None)]),
+            component(3, "Ell (mirror)", 0, &["Ell (2)"], vec![occurrence(4, "Ell (mirror):1", 3, 0, None)]),
+        ],
+        vec![metadata(1, "normal", None, None), metadata(3, "normal", None, None)],
+        vec![bom_row("normal", 1, 1, None), bom_row("normal", 3, 1, None)],
+    ));
+    let report = run_split(&mut ws, &design, &cli);
+    assert_eq!(report.parts.len(), 2);
+    assert_eq!(report.parts[0].name, "Ell");
+    assert_eq!(report.parts[0].mirror_of, None);
+    assert_eq!(report.parts[1].name, "Ell (mirror)");
+    assert_eq!(report.parts[1].mirror_of, Some(s("Ell")));
+}
+
+#[test]
+fn a_bom_quantity_gives_the_total_pieces() {
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![body("Qty", "shelf"), placed("Qty (Qty:2)", "Qty")]).with_components(design_components(
+        vec![
+            root_component(&[]),
+            component(
+                1,
+                "Qty",
+                0,
+                &["Qty"],
+                vec![occurrence(2, "Qty:1", 1, 0, None), occurrence(3, "Qty:2", 1, 0, None)],
+            ),
+        ],
+        vec![metadata(1, "normal", None, None)],
+        vec![bom_row("normal", 1, 2, Some((8.0, "pieces")))],
+    ));
+    let report = run_split(&mut ws, &design, &cli);
+    assert_eq!(report.parts.len(), 1);
+    assert_eq!((report.parts[0].name.as_str(), report.parts[0].count), ("Qty", 8));
+    assert_eq!(
+        report.parts[0].reason.as_deref(),
+        Some("The count comes from the bill of materials.")
+    );
+}
+
+#[test]
+fn a_deleted_first_placement_moves_the_bare_name() {
+    // Del:1 was deleted. Its bare name moved to Del:2, and two placements remain.
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![body("DelBody", "shelf"), placed("DelBody (Del:3)", "DelBody")]).with_components(
+        design_components(
+            vec![
+                root_component(&[]),
+                component(
+                    1,
+                    "Del",
+                    0,
+                    &["DelBody"],
+                    vec![occurrence(2, "Del:2", 1, 0, None), occurrence(3, "Del:3", 1, 0, None)],
+                ),
+            ],
+            vec![metadata(1, "normal", None, None)],
+            vec![bom_row("normal", 1, 2, None)],
+        ),
+    );
+    let report = run_split(&mut ws, &design, &cli);
+    assert_eq!(report.parts.len(), 1);
+    assert_eq!((report.parts[0].name.as_str(), report.parts[0].count), ("Del", 2));
+    assert_eq!(report.parts[0].bodies, vec![s("DelBody"), s("DelBody (Del:3)")]);
+}
+
+#[test]
+fn a_failed_parts_run_still_splits_the_bodies() {
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![
+        body("P1", "shelf"),
+        body("P2", "small"),
+        placed("P1 (Pair:2)", "P1"),
+        placed("P2 (Pair:2)", "P2"),
+    ])
+    .with_components(design_components(
+        vec![
+            root_component(&[]),
+            component(
+                1,
+                "Pair",
+                0,
+                &["P1", "P2"],
+                vec![occurrence(2, "Pair:1", 1, 0, None), occurrence(3, "Pair:2", 1, 0, None)],
+            ),
+        ],
+        vec![metadata(1, "normal", None, None)],
+        vec![bom_row("normal", 1, 2, None)],
+    ))
+    .failing_on("component.list");
+    let report = run_split(&mut ws, &design, &cli);
+    assert!(report.components_note.is_some());
+    assert_eq!(report.parts.len(), 2);
+    assert_eq!((report.parts[0].name.as_str(), report.parts[0].count), ("P1", 2));
+    assert_eq!((report.parts[1].name.as_str(), report.parts[1].count), ("P2", 2));
+    assert!(placement_names_sent(&cli).is_empty());
+}
+
+#[test]
+fn a_design_without_components_splits_as_before() {
+    // The 15 root bodies of a design with no components: one part per distinct shape, named by the
+    // common prefix of its bodies (rule 26), with each count the number of its bodies.
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let fixtures = [
+        "shelf", "shelf_copy", "shelf_turned90", "small", "thick", "ell", "ell_mirror", "angled30", "door",
+        "door_copy", "round", "round_mirror", "round_turned23", "strip", "holed",
+    ];
+    let bodies: Vec<Body> = fixtures
+        .iter()
+        .enumerate()
+        .map(|(i, f)| body(&format!("B{:02}", i + 1), f))
+        .collect();
+    let cli = StandIn::new(bodies);
+    let report = run_split(&mut ws, &design, &cli);
+    assert_eq!(report.components_note, None);
+    assert!(report.bodies.iter().all(|b| b.state == "part" && b.component.is_none()));
+    let counted: usize = report.parts.iter().map(|p| p.count).sum();
+    assert_eq!(counted, 15);
+    for part in &report.parts {
+        assert_eq!(part.count, part.bodies.len());
+        assert_eq!(part.part_number, None);
+        assert_eq!(part.material, "Default");
+        assert!(part.components.is_empty());
+        assert_eq!(part.reason, None);
+    }
+    let names: Vec<String> = report.parts.iter().map(|p| p.name.clone()).collect();
+    let groups: Vec<Vec<String>> = report.parts.iter().map(|p| p.bodies.clone()).collect();
+    assert_eq!(names, naming::group_names(&groups));
 }

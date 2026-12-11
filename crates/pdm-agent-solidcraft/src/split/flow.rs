@@ -8,6 +8,7 @@
 //! The steps call a [`SplitCli`], so a stand-in can take the place of `solidcraft-cli`. No step
 //! saves the design.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,6 +20,7 @@ use pdm_agent_core::server::{Item, Link, Server, ServerError};
 use pdm_agent_core::workspace::{Generated, Workspace};
 use serde_json::{Value, json};
 
+use super::components::{self, BomRow, Component, Metadata};
 use super::dxf::{self, Primitive};
 use super::face_rule::{self, ModelFace, UpFace};
 use super::geom::Point;
@@ -123,6 +125,8 @@ pub struct SplitReport {
     /// Project paths of part items under this design's parts folder that this split did not make.
     /// They stay in the PDM.
     pub gone: Vec<String>,
+    /// Why the component data could not be read. None when it was read.
+    pub components_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -130,12 +134,18 @@ pub struct BodyReport {
     pub name: String,
     /// Rounded to 0.01 mm. None when the CLI gave none.
     pub thickness_mm: Option<f64>,
-    /// "part" or "refused".
+    /// "part", "refused" or "skipped".
     pub state: String,
     /// Why the body is refused.
     pub reason: Option<String>,
     /// The name of the part this body is in.
     pub part: Option<String>,
+    /// The body definition: the name that the sheet commands take.
+    pub definition: String,
+    /// The owner component's name. None for a root body.
+    pub component: Option<String>,
+    /// The material of the definition.
+    pub material: String,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -159,6 +169,12 @@ pub struct PartReport {
     pub reason: Option<String>,
     /// The name of the part that this part is the mirror image of.
     pub mirror_of: Option<String>,
+    /// The part number, or None when no component of the part has one.
+    pub part_number: Option<String>,
+    /// The material of the part. Empty when no material was read.
+    pub material: String,
+    /// The owner component names of the part, sorted, without repeats.
+    pub components: Vec<String>,
 }
 
 /// Why the split did not run.
@@ -207,14 +223,6 @@ struct Flat {
     thickness: f64,
     prims: Vec<Primitive>,
     shape: PartShape,
-}
-
-/// One body of the design, with its flat or the reason it is refused.
-struct Body {
-    name: String,
-    thickness: Option<f64>,
-    flat: Option<Flat>,
-    refusal: Option<String>,
 }
 
 /// The pin folder and the work folder of one split, for the CLI runs.
@@ -274,6 +282,375 @@ pub fn split_design(ws: &mut Workspace<'_>, design: &ProjectPath, cli: &dyn Spli
     result
 }
 
+/// The text of a report for a body whose name is shared by another body.
+const DUPLICATE: &str = "two or more bodies have this name";
+
+/// The note for a part whose count is a length.
+const LENGTH_NOTE: &str = "bom_quantity is a length and is not used";
+
+/// The note for a part whose count differs from its counted bodies.
+const COUNT_NOTE: &str = "The count comes from the bill of materials";
+
+/// The component data of one design, as the runs gave it. Empty when a run failed.
+#[derive(Default)]
+struct ComponentData {
+    components: Vec<Component>,
+    metadata: HashMap<i64, Metadata>,
+    rows: Vec<BomRow>,
+    /// The material of each body, by name, from `inspect.measure {}`.
+    materials: HashMap<String, String>,
+}
+
+/// One body definition: the bare name that the sheet commands take, with its owner and facts.
+struct Definition {
+    name: String,
+    /// The non-root component that holds the definition. None for a root body.
+    owner: Option<i64>,
+    /// Why the owner is left out, if it is.
+    left_out: Option<&'static str>,
+    part_number: Option<String>,
+    /// The owner's static material, else the body's material.
+    material: String,
+    /// The world bodies with this definition, placed copies included.
+    world: usize,
+    /// The placed copies that are left out by their path.
+    skipped: usize,
+    thickness: Option<f64>,
+    flat: Option<Flat>,
+    refusal: Option<String>,
+}
+
+/// The definitions that are one part: they share a part number and a material, and their shapes
+/// match.
+struct Group {
+    /// The part number, or "" for none.
+    part_number: String,
+    material: String,
+    /// Indices into the definitions, in order.
+    defs: Vec<usize>,
+}
+
+/// What a body of the design gets in the split.
+enum Outcome {
+    /// The body is counted in its part.
+    Part,
+    /// The body is refused, with the reason.
+    Refused(String),
+    /// The body is left out, with the reason. `placed` is true for a placed copy.
+    Skipped { reason: &'static str, placed: bool },
+}
+
+/// One body of the design, with its definition and its outcome.
+struct BodyFact {
+    name: String,
+    /// The index of its definition.
+    def: usize,
+    outcome: Outcome,
+    thickness: Option<f64>,
+}
+
+/// The `components_note` text of a run that failed.
+fn components_failed(reason: &str) -> String {
+    format!("The component data could not be read, so the split used the body list only. {reason}")
+}
+
+/// Run `component.list`, `component.metadata` and `assembly.bom` (run "parts" and run "meta"),
+/// with the materials of the bodies. Any failure gives its reason.
+fn read_components(run: &Run<'_>) -> Result<ComponentData, String> {
+    let parts = run.exec(
+        "parts",
+        &[
+            json!({"command": "inspect.measure", "params": {}}),
+            json!({"command": "component.list", "params": {}}),
+            json!({"command": "assembly.bom", "params": {"group_by": ["definition"]}}),
+        ],
+    )?;
+    let materials = components::parse_materials(answer_at(&parts, 0)?);
+    let components = components::parse_components(answer_at(&parts, 1)?)?;
+    let rows = components::parse_bom(answer_at(&parts, 2)?)?;
+    let ids: Vec<i64> = components
+        .iter()
+        .map(|c| c.id)
+        .filter(|&id| id != components::ROOT)
+        .collect();
+    let mut metadata = HashMap::new();
+    if !ids.is_empty() {
+        let commands: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"command": "component.metadata", "params": {"component": id}}))
+            .collect();
+        for answer in run.exec("meta", &commands)? {
+            let (id, data) = components::parse_metadata(&answer)?;
+            metadata.insert(id, data);
+        }
+    }
+    Ok(ComponentData {
+        components,
+        metadata,
+        rows,
+        materials,
+    })
+}
+
+/// The answer at `index` of a run.
+fn answer_at(answers: &[Value], index: usize) -> Result<&Value, String> {
+    answers
+        .get(index)
+        .ok_or_else(|| "the answer had too few results".to_string())
+}
+
+/// One definition for each distinct body definition, in the order of the body list, with its
+/// owner, its left-out reason, its part number and its material.
+fn definitions(world: &[(String, String)], data: &ComponentData) -> Vec<Definition> {
+    let mut defs: Vec<Definition> = Vec::new();
+    for (_, def_name) in world {
+        if defs.iter().any(|d| &d.name == def_name) {
+            continue;
+        }
+        defs.push(definition(def_name, data));
+    }
+    for (_, def_name) in world {
+        if let Some(def) = defs.iter_mut().find(|d| &d.name == def_name) {
+            def.world += 1;
+        }
+    }
+    defs
+}
+
+fn definition(name: &str, data: &ComponentData) -> Definition {
+    let owner = components::owner_of(name, &data.components);
+    let meta = owner.and_then(|c| data.metadata.get(&c));
+    Definition {
+        name: name.to_string(),
+        owner,
+        left_out: owner.and_then(|c| components::left_out_reason(c, &data.components, &data.metadata)),
+        part_number: meta.and_then(|m| m.part_number.clone()),
+        material: meta
+            .and_then(|m| m.material.clone())
+            .or_else(|| data.materials.get(name).cloned())
+            .unwrap_or_default(),
+        world: 0,
+        skipped: 0,
+        thickness: None,
+        flat: None,
+        refusal: None,
+    }
+}
+
+/// Flatten each definition once, with its bare name. A left-out definition is not flattened. A
+/// name that two bodies share is refused.
+fn flatten_definitions(run: &Run<'_>, world: &[(String, String)], defs: &mut [Definition]) {
+    for (index, def) in defs.iter_mut().enumerate() {
+        if def.left_out.is_some() {
+            continue;
+        }
+        let shared = world.iter().filter(|(name, _)| *name == def.name).count() > 1;
+        if shared {
+            def.refusal = Some(DUPLICATE.to_string());
+            continue;
+        }
+        let (thickness, outcome) = flatten_body(run, index + 1, &def.name);
+        def.thickness = thickness;
+        match outcome {
+            Ok(flat) => def.flat = Some(flat),
+            Err(reason) => def.refusal = Some(reason),
+        }
+    }
+}
+
+/// The reason a placed body is left out by its path, if it is a placed copy.
+fn placement_reason(name: &str, placed: bool, comps: &[Component]) -> Option<&'static str> {
+    if placed {
+        components::placement_left_out(&components::occurrence_path(name), comps)
+    } else {
+        None
+    }
+}
+
+/// The outcome of each body of the list, in list order. A placed copy whose path has a purchased
+/// or reference occurrence is skipped, and counted as skipped in its definition.
+fn body_facts(world: &[(String, String)], defs: &mut [Definition], comps: &[Component]) -> Vec<BodyFact> {
+    let mut facts = Vec::new();
+    for (name, def_name) in world {
+        let Some(d) = defs.iter().position(|def| &def.name == def_name) else {
+            continue;
+        };
+        let shared = world.iter().filter(|(n, _)| n == name).count() > 1;
+        let Some(def) = defs.get_mut(d) else {
+            continue;
+        };
+        let placed = name != def_name;
+        let (outcome, thickness) = if shared {
+            (Outcome::Refused(DUPLICATE.to_string()), None)
+        } else if let Some(reason) = def.left_out {
+            (Outcome::Skipped { reason, placed }, None)
+        } else if let Some(reason) = def.refusal.clone() {
+            (Outcome::Refused(reason), def.thickness)
+        } else if let Some(reason) = placement_reason(name, placed, comps) {
+            def.skipped += 1;
+            (Outcome::Skipped { reason, placed }, def.thickness)
+        } else {
+            (Outcome::Part, def.thickness)
+        };
+        facts.push(BodyFact {
+            name: name.clone(),
+            def: d,
+            outcome,
+            thickness,
+        });
+    }
+    facts
+}
+
+/// The groups of the definitions that have a flat. Definitions are first split by part number
+/// and material (both must match), then the shapes are grouped inside each split, as before.
+fn make_groups(defs: &[Definition]) -> Vec<Group> {
+    let mut buckets: Vec<(String, String, Vec<usize>)> = Vec::new();
+    for (d, def) in defs.iter().enumerate() {
+        if def.flat.is_none() {
+            continue;
+        }
+        let number = def.part_number.clone().unwrap_or_default();
+        match buckets
+            .iter_mut()
+            .find(|(n, m, _)| *n == number && *m == def.material)
+        {
+            Some((_, _, members)) => members.push(d),
+            None => buckets.push((number, def.material.clone(), vec![d])),
+        }
+    }
+    let mut groups = Vec::new();
+    for (number, material, members) in buckets {
+        let shapes: Vec<PartShape> = members
+            .iter()
+            .filter_map(|&d| defs.get(d)?.flat.as_ref().map(|flat| flat.shape.clone()))
+            .collect();
+        for local in part_key::group_parts(&shapes, PART_TOLERANCE_MM) {
+            let group_defs = local.iter().filter_map(|&i| members.get(i).copied()).collect();
+            groups.push(Group {
+                part_number: number.clone(),
+                material: material.clone(),
+                defs: group_defs,
+            });
+        }
+    }
+    groups
+}
+
+/// The shape of the first definition of a group.
+fn group_shape<'a>(group: &Group, defs: &'a [Definition]) -> Option<&'a PartShape> {
+    group
+        .defs
+        .first()
+        .and_then(|&d| defs.get(d))
+        .and_then(|def| def.flat.as_ref())
+        .map(|flat| &flat.shape)
+}
+
+/// The name of a group from its part number or its owner, when every definition agrees. None
+/// when neither does.
+fn group_candidate(group: &Group, defs: &[Definition], comps: &[Component]) -> Option<String> {
+    if !group.part_number.is_empty() {
+        return Some(naming::safe_name(&group.part_number));
+    }
+    let owners: Vec<Option<i64>> = group
+        .defs
+        .iter()
+        .filter_map(|&d| defs.get(d))
+        .map(|def| def.owner)
+        .collect();
+    let owner = components::all_same(&owners)?;
+    comps
+        .iter()
+        .find(|c| c.id == owner)
+        .map(|c| naming::safe_name(&c.name))
+}
+
+/// The final name of each group: the part number or the owner name when they agree, else the
+/// name rule of [`naming::group_names`], then the shared-name rule of [`naming::resolve_names`].
+fn part_names(groups: &[Group], defs: &[Definition], comps: &[Component]) -> Vec<String> {
+    let body_names: Vec<Vec<String>> = groups
+        .iter()
+        .map(|g| {
+            g.defs
+                .iter()
+                .filter_map(|&d| defs.get(d))
+                .map(|def| def.name.clone())
+                .collect()
+        })
+        .collect();
+    let defaults = naming::group_names(&body_names);
+    let candidates: Vec<String> = groups
+        .iter()
+        .zip(defaults)
+        .map(|(g, default)| group_candidate(g, defs, comps).unwrap_or(default))
+        .collect();
+    let first_bodies: Vec<String> = body_names
+        .iter()
+        .map(|names| names.first().cloned().unwrap_or_default())
+        .collect();
+    naming::resolve_names(&candidates, &first_bodies)
+}
+
+/// The name of the part that group `j` is the mirror image of, if an earlier group is.
+fn mirror_name(groups: &[Group], defs: &[Definition], names: &[String], j: usize) -> Option<String> {
+    let shape = group_shape(groups.get(j)?, defs)?;
+    (0..j)
+        .find(|&k| {
+            groups
+                .get(k)
+                .and_then(|g| group_shape(g, defs))
+                .is_some_and(|other| part_key::mirror_pair(other, shape, PART_TOLERANCE_MM))
+        })
+        .and_then(|k| names.get(k).cloned())
+}
+
+/// The cut count of one definition, with the flags of its notes.
+struct Cut {
+    count: u64,
+    /// A bill of materials row had a length unit.
+    length: bool,
+    /// The count differs from the counted bodies of the definition.
+    mismatch: bool,
+}
+
+/// The cut count of a definition (rules 15 to 19). A definition whose owner has bill of materials
+/// rows takes the cut count of its rows. Else it takes its world bodies, less its skipped copies.
+fn cut_of(def: &Definition, data: &ComponentData, counted: usize) -> Cut {
+    let rows = def
+        .owner
+        .map(|c| components::rows_of(c, &data.rows))
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return Cut {
+            count: def.world.saturating_sub(def.skipped) as u64,
+            length: false,
+            mismatch: false,
+        };
+    }
+    let (count, length) = components::cut_count(&rows);
+    Cut {
+        count,
+        length,
+        mismatch: count != counted as u64,
+    }
+}
+
+/// The name of an owner component.
+fn owner_name(owner: Option<i64>, comps: &[Component]) -> Option<String> {
+    let id = owner?;
+    comps.iter().find(|c| c.id == id).map(|c| c.name.clone())
+}
+
+/// The reason text of a part: its notes, then its error, as sentences.
+fn reason_text(notes: &[String]) -> Option<String> {
+    if notes.is_empty() {
+        return None;
+    }
+    let sentences: Vec<&str> = notes.iter().map(|n| n.trim_end_matches('.')).collect();
+    Some(format!("{}.", sentences.join(". ")))
+}
+
 fn split_with_work(
     ws: &mut Workspace<'_>,
     design: &ProjectPath,
@@ -287,105 +664,91 @@ fn split_with_work(
             &[json!({"command": "inspect.measure", "params": {"names_only": true}})],
         )
         .map_err(SplitError::Cli)?;
-    let bodies_list = listed
+    let listed_first = listed
         .first()
-        .and_then(|r| r.get("bodies"))
-        .and_then(Value::as_array)
         .ok_or_else(|| SplitError::Cli("it gave no body list".to_string()))?;
-    let names: Vec<String> = bodies_list.iter().filter_map(body_name).collect();
+    let world = components::parse_body_list(listed_first).map_err(SplitError::Cli)?;
 
-    let mut bodies: Vec<Body> = Vec::new();
-    for (index, name) in names.iter().enumerate() {
-        let duplicate = names.iter().filter(|n| *n == name).count() > 1;
-        let (thickness, outcome) = if duplicate {
-            (None, Err("two or more bodies have this name".to_string()))
-        } else {
-            flatten_body(run, index + 1, name)
-        };
-        let (flat, refusal) = match outcome {
-            Ok(flat) => (Some(flat), None),
-            Err(reason) => (None, Some(reason)),
-        };
-        bodies.push(Body {
-            name: name.clone(),
-            thickness,
-            flat,
-            refusal,
-        });
-    }
-
-    // Group the bodies that have a flat. `shapes` and `flat_bodies` line up by position.
-    let flat_bodies: Vec<usize> = (0..bodies.len()).filter(|&k| bodies[k].flat.is_some()).collect();
-    let shapes: Vec<PartShape> = flat_bodies
-        .iter()
-        .filter_map(|&k| bodies[k].flat.as_ref().map(|flat| flat.shape.clone()))
+    let (data, components_note) = match read_components(run) {
+        Ok(data) => (data, None),
+        Err(reason) => (ComponentData::default(), Some(components_failed(&reason))),
+    };
+    let comps: &[Component] = &data.components;
+    let mut defs = definitions(&world, &data);
+    flatten_definitions(run, &world, &mut defs);
+    let facts = body_facts(&world, &mut defs, comps);
+    let groups = make_groups(&defs);
+    let names = part_names(&groups, &defs, comps);
+    let mirror_of: Vec<Option<String>> = (0..groups.len())
+        .map(|j| mirror_name(&groups, &defs, &names, j))
         .collect();
-    let shape_groups: Vec<Vec<usize>> = part_key::group_parts(&shapes, PART_TOLERANCE_MM);
-    let group_bodies: Vec<Vec<usize>> = shape_groups
-        .iter()
-        .map(|group| group.iter().map(|&s| flat_bodies[s]).collect())
+    let group_of: Vec<Option<usize>> = (0..defs.len())
+        .map(|d| groups.iter().position(|g| g.defs.contains(&d)))
         .collect();
-    let body_names: Vec<Vec<String>> = group_bodies
+    let cuts: Vec<Cut> = defs
         .iter()
-        .map(|group| group.iter().map(|&k| bodies[k].name.clone()).collect())
-        .collect();
-    let part_names = naming::group_names(&body_names);
-    let mirror_of: Vec<Option<String>> = (0..shape_groups.len())
-        .map(|j| {
-            (0..j)
-                .find(|&k| {
-                    part_key::mirror_pair(&shapes[shape_groups[k][0]], &shapes[shape_groups[j][0]], PART_TOLERANCE_MM)
-                })
-                .map(|k| part_names[k].clone())
+        .enumerate()
+        .map(|(d, def)| {
+            let counted = facts
+                .iter()
+                .filter(|f| f.def == d && matches!(f.outcome, Outcome::Part))
+                .count();
+            cut_of(def, &data, counted)
         })
         .collect();
-
-    let mut group_of: Vec<Option<usize>> = vec![None; bodies.len()];
-    for (j, group) in group_bodies.iter().enumerate() {
-        for &k in group {
-            group_of[k] = Some(j);
-        }
-    }
 
     let project = design.as_str().split('/').next().unwrap_or("");
     let stem = design.stem();
     let mut parts: Vec<PartReport> = Vec::new();
-    for (j, group) in group_bodies.iter().enumerate() {
-        let name = part_names[j].clone();
+    for (j, group) in groups.iter().enumerate() {
+        let name = names.get(j).cloned().unwrap_or_default();
         let path_text = format!("{project}/Parts/{stem}/{name}.dxf");
-        let Some(flat) = group.first().and_then(|&k| bodies[k].flat.as_ref()) else {
-            parts.push(PartReport {
-                name,
-                path: path_text,
-                count: group.len(),
-                thickness_mm: 0.0,
-                size_mm: [0.0, 0.0],
-                bodies: Vec::new(),
-                item: None,
-                version: None,
-                state: "failed".to_string(),
-                reason: Some("the part has no flat body".to_string()),
-                mirror_of: mirror_of[j].clone(),
-            });
+        let members: Vec<&Definition> = group.defs.iter().filter_map(|&d| defs.get(d)).collect();
+        // A group holds only definitions with a flat, so the flat is always there.
+        let Some(flat) = members.first().and_then(|def| def.flat.as_ref()) else {
             continue;
         };
+        let group_cuts: Vec<&Cut> = group.defs.iter().filter_map(|&d| cuts.get(d)).collect();
+        let count: u64 = group_cuts.iter().map(|c| c.count).sum();
+        let mut notes: Vec<String> = Vec::new();
+        if group_cuts.iter().any(|c| c.length) {
+            notes.push(LENGTH_NOTE.to_string());
+        }
+        if group_cuts.iter().any(|c| c.mismatch) {
+            notes.push(COUNT_NOTE.to_string());
+        }
+        let bodies: Vec<String> = facts
+            .iter()
+            .filter(|f| group.defs.contains(&f.def) && matches!(f.outcome, Outcome::Part))
+            .map(|f| f.name.clone())
+            .collect();
+        let owners = components::sorted_unique(
+            members
+                .iter()
+                .filter_map(|def| owner_name(def.owner, comps))
+                .collect(),
+        );
         let mut report = PartReport {
             name: name.clone(),
             path: path_text.clone(),
-            count: group.len(),
+            count: count as usize,
             thickness_mm: round2(flat.thickness),
             size_mm: size_mm(&flat.prims),
-            bodies: group.iter().map(|&k| bodies[k].name.clone()).collect(),
+            bodies: bodies.clone(),
             item: None,
             version: None,
             state: "failed".to_string(),
             reason: None,
-            mirror_of: mirror_of[j].clone(),
+            mirror_of: mirror_of.get(j).cloned().flatten(),
+            part_number: (!group.part_number.is_empty()).then(|| group.part_number.clone()),
+            material: group.material.clone(),
+            components: owners.clone(),
         };
         let path = match ProjectPath::new(&path_text) {
             Ok(path) => path,
             Err(reason) => {
-                report.reason = Some(reason);
+                notes.push(reason);
+                report.reason = reason_text(&notes);
                 parts.push(report);
                 continue;
             }
@@ -396,7 +759,7 @@ fn split_with_work(
             version: item.current.id.clone(),
         }];
         match ws.put_generated(&path, &bytes, &links) {
-            Err(e) => report.reason = Some(e.to_string()),
+            Err(e) => notes.push(e.to_string()),
             Ok(generated) => {
                 let (item_id, number, state) = match generated {
                     Generated::Added(part) => (part.id, part.current.number, "added"),
@@ -408,18 +771,22 @@ fn split_with_work(
                 report.state = state.to_string();
                 let wanted: Vec<(&str, Value)> = vec![
                     ("split.thickness_mm", json!(round2(flat.thickness))),
-                    ("split.count", json!(group.len())),
+                    ("split.count", json!(count)),
                     ("split.source_path", json!(design.as_str())),
                     ("split.source_version", json!(item.current.number)),
-                    ("split.bodies", json!(report.bodies)),
+                    ("split.bodies", json!(bodies)),
                     ("split.part_key", json!(hash::sha256_bytes(&bytes))),
-                    ("split.mirror_of", json!(mirror_of[j].clone().unwrap_or_default())),
+                    ("split.mirror_of", json!(mirror_of.get(j).cloned().flatten().unwrap_or_default())),
+                    ("split.part_number", json!(group.part_number)),
+                    ("split.material", json!(group.material)),
+                    ("split.components", json!(owners)),
                 ];
                 if let Err(e) = set_missing(ws.server(), &item_id, &wanted) {
-                    report.reason = Some(format!("the properties were not set: {e}"));
+                    notes.push(format!("the properties were not set: {e}"));
                 }
             }
         }
+        report.reason = reason_text(&notes);
         parts.push(report);
     }
 
@@ -438,24 +805,38 @@ fn split_with_work(
         .collect();
     gone.sort();
 
-    let body_reports: Vec<BodyReport> = bodies
+    let body_reports: Vec<BodyReport> = facts
         .iter()
-        .enumerate()
-        .map(|(k, body)| match group_of[k] {
-            Some(j) => BodyReport {
-                name: body.name.clone(),
-                thickness_mm: body.thickness.map(round2),
-                state: "part".to_string(),
-                reason: None,
-                part: Some(part_names[j].clone()),
-            },
-            None => BodyReport {
-                name: body.name.clone(),
-                thickness_mm: body.thickness.map(round2),
-                state: "refused".to_string(),
-                reason: body.refusal.clone(),
-                part: None,
-            },
+        .map(|fact| {
+            let def = defs.get(fact.def);
+            let (state, reason) = match &fact.outcome {
+                Outcome::Part => ("part", None),
+                Outcome::Refused(reason) => ("refused", Some(reason.clone())),
+                Outcome::Skipped { reason, .. } => ("skipped", Some(reason.to_string())),
+            };
+            let in_part = matches!(
+                fact.outcome,
+                Outcome::Part | Outcome::Skipped { placed: true, .. }
+            );
+            let part = if in_part {
+                group_of
+                    .get(fact.def)
+                    .copied()
+                    .flatten()
+                    .and_then(|j| names.get(j).cloned())
+            } else {
+                None
+            };
+            BodyReport {
+                name: fact.name.clone(),
+                definition: def.map(|d| d.name.clone()).unwrap_or_default(),
+                component: owner_name(def.and_then(|d| d.owner), comps),
+                material: def.map(|d| d.material.clone()).unwrap_or_default(),
+                thickness_mm: fact.thickness.map(round2),
+                state: state.to_string(),
+                reason,
+                part,
+            }
         })
         .collect();
 
@@ -467,15 +848,8 @@ fn split_with_work(
         bodies: body_reports,
         parts,
         gone,
+        components_note,
     })
-}
-
-/// The name of one body in the CLI's list: a string, or an object with a string `name`.
-fn body_name(entry: &Value) -> Option<String> {
-    entry
-        .as_str()
-        .or_else(|| entry.get("name").and_then(Value::as_str))
-        .map(str::to_string)
 }
 
 /// The flat of body `i` (1-based), or the reason it is refused. The thickness is the body's, when
