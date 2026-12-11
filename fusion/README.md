@@ -33,7 +33,7 @@ Copy `settings.example.json` to the path above and change the values. The keys a
 - `sub_path`: optional. Folder names below the project folder, such as `CAD/Exports`. The default is empty.
 - `fusion_folders`: optional. `true` adds the Fusion folder path below `sub_path`. The default is `false`.
 
-The add-in checks the file on each load. An unknown key or a wrong value shows a message that names the key.
+The add-in reads the file on each load, save and export. An unknown key or a wrong value shows a message that names the key. On a load or a save, the same message shows once, until the file reads correctly again. An export from the button shows the message each time. With no settings file, a load or a save writes the message only to the log.
 
 The example file:
 

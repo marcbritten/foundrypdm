@@ -312,6 +312,32 @@ class ExportCoreTests(unittest.TestCase):
             self.assertEqual(plan.sidecar_path.read_bytes(), old_sidecar, "the sidecar still matches the STEP file in place")
             self.assertEqual(sorted(p.name for p in plan.step_path.parent.iterdir()), ["Desk.step", "Desk.step.fusion.json"])
 
+    def test_finish_export_names_the_sidecar_when_its_write_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "jobs"
+            settings = build_settings({"share": target(root, SUB_PATH)}, "share")
+            design = make_design()
+            plan = core.plan_export(settings, design, token="ab12")
+            self.assertIsInstance(plan, core.ExportPlan)
+            plan.temp_step_path.parent.mkdir(parents=True, exist_ok=True)
+            plan.temp_step_path.write_bytes(b"step bytes")
+
+            real_replace = os.replace
+
+            def fail_sidecar_rename(source, destination):
+                if Path(destination) == plan.sidecar_path:
+                    raise OSError("disk failed")
+                return real_replace(source, destination)
+
+            with patch.object(core.os, "replace", side_effect=fail_sidecar_rename):
+                with self.assertRaises(core.ExportError) as context:
+                    core.finish_export(plan, design, NOW, ADDIN_VERSION)
+
+            self.assertTrue(str(context.exception).startswith(str(plan.sidecar_path) + " could not be written"))
+            self.assertFalse(plan.step_path.exists())
+            self.assertFalse(plan.temp_step_path.exists())
+            self.assertFalse(plan.sidecar_path.exists())
+
     def test_finish_export_refuses_missing_or_empty_temp(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "jobs"
@@ -402,6 +428,7 @@ class ExportCoreTests(unittest.TestCase):
             with self.assertRaises(core.SettingsError) as context:
                 core.load_settings(path)
             self.assertIn(str(path), str(context.exception))
+            self.assertIsInstance(context.exception, core.MissingSettingsError)
 
     def test_settings_file_with_a_byte_order_mark(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -409,6 +436,14 @@ class ExportCoreTests(unittest.TestCase):
             text = EXAMPLE_SETTINGS.read_text(encoding="utf-8")
             path.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
             self.assertEqual(core.load_settings(path).target, "pdm")
+
+    def test_settings_file_that_is_not_utf8(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_bytes(b'{"target": "\xff"}')
+            with self.assertRaises(core.SettingsError) as context:
+                core.load_settings(path)
+            self.assertIn("is not UTF-8 text", str(context.exception))
 
     def test_set_export_on_save_keeps_other_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -460,6 +495,20 @@ class ExportCoreTests(unittest.TestCase):
         on = build_settings({"share": target(Path("/x"))}, "share", export_on_save=True)
         self.assertFalse(core.should_export_on_save(off))
         self.assertTrue(core.should_export_on_save(on))
+
+    def test_settings_notice_rule(self) -> None:
+        notice = core.SettingsNotice()
+        e1 = core.SettingsError("a: unknown key x")
+        self.assertTrue(notice.should_show(e1, explicit=False))
+        self.assertFalse(notice.should_show(e1, explicit=False))
+        self.assertTrue(notice.should_show(e1, explicit=True))
+        e2 = core.SettingsError("b: wrong value")
+        self.assertTrue(notice.should_show(e2, explicit=False))
+        notice.read_ok()
+        self.assertTrue(notice.should_show(e1, explicit=False))
+        missing = core.MissingSettingsError("No settings file")
+        self.assertFalse(notice.should_show(missing, explicit=False))
+        self.assertTrue(notice.should_show(missing, explicit=True))
 
     def test_manifest_matches_addin_version(self) -> None:
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))

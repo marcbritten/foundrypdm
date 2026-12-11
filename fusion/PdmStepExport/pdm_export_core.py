@@ -38,6 +38,38 @@ class SettingsError(ValueError):
     """The settings file is missing or wrong."""
 
 
+class MissingSettingsError(SettingsError):
+    """There is no settings file."""
+
+
+class SettingsNotice:
+    """Decide when a settings error appears in a message box.
+
+    An export from the button shows each error. A load or a save shows each
+    error once, until the file reads correctly again, so a wrong file does
+    not open a message box at every save. A missing file only goes to the
+    log on a load or a save, because the add-in is then not set up.
+    """
+
+    def __init__(self) -> None:
+        self._shown: str | None = None
+
+    def read_ok(self) -> None:
+        """Forget the last error after the file reads correctly."""
+        self._shown = None
+
+    def should_show(self, error: SettingsError, explicit: bool) -> bool:
+        """Return True when the error must appear in a message box."""
+        message = str(error)
+        if explicit:
+            self._shown = message
+            return True
+        if isinstance(error, MissingSettingsError) or message == self._shown:
+            return False
+        self._shown = message
+        return True
+
+
 class ExportError(RuntimeError):
     """The add-in could not write the STEP file or the sidecar file."""
 
@@ -280,9 +312,11 @@ def _read_json_object(path: Path) -> dict[str, Any]:
     try:
         text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
-        raise SettingsError(
+        raise MissingSettingsError(
             f"No settings file at {path}. Copy settings.example.json there and set the values."
         ) from None
+    except UnicodeDecodeError as error:
+        raise SettingsError(f"The settings file {path} is not UTF-8 text: {error}") from error
     except OSError as error:
         raise SettingsError(f"The settings file {path} could not be read: {error}") from error
     try:
@@ -460,14 +494,14 @@ def write_atomic(path: Path, data: bytes, token: str | None = None) -> None:
         raise
 
 
-def _write_failure_message(step: Path, error: Exception) -> str:
-    """Return the message for a failed STEP or sidecar write."""
+def _write_failure_message(path: Path, error: Exception) -> str:
+    """Return the message for a failed write of the STEP file or its sidecar."""
     if isinstance(error, PermissionError):
         return (
-            f"{step} could not be written: {error}. "
+            f"{path} could not be written: {error}. "
             "The file may be read-only or open in another program."
         )
-    return f"{step} could not be written: {error}."
+    return f"{path} could not be written: {error}."
 
 
 def _read_quietly(path: Path) -> bytes | None:
@@ -507,15 +541,18 @@ def finish_export(plan: ExportPlan, design: DesignInfo, exported_at: datetime, a
     old_sidecar = _read_quietly(plan.sidecar_path)
     sidecar_written = False
     try:
+        failed = plan.step_path
         sha = sha256_file(temp)
+        failed = plan.sidecar_path
         write_atomic(plan.sidecar_path, sidecar_bytes(build_sidecar(sha, design, exported_at, addin_version)))
         sidecar_written = True
+        failed = plan.step_path
         os.replace(temp, plan.step_path)
     except Exception as error:
         _remove_quietly(temp)
         if sidecar_written:
             _put_back_sidecar(plan.sidecar_path, old_sidecar)
-        raise ExportError(_write_failure_message(plan.step_path, error)) from error
+        raise ExportError(_write_failure_message(failed, error)) from error
     return ExportResult(plan.step_path, plan.sidecar_path, sha)
 
 

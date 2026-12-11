@@ -31,6 +31,7 @@ DIALOG_TITLE = "PDM STEP export"
 _app: Any = None
 _ui: Any = None
 _handlers: list[Any] = []
+_notice = core.SettingsNotice()
 
 
 def settings_file() -> pathlib.Path:
@@ -56,18 +57,21 @@ def _show_traceback() -> None:
         pass
 
 
-def read_settings(show: bool) -> core.Settings | None:
+def read_settings(explicit: bool) -> core.Settings | None:
     """Return the settings, or None when the settings file is wrong.
 
-    When show is True, the error also appears in a message box.
+    The error goes to the log. core.SettingsNotice decides when it also
+    appears in a message box.
     """
     try:
-        return core.load_settings(settings_file())
+        settings = core.load_settings(settings_file())
     except core.SettingsError as error:
-        if show:
-            _ui.messageBox(str(error), DIALOG_TITLE)
         _log(str(error))
+        if _notice.should_show(error, explicit):
+            _ui.messageBox(str(error), DIALOG_TITLE)
         return None
+    _notice.read_ok()
+    return settings
 
 
 def _design_of(doc: Any) -> Any:
@@ -136,7 +140,7 @@ def export_document(doc: Any, interactive: bool) -> None:
     Interactive calls show their messages. Calls from a save show only
     the messages that the designer must see.
     """
-    settings = read_settings(show=interactive)
+    settings = read_settings(explicit=interactive)
     if settings is None:
         return
 
@@ -194,7 +198,7 @@ class SavedHandler(adsk.core.DocumentEventHandler):
 
     def notify(self, args: adsk.core.DocumentEventArgs) -> None:
         try:
-            if core.should_export_on_save(read_settings(show=False)):
+            if core.should_export_on_save(read_settings(explicit=False)):
                 export_document(args.document, interactive=False)
         except Exception:
             _show_traceback()
@@ -264,7 +268,7 @@ def run(context: Any) -> None:
         export_def.commandCreated.add(export_created)
         _handlers.append(export_created)
 
-        initial = core.should_export_on_save(read_settings(show=False))
+        initial = core.should_export_on_save(read_settings(explicit=False))
         toggle_def = _ui.commandDefinitions.itemById(CMD_TOGGLE_ID)
         if toggle_def is None:
             toggle_def = _ui.commandDefinitions.addCheckBoxDefinition(
