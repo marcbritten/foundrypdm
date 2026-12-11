@@ -1267,7 +1267,7 @@ mod tests {
         let asked = Rc::new(RefCell::new(Vec::new()));
         // Denied first, then allowed.
         let approver = Scripted { answers: RefCell::new(vec![false, true]), asked: Rc::clone(&asked) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_add", &json!({"path": "Asm/Hinge.lk"})).unwrap();
         assert!(out.is_error && out.text.contains("Denied"), "{}", out.text);
