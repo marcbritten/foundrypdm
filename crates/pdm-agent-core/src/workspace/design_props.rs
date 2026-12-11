@@ -136,6 +136,17 @@ pub(super) fn text_of<'a>(m: &'a BTreeMap<String, String>, key: &str) -> &'a str
     m.get(key).map(String::as_str).unwrap_or("")
 }
 
+/// Where the placed text of a record for the steps came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PlacedFrom {
+    /// The record has it.
+    Record,
+    /// A record from state format 2: read from the version that the file came from.
+    Version,
+    /// A record from state format 2, and that version did not read.
+    Unknown,
+}
+
 /// One key's step, with the rule for a waiting push: the same text on both sides agrees, an
 /// unchanged server takes the design's text, and a changed server is a conflict.
 pub(super) fn step_for(rec: &PropertyRecord, key: &str, design: &str, server: &str, version: u32) -> Step {
@@ -151,11 +162,28 @@ pub(super) fn step_for(rec: &PropertyRecord, key: &str, design: &str, server: &s
     props::three_way(design, server, rec.placed.as_ref().map(|m| text_of(m, key)), rec.agreed.get(key), version)
 }
 
-/// [`step_for`] on a record from [`Workspace::record_for_steps`]. With the placed text unknown, a
-/// key that would take the server's text with no agreed text is a conflict, so that no edit is lost.
-pub(super) fn checked_step(rec: &PropertyRecord, placed_unknown: bool, key: &str, design: &str, server: &str, version: u32) -> Step {
+/// [`step_for`] on a record from [`Workspace::record_for_steps`], where `from` is where its placed
+/// text came from.
+///
+/// A record with the placed text, or a key with an agreed text or a waiting push, takes the rule
+/// of [`step_for`] unchanged. For any other key of a format 2 record, the rule depends on `from`.
+/// When the version holds the server's text, nobody changed the server since then, so that text
+/// is the agreed text. Otherwise the server may have changed, so a push becomes a conflict. With
+/// the placed text unknown, a pull becomes a conflict too, so that no edit is lost.
+pub(super) fn checked_step(rec: &PropertyRecord, from: PlacedFrom, key: &str, design: &str, server: &str, version: u32) -> Step {
+    if from == PlacedFrom::Record || rec.agreed.contains_key(key) || rec.push.contains_key(key) {
+        return step_for(rec, key, design, server, version);
+    }
+    if from == PlacedFrom::Version
+        && let Some(placed) = rec.placed.as_ref().map(|m| text_of(m, key))
+        && server == placed
+    {
+        let agreed = Agreed { value: placed.to_string(), version };
+        return props::three_way(design, server, Some(placed), Some(&agreed), version);
+    }
     match step_for(rec, key, design, server, version) {
-        Step::Pull if placed_unknown && !rec.agreed.contains_key(key) => Step::Conflict,
+        Step::Push => Step::Conflict,
+        Step::Pull if from == PlacedFrom::Unknown => Step::Conflict,
         step => step,
     }
 }
@@ -197,20 +225,20 @@ impl Workspace<'_> {
         self.props_for(path).is_some()
     }
 
-    /// The record that the three-way step uses for `lf`. A record from state format 2 has no placed
-    /// text. The version that the file came from holds it, so the agent reads it there. The flag
-    /// is true when that read failed.
-    pub(super) fn record_for_steps(&self, lf: &LocalFile, p: &Arc<dyn DesignProperties>) -> (PropertyRecord, bool) {
+    /// The record that the three-way step uses for `lf`, and where its placed text came from. A
+    /// record from state format 2 has no placed text. The version that the file came from holds
+    /// it, so the agent reads it there. The result is [`PlacedFrom::Unknown`] when that read failed.
+    pub(super) fn record_for_steps(&self, lf: &LocalFile, p: &Arc<dyn DesignProperties>) -> (PropertyRecord, PlacedFrom) {
         let mut rec = lf.properties.clone();
         if rec.placed.is_some() {
-            return (rec, false);
+            return (rec, PlacedFrom::Record);
         }
         match self.server.download(&lf.version).ok().and_then(|b| p.read(&b).ok()) {
             Some(base) => {
                 rec.placed = Some(synced_map(&base));
-                (rec, false)
+                (rec, PlacedFrom::Version)
             }
-            None => (rec, true),
+            None => (rec, PlacedFrom::Unknown),
         }
     }
 
@@ -288,7 +316,8 @@ impl Workspace<'_> {
     }
 
     /// The design property step of a check-out. Never fails: what goes wrong goes into the note.
-    pub(super) fn after_check_out(&mut self, path: &ProjectPath) -> PropertyNote {
+    /// `held_before` is true when the file was checked out here before this check-out.
+    pub(super) fn after_check_out(&mut self, path: &ProjectPath, held_before: bool) -> PropertyNote {
         let mut note = PropertyNote::default();
         let Some(p) = self.props_for(path) else { return note };
         if self.state.get(path).is_none() {
@@ -319,14 +348,17 @@ impl Workspace<'_> {
             }
         };
         note.skipped = server.skipped;
-        let mut rec = lf.properties.clone();
+        let (mut rec, from) = self.record_for_steps(&lf, &p);
+        // A check-out that starts a new hold takes the server's text as the base, so the normal
+        // rules apply. The record keeps the placed text that it read.
+        let from = if held_before { from } else { PlacedFrom::Record };
         let mut pulls: BTreeMap<String, String> = BTreeMap::new();
         for key in SYNCED {
             let Some(s) = server.values.get(key) else { continue };
             if rec.push.contains_key(key) {
                 continue;
             }
-            match step_for(&rec, key, design.get(key), s, lf.number) {
+            match checked_step(&rec, from, key, design.get(key), s, lf.number) {
                 Step::Agree => {
                     rec.agreed.insert(key.to_string(), Agreed { value: design.get(key).to_string(), version: lf.number });
                     rec.pull.remove(key);
@@ -373,6 +405,11 @@ impl Workspace<'_> {
                     }
                 },
             }
+        }
+        if from != PlacedFrom::Record {
+            // The record keeps no placed text, so the next step reads it from the version again.
+            // The agreed texts that this step added stay.
+            rec.placed = lf.properties.placed.clone();
         }
         self.state.put(LocalFile { properties: rec, ..lf });
         note
@@ -515,13 +552,13 @@ impl Workspace<'_> {
         plan.note.skipped = server.skipped.clone();
         plan.design_part_number = Some(design.get(PART_NUMBER).to_string());
         plan.item_part_number = server.part_number.clone();
-        let (rec, placed_unknown) = self.record_for_steps(&lf, &p);
+        let (rec, from) = self.record_for_steps(&lf, &p);
         let mut pulls: BTreeMap<String, String> = BTreeMap::new();
         let mut conflicts: Vec<Conflict> = Vec::new();
         for key in SYNCED {
             let Some(s) = server.values.get(key) else { continue };
             let d = design.get(key);
-            match checked_step(&rec, placed_unknown, key, d, s, lf.number) {
+            match checked_step(&rec, from, key, d, s, lf.number) {
                 Step::Agree => {
                     plan.agrees.insert(key.to_string(), d.to_string());
                 }
@@ -894,14 +931,14 @@ impl Workspace<'_> {
                 None
             }
         };
-        let (rec, placed_unknown) = self.record_for_steps(&lf, &p);
+        let (rec, from) = self.record_for_steps(&lf, &p);
         let keys = SYNCED
             .iter()
             .map(|key| {
                 let design_text = design.as_ref().map(|d| d.get(key).to_string());
                 let server_text = server.as_ref().and_then(|s| s.values.get(*key).cloned());
                 let step = match (&design_text, &server_text) {
-                    (Some(d), Some(s)) => Some(checked_step(&rec, placed_unknown, key, d, s, lf.number)),
+                    (Some(d), Some(s)) => Some(checked_step(&rec, from, key, d, s, lf.number)),
                     _ => None,
                 };
                 KeyView {

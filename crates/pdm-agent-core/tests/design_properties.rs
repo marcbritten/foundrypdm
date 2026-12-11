@@ -1005,6 +1005,8 @@ fn a_format_2_check_out_keeps_a_cleared_key_as_a_conflict() {
 #[test]
 fn a_format_2_check_out_still_takes_a_key_the_user_did_not_touch() {
     let lab = Lab::new(json!({"material": "Oak"}), "body");
+    // The server holds the version's material, so only the author differs.
+    lab.set("material", "Oak");
     lab.ws().check_out(&lab.path).unwrap();
     as_format_2(&lab);
     std::fs::write(lab.file(), design(json!({"material": "Oak"}), "body changed")).unwrap();
@@ -1047,4 +1049,65 @@ fn the_view_of_a_format_2_check_out_shows_a_cleared_key_as_a_conflict() {
     let view = lab.ws().properties_view(&lab.path).unwrap();
     let author = view.keys.iter().find(|k| k.key == "author").unwrap();
     assert_eq!(author.step, Some(Step::Conflict));
+}
+
+#[test]
+fn a_second_check_out_of_a_format_2_check_out_keeps_a_cleared_key() {
+    let lab = Lab::new(json!({"author": "Ann"}), "body");
+    lab.ws().check_out(&lab.path).unwrap();
+    as_format_2(&lab);
+    std::fs::write(lab.file(), design(json!({}), "body changed")).unwrap();
+    lab.set("author", "Bob");
+
+    let mut ws = lab.ws();
+    let out = ws.check_out(&lab.path).unwrap();
+    assert!(out.properties.pulled.is_empty(), "pulled {:?}", out.properties.pulled);
+    assert_eq!(meta_of(&lab.file()).get("author"), None, "the cleared author stays cleared");
+}
+
+#[test]
+fn a_format_2_check_out_does_not_push_over_a_portal_clear() {
+    let lab = Lab::new(json!({"author": "Ann"}), "body");
+    lab.set("author", "Ann");
+    lab.ws().check_out(&lab.path).unwrap();
+    as_format_2(&lab);
+    std::fs::write(lab.file(), design(json!({"author": "Ann"}), "body changed")).unwrap();
+    lab.set("author", "");
+
+    let mut ws = lab.ws();
+    let r = check_in_plain(&mut ws, &lab.path, &mut |_, _| None);
+    assert!(
+        matches!(&r, Err(WorkspaceError::PropertyConflict { conflicts, .. }) if conflicts.iter().any(|c| c.key == "author")),
+        "no conflict: server author is now {:?}",
+        lab.server.properties(&lab.id).unwrap().get("author")
+    );
+    assert_eq!(lab.server.properties(&lab.id).unwrap().get("author"), Some(&json!("")), "the portal's clear stays");
+}
+
+#[test]
+fn a_format_2_edit_with_an_unchanged_server_is_sent() {
+    let lab = Lab::new(json!({"author": "Ann"}), "body");
+    lab.set("author", "Ann");
+    lab.ws().check_out(&lab.path).unwrap();
+    as_format_2(&lab);
+    std::fs::write(lab.file(), design(json!({"author": "Cy"}), "body changed")).unwrap();
+
+    let mut ws = lab.ws();
+    let r = check_in_plain(&mut ws, &lab.path, &mut |_, _| None);
+    assert!(r.is_ok(), "{:?}", r.err().map(|e| e.to_string()));
+}
+
+#[test]
+fn a_new_check_out_of_a_format_2_file_uses_the_normal_rules() {
+    let lab = Lab::new(json!({"author": "Ann"}), "body");
+    lab.set("author", "");
+    lab.ws().get_latest(&lab.path).unwrap();
+    as_format_2(&lab);
+
+    let mut ws = lab.ws();
+    ws.check_out(&lab.path).unwrap();
+    std::fs::write(lab.file(), design(json!({"author": "Ann"}), "body changed")).unwrap();
+    let r = check_in_plain(&mut ws, &lab.path, &mut |_, _| None);
+    assert!(r.is_ok(), "{:?}", r.err().map(|e| e.to_string()));
+    assert_eq!(lab.server.properties(&lab.id).unwrap().get("author"), Some(&json!("Ann")));
 }

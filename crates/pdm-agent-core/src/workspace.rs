@@ -1045,7 +1045,7 @@ impl<'s> Workspace<'s> {
                 self.record(path, &item.current, true);
             }
         }
-        let properties = self.after_check_out(path);
+        let properties = self.after_check_out(path, existing.as_ref().is_some_and(|lf| lf.checked_out));
         self.save_state()?;
         self.fetch_links(&item.current, &mut BTreeSet::new())?;
         self.save_state()?;
