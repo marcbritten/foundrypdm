@@ -464,10 +464,10 @@ mod tests {
 
     #[test]
     fn the_reference_lines_follow_the_property_lines() {
-        let v = json!({"properties": ["Part number A-1 is another item's."], "references": ["The agent added Parts/Pin.sc to the PDM first, because the design links them."]});
+        let v = json!({"properties": ["Part number A-1 is another item's."], "references": ["The agent added Parts/Pin.sc to the PDM first, because the design links it."]});
         assert_eq!(
             with_properties("Hinge.sc is in the PDM as version 1.".into(), &v),
-            "Hinge.sc is in the PDM as version 1. Part number A-1 is another item's. The agent added Parts/Pin.sc to the PDM first, because the design links them."
+            "Hinge.sc is in the PDM as version 1. Part number A-1 is another item's. The agent added Parts/Pin.sc to the PDM first, because the design links it."
         );
     }
 

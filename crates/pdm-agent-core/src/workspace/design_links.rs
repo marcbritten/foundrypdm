@@ -33,12 +33,15 @@ impl ReferenceNote {
     /// One plain sentence for each thing that happened.
     pub fn lines(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if self.sent > 0 {
-            out.push(format!("The new version uses {} file(s) in the PDM.", self.sent));
+        match self.sent {
+            0 => {}
+            1 => out.push("The new version uses 1 file in the PDM.".into()),
+            n => out.push(format!("The new version uses {n} files in the PDM.")),
         }
         if !self.added.is_empty() {
             let list: Vec<String> = self.added.iter().map(ToString::to_string).collect();
-            out.push(format!("The agent added {} to the PDM first, because the design links them.", list.join(", ")));
+            let them = if list.len() == 1 { "it" } else { "them" };
+            out.push(format!("The agent added {} to the PDM first, because the design links {them}.", list.join(", ")));
         }
         for (name, why) in &self.unresolved {
             out.push(format!("{name} is not in the PDM ({why})."));
