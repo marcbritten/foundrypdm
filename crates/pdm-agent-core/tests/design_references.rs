@@ -518,3 +518,21 @@ fn what_a_linked_file_could_not_send_is_said_with_its_name() {
         "{lines:?}"
     );
 }
+
+#[test]
+fn a_check_out_on_another_computer_brings_the_linked_files() {
+    let lab = Lab::new();
+    let mut ws = lab.ws();
+    lab.write("Lib/bolt.lk", &lk(&[], &[], "bolt"));
+    lab.write("Job/plate.lk", &lk(&[], &[], "plate"));
+    lab.write("Job/asm.lk", &lk(&["plate.lk", "../Lib/bolt.lk"], &[], "asm"));
+    ws.add_noting(&p("Job/asm.lk")).unwrap();
+
+    // Another computer, with an empty root, checks out only the assembly.
+    let other = tempfile::tempdir().unwrap();
+    let mut there = Workspace::open(other.path(), &lab.server, me()).unwrap();
+    there.set_design_links(vec![Arc::new(LkLinks)]);
+    there.check_out(&p("Job/asm.lk")).unwrap();
+    assert_eq!(std::fs::read(p("Job/plate.lk").to_local(other.path())).unwrap(), lk(&[], &[], "plate"));
+    assert_eq!(std::fs::read(p("Lib/bolt.lk").to_local(other.path())).unwrap(), lk(&[], &[], "bolt"));
+}
