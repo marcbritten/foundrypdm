@@ -1016,3 +1016,35 @@ fn a_format_2_check_out_still_takes_a_key_the_user_did_not_touch() {
     assert_eq!(out.properties.pulled, vec!["author".to_string()]);
     assert_eq!(meta_of(&lab.file())["author"], json!("Bob"));
 }
+
+#[test]
+fn a_format_2_check_out_whose_version_does_not_read_asks_before_a_pull() {
+    let lab = Lab::blank();
+    let other = Holder { user: "designer".into(), host: "PC2".into() };
+    let item = lab.server.add(&lab.path, b"not a design", &other, &[]).unwrap();
+    lab.ws().check_out(&lab.path).unwrap();
+    as_format_2(&lab);
+    std::fs::write(lab.file(), design(json!({}), "body")).unwrap();
+    lab.server.set_property(&item.id, "author", &json!("Bob")).unwrap();
+
+    let mut ws = lab.ws();
+    let err = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).unwrap_err();
+    match &err {
+        WorkspaceError::PropertyConflict { conflicts, .. } => assert_eq!(conflicts.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), vec!["author"]),
+        other => panic!("{other}"),
+    }
+    assert_eq!(meta_of(&lab.file()).get("author"), None);
+}
+
+#[test]
+fn the_view_of_a_format_2_check_out_shows_a_cleared_key_as_a_conflict() {
+    let lab = Lab::new(json!({"author": "Ann"}), "body");
+    lab.ws().check_out(&lab.path).unwrap();
+    as_format_2(&lab);
+    std::fs::write(lab.file(), design(json!({}), "body changed")).unwrap();
+    lab.set("author", "Bob");
+
+    let view = lab.ws().properties_view(&lab.path).unwrap();
+    let author = view.keys.iter().find(|k| k.key == "author").unwrap();
+    assert_eq!(author.step, Some(Step::Conflict));
+}
