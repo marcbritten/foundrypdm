@@ -1848,6 +1848,51 @@ mod tests {
     }
 
     #[test]
+    fn pdm_check_in_of_a_format_2_check_out_takes_the_choice_for_a_cleared_key() {
+        let root = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        let id = dsn_item(&server);
+        let path = ProjectPath::new("A/Bracket.dsn").unwrap();
+        {
+            let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+            ws.set_design_properties(vec![std::sync::Arc::new(DsnProps)]);
+            ws.get_latest(&path).unwrap();
+            ws.check_out(&path).unwrap();
+        }
+        // The state as an agent of state format 2 left it: no property records.
+        let state = root.path().join(".pdm-agent").join("state.json");
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        v["format"] = json!(2);
+        for (_, f) in v["files"].as_object_mut().unwrap() {
+            f.as_object_mut().unwrap().remove("properties");
+        }
+        std::fs::write(&state, v.to_string()).unwrap();
+        // The user clears the material, and the portal sets Maple.
+        std::fs::write(path.to_local(root.path()), format!("{}\nbody 2", json!({}))).unwrap();
+        server.set_property(&id, "material", &json!("Maple")).unwrap();
+
+        let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+        ws.set_design_properties(vec![std::sync::Arc::new(DsnProps)]);
+        let mut reg = registry();
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        {
+            let approver = Choices { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
+            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None };
+            let refused = tools.call("pdm_check_in", &json!({"path": "A/Bracket.dsn"})).unwrap();
+            assert!(refused.is_error && refused.text.contains("material"), "{}", refused.text);
+        }
+        assert_eq!(server.item(&id).unwrap().current.number, 1, "no new version");
+        {
+            let approver = Choices { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
+            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None };
+            let out = tools.call("pdm_check_in", &json!({"path": "A/Bracket.dsn", "properties": "design"})).unwrap();
+            assert!(!out.is_error, "{}", out.text);
+        }
+        assert_eq!(server.item(&id).unwrap().current.number, 2);
+        assert_eq!(server.properties(&id).unwrap()["material"], "", "the design's cleared value went to the server");
+    }
+
+    #[test]
     fn pdm_check_in_from_the_desktop_asks_for_each_key() {
         // [No, Yes]: the server's value is kept, and goes into the design before the check-in.
         {

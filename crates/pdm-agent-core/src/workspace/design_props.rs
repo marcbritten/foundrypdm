@@ -151,6 +151,15 @@ pub(super) fn step_for(rec: &PropertyRecord, key: &str, design: &str, server: &s
     props::three_way(design, server, rec.placed.as_ref().map(|m| text_of(m, key)), rec.agreed.get(key), version)
 }
 
+/// [`step_for`] on a record from [`Workspace::record_for_steps`]. With the placed text unknown, a
+/// key that would take the server's text with no agreed text is a conflict, so that no edit is lost.
+pub(super) fn checked_step(rec: &PropertyRecord, placed_unknown: bool, key: &str, design: &str, server: &str, version: u32) -> Step {
+    match step_for(rec, key, design, server, version) {
+        Step::Pull if placed_unknown && !rec.agreed.contains_key(key) => Step::Conflict,
+        step => step,
+    }
+}
+
 /// The design property step of one check-in, made before the upload.
 #[derive(Default)]
 pub(super) struct CheckInPlan {
@@ -186,6 +195,23 @@ impl Workspace<'_> {
     /// Whether files like `path` get their design properties copied.
     pub fn copies_properties(&self, path: &ProjectPath) -> bool {
         self.props_for(path).is_some()
+    }
+
+    /// The record that the three-way step uses for `lf`. A record from state format 2 has no placed
+    /// text. The version that the file came from holds it, so the agent reads it there. The flag
+    /// is true when that read failed.
+    pub(super) fn record_for_steps(&self, lf: &LocalFile, p: &Arc<dyn DesignProperties>) -> (PropertyRecord, bool) {
+        let mut rec = lf.properties.clone();
+        if rec.placed.is_some() {
+            return (rec, false);
+        }
+        match self.server.download(&lf.version).ok().and_then(|b| p.read(&b).ok()) {
+            Some(base) => {
+                rec.placed = Some(synced_map(&base));
+                (rec, false)
+            }
+            None => (rec, true),
+        }
     }
 
     /// The server's fields and stored properties, as the copied keys.
@@ -489,27 +515,13 @@ impl Workspace<'_> {
         plan.note.skipped = server.skipped.clone();
         plan.design_part_number = Some(design.get(PART_NUMBER).to_string());
         plan.item_part_number = server.part_number.clone();
-        // A record from state format 2 has no placed text. The version that the file was checked
-        // out from holds it, so the agent reads it there. When that read fails, a key that would
-        // take the server's text with no agreed text is a conflict, so that no edit is lost.
-        let mut rec = lf.properties.clone();
-        let mut placed_unknown = false;
-        if rec.placed.is_none() {
-            match self.server.download(&lf.version).ok().and_then(|b| p.read(&b).ok()) {
-                Some(base) => rec.placed = Some(synced_map(&base)),
-                None => placed_unknown = true,
-            }
-        }
+        let (rec, placed_unknown) = self.record_for_steps(&lf, &p);
         let mut pulls: BTreeMap<String, String> = BTreeMap::new();
         let mut conflicts: Vec<Conflict> = Vec::new();
         for key in SYNCED {
             let Some(s) = server.values.get(key) else { continue };
             let d = design.get(key);
-            let step = match step_for(&rec, key, d, s, lf.number) {
-                Step::Pull if placed_unknown && !rec.agreed.contains_key(key) => Step::Conflict,
-                step => step,
-            };
-            match step {
+            match checked_step(&rec, placed_unknown, key, d, s, lf.number) {
                 Step::Agree => {
                     plan.agrees.insert(key.to_string(), d.to_string());
                 }
@@ -882,13 +894,14 @@ impl Workspace<'_> {
                 None
             }
         };
+        let (rec, placed_unknown) = self.record_for_steps(&lf, &p);
         let keys = SYNCED
             .iter()
             .map(|key| {
                 let design_text = design.as_ref().map(|d| d.get(key).to_string());
                 let server_text = server.as_ref().and_then(|s| s.values.get(*key).cloned());
                 let step = match (&design_text, &server_text) {
-                    (Some(d), Some(s)) => Some(step_for(&lf.properties, key, d, s, lf.number)),
+                    (Some(d), Some(s)) => Some(checked_step(&rec, placed_unknown, key, d, s, lf.number)),
                     _ => None,
                 };
                 KeyView {
