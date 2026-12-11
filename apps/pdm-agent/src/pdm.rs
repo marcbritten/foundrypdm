@@ -113,6 +113,7 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
     ws.set_lock_conventions(reg.lock_conventions());
     ws.set_design_stamp(config.design_stamp_key.clone(), reg.design_stamps());
     ws.set_design_properties(if config.design_properties { reg.design_properties() } else { Vec::new() });
+    ws.set_design_links(if config.design_references { reg.design_links() } else { Vec::new() });
     drop(reg);
     let err = |e: pdm_agent_core::workspace::WorkspaceError| Failure::Other(e.to_string());
 
@@ -130,9 +131,10 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
     match args.first().map(String::as_str) {
         Some("add") => {
             let path = target(&ws, &args)?;
-            let (item, note) = ws.add_with_note(&path).map_err(err)?;
-            println!("added {path} as item {}, version 1 (now read-only)", item.id);
-            print_lines(&note.lines());
+            let added = ws.add_noting(&path).map_err(err)?;
+            println!("added {path} as item {}, version 1 (now read-only)", added.item.id);
+            print_lines(&added.properties.lines());
+            print_lines(&added.references.lines());
         }
         Some("checkout") => {
             let path = target(&ws, &args)?;
@@ -178,6 +180,7 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                 CheckIn::Unchanged => println!("{path} was unchanged: no new version{}", if keep { "" } else { ", check-out given back" }),
             }
             print_lines(&lines);
+            print_lines(&checked.references.lines());
         }
         Some("properties") => {
             let path = target(&ws, &args)?;

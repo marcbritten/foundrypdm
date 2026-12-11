@@ -677,6 +677,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
         ws.set_lock_conventions(registry.lock_conventions());
         ws.set_design_stamp(opts.config.design_stamp_key.clone(), registry.design_stamps());
         ws.set_design_properties(if opts.config.design_properties { registry.design_properties() } else { Vec::new() });
+        ws.set_design_links(if opts.config.design_references { registry.design_links() } else { Vec::new() });
         log_renewals(&ws.renew_leases(), status, log);
         with(status, |s| s.last_check = Some(utc_now()));
         states.set(status, log, "ready".into(), Some(user.clone()));

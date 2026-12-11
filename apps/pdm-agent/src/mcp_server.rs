@@ -207,6 +207,11 @@ impl PdmTools<'_, '_> {
         }
     }
 
+    /// The files that an add or check-in of `p` adds first, as text. Empty when the design links none.
+    fn linked_to_add(&self, p: &ProjectPath) -> Vec<String> {
+        self.workspace.link_plan(p).map(|plan| plan.files_to_add()).unwrap_or_default().iter().map(|x| x.as_str().to_string()).collect()
+    }
+
     /// The keys that changed in the design and on the server, with both texts, as the properties view
     /// shows them. A key with no text on one side is not a conflict to show.
     fn properties_in_conflict(&self, path: &ProjectPath) -> Result<Vec<Conflict>, String> {
@@ -425,9 +430,15 @@ impl PdmTools<'_, '_> {
                 } else {
                     ""
                 };
-                self.ask(format!("Add {p} to the PDM as a new item?{stamp}{props}"), by)?;
-                let (item, note) = self.workspace.add_with_note(&p).map_err(|e| e.to_string())?;
-                Ok(json!({"added": p.as_str(), "item": item.id, "version": 1, "properties": note.lines()}))
+                let to_add = self.linked_to_add(&p);
+                let first = if to_add.is_empty() { String::new() } else { format!(" It first adds the files the design links that are not in the PDM yet: {}.", to_add.join(", ")) };
+                self.ask(format!("Add {p} to the PDM as a new item?{stamp}{props}{first}"), by)?;
+                let added = self.workspace.add_noting(&p).map_err(|e| e.to_string())?;
+                let added_first: Vec<&str> = added.references.added.iter().map(|x| x.as_str()).collect();
+                Ok(json!({
+                    "added": p.as_str(), "item": added.item.id, "version": 1, "properties": added.properties.lines(),
+                    "references": added.references.lines(), "added_first": added_first,
+                }))
             }),
             "pdm_check_out" => self.path(args).and_then(|p| {
                 self.ask(format!("Check out {p} (it becomes writable, and nobody else can check it in)?"), by)?;
@@ -453,6 +464,10 @@ impl PdmTools<'_, '_> {
                     Some(_) => return Err("`properties` is `design` or `server`".into()),
                 };
                 let mut question = format!("Check in {p} as a new version{}?", if keep { ", keeping it checked out" } else { "" });
+                let to_add = self.linked_to_add(&p);
+                if !to_add.is_empty() {
+                    question.push_str(&format!("\n\nIt first adds the files the design links that are not in the PDM yet: {}.", to_add.join(", ")));
+                }
                 // An MCP call's Allow prompt shows each key that changed on both sides, with both texts and the side that wins.
                 let shown = if by == Caller::Mcp && choice.is_some() && self.workspace.copies_properties(&p) { self.properties_in_conflict(&p)? } else { Vec::new() };
                 if let (Some(side), false) = (choice, shown.is_empty()) {
@@ -484,9 +499,10 @@ impl PdmTools<'_, '_> {
                     }
                 })?;
                 let lines = checked.properties.lines();
+                let references = checked.references.lines();
                 match checked.result {
-                    CheckIn::NewVersion(v) => Ok(json!({"checked_in": p.as_str(), "version": v.number, "properties": lines})),
-                    CheckIn::Unchanged => Ok(json!({"checked_in": p.as_str(), "unchanged": true, "properties": lines})),
+                    CheckIn::NewVersion(v) => Ok(json!({"checked_in": p.as_str(), "version": v.number, "properties": lines, "references": references})),
+                    CheckIn::Unchanged => Ok(json!({"checked_in": p.as_str(), "unchanged": true, "properties": lines, "references": references})),
                 }
             }),
             "pdm_undo_check_out" => self.path(args).and_then(|p| {
@@ -905,7 +921,7 @@ pub fn tool_list() -> Vec<Tool> {
             ),
             false,
         ),
-        tool("pdm_add", "Put a local file under the PDM as a new item. Asks the user.", schema(p(), &["path"]), false),
+        tool("pdm_add", "Put a local file under the PDM as a new item, after the files it links that are not in the PDM yet. Asks the user.", schema(p(), &["path"]), false),
         tool("pdm_check_out", "Check out an item (writable, nobody else can check in). Asks the user.", schema(p(), &["path"]), false),
         tool(
             "pdm_take_over",
@@ -915,7 +931,7 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         tool(
             "pdm_check_in",
-            "Check in a checked-out item as a new version. Refused while its program has unsaved changes. Asks the user. If design properties changed in the design and on the server, an MCP call is refused with the keys and both values. Call again with properties.",
+            "Check in a checked-out item as a new version. Refused while its program has unsaved changes. Asks the user. A file it links that has changes that are not checked in refuses the check-in. If design properties changed in the design and on the server, an MCP call is refused with the keys and both values. Call again with properties.",
             schema(
                 json!({
                     "path": path_arg(),
@@ -1081,7 +1097,9 @@ mod tests {
     use super::*;
     use pdm_agent_core::config::AgentConfig;
     use pdm_agent_core::files::FilesConnector;
+    use pdm_agent_core::links::{DesignLinks, FileLink};
     use pdm_agent_core::props::{DesignProperties, DesignValues, SYNCED};
+    use std::sync::Arc;
     use pdm_agent_core::server::{Holder, Link, LinkKind, MemoryServer, Server};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1169,6 +1187,54 @@ mod tests {
         assert_eq!(asked.borrow().len(), 2);
         assert!(asked.borrow()[1].starts_with("Is ") && asked.borrow()[1].contains("saved"), "{:?}", asked.borrow());
         assert_eq!(server.find(&drawing).unwrap().unwrap().current.number, 1);
+    }
+
+    /// The links of a fake design type (`.lk`): its bytes are JSON with a `links` list, as in the core's tests.
+    struct LkLinks;
+
+    impl DesignLinks for LkLinks {
+        fn extensions(&self) -> Vec<String> {
+            vec!["lk".into()]
+        }
+
+        fn read(&self, bytes: &[u8]) -> Result<Vec<FileLink>, String> {
+            let v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+            let links = v["links"].as_array().into_iter().flatten().filter_map(Value::as_str);
+            Ok(links.map(|path| FileLink { path: path.to_string(), from_drawing: false }).collect())
+        }
+    }
+
+    #[test]
+    fn pdm_add_asks_with_the_linked_file_it_adds_first_and_says_it_back() {
+        let root = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+        ws.set_design_links(vec![Arc::new(LkLinks)]);
+        for (path, bytes) in [("Parts/Pin.sc", b"pin".to_vec()), ("Asm/Hinge.lk", br#"{"links": ["../Parts/Pin.sc"]}"#.to_vec())] {
+            let file = ws.local_path(&ProjectPath::new(path).unwrap());
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+        }
+        let mut reg = registry();
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        // Denied first, then allowed.
+        let approver = Scripted { answers: RefCell::new(vec![false, true]), asked: Rc::clone(&asked) };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None };
+
+        let out = tools.call("pdm_add", &json!({"path": "Asm/Hinge.lk"})).unwrap();
+        assert!(out.is_error && out.text.contains("Denied"), "{}", out.text);
+        assert!(server.find(&ProjectPath::new("Asm/Hinge.lk").unwrap()).unwrap().is_none());
+        assert!(server.find(&ProjectPath::new("Parts/Pin.sc").unwrap()).unwrap().is_none(), "a denied add adds nothing");
+        assert!(asked.borrow()[0].contains("It first adds the files the design links that are not in the PDM yet: Parts/Pin.sc."), "{:?}", asked.borrow());
+
+        let out = tools.call("pdm_add", &json!({"path": "Asm/Hinge.lk"})).unwrap();
+        assert!(!out.is_error, "{}", out.text);
+        let answer = out.structured.unwrap();
+        assert_eq!(answer["added_first"], json!(["Parts/Pin.sc"]));
+        let references = answer["references"].as_array().unwrap();
+        assert!(references.iter().any(|line| line.as_str().unwrap().contains("Parts/Pin.sc")), "{answer}");
+        assert!(server.find(&ProjectPath::new("Parts/Pin.sc").unwrap()).unwrap().is_some());
+        assert!(server.find(&ProjectPath::new("Asm/Hinge.lk").unwrap()).unwrap().is_some());
     }
 
     #[test]

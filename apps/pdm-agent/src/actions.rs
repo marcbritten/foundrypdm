@@ -125,17 +125,22 @@ fn not_done(name: &str, why: String) -> Outcome {
     Outcome::failed(format!("{}: not done", label(name)), text)
 }
 
-/// Runs the MCP change tool `tool` as the user's own action (no Allow prompt).
 /// `text`, then each line that the design property step reported (`properties` in a tool's
-/// result), so the user sees a pull that waits or a part number that the agent wrote.
+/// result), so the user sees a pull that waits or a part number that the agent wrote. Then each
+/// line of the reference step (`references`): the files a design links, and the ones added first.
 fn with_properties(mut text: String, v: &Value) -> String {
     for line in v["properties"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        text.push(' ');
+        text.push_str(line);
+    }
+    for line in v["references"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         text.push(' ');
         text.push_str(line);
     }
     text
 }
 
+/// Runs the MCP change tool `tool` as the user's own action (no Allow prompt).
 fn call(tools: &mut PdmTools<'_, '_>, tool: &str, args: Value) -> Result<Value, String> {
     tools.change_tool(tool, &args, Caller::User).unwrap_or_else(|| Err(format!("the PDM has no tool {tool}")))
 }
@@ -455,6 +460,15 @@ mod tests {
             "Bracket.sc is checked out. Wrote the server's values into the design: material. Part number A-1 is another item's."
         );
         assert_eq!(with_properties("No lines.".into(), &json!({})), "No lines.");
+    }
+
+    #[test]
+    fn the_reference_lines_follow_the_property_lines() {
+        let v = json!({"properties": ["Part number A-1 is another item's."], "references": ["The agent added Parts/Pin.sc to the PDM first, because the design links them."]});
+        assert_eq!(
+            with_properties("Hinge.sc is in the PDM as version 1.".into(), &v),
+            "Hinge.sc is in the PDM as version 1. Part number A-1 is another item's. The agent added Parts/Pin.sc to the PDM first, because the design links them."
+        );
     }
 
     #[test]
