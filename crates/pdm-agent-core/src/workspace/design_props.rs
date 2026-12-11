@@ -489,12 +489,27 @@ impl Workspace<'_> {
         plan.note.skipped = server.skipped.clone();
         plan.design_part_number = Some(design.get(PART_NUMBER).to_string());
         plan.item_part_number = server.part_number.clone();
+        // A record from state format 2 has no placed text. The version that the file was checked
+        // out from holds it, so the agent reads it there. When that read fails, a key that would
+        // take the server's text with no agreed text is a conflict, so that no edit is lost.
+        let mut rec = lf.properties.clone();
+        let mut placed_unknown = false;
+        if rec.placed.is_none() {
+            match self.server.download(&lf.version).ok().and_then(|b| p.read(&b).ok()) {
+                Some(base) => rec.placed = Some(synced_map(&base)),
+                None => placed_unknown = true,
+            }
+        }
         let mut pulls: BTreeMap<String, String> = BTreeMap::new();
         let mut conflicts: Vec<Conflict> = Vec::new();
         for key in SYNCED {
             let Some(s) = server.values.get(key) else { continue };
             let d = design.get(key);
-            match step_for(&lf.properties, key, d, s, lf.number) {
+            let step = match step_for(&rec, key, d, s, lf.number) {
+                Step::Pull if placed_unknown && !rec.agreed.contains_key(key) => Step::Conflict,
+                step => step,
+            };
+            match step {
                 Step::Agree => {
                     plan.agrees.insert(key.to_string(), d.to_string());
                 }
