@@ -154,7 +154,8 @@ extensions = ["step", "stp"]
 # program = "C:/Tools/step-viewer.exe"   # instead of the default program
 # With auto_checkin on, the always-running agent checks in a saved file with --keep when you hold its check-out.
 # It adds a new file and checks it out to you. It waits until the sidecar names the file's SHA-256 and the file
-# has not changed for 2 s. A file with no sidecar is never checked in on its own. It is off by default.
+# has not changed for 2 s. The sidecar can come before or after the file. A file with no sidecar is never checked
+# in on its own. It is off by default.
 auto_checkin = false
 [connector.sidecar]
 suffix = ".fusion.json"           # the sidecar of A.step is A.step.fusion.json

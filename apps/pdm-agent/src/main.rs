@@ -512,6 +512,7 @@ fn watch(config: AgentConfig, folder: PathBuf, secs: u64) -> Result<(), Failure>
                     println!("open    {} (a lock that doesn't read: {why})", document.display())
                 }
                 FolderEvent::LockChanged { document, state: LockState::Absent } => println!("closed  {}", document.display()),
+                FolderEvent::SidecarChanged { export } => println!("sidecar {}", export.display()),
                 FolderEvent::Error(e) => eprintln!("watch error: {e}"),
             }
         }

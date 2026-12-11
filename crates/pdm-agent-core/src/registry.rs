@@ -66,7 +66,17 @@ impl Registry {
         extensions.sort();
         extensions.dedup();
         let locks = self.connectors.iter().filter_map(|c| c.lock_convention()).collect();
-        WatchOptions { extensions, quiet, locks, ..WatchOptions::new(&[]) }
+        let mut sidecar_suffixes: Vec<String> = self
+            .connectors
+            .iter()
+            .filter(|c| c.auto_checkin())
+            .filter_map(|c| c.sidecar())
+            .map(|spec| spec.suffix.to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        sidecar_suffixes.sort();
+        sidecar_suffixes.dedup();
+        WatchOptions { extensions, quiet, locks, sidecar_suffixes, ..WatchOptions::new(&[]) }
     }
 }
 

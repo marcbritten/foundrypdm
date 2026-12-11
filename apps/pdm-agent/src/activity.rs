@@ -345,6 +345,7 @@ impl Activity {
                         self.open.remove(&pp.key());
                     }
                 }
+                FolderEvent::SidecarChanged { .. } => {}
                 FolderEvent::Error(e) => notes.push(Note::warning("Folder watcher", e.clone())),
             }
         }

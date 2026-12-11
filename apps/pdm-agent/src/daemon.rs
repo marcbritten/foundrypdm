@@ -25,6 +25,7 @@ use crate::mcp_server::{Approver, NotReady, PdmTools};
 use crate::pipe::{self, ConnectError, CreateError, Endpoint, Listener, Mode, PipeStream, ServeLock};
 use pdm_agent_core::config::{AgentConfig, RunnerConfig};
 use pdm_agent_core::export::{AutoCheckIn, EXPORT_QUIET, PendingExports, SIDECAR_WAIT, auto_check_in};
+use pdm_agent_core::hash::sha256_file;
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::registry::Registry;
 use pdm_agent_core::server::{Holder, MemoryServer, Server, ServerError};
@@ -689,7 +690,8 @@ fn publish(activity: &mut Activity, state: &State, mut notes: Vec<Note>, status:
 }
 
 /// Saved files of a connector with `auto_checkin` wait for their check-in, when a sidecar file is beside them.
-/// A file with no sidecar is not an add-in's export (a STEP copy for CAM, an export by hand), so it does not wait.
+/// A sidecar written after its file queues the file too. A file with no sidecar is not an add-in's export
+/// (a STEP copy for CAM, an export by hand), so it does not wait.
 fn queue_exports(exports: &mut PendingExports, registry: &mut Registry, events: &[FolderEvent]) {
     for event in events {
         match event {
@@ -699,6 +701,15 @@ fn queue_exports(exports: &mut PendingExports, registry: &mut Registry, events: 
                     .is_some_and(|c| c.auto_checkin() && c.sidecar().is_some_and(|spec| spec.path_for(path).is_file()));
                 if waits {
                     exports.saved(path.clone(), sha256.clone(), Instant::now());
+                }
+            }
+            FolderEvent::SidecarChanged { export } => {
+                // The same check as for a save: the sidecar, by the configured name, must be there.
+                let waits = registry
+                    .for_path(export)
+                    .is_some_and(|c| c.auto_checkin() && c.sidecar().is_some_and(|spec| spec.path_for(export).is_file()));
+                if waits && let Ok((sha256, _)) = sha256_file(export) {
+                    exports.saved(export.clone(), sha256, Instant::now());
                 }
             }
             FolderEvent::Removed { path } => exports.removed(path),
@@ -1873,7 +1884,7 @@ mod tests {
     }
 
     /// With `auto_checkin`, a save whose sidecar names its content is checked in on its own, and a new
-    /// export with its sidecar is added and checked out. Like its siblings, it runs on Windows only.
+    /// export with its sidecar is added and checked out.
     #[test]
     fn an_export_with_a_matching_sidecar_is_checked_in_on_its_own() {
         use pdm_agent_core::hash::sha256_bytes;
@@ -1904,6 +1915,68 @@ mod tests {
         std::fs::write(asm.join("New.step"), b"new").unwrap();
         let found = wait_for_notice(&ep, "Added to the PDM");
         assert!(found[0]["text"].as_str().unwrap().contains("Asm/New.step is version 1"), "{}", found[0]);
+        assert_eq!(notices_titled(&ep, "Checked in").len(), 1, "one save is one check-in");
+
+        drop(link);
+        stop_and_wait(&ep, h);
+    }
+
+    /// A save with no sidecar does not queue its export, and a sidecar written later does. Without `auto_checkin`,
+    /// nothing queues.
+    #[test]
+    fn a_late_sidecar_queues_its_export_and_a_save_with_none_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let export = dir.path().join("Desk.step");
+        std::fs::write(&export, b"v1").unwrap();
+        let toml = "[[connector]]\nid = \"cad-export\"\nkind = \"export\"\nextensions = [\"step\"]\nauto_checkin = true\n[connector.sidecar]\nsuffix = \".sidecar.json\"\nsha256_field = \"sha256\"\ndesign_field = \"design\"\n";
+
+        let mut registry = crate::registry(&AgentConfig::from_toml(toml).unwrap());
+        let mut exports = PendingExports::default();
+        let saved = [FolderEvent::Saved { path: export.clone(), sha256: "x".into(), len: 2 }];
+        queue_exports(&mut exports, &mut registry, &saved);
+        assert!(exports.is_empty(), "a save with no sidecar must not wait");
+        queue_exports(&mut exports, &mut registry, &[FolderEvent::SidecarChanged { export: export.clone() }]);
+        assert!(exports.is_empty(), "a sidecar event with no sidecar file there must not queue");
+
+        std::fs::write(dir.path().join("Desk.step.sidecar.json"), "{}").unwrap();
+        queue_exports(&mut exports, &mut registry, &[FolderEvent::SidecarChanged { export: export.clone() }]);
+        assert!(!exports.is_empty(), "a sidecar written later must queue its export");
+
+        let off = toml.replace("auto_checkin = true", "auto_checkin = false");
+        let mut registry = crate::registry(&AgentConfig::from_toml(&off).unwrap());
+        let mut exports = PendingExports::default();
+        queue_exports(&mut exports, &mut registry, &[FolderEvent::SidecarChanged { export: export.clone() }]);
+        assert!(exports.is_empty(), "without auto_checkin nothing queues");
+    }
+
+    /// With `auto_checkin`, a sidecar written after its export still checks the export in. The save comes
+    /// first with no sidecar, so it does not wait. The sidecar written later queues the export.
+    #[test]
+    fn an_export_whose_sidecar_comes_later_is_checked_in_on_its_own() {
+        use pdm_agent_core::hash::sha256_bytes;
+        let (_data, root, server_dir, ep) = dev_bed();
+        {
+            let s = MemoryServer::open_dir(server_dir.path()).unwrap();
+            s.add(&ProjectPath::new("Asm/Desk.step").unwrap(), b"step v1", &Holder { user: "designer".into(), host: "PC1".into() }, &[]).unwrap();
+        }
+        let mut opts = options(root.path(), Source::Dev(server_dir.path().to_path_buf()), Arc::new(MemoryTokenStore::default()), &Arc::new(Mutex::new(Vec::new())));
+        opts.config = AgentConfig::from_toml(
+            "[[connector]]\nid = \"cad-export\"\nkind = \"export\"\nextensions = [\"step\"]\nauto_checkin = true\n[connector.sidecar]\nsuffix = \".sidecar.json\"\nsha256_field = \"sha256\"\ndesign_field = \"design\"\n",
+        )
+        .unwrap();
+        let h = start(&ep, opts);
+        state_becomes(&ep, |s| s == "ready");
+        let mut link = open_link(&ep).unwrap();
+        let out = ask(&mut link, call(1, "pdm_check_out", json!({ "path": "Asm/Desk.step" })));
+        assert_eq!(out["result"]["isError"], false, "{out}");
+
+        // The file first, then the sidecar a while later: the sidecar completes the save.
+        let asm = root.path().join("Asm");
+        std::fs::write(asm.join("Desk.step"), b"step v2").unwrap();
+        std::thread::sleep(Duration::from_secs(4));
+        std::fs::write(asm.join("Desk.step.sidecar.json"), json!({ "sha256": sha256_bytes(b"step v2"), "design": "D1" }).to_string()).unwrap();
+        let found = wait_for_notice(&ep, "Checked in");
+        assert!(found[0]["text"].as_str().unwrap().contains("Asm/Desk.step is version 2"), "{}", found[0]);
 
         drop(link);
         stop_and_wait(&ep, h);
