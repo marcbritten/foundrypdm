@@ -2,7 +2,7 @@
   "autodeskProduct": "Fusion",
   "type": "addin",
   "id": "4f0c8a52-6a51-4c3f-9d7e-2b1f5a7c9e10",
-  "author": "pdm-agent contributors",
+  "author": "FoundryPDM contributors",
   "description": { "": "Exports a STEP file and a sidecar file into a mapped folder each time you save a design. No network calls." },
   "version": "0.1.0",
   "runOnStartup": true,
