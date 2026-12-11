@@ -248,26 +248,56 @@ pub fn owner_of(definition: &str, components: &[Component]) -> Option<i64> {
         .map(|c| c.id)
 }
 
-/// The occurrence names on the path of a placed body name. `LeafBody (Sub:2/Leaf:1)` gives
-/// `Sub:2` and `Leaf:1`. A name with no path in parentheses gives none.
-pub fn occurrence_path(body_name: &str) -> Vec<String> {
+/// The occurrence names on the path of a placed body name. The path is what follows
+/// `<definition> (` up to the final `)`, split at `/`. `LeafBody (Sub:2/Leaf:1)` with the
+/// definition `LeafBody` gives `Sub:2` and `Leaf:1`. A name that does not start with
+/// `<definition> (`, or does not end with `)`, has no path, and gives an empty list.
+pub fn occurrence_path(body_name: &str, definition: &str) -> Vec<String> {
+    let prefix = format!("{definition} (");
     let inner = body_name
-        .strip_suffix(')')
-        .and_then(|head| head.rfind(" (").map(|i| &head[i + 2..]));
+        .strip_prefix(prefix.as_str())
+        .and_then(|rest| rest.strip_suffix(')'));
     match inner {
         Some(path) => path.split('/').map(str::to_string).collect(),
         None => Vec::new(),
     }
 }
 
-/// Why a placed body is left out, from the bom types of the occurrences on its path. None when no
-/// occurrence on the path is purchased or reference.
-pub fn placement_left_out(path: &[String], components: &[Component]) -> Option<&'static str> {
-    for name in path {
-        let found = components
-            .iter()
-            .flat_map(|c| c.occurrences.iter())
-            .find(|o| &o.name == name);
+/// The components on the owner chain of `owner`, from the root down. The root is not in the chain.
+pub fn owner_chain(owner: i64, components: &[Component]) -> Vec<&Component> {
+    let mut chain: Vec<&Component> = Vec::new();
+    let mut current = Some(owner);
+    while let Some(id) = current {
+        if id == ROOT || chain.len() > components.len() {
+            break;
+        }
+        let Some(component) = components.iter().find(|c| c.id == id) else {
+            break;
+        };
+        chain.push(component);
+        current = component.parent;
+    }
+    chain.reverse();
+    chain
+}
+
+/// The occurrence path of a body with the bare definition name: from the root down, the first
+/// occurrence of each component on the chain. Empty when a component on the chain has no
+/// occurrence.
+pub fn bare_path(chain: &[&Component]) -> Vec<String> {
+    let names: Option<Vec<String>> = chain
+        .iter()
+        .map(|c| c.occurrences.first().map(|o| o.name.clone()))
+        .collect();
+    names.unwrap_or_default()
+}
+
+/// Why a body is left out by its path. Element `k` of the path is an occurrence of the `k`th
+/// component of `chain` (from the root down). None when no such occurrence is purchased or
+/// reference.
+pub fn placement_left_out(path: &[String], chain: &[&Component]) -> Option<&'static str> {
+    for (name, component) in path.iter().zip(chain.iter()) {
+        let found = component.occurrences.iter().find(|o| &o.name == name);
         if let Some(reason) = found
             .and_then(|o| o.bom_type.as_deref())
             .and_then(|t| left_out_text(t, true))
@@ -312,16 +342,15 @@ pub fn cut_count(rows: &[&BomRow]) -> (u64, bool) {
     let mut total: u64 = 0;
     let mut length = false;
     for row in rows.iter().filter(|r| is_cut_type(&r.bom_type)) {
-        match &row.quantity {
-            Some((quantity, unit)) if unit == "pieces" => {
-                total += quantity.round().max(0.0) as u64;
-            }
+        let amount = match &row.quantity {
+            Some((quantity, unit)) if unit.eq_ignore_ascii_case("pieces") => quantity.round().max(0.0) as u64,
             Some((_, unit)) if is_length_unit(unit) => {
-                total += row.count;
                 length = true;
+                row.count
             }
-            _ => total += row.count,
-        }
+            _ => row.count,
+        };
+        total = total.saturating_add(amount);
     }
     (total, length)
 }
@@ -370,11 +399,76 @@ mod tests {
     #[test]
     fn a_placement_path_gives_its_occurrence_names() {
         assert_eq!(
-            occurrence_path("LeafBody (Sub:2/Leaf:1)"),
+            occurrence_path("LeafBody (Sub:2/Leaf:1)", "LeafBody"),
             vec!["Sub:2", "Leaf:1"]
         );
-        assert_eq!(occurrence_path("Normal (Normal:2)"), vec!["Normal:2"]);
-        assert!(occurrence_path("Ell").is_empty());
+        assert_eq!(
+            occurrence_path("Ell (2) (Ell (mirror):2)", "Ell (2)"),
+            vec!["Ell (mirror):2"]
+        );
+        assert_eq!(occurrence_path("Normal (Normal:2)", "Normal"), vec!["Normal:2"]);
+        assert!(occurrence_path("Ell", "Ell").is_empty());
+        assert!(occurrence_path("Ell (2)", "Ell (2)").is_empty());
+        assert!(occurrence_path("Normal (Normal:2", "Normal").is_empty());
+    }
+
+    #[test]
+    fn the_bare_path_takes_the_first_occurrence_of_each_level() {
+        let mut sub = comp(2, Some(0), &[]);
+        sub.occurrences = vec![occ("Sub:1", None), occ("Sub:2", None)];
+        let mut leaf = comp(3, Some(2), &["LeafBody"]);
+        leaf.occurrences = vec![occ("Leaf:1", None)];
+        let list = vec![comp(0, None, &[]), sub, leaf];
+        let chain = owner_chain(3, &list);
+        assert_eq!(bare_path(&chain), vec!["Sub:1", "Leaf:1"]);
+        assert!(bare_path(&owner_chain(0, &list)).is_empty());
+    }
+
+    #[test]
+    fn an_occurrence_is_matched_at_its_own_level() {
+        let mut sub = comp(2, Some(0), &[]);
+        sub.occurrences = vec![occ("Sub:1", None), occ("Sub:2", Some("purchased"))];
+        let mut leaf = comp(3, Some(2), &["LeafBody"]);
+        leaf.occurrences = vec![occ("Leaf:1", None)];
+        let list = vec![comp(0, None, &[]), sub, leaf];
+        let chain = owner_chain(3, &list);
+        assert_eq!(
+            placement_left_out(&["Sub:2".to_string(), "Leaf:1".to_string()], &chain),
+            Some("purchased placement")
+        );
+        assert_eq!(placement_left_out(&["Leaf:1".to_string(), "Sub:2".to_string()], &chain), None);
+    }
+
+    #[test]
+    fn phantom_and_inseparable_rows_count() {
+        let rows = [
+            row("phantom", 1, 2, None),
+            row("inseparable", 1, 3, None),
+            row("reference", 1, 9, None),
+        ];
+        let refs: Vec<&BomRow> = rows.iter().collect();
+        assert_eq!(cut_count(&refs), (5, false));
+    }
+
+    #[test]
+    fn the_pieces_unit_is_not_case_sensitive() {
+        let rows = [row("normal", 1, 2, Some((4.0, "Pieces")))];
+        let refs: Vec<&BomRow> = rows.iter().collect();
+        assert_eq!(cut_count(&refs), (4, false));
+    }
+
+    #[test]
+    fn cut_count_saturates() {
+        let rows = [row("normal", 1, u64::MAX, None), row("normal", 1, 5, None)];
+        let refs: Vec<&BomRow> = rows.iter().collect();
+        assert_eq!(cut_count(&refs), (u64::MAX, false));
+    }
+
+    fn occ(name: &str, bom_type: Option<&str>) -> Occurrence {
+        Occurrence {
+            name: name.to_string(),
+            bom_type: bom_type.map(str::to_string),
+        }
     }
 
     #[test]

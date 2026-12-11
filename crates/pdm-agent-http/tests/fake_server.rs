@@ -1585,22 +1585,42 @@ const SHELF_FLAT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fl
 /// `faces-shelf.json`, its flat `flat-shelf.dxf`).
 struct ShelfCli;
 
-impl SplitCli for ShelfCli {
-    fn run(&self, _design: &std::path::Path, commands: &[serde_json::Value], _work: &std::path::Path) -> Result<Vec<serde_json::Value>, String> {
-        match commands[0]["command"].as_str().unwrap_or_default() {
-            "inspect.measure" => Ok(vec![serde_json::json!({ "bodies": [{ "name": "Shelf" }] })]),
-            "sheet.measure_body" => {
+impl ShelfCli {
+    /// The answer to one command. The design has one root body, "Shelf", and no components.
+    fn answer(&self, command: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let params = &command["params"];
+        match command["command"].as_str().unwrap_or_default() {
+            "inspect.measure" if params["names_only"].as_bool() == Some(true) => {
+                Ok(serde_json::json!({ "bodies": [{ "name": "Shelf", "definition": "Shelf" }] }))
+            }
+            "inspect.measure" => Ok(serde_json::json!({ "bodies": [{ "name": "Shelf", "material": "Default" }] })),
+            "component.list" => Ok(serde_json::json!({
+                "active": 0,
+                "active_path": [],
+                "components": [{ "bodies": ["Shelf"], "id": 0, "name": "Design", "occurrences": [], "parent": null }],
+                "pending_moves": []
+            })),
+            "assembly.bom" => Ok(serde_json::json!({ "component": 0, "rows": [] })),
+            "sheet.measure_body" => Ok(serde_json::json!({ "thickness_mm": 19.0 })),
+            "model.faces" => {
                 let text = std::fs::read_to_string(SHELF_FACES).map_err(|e| e.to_string())?;
                 let faces: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-                Ok(vec![serde_json::json!({ "thickness_mm": 19.0 }), serde_json::json!({ "faces": faces["faces"].clone() })])
+                Ok(serde_json::json!({ "faces": faces["faces"].clone() }))
             }
-            "sheet.recognize" => {
-                let dest = commands[2]["params"]["path"].as_str().unwrap_or_default();
+            "sheet.recognize" | "sheet.flat_pattern" => Ok(serde_json::json!({})),
+            "sheet.export_dxf" => {
+                let dest = params["path"].as_str().unwrap_or_default();
                 std::fs::copy(SHELF_FLAT, dest).map_err(|e| e.to_string())?;
-                Ok(vec![serde_json::json!({}), serde_json::json!({}), serde_json::json!({})])
+                Ok(serde_json::json!({}))
             }
             other => Err(format!("the stand-in has no answer for {other}")),
         }
+    }
+}
+
+impl SplitCli for ShelfCli {
+    fn run(&self, _design: &std::path::Path, commands: &[serde_json::Value], _work: &std::path::Path) -> Result<Vec<serde_json::Value>, String> {
+        commands.iter().map(|command| self.answer(command)).collect()
     }
 }
 
@@ -1627,7 +1647,18 @@ fn a_split_adds_the_part_with_its_properties_and_a_reference_to_the_design() {
     keys.sort();
     assert_eq!(
         keys,
-        vec!["split.bodies", "split.count", "split.mirror_of", "split.part_key", "split.source_path", "split.source_version", "split.thickness_mm"]
+        vec![
+            "split.bodies",
+            "split.components",
+            "split.count",
+            "split.material",
+            "split.mirror_of",
+            "split.part_key",
+            "split.part_number",
+            "split.source_path",
+            "split.source_version",
+            "split.thickness_mm"
+        ]
     );
     let value_of = |key: &str| -> serde_json::Value {
         log.puts
@@ -1653,7 +1684,7 @@ fn without_version_references_a_split_sends_no_references() {
     let log = log.lock().unwrap();
     assert_eq!(log.checkins.len(), 1);
     assert!(log.checkins[0].get("references").is_none(), "{}", log.checkins[0]);
-    assert_eq!(log.puts.len(), 7, "{:?}", log.puts);
+    assert_eq!(log.puts.len(), 10, "{:?}", log.puts);
 }
 
 #[test]

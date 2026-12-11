@@ -1018,12 +1018,9 @@ fn a_deleted_first_placement_moves_the_bare_name() {
     assert_eq!(report.parts[0].bodies, vec![s("DelBody"), s("DelBody (Del:3)")]);
 }
 
-#[test]
-fn a_failed_parts_run_still_splits_the_bodies() {
-    let (root, server) = split_setup();
-    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
-    let design = add_design(&mut ws, b"design");
-    let cli = StandIn::new(vec![
+/// A design with the component "Pair" (two bodies, placed twice), and a failing run `command`.
+fn pair_design_failing(command: &str) -> StandIn {
+    StandIn::new(vec![
         body("P1", "shelf"),
         body("P2", "small"),
         placed("P1 (Pair:2)", "P1"),
@@ -1043,13 +1040,153 @@ fn a_failed_parts_run_still_splits_the_bodies() {
         vec![metadata(1, "normal", None, None)],
         vec![bom_row("normal", 1, 2, None)],
     ))
-    .failing_on("component.list");
+    .failing_on(command)
+}
+
+/// Split the design of `cli`, and check that nothing was written: no part item, and only the
+/// design is on the server. Returns the error.
+fn split_that_must_fail(cli: &StandIn) -> SplitError {
+    let root = tempfile::tempdir().unwrap();
+    let server = MemoryServer::new();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let err = split_design(&mut ws, &design, cli).unwrap_err();
+    assert_eq!(ws.server().items().unwrap().len(), 1, "only the design is on the server");
+    assert!(ws.server().find(&p("Proj/Parts/Stand/P1.dxf")).unwrap().is_none());
+    assert!(cli.bodies_sent.borrow().is_empty(), "a sheet command ran");
+    err
+}
+
+#[test]
+fn a_failed_parts_run_stops_the_split_and_writes_nothing() {
+    let err = split_that_must_fail(&pair_design_failing("component.list"));
+    assert!(matches!(err, SplitError::Components(_)), "{err:?}");
+    assert!(err.to_string().contains("Nothing was written."));
+}
+
+#[test]
+fn a_failed_meta_run_stops_the_split_and_writes_nothing() {
+    let err = split_that_must_fail(&pair_design_failing("component.metadata"));
+    assert!(matches!(err, SplitError::Components(_)), "{err:?}");
+}
+
+#[test]
+fn a_component_with_a_purchased_first_placement_keeps_its_second() {
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![body("Normal", "shelf"), placed("Normal (Normal:2)", "Normal")]).with_components(
+        design_components(
+            vec![
+                root_component(&[]),
+                component(
+                    1,
+                    "Normal",
+                    0,
+                    &["Normal"],
+                    vec![occurrence(2, "Normal:1", 1, 0, Some("purchased")), occurrence(3, "Normal:2", 1, 0, None)],
+                ),
+            ],
+            vec![metadata(1, "normal", None, None)],
+            vec![bom_row("normal", 1, 1, None), bom_row("purchased", 1, 1, None)],
+        ),
+    );
     let report = run_split(&mut ws, &design, &cli);
-    assert!(report.components_note.is_some());
-    assert_eq!(report.parts.len(), 2);
-    assert_eq!((report.parts[0].name.as_str(), report.parts[0].count), ("P1", 2));
-    assert_eq!((report.parts[1].name.as_str(), report.parts[1].count), ("P2", 2));
-    assert!(placement_names_sent(&cli).is_empty());
+    assert_eq!(report.bodies[0].state, "skipped");
+    assert_eq!(report.bodies[0].reason.as_deref(), Some("purchased placement"));
+    assert_eq!(report.bodies[1].state, "part");
+    assert_eq!(report.parts.len(), 1);
+    assert_eq!((report.parts[0].name.as_str(), report.parts[0].count), ("Normal", 1));
+}
+
+#[test]
+fn a_subassembly_placed_twice_with_all_occurrences_purchased_makes_no_part() {
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![body("LeafBody", "shelf"), placed("LeafBody (Sub:2/Leaf:1)", "LeafBody")])
+        .with_components(design_components(
+            vec![
+                root_component(&[]),
+                component(
+                    2,
+                    "Sub",
+                    0,
+                    &[],
+                    vec![
+                        occurrence(4, "Sub:1", 2, 0, Some("purchased")),
+                        occurrence(5, "Sub:2", 2, 0, Some("purchased")),
+                    ],
+                ),
+                component(3, "Leaf", 2, &["LeafBody"], vec![occurrence(6, "Leaf:1", 3, 2, None)]),
+            ],
+            vec![metadata(2, "normal", None, None), metadata(3, "normal", None, None)],
+            vec![bom_row("purchased", 2, 2, None)],
+        ));
+    let report = run_split(&mut ws, &design, &cli);
+    assert!(report.parts.is_empty());
+    assert_eq!(report.bodies[0].reason.as_deref(), Some("purchased placement"));
+    assert_eq!(report.bodies[1].reason.as_deref(), Some("purchased placement"));
+    assert!(report.bodies.iter().all(|b| b.state == "skipped"));
+    assert!(cli.bodies_sent.borrow().iter().all(|n| n != "LeafBody"));
+}
+
+#[test]
+fn a_mirrored_component_with_a_reference_placement_skips_that_placement() {
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![
+        body("Ell", "ell"),
+        body("Ell (2)", "ell_mirror"),
+        placed("Ell (2) (Ell (mirror):2)", "Ell (2)"),
+    ])
+    .with_components(design_components(
+        vec![
+            root_component(&[]),
+            component(1, "Ell", 0, &["Ell"], vec![occurrence(2, "Ell:1", 1, 0, None)]),
+            component(
+                3,
+                "Ell (mirror)",
+                0,
+                &["Ell (2)"],
+                vec![
+                    occurrence(4, "Ell (mirror):1", 3, 0, None),
+                    occurrence(5, "Ell (mirror):2", 3, 0, Some("reference")),
+                ],
+            ),
+        ],
+        vec![metadata(1, "normal", None, None), metadata(3, "normal", None, None)],
+        vec![bom_row("normal", 1, 1, None), bom_row("normal", 3, 1, None)],
+    ));
+    let report = run_split(&mut ws, &design, &cli);
+    assert_eq!(report.bodies[2].state, "skipped");
+    assert_eq!(report.bodies[2].reason.as_deref(), Some("reference placement"));
+    assert_eq!(report.bodies[1].state, "part");
+}
+
+#[test]
+fn a_phantom_component_without_a_row_counts_its_bodies() {
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![body("Ph", "shelf"), placed("Ph (Ph:2)", "Ph")]).with_components(design_components(
+        vec![
+            root_component(&[]),
+            component(
+                1,
+                "Ph",
+                0,
+                &["Ph"],
+                vec![occurrence(2, "Ph:1", 1, 0, None), occurrence(3, "Ph:2", 1, 0, None)],
+            ),
+        ],
+        vec![metadata(1, "phantom", None, None)],
+        Vec::new(),
+    ));
+    let report = run_split(&mut ws, &design, &cli);
+    assert_eq!(report.parts.len(), 1);
+    assert_eq!((report.parts[0].name.as_str(), report.parts[0].count), ("Ph", 2));
 }
 
 #[test]

@@ -125,7 +125,8 @@ pub struct SplitReport {
     /// Project paths of part items under this design's parts folder that this split did not make.
     /// They stay in the PDM.
     pub gone: Vec<String>,
-    /// Why the component data could not be read. None when it was read.
+    /// Why the component data could not be read. Always None: a failed component run stops the
+    /// split before it writes anything.
     pub components_note: Option<String>,
 }
 
@@ -190,6 +191,8 @@ pub enum SplitError {
     Cli(String),
     /// The downloaded version does not match its SHA-256.
     BadDownload(String),
+    /// The component runs ("parts" or "meta") failed. Nothing was written.
+    Components(String),
 }
 
 impl fmt::Display for SplitError {
@@ -200,6 +203,9 @@ impl fmt::Display for SplitError {
             SplitError::Io(e) => write!(f, "{e}"),
             SplitError::Cli(e) => write!(f, "solidcraft-cli could not list the bodies: {e}"),
             SplitError::BadDownload(p) => write!(f, "the PDM copy of {p} does not match its SHA-256. Nothing was split."),
+            SplitError::Components(reason) => {
+                write!(f, "the design's components could not be read: {reason}. Nothing was written.")
+            }
         }
     }
 }
@@ -336,7 +342,8 @@ enum Outcome {
     Part,
     /// The body is refused, with the reason.
     Refused(String),
-    /// The body is left out, with the reason. `placed` is true for a placed copy.
+    /// The body is left out, with the reason. `placed` is true when the body keeps the part of its
+    /// definition (a placed copy, or a bare body whose path is left out).
     Skipped { reason: &'static str, placed: bool },
 }
 
@@ -347,11 +354,6 @@ struct BodyFact {
     def: usize,
     outcome: Outcome,
     thickness: Option<f64>,
-}
-
-/// The `components_note` text of a run that failed.
-fn components_failed(reason: &str) -> String {
-    format!("The component data could not be read, so the split used the body list only. {reason}")
 }
 
 /// Run `component.list`, `component.metadata` and `assembly.bom` (run "parts" and run "meta"),
@@ -472,12 +474,33 @@ fn flatten_definitions(run: &Run<'_>, world: &[(String, String)], defs: &mut [De
     }
 }
 
-/// The reason a placed body is left out by its path, if it is a placed copy.
-fn placement_reason(name: &str, placed: bool, comps: &[Component]) -> Option<&'static str> {
-    if placed {
-        components::placement_left_out(&components::occurrence_path(name), comps)
+/// The reason a body is left out by its occurrence path (rule 9). A placed copy takes its path
+/// from its name. A bare body takes the first occurrences on its owner chain.
+fn body_path_reason(name: &str, def_name: &str, owner: Option<i64>, comps: &[Component]) -> Option<&'static str> {
+    let chain = owner.map(|o| components::owner_chain(o, comps)).unwrap_or_default();
+    let path = if name == def_name {
+        components::bare_path(&chain)
     } else {
-        None
+        components::occurrence_path(name, def_name)
+    };
+    components::placement_left_out(&path, &chain)
+}
+
+/// A definition whose every body is left out by its path gets the reason of its first body. It is
+/// then not flattened, and it makes no part.
+fn mark_fully_skipped(world: &[(String, String)], defs: &mut [Definition], comps: &[Component]) {
+    for def in defs.iter_mut() {
+        if def.left_out.is_some() {
+            continue;
+        }
+        let reasons: Vec<Option<&'static str>> = world
+            .iter()
+            .filter(|(_, d)| *d == def.name)
+            .map(|(name, _)| body_path_reason(name, &def.name, def.owner, comps))
+            .collect();
+        if let (Some(Some(first)), true) = (reasons.first().copied(), reasons.iter().all(Option::is_some)) {
+            def.left_out = Some(first);
+        }
     }
 }
 
@@ -500,9 +523,9 @@ fn body_facts(world: &[(String, String)], defs: &mut [Definition], comps: &[Comp
             (Outcome::Skipped { reason, placed }, None)
         } else if let Some(reason) = def.refusal.clone() {
             (Outcome::Refused(reason), def.thickness)
-        } else if let Some(reason) = placement_reason(name, placed, comps) {
+        } else if let Some(reason) = body_path_reason(name, def_name, def.owner, comps) {
             def.skipped += 1;
-            (Outcome::Skipped { reason, placed }, def.thickness)
+            (Outcome::Skipped { reason, placed: true }, def.thickness)
         } else {
             (Outcome::Part, def.thickness)
         };
@@ -686,12 +709,10 @@ fn split_with_work(
         .ok_or_else(|| SplitError::Cli("it gave no body list".to_string()))?;
     let world = components::parse_body_list(listed_first).map_err(SplitError::Cli)?;
 
-    let (data, components_note) = match read_components(run) {
-        Ok(data) => (data, None),
-        Err(reason) => (ComponentData::default(), Some(components_failed(&reason))),
-    };
+    let data = read_components(run).map_err(SplitError::Components)?;
     let comps: &[Component] = &data.components;
     let mut defs = definitions(&world, &data);
+    mark_fully_skipped(&world, &mut defs, comps);
     flatten_definitions(run, &world, &mut defs);
     let facts = body_facts(&world, &mut defs, comps);
     let groups = make_groups(&defs);
@@ -726,7 +747,7 @@ fn split_with_work(
             continue;
         };
         let group_cuts: Vec<&Cut> = group.defs.iter().filter_map(|&d| cuts.get(d)).collect();
-        let count: u64 = group_cuts.iter().map(|c| c.count).sum();
+        let count: u64 = group_cuts.iter().fold(0, |total, c| total.saturating_add(c.count));
         let mut notes: Vec<String> = Vec::new();
         if group_cuts.iter().any(|c| c.length) {
             notes.push(LENGTH_NOTE.to_string());
@@ -865,7 +886,7 @@ fn split_with_work(
         bodies: body_reports,
         parts,
         gone,
-        components_note,
+        components_note: None,
     })
 }
 
