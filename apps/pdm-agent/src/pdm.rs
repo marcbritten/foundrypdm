@@ -109,6 +109,7 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
     let reg = registry(&config);
     ws.set_lock_conventions(reg.lock_conventions());
     ws.set_design_stamp(config.design_stamp_key.clone(), reg.design_stamps());
+    ws.set_sidecars(reg.sidecars());
     drop(reg);
     let err = |e: pdm_agent_core::workspace::WorkspaceError| Failure::Other(e.to_string());
 

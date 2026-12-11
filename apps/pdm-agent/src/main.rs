@@ -68,6 +68,7 @@
 
 use pdm_agent_core::config::{AgentConfig, ConfigError, ConnectorKind};
 use pdm_agent_core::connector::{Connector, ConnectorStatus, Operation};
+use pdm_agent_core::export::ExportConnector;
 use pdm_agent_core::files::FilesConnector;
 use pdm_agent_core::hash::sha256_file;
 use pdm_agent_core::lock::{LockState, now_secs};
@@ -462,6 +463,7 @@ fn registry(config: &AgentConfig) -> Registry {
             match c.kind {
                 ConnectorKind::Solidcraft => Box::new(SolidCraftConnector::from_config(c)),
                 ConnectorKind::Files => Box::new(FilesConnector::from_config(c)),
+                ConnectorKind::Export => Box::new(ExportConnector::from_config(c)),
                 ConnectorKind::Mcp => Box::new(McpConnector::from_config(c)),
                 ConnectorKind::Camcraft => Box::new(CamCraftConnector::from_config(c)),
             }

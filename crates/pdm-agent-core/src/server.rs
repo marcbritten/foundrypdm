@@ -371,6 +371,12 @@ pub trait Server: Send + Sync {
     /// A new version from `base`. Refused when `base` isn't current or `holder` has no lease.
     /// Bytes equal to the current version make no new version. The lease is kept or released.
     fn check_in(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool) -> Result<Version>;
+    /// [`Server::check_in`] with a note for the version's history. A server that keeps no notes checks in without it.
+    #[allow(clippy::too_many_arguments)]
+    fn check_in_noted(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool, note: &str) -> Result<Version> {
+        let _ = note;
+        self.check_in(item, base, bytes, holder, links, keep_lease)
+    }
     /// Every item, for listings.
     fn items(&self) -> Result<Vec<Item>>;
     /// Every kept version of an item, oldest first.
@@ -480,6 +486,9 @@ struct StoredJob {
 struct Inner {
     next_id: u64,
     items: BTreeMap<String, ItemRecord>,
+    /// The note of each version checked in with one (version id -> note).
+    #[serde(default)]
+    notes: BTreeMap<String, String>,
     #[serde(skip)]
     blobs: HashMap<String, Vec<u8>>,
     /// CAM records, as the server keeps them.
@@ -727,6 +736,11 @@ impl MemoryServer {
 
     fn lock(&self) -> Result<MutexGuard<'_, Inner>> {
         self.inner.lock().map_err(|_| ServerError::Other("the development server's state is poisoned".into()))
+    }
+
+    /// The note a version was checked in with, if any.
+    pub fn note(&self, version: &str) -> Option<String> {
+        self.lock().ok()?.notes.get(version).cloned()
     }
 
     fn persist(&self, inner: &Inner, new_blob: Option<(&str, &[u8])>) -> Result<()> {
@@ -1104,6 +1118,16 @@ impl Server for MemoryServer {
         Ok(version)
     }
 
+    fn check_in_noted(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool, note: &str) -> Result<Version> {
+        let version = self.check_in(item, base, bytes, holder, links, keep_lease)?;
+        if version.id != base {
+            let mut inner = self.lock()?;
+            inner.notes.insert(version.id.clone(), note.to_string());
+            self.persist(&inner, None)?;
+        }
+        Ok(version)
+    }
+
     fn items(&self) -> Result<Vec<Item>> {
         Ok(self.lock()?.items.values().filter_map(ItemRecord::item).collect())
     }
@@ -1198,6 +1222,26 @@ mod tests {
         assert_eq!(s.download(&item.current.id).unwrap(), b"two");
         let next = s.add(&p("C.sc"), b"c", &me(), &[]).unwrap();
         assert_ne!(next.id, id, "ids keep counting after a reopen");
+    }
+
+    #[test]
+    fn a_noted_check_in_keeps_its_note_and_an_unchanged_one_keeps_none() {
+        let s = MemoryServer::new();
+        let item = s.add(&p("A/Note.sc"), b"one", &me(), &[]).unwrap();
+        s.check_out(&item.id, &me()).unwrap();
+        let v2 = s.check_in_noted(&item.id, &item.current.id, b"two", &me(), &[], true, "version 2 note").unwrap();
+        assert_eq!(s.note(&v2.id).as_deref(), Some("version 2 note"));
+        assert_eq!(s.note(&item.current.id), None, "a plain add has no note");
+        // The same bytes again: no new version, and the note stays as it was.
+        let again = s.check_in_noted(&item.id, &v2.id, b"two", &me(), &[], true, "not kept").unwrap();
+        assert_eq!(again.id, v2.id);
+        assert_eq!(s.note(&v2.id).as_deref(), Some("version 2 note"));
+
+        let other = s.add(&p("A/Same.sc"), b"same", &me(), &[]).unwrap();
+        s.check_out(&other.id, &me()).unwrap();
+        let same = s.check_in_noted(&other.id, &other.current.id, b"same", &me(), &[], true, "not kept").unwrap();
+        assert_eq!(same.id, other.current.id);
+        assert_eq!(s.note(&same.id), None, "an unchanged check-in keeps no note");
     }
 
     fn a_nest(id: &str, status: &str, sheets: Vec<u32>) -> NestInfo {

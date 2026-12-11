@@ -9,6 +9,7 @@
 //! - [`config`]: the agent's TOML configuration: which connectors, for which file types.
 //! - [`registry`]: the configured connectors, found by file type.
 //! - [`files`]: the plain-files connector (open with the default program, nothing else).
+//! - [`export`]: files a program exports with a sidecar file, and their automatic check-in.
 //! - [`mcp`]: settings for connectors that talk to a program's MCP server (Fusion's, CamCraft's,
 //!   or a plugin written as an MCP server).
 //! - [`server`]: what the agent needs from the PDM server, and an in-memory server for tests.
@@ -23,6 +24,7 @@
 pub mod cam;
 pub mod config;
 pub mod connector;
+pub mod export;
 pub mod files;
 pub mod fsutil;
 pub mod hash;

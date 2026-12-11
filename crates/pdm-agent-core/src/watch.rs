@@ -432,6 +432,15 @@ mod tests {
     }
 
     #[test]
+    fn an_export_addins_temp_and_sidecar_files_are_not_documents() {
+        let o = WatchOptions::new(&["step", "stp"]);
+        assert_eq!(o.classify(Path::new("C:/PDM/.Desk.pdmtmp-4242-ab12cd34.step")), PathKind::Ignored);
+        assert_eq!(o.classify(Path::new("C:/PDM/.Desk.step.fusion.pdmtmp-4242-ab12cd34.json")), PathKind::Ignored);
+        assert_eq!(o.classify(Path::new("C:/PDM/Desk.step.fusion.json")), PathKind::Ignored);
+        assert_eq!(o.classify(Path::new("C:/PDM/Desk.STEP")), PathKind::Document);
+    }
+
+    #[test]
     fn debouncer_waits_for_quiet() {
         let mut d = Debouncer::default();
         let t0 = Instant::now();

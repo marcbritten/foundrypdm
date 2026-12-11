@@ -16,6 +16,7 @@ The agent works with programs through **connectors**, set up in a TOML file. The
 |---|---|---|
 | `solidcraft` | Built in. Uses the control channel when on, launches `solidcraft <file>` when off, and reads SolidCraft's lock files | Works |
 | `files` | Any file type, opened with its default program (or a named one). Watched and hashed | Works |
+| `export` | Files a program or an add-in exports, each with a sidecar file that names its SHA-256 and design. A matching sidecar makes a check-in need no --saved. With `auto_checkin`, the always-running agent checks in a complete save on its own | Works against test files |
 | `mcp`, profile `mapped` | A program's own MCP server on this computer (Fusion's desktop server over HTTP, CamCraft's `camcraft-cli mcp` over stdio or its window's `--mcp-port` over `tcp://`). The configuration maps each PDM operation to one of its tools | Works. Stdio was run live against CamCraft and SolidCraft; HTTP and TCP only against test servers |
 | `mcp`, profile `plugin` | A **plugin**: any MCP server, in any language, that serves `pdm_connector_<operation>` tools itself. No mapping needed | Works, against the reference plugin `pdm-example-plugin` |
 | `camcraft` | Built in: no-window job builds from a template and a pinned model, status, post (`camcraft-cli`), and windows opened with `--mcp-port` and read by the agent | Works; run live with CamCraft 0.26.0 |
@@ -37,6 +38,7 @@ The proposal, built this way but not yet decided, is that MCP is the one plugin 
   - configuration and its checks;
   - the registry;
   - the plain-files connector;
+  - the export connector: sidecar files and the automatic check-in;
   - MCP connector settings, argument templates and result pointers;
   - lock-file conventions;
   - the folder watcher;

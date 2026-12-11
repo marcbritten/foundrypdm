@@ -44,6 +44,11 @@ impl Registry {
         self.connectors.iter().filter_map(|c| c.design_stamp()).collect()
     }
 
+    /// Every connector's sidecar settings, for the export types that have one.
+    pub fn sidecars(&self) -> Vec<crate::export::SidecarSpec> {
+        self.connectors.iter().filter_map(|c| c.sidecar()).collect()
+    }
+
     /// Every connector's lock-file convention.
     pub fn lock_conventions(&self) -> Vec<std::sync::Arc<dyn crate::lock::LockConvention>> {
         self.connectors.iter().filter_map(|c| c.lock_convention()).collect()
@@ -65,7 +70,22 @@ impl Registry {
 mod tests {
     use super::*;
     use crate::config::AgentConfig;
+    use crate::export::ExportConnector;
     use crate::files::FilesConnector;
+
+    #[test]
+    fn an_export_connector_is_found_by_its_type_and_its_sidecar_is_listed() {
+        let c = AgentConfig::from_toml(
+            "[[connector]]\nid = \"cad-export\"\nkind = \"export\"\nextensions = [\"step\", \"stp\"]\n[connector.sidecar]\nsuffix = \".fusion.json\"\nsha256_field = \"step_sha256\"\n",
+        )
+        .unwrap();
+        let mut r = Registry::new(vec![Box::new(ExportConnector::from_config(&c.connectors[0]))]);
+        assert_eq!(r.for_path(Path::new("C:/PDM/Desk.STEP")).unwrap().info().id, "cad-export");
+        let specs = r.sidecars();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].suffix, ".fusion.json");
+        assert_eq!(specs[0].extensions, vec!["step", "stp"]);
+    }
 
     #[test]
     fn finds_by_type_and_id() {

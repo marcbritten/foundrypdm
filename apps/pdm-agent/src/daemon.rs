@@ -15,6 +15,8 @@
 //! - **Part 3:** the server is checked on every tick (a revoked sign-in reopens, an outage shows in
 //!   the state), the local root is watched (saves, open documents, CAM job folders; see
 //!   [`crate::activity`]), and notices for the tray are kept in the status.
+//! - **Automatic check-in:** with `auto_checkin`, the worker checks in a complete export save on its own and shows
+//!   a tray notice ([`pdm_agent_core::export`]).
 
 use crate::Failure;
 use crate::activity::{Activity, Local, Note};
@@ -22,7 +24,9 @@ use crate::cam_queue;
 use crate::mcp_server::{Approver, NotReady, PdmTools};
 use crate::pipe::{self, ConnectError, CreateError, Endpoint, Listener, Mode, PipeStream};
 use pdm_agent_core::config::{AgentConfig, RunnerConfig};
+use pdm_agent_core::export::{AutoCheckIn, EXPORT_QUIET, PendingExports, SIDECAR_WAIT, auto_check_in};
 use pdm_agent_core::paths::ProjectPath;
+use pdm_agent_core::registry::Registry;
 use pdm_agent_core::server::{Holder, MemoryServer, Server, ServerError};
 use pdm_agent_core::store::State;
 use pdm_agent_core::watch::{FolderEvent, SaveWatcher, WatchOptions};
@@ -31,7 +35,7 @@ use serde_json::{Value, json};
 use pdm_agent_http::tokens::TokenStore;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -53,6 +57,8 @@ const MAX_ACTIONS: usize = 32;
 const ACTION_WAIT: Duration = Duration::from_secs(600);
 /// How long the local root's files must be quiet before a save is read.
 const QUIET: Duration = Duration::from_millis(750);
+/// How often the worker wakes while export files wait for their automatic check-in.
+const EXPORT_POLL: Duration = Duration::from_millis(250);
 /// The log's size past which it is set aside at the next start.
 const LOG_LIMIT: u64 = 5 * 1024 * 1024;
 
@@ -639,12 +645,83 @@ fn publish(activity: &mut Activity, state: &State, mut notes: Vec<Note>, status:
     }
 }
 
+/// Saved files of a connector with `auto_checkin` wait for their check-in, when a sidecar file is beside them.
+/// A file with no sidecar is not an add-in's export (a STEP copy for CAM, an export by hand), so it does not wait.
+fn queue_exports(exports: &mut PendingExports, registry: &mut Registry, events: &[FolderEvent]) {
+    for event in events {
+        match event {
+            FolderEvent::Saved { path, sha256, .. } => {
+                let waits = registry
+                    .for_path(path)
+                    .is_some_and(|c| c.auto_checkin() && c.sidecar().is_some_and(|spec| spec.path_for(path).is_file()));
+                if waits {
+                    exports.saved(path.clone(), sha256.clone(), Instant::now());
+                }
+            }
+            FolderEvent::Removed { path } => exports.removed(path),
+            _ => {}
+        }
+    }
+}
+
+/// The project path of a file under the local root, else its full path, for a message.
+fn shown_path(root: &Path, file: &Path) -> String {
+    match ProjectPath::from_local(root, file) {
+        Some(path) => path.to_string(),
+        None => file.display().to_string(),
+    }
+}
+
+/// Check in the export files whose save is complete, and tell the user in the tray.
+fn run_exports(exports: &mut PendingExports, tools: &mut PdmTools<'_, '_>, activity: &mut Activity, status: &Shared, log: &Log) {
+    let now = Instant::now();
+    let due = exports.due(now, EXPORT_QUIET);
+    if due.is_empty() {
+        return;
+    }
+    let mut notes = Vec::new();
+    for due in due {
+        match auto_check_in(tools.workspace, tools.registry, &due.path, &due.sha256) {
+            AutoCheckIn::CheckedIn { path, number } => notes.push(Note {
+                warning: false,
+                title: "Checked in".into(),
+                text: format!("{path} is version {number} in the PDM. You still hold the check-out."),
+            }),
+            AutoCheckIn::Added { path, .. } => notes.push(Note {
+                warning: false,
+                title: "Added to the PDM".into(),
+                text: format!("{path} is version 1 in the PDM. It is checked out to you."),
+            }),
+            AutoCheckIn::Unchanged(path) => log.line(&format!("automatic check-in: {path} is unchanged")),
+            AutoCheckIn::Wait(why) => {
+                if now.saturating_duration_since(due.first) >= SIDECAR_WAIT {
+                    let shown = shown_path(tools.workspace.root(), &due.path);
+                    notes.push(Note { warning: true, title: "Not checked in".into(), text: format!("{shown}: {why}. The agent stopped waiting.") });
+                } else {
+                    exports.wait_again(due, now);
+                }
+            }
+            AutoCheckIn::Skipped { path, why } => {
+                notes.push(Note { warning: true, title: "Not checked in".into(), text: format!("{path}: {why}") });
+            }
+            AutoCheckIn::Failed { path, why } => {
+                notes.push(Note { warning: true, title: "Automatic check-in failed".into(), text: format!("{path}: {why}") });
+            }
+            AutoCheckIn::Ignored(_) => {}
+        }
+    }
+    publish(activity, tools.workspace.state(), notes, status, log);
+}
+
 /// The worker: open, serve, and open again when the sign-in changes; until `Stop`.
 fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
     let cam_jobs_dir = opts.config.cam_jobs_dir.as_deref().and_then(|d| ProjectPath::new(d).ok());
     let mut activity = Activity::new(&opts.root, cam_jobs_dir.clone());
     let mut pending: Option<Job> = None;
     let mut states = States::default();
+    // Saved export files waiting for their automatic check-in. They stay through a reopen after a
+    // sign-in change.
+    let mut exports = PendingExports::default();
     let settings = crate::actions::Settings { post_dir: opts.config.post_dir.clone(), program_extension: opts.config.program_extension.clone() };
     loop {
         // Open what the agent acts with, or say why it can't.
@@ -676,6 +753,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
         let mut monitor = crate::monitor::Monitor::default();
         ws.set_lock_conventions(registry.lock_conventions());
         ws.set_design_stamp(opts.config.design_stamp_key.clone(), registry.design_stamps());
+        ws.set_sidecars(registry.sidecars());
         log_renewals(&ws.renew_leases(), status, log);
         with(status, |s| s.last_check = Some(utc_now()));
         states.set(status, log, "ready".into(), Some(user.clone()));
@@ -704,7 +782,13 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
         loop {
             let job = match pending.take() {
                 Some(j) => Ok(j),
-                None => inbox.recv_timeout(if activity.any_open() { opts.tick.min(Duration::from_secs(1)) } else { opts.tick }),
+                None => inbox.recv_timeout(if !exports.is_empty() {
+                    opts.tick.min(EXPORT_POLL)
+                } else if activity.any_open() {
+                    opts.tick.min(Duration::from_secs(1))
+                } else {
+                    opts.tick
+                }),
             };
             let changed = current_fingerprint(&opts) != conn.signed_in;
             match job {
@@ -764,6 +848,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
                     publish(&mut activity, tools.workspace.state(), Vec::new(), status, log);
                 }
                 Ok(Job::Folder(events)) => {
+                    queue_exports(&mut exports, tools.registry, &events);
                     let notes = activity.on_events(tools.workspace.state(), &events, &utc_now());
                     publish(&mut activity, tools.workspace.state(), notes, status, log);
                 }
@@ -774,6 +859,9 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
             }
             if monitor.step(&mut activity, tools.registry) {
                 publish(&mut activity, tools.workspace.state(), Vec::new(), status, log);
+            }
+            if !exports.is_empty() {
+                run_exports(&mut exports, &mut tools, &mut activity, status, log);
             }
             // Duties when due, whatever woke the worker: the server check, then renewal.
             if last_check.elapsed() >= opts.tick {
@@ -1635,6 +1723,43 @@ mod tests {
             assert!(Instant::now() < until, "no notice {title:?}: {}", control(ep, "status").unwrap());
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// With `auto_checkin`, a save whose sidecar names its content is checked in on its own, and a new
+    /// export with its sidecar is added and checked out. Like its siblings, it runs on Windows only.
+    #[test]
+    fn an_export_with_a_matching_sidecar_is_checked_in_on_its_own() {
+        use pdm_agent_core::hash::sha256_bytes;
+        let (_data, root, server_dir, ep) = dev_bed();
+        {
+            let s = MemoryServer::open_dir(server_dir.path()).unwrap();
+            s.add(&ProjectPath::new("Asm/Desk.step").unwrap(), b"step v1", &Holder { user: "designer".into(), host: "PC1".into() }, &[]).unwrap();
+        }
+        let mut opts = options(root.path(), Source::Dev(server_dir.path().to_path_buf()), Arc::new(MemoryTokenStore::default()), &Arc::new(Mutex::new(Vec::new())));
+        opts.config = AgentConfig::from_toml(
+            "[[connector]]\nid = \"cad-export\"\nkind = \"export\"\nextensions = [\"step\"]\nauto_checkin = true\n[connector.sidecar]\nsuffix = \".sidecar.json\"\nsha256_field = \"sha256\"\ndesign_field = \"design\"\n",
+        )
+        .unwrap();
+        let h = start(&ep, opts);
+        state_becomes(&ep, |s| s == "ready");
+        let mut link = open_link(&ep).unwrap();
+        let out = ask(&mut link, call(1, "pdm_check_out", json!({ "path": "Asm/Desk.step" })));
+        assert_eq!(out["result"]["isError"], false, "{out}");
+
+        // The sidecar first, then the file: the save is complete once the file is written.
+        let asm = root.path().join("Asm");
+        std::fs::write(asm.join("Desk.step.sidecar.json"), json!({ "sha256": sha256_bytes(b"step v2"), "design": "D1" }).to_string()).unwrap();
+        std::fs::write(asm.join("Desk.step"), b"step v2").unwrap();
+        let found = wait_for_notice(&ep, "Checked in");
+        assert!(found[0]["text"].as_str().unwrap().contains("Asm/Desk.step is version 2"), "{}", found[0]);
+
+        std::fs::write(asm.join("New.step.sidecar.json"), json!({ "sha256": sha256_bytes(b"new"), "design": "D2" }).to_string()).unwrap();
+        std::fs::write(asm.join("New.step"), b"new").unwrap();
+        let found = wait_for_notice(&ep, "Added to the PDM");
+        assert!(found[0]["text"].as_str().unwrap().contains("Asm/New.step is version 1"), "{}", found[0]);
+
+        drop(link);
+        stop_and_wait(&ep, h);
     }
 
     /// A floor edit of a pulled copy is logged by the always-running agent on its tick, once, and
