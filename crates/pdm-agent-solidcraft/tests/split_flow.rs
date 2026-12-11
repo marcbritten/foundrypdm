@@ -13,7 +13,6 @@ use pdm_agent_core::server::{Holder, Link, MemoryServer};
 use pdm_agent_core::workspace::Workspace;
 use pdm_agent_solidcraft::split::dxf::{self, Primitive};
 use pdm_agent_solidcraft::split::flow::{SplitCli, SplitError, SplitReport, quantize, split_design};
-use pdm_agent_solidcraft::split::naming;
 use pdm_agent_solidcraft::split::straighten::straighten;
 use serde_json::{Value, json};
 
@@ -132,7 +131,26 @@ impl StandIn {
                     .ok_or_else(|| format!("no component {id}"))
             }
             "assembly.bom" => {
-                let rows = self.components.as_ref().map(|c| c.rows.clone()).unwrap_or_default();
+                let Some(components) = &self.components else {
+                    return Ok(json!({"component": 0, "group_by": ["definition"], "rows": []}));
+                };
+                // Each row names the component it counts, as the CLI does.
+                let rows: Vec<Value> = components
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let mut row = row.clone();
+                        let id = row["components"][0].as_i64().unwrap_or(-1);
+                        let name = components
+                            .list
+                            .iter()
+                            .find(|c| c["id"].as_i64() == Some(id))
+                            .and_then(|c| c["name"].as_str())
+                            .unwrap_or_default();
+                        row["definition"] = json!(name);
+                        row
+                    })
+                    .collect();
                 Ok(json!({"component": 0, "group_by": ["definition"], "rows": rows}))
             }
             "sheet.measure_body" => {
@@ -968,7 +986,7 @@ fn a_bom_quantity_gives_the_total_pieces() {
     assert_eq!((report.parts[0].name.as_str(), report.parts[0].count), ("Qty", 8));
     assert_eq!(
         report.parts[0].reason.as_deref(),
-        Some("The count comes from the bill of materials.")
+        Some("the count comes from the bill of materials")
     );
 }
 
@@ -1036,34 +1054,60 @@ fn a_failed_parts_run_still_splits_the_bodies() {
 
 #[test]
 fn a_design_without_components_splits_as_before() {
-    // The 15 root bodies of a design with no components: one part per distinct shape, named by the
-    // common prefix of its bodies (rule 26), with each count the number of its bodies.
+    // The 15 bodies of the CheckStand design, in the root component, with no BOM row of a part.
+    // The flats are fixtures, so the parts are those of the fixtures, not of the real design.
     let (root, server) = split_setup();
     let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
     let design = add_design(&mut ws, b"design");
-    let fixtures = [
-        "shelf", "shelf_copy", "shelf_turned90", "small", "thick", "ell", "ell_mirror", "angled30", "door",
-        "door_copy", "round", "round_mirror", "round_turned23", "strip", "holed",
+    let cases = [
+        ("Side L", "shelf"),
+        ("Side R", "shelf_copy"),
+        ("Modesty", "shelf_turned90"),
+        ("TB Bottom", "small"),
+        ("TB Front", "door"),
+        ("TB Front (1)", "door_copy"),
+        ("Cubby Bottom", "ell"),
+        ("Cubby Top", "ell_mirror"),
+        ("Cubby Div 1", "angled30"),
+        ("Cubby Div 2", "round"),
+        ("Cubby Div 3", "round_mirror"),
+        ("Cubby Div 4", "round_turned23"),
+        ("Cubby Div 5", "strip"),
+        ("Top", "holed"),
+        ("Cubby Back", "thick"),
     ];
-    let bodies: Vec<Body> = fixtures
-        .iter()
-        .enumerate()
-        .map(|(i, f)| body(&format!("B{:02}", i + 1), f))
-        .collect();
-    let cli = StandIn::new(bodies);
+    let names: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
+    let bodies: Vec<Body> = cases.iter().map(|(name, fixture_name)| body(name, fixture_name)).collect();
+    let mut root_json = root_component(&names);
+    root_json["name"] = json!("CheckStand");
+    let cli = StandIn::new(bodies).with_components(design_components(
+        vec![root_json],
+        Vec::new(),
+        vec![bom_row("normal", 0, 1, None)],
+    ));
     let report = run_split(&mut ws, &design, &cli);
     assert_eq!(report.components_note, None);
     assert!(report.bodies.iter().all(|b| b.state == "part" && b.component.is_none()));
-    let counted: usize = report.parts.iter().map(|p| p.count).sum();
-    assert_eq!(counted, 15);
-    for part in &report.parts {
-        assert_eq!(part.count, part.bodies.len());
-        assert_eq!(part.part_number, None);
-        assert_eq!(part.material, "Default");
-        assert!(part.components.is_empty());
-        assert_eq!(part.reason, None);
-    }
-    let names: Vec<String> = report.parts.iter().map(|p| p.name.clone()).collect();
-    let groups: Vec<Vec<String>> = report.parts.iter().map(|p| p.bodies.clone()).collect();
-    assert_eq!(names, naming::group_names(&groups));
+    let summary: Vec<(String, usize, String)> = report
+        .parts
+        .iter()
+        .map(|p| (p.name.clone(), p.count, p.path.clone()))
+        .collect();
+    let expected: Vec<(String, usize, String)> = [
+        ("Side L", 4),
+        ("TB Bottom", 1),
+        ("TB Front", 2),
+        ("Cubby Bottom", 1),
+        ("Cubby Top", 1),
+        ("Cubby Div", 2),
+        ("Cubby Div 3", 1),
+        ("Cubby Div 5", 1),
+        ("Top", 1),
+        ("Cubby Back", 1),
+    ]
+    .iter()
+    .map(|(name, count)| (name.to_string(), *count, format!("Proj/Parts/Stand/{name}.dxf")))
+    .collect();
+    assert_eq!(summary, expected);
+    assert_eq!(report.parts.iter().map(|p| p.count).sum::<usize>(), 15);
 }

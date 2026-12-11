@@ -289,7 +289,7 @@ const DUPLICATE: &str = "two or more bodies have this name";
 const LENGTH_NOTE: &str = "bom_quantity is a length and is not used";
 
 /// The note for a part whose count differs from its counted bodies.
-const COUNT_NOTE: &str = "The count comes from the bill of materials";
+const COUNT_NOTE: &str = "the count comes from the bill of materials";
 
 /// The component data of one design, as the runs gave it. Empty when a run failed.
 #[derive(Default)]
@@ -642,13 +642,16 @@ fn owner_name(owner: Option<i64>, comps: &[Component]) -> Option<String> {
     comps.iter().find(|c| c.id == id).map(|c| c.name.clone())
 }
 
-/// The reason text of a part: its notes, then its error, as sentences.
+/// The reason text of a part. One note is kept as it is. Two or more notes become sentences.
 fn reason_text(notes: &[String]) -> Option<String> {
-    if notes.is_empty() {
-        return None;
+    match notes {
+        [] => None,
+        [one] => Some(one.clone()),
+        many => {
+            let sentences: Vec<&str> = many.iter().map(|n| n.trim_end_matches('.')).collect();
+            Some(format!("{}.", sentences.join(". ")))
+        }
     }
-    let sentences: Vec<&str> = notes.iter().map(|n| n.trim_end_matches('.')).collect();
-    Some(format!("{}.", sentences.join(". ")))
 }
 
 fn split_with_work(
