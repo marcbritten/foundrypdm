@@ -1111,3 +1111,34 @@ fn a_design_without_components_splits_as_before() {
     assert_eq!(summary, expected);
     assert_eq!(report.parts.iter().map(|p| p.count).sum::<usize>(), 15);
 }
+
+#[test]
+fn a_component_with_every_placement_purchased_makes_no_part() {
+    let (root, server) = split_setup();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![body("Normal", "shelf"), placed("Normal (Normal:2)", "Normal")]).with_components(
+        design_components(
+            vec![
+                root_component(&[]),
+                component(
+                    1,
+                    "Normal",
+                    0,
+                    &["Normal"],
+                    vec![
+                        occurrence(2, "Normal:1", 1, 0, Some("purchased")),
+                        occurrence(3, "Normal:2", 1, 0, Some("purchased")),
+                    ],
+                ),
+            ],
+            vec![metadata(1, "normal", None, None)],
+            vec![bom_row("purchased", 1, 2, None)],
+        ),
+    );
+    let report = run_split(&mut ws, &design, &cli);
+    assert!(report.parts.is_empty());
+    assert!(report.bodies.iter().all(|b| b.state == "skipped"));
+    assert!(report.bodies.iter().all(|b| b.reason.as_deref() == Some("purchased placement")));
+    assert!(cli.bodies_sent.borrow().is_empty());
+}

@@ -423,7 +423,7 @@ fn definition(name: &str, data: &ComponentData) -> Definition {
     Definition {
         name: name.to_string(),
         owner,
-        left_out: owner.and_then(|c| components::left_out_reason(c, &data.components, &data.metadata)),
+        left_out: owner.and_then(|c| left_out_of(c, data)),
         part_number: meta.and_then(|m| m.part_number.clone()),
         material: meta
             .and_then(|m| m.material.clone())
@@ -435,6 +435,20 @@ fn definition(name: &str, data: &ComponentData) -> Definition {
         flat: None,
         refusal: None,
     }
+}
+
+/// Why the owner `id` gives no cut part. A component left out by its own type or a parent's
+/// type gives its reason. A component with bill of materials rows and a cut count of 0 (every
+/// placement purchased or reference) gives "purchased placement" (rule 16a).
+fn left_out_of(id: i64, data: &ComponentData) -> Option<&'static str> {
+    if let Some(reason) = components::left_out_reason(id, &data.components, &data.metadata) {
+        return Some(reason);
+    }
+    let rows = components::rows_of(id, &data.rows);
+    if !rows.is_empty() && components::cut_count(&rows).0 == 0 {
+        return Some("purchased placement");
+    }
+    None
 }
 
 /// Flatten each definition once, with its bare name. A left-out definition is not flattened. A
