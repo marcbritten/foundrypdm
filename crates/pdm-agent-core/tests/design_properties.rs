@@ -963,3 +963,56 @@ fn a_conflict_at_get_latest_is_not_a_value_that_waits() {
     ws.get_latest(&lab.path).unwrap();
     assert!(ws.status().unwrap()[0].properties_to_write.is_empty());
 }
+
+/// Makes this root's state file look as an agent of state format 2 left it: no property records.
+fn as_format_2(lab: &Lab) {
+    let file = lab.root.path().join(".pdm-agent").join("state.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    v["format"] = json!(2);
+    for (_, f) in v["files"].as_object_mut().unwrap() {
+        f.as_object_mut().unwrap().remove("properties");
+    }
+    std::fs::write(&file, v.to_string()).unwrap();
+}
+
+#[test]
+fn a_format_2_check_out_keeps_a_cleared_key_as_a_conflict() {
+    let lab = Lab::new(json!({"author": "Ann"}), "body");
+    lab.ws().check_out(&lab.path).unwrap();
+    as_format_2(&lab);
+    // The user clears the author, and the portal sets another one.
+    std::fs::write(lab.file(), design(json!({}), "body changed")).unwrap();
+    lab.set("author", "Bob");
+
+    let mut ws = lab.ws();
+    let asked = AtomicBool::new(false);
+    let err = check_in_plain(&mut ws, &lab.path, &mut |_, _| {
+        asked.store(true, Ordering::SeqCst);
+        None
+    })
+    .unwrap_err();
+    match &err {
+        WorkspaceError::PropertyConflict { conflicts, .. } => {
+            assert_eq!(conflicts.iter().map(|c| (c.key.as_str(), c.design.as_str(), c.server.as_str())).collect::<Vec<_>>(), vec![("author", "", "Bob")]);
+        }
+        other => panic!("{other}"),
+    }
+    assert!(asked.load(Ordering::SeqCst), "the check-in asked");
+    assert_eq!(meta_of(&lab.file()).get("author"), None, "the cleared author stays cleared");
+    assert_eq!(lab.server.versions(&lab.id).unwrap().len(), 1, "no new version");
+}
+
+#[test]
+fn a_format_2_check_out_still_takes_a_key_the_user_did_not_touch() {
+    let lab = Lab::new(json!({"material": "Oak"}), "body");
+    lab.ws().check_out(&lab.path).unwrap();
+    as_format_2(&lab);
+    std::fs::write(lab.file(), design(json!({"material": "Oak"}), "body changed")).unwrap();
+    lab.set("author", "Bob");
+
+    let mut ws = lab.ws();
+    let out = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).unwrap();
+    assert!(matches!(out.result, CheckIn::NewVersion(_)));
+    assert_eq!(out.properties.pulled, vec!["author".to_string()]);
+    assert_eq!(meta_of(&lab.file())["author"], json!("Bob"));
+}
