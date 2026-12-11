@@ -151,6 +151,14 @@ fn plain_folder_name(name: &str, fallback: &str) -> String {
     if plain.is_empty() { fallback.to_string() } else { plain.to_string() }
 }
 
+/// `out` with the problems that did not stop the change, under `warnings`, when there are any.
+fn with_warnings(mut out: Value, warnings: Vec<String>) -> Value {
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    out
+}
+
 fn item_json(item: &Item) -> Value {
     json!({
         "id": item.id,
@@ -405,7 +413,7 @@ impl PdmTools<'_, '_> {
                 let stamp = if self.workspace.stamps(&p) { " The agent first writes its PDM stamp into the design." } else { "" };
                 self.ask(format!("Add {p} to the PDM as a new item?{stamp}"), by)?;
                 let item = self.workspace.add(&p).map_err(|e| e.to_string())?;
-                Ok(json!({"added": p.as_str(), "item": item.id, "version": 1}))
+                Ok(with_warnings(json!({"added": p.as_str(), "item": item.id, "version": 1}), self.workspace.take_warnings()))
             }),
             "pdm_check_out" => self.path(args).and_then(|p| {
                 self.ask(format!("Check out {p} (it becomes writable, and nobody else can check it in)?"), by)?;
@@ -430,10 +438,11 @@ impl PdmTools<'_, '_> {
                     let question = format!("Is {} saved?\n\nThe agent can't tell ({why}). Answer Yes only if it is saved.", pdm_agent_core::paths::for_display(file));
                     if by == Caller::User { approver.confirm(&question) } else { approver.approve(&question) }
                 };
-                match self.workspace.check_in(&p, self.registry, &mut confirm, keep).map_err(|e| e.to_string())? {
-                    CheckIn::NewVersion(v) => Ok(json!({"checked_in": p.as_str(), "version": v.number})),
-                    CheckIn::Unchanged => Ok(json!({"checked_in": p.as_str(), "unchanged": true})),
-                }
+                let out = match self.workspace.check_in(&p, self.registry, &mut confirm, keep).map_err(|e| e.to_string())? {
+                    CheckIn::NewVersion(v) => json!({"checked_in": p.as_str(), "version": v.number}),
+                    CheckIn::Unchanged => json!({"checked_in": p.as_str(), "unchanged": true}),
+                };
+                Ok(with_warnings(out, self.workspace.take_warnings()))
             }),
             "pdm_undo_check_out" => self.path(args).and_then(|p| {
                 let discard = flag("discard_changes");

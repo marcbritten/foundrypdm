@@ -130,6 +130,14 @@ fn call(tools: &mut PdmTools<'_, '_>, tool: &str, args: Value) -> Result<Value, 
     tools.change_tool(tool, &args, Caller::User).unwrap_or_else(|| Err(format!("the PDM has no tool {tool}")))
 }
 
+/// `text` with each warning of a tool's answer added (a problem that did not stop the change).
+fn and_warnings(v: &Value, mut text: String) -> String {
+    for w in v["warnings"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        text.push_str(&format!(" Warning: {}", w.as_str().unwrap_or_default()));
+    }
+    text
+}
+
 /// A text value of a tool's answer. Other values are written as JSON.
 fn show(v: &Value, key: &str) -> String {
     match &v[key] {
@@ -152,7 +160,7 @@ pub fn run(tools: &mut PdmTools<'_, '_>, settings: &Settings, name: &str, path: 
     let path = path.unwrap_or_default();
     match name {
         "add" => match call(tools, "pdm_add", json!({"path": path})) {
-            Ok(v) => Outcome::done("Added to the PDM", format!("{} is in the PDM as version 1. The file is read-only now.", show(&v, "added"))),
+            Ok(v) => Outcome::done("Added to the PDM", and_warnings(&v, format!("{} is in the PDM as version 1. The file is read-only now.", show(&v, "added")))),
             Err(why) => not_done(name, why),
         },
         "checkout" => match call(tools, "pdm_check_out", json!({"path": path})) {
@@ -175,9 +183,9 @@ pub fn run(tools: &mut PdmTools<'_, '_>, settings: &Settings, name: &str, path: 
                         let tail = if keep { "" } else { " The check-out is given back." };
                         Outcome::done("Checked in", format!("{p} did not change, so the PDM made no new version.{tail}"))
                     } else if keep {
-                        Outcome::done("Checked in", format!("{p} is version {} now. It is still checked out to you.", show(&v, "version")))
+                        Outcome::done("Checked in", and_warnings(&v, format!("{p} is version {} now. It is still checked out to you.", show(&v, "version"))))
                     } else {
-                        Outcome::done("Checked in", format!("{p} is version {} now. The file is read-only now.", show(&v, "version")))
+                        Outcome::done("Checked in", and_warnings(&v, format!("{p} is version {} now. The file is read-only now.", show(&v, "version"))))
                     }
                 }
                 Err(why) => not_done(name, why),
@@ -344,7 +352,7 @@ fn checkin_all(tools: &mut PdmTools<'_, '_>) -> Outcome {
                 if v["unchanged"] == true {
                     lines.push(format!("{p}: no change"));
                 } else {
-                    lines.push(format!("{p}: version {}", show(&v, "version")));
+                    lines.push(and_warnings(&v, format!("{p}: version {}", show(&v, "version"))));
                 }
             }
             Err(why) => lines.push(format!("{p}: {why}")),

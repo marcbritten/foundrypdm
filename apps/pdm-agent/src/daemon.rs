@@ -709,6 +709,9 @@ fn run_exports(exports: &mut PendingExports, tools: &mut PdmTools<'_, '_>, activ
             }
             AutoCheckIn::Ignored(_) => {}
         }
+        for w in tools.workspace.take_warnings() {
+            notes.push(Note { warning: true, title: "Item properties not written".into(), text: w });
+        }
     }
     publish(activity, tools.workspace.state(), notes, status, log);
 }

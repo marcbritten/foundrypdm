@@ -129,6 +129,9 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
             let path = target(&ws, &args)?;
             let item = ws.add(&path).map_err(err)?;
             println!("added {path} as item {}, version 1 (now read-only)", item.id);
+            for w in ws.take_warnings() {
+                eprintln!("warning: {w}");
+            }
         }
         Some("checkout") => {
             let path = target(&ws, &args)?;
@@ -166,6 +169,9 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                     println!("checked in {path} as version {}{}", v.number, if keep { ", still checked out" } else { " (now read-only)" })
                 }
                 CheckIn::Unchanged => println!("{path} was unchanged: no new version{}", if keep { "" } else { ", check-out given back" }),
+            }
+            for w in ws.take_warnings() {
+                eprintln!("warning: {w}");
             }
         }
         Some("undo-checkout") => {

@@ -320,10 +320,12 @@ pub struct SidecarConfig {
     pub format: Option<String>,
     /// The sidecar field that holds the export's SHA-256 (hex).
     pub sha256_field: String,
-    /// The sidecar field that names the design, for the design check at check-in.
+    /// The sidecar field that names the design, for the design check at check-in. Each new version
+    /// keeps it as the item property `export.<field>`.
     #[serde(default)]
     pub design_field: Option<String>,
     /// The sidecar field that names the program's own version of the design, for the check-in note.
+    /// Each new version keeps it as the item property `export.<field>`.
     #[serde(default)]
     pub version_field: Option<String>,
 }

@@ -10,12 +10,13 @@
 //! - **Undo check-out** gives the lease back. Local changes are kept unless asked to discard them. A discard first moves the changed file to `.pdm-agent/recovered/<UTC time>/<project path>`.
 //! - **Export files** (a connector with a sidecar) are saved when their sidecar names their
 //!   SHA-256. Their design check reads the sidecar. A check-in note names the program's version.
+//!   Each new version keeps the sidecar's design and version as item properties.
 //!
 //! The read-only attribute is a hint for the user and the programs. The lock is the server's
 //! lease and its stale-base check.
 
 use crate::connector::{OpenDocument, Operation};
-use crate::export::{SidecarRead, SidecarSpec};
+use crate::export::{SidecarRead, SidecarSpec, property_key, property_text, property_value};
 use crate::fsutil::{replace_file, replace_file_keeping_old, set_read_only};
 use crate::hash::{sha256_bytes, sha256_file};
 use crate::lock::{LockConvention, LockState, now_secs};
@@ -328,6 +329,8 @@ pub struct Workspace<'s> {
     stamps: Vec<Arc<dyn DesignStamp>>,
     /// The sidecar settings of the export types ([`crate::export`]).
     sidecars: Vec<SidecarSpec>,
+    /// Problems that did not stop a flow, for the caller to show ([`Workspace::take_warnings`]).
+    warnings: Vec<String>,
 }
 
 /// How often a long-running agent (the MCP server) renews its leases. The server's leases last
@@ -398,6 +401,7 @@ impl<'s> Workspace<'s> {
             stamp_key: None,
             stamps: Vec::new(),
             sidecars: Vec::new(),
+            warnings: Vec::new(),
         })
     }
 
@@ -559,6 +563,12 @@ impl<'s> Workspace<'s> {
         self.stamper(path).is_some()
     }
 
+    /// The problems since the last call that did not stop a flow, such as an item property that
+    /// was not written after a check-in. The caller shows them to the user.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
+
     /// The sidecar settings for `path`'s type.
     fn sidecar_for(&self, path: &ProjectPath) -> Option<&SidecarSpec> {
         let ext = path.file_name().rsplit_once('.')?.1.to_ascii_lowercase();
@@ -644,12 +654,21 @@ impl<'s> Workspace<'s> {
     }
 
     /// The design check of an export file: the design its sidecar names against the version it started from.
-    /// Only this computer's record knows the base's design, because the sidecar is not in the PDM. With no record, nothing is compared.
+    /// Two sources name the base's design: the item property (written at each new version) and this
+    /// computer's record. The check passes when either names the sidecar's design. With neither, nothing is compared.
     fn check_export_design(&self, path: &ProjectPath, lf: &LocalFile, now: Option<String>) -> Result<()> {
         let refuse = |why: String| -> Result<()> { Err(WorkspaceError::OtherDesign { path: path.clone(), why }) };
-        match (&lf.design, now) {
-            (DesignRecord::Stamped(a), Some(b)) if *a == b => Ok(()),
-            (DesignRecord::Stamped(_), Some(b)) => {
+        let mut known = Vec::new();
+        if let DesignRecord::Stamped(a) = &lf.design {
+            known.push(a.clone());
+        }
+        known.extend(self.item_design(path, &lf.item));
+        if known.is_empty() {
+            return Ok(());
+        }
+        match now {
+            Some(b) if known.contains(&b) => Ok(()),
+            Some(b) => {
                 let other = self
                     .state
                     .files
@@ -658,8 +677,29 @@ impl<'s> Workspace<'s> {
                     .map(|f| format!("its sidecar names the design of {}", f.path));
                 refuse(other.unwrap_or_else(|| format!("its sidecar names another design ({b})")))
             }
-            (DesignRecord::Stamped(_), None) => refuse("no sidecar file names its design, and the version it started from had one".into()),
-            _ => Ok(()),
+            None => refuse("no sidecar file names its design, and the version it started from had one".into()),
+        }
+    }
+
+    /// The design that the item's property names, for an export type whose sidecar names one.
+    /// `None` when the property is not there or does not read.
+    fn item_design(&self, path: &ProjectPath, item: &str) -> Option<String> {
+        let field = self.sidecar_for(path)?.design_field.clone()?;
+        let properties = self.server.properties(item).ok()?;
+        property_text(properties.get(&property_key(&field))?)
+    }
+
+    /// Keep the sidecar's design and version as properties of `item`, after a new version made of
+    /// `bytes`. The version is already in the PDM, so a property that is not written is a warning.
+    fn write_export_properties(&mut self, path: &ProjectPath, item: &str, number: u32, bytes: &[u8]) {
+        let Some(spec) = self.sidecar_for(path).cloned() else { return };
+        let SidecarRead::Matches { design, version } = spec.read(&self.local_path(path), &sha256_bytes(bytes)) else { return };
+        for (field, value) in [(spec.design_field, design), (spec.version_field, version)] {
+            let (Some(field), Some(value)) = (field, value) else { continue };
+            let key = property_key(&field);
+            if let Err(e) = self.server.set_property(item, &key, &property_value(&value)) {
+                self.warnings.push(format!("{path} is version {number} in the PDM, but its item property {key} was not written: {e}"));
+            }
         }
     }
 
@@ -810,6 +850,7 @@ impl<'s> Workspace<'s> {
         let bytes = std::fs::read(&local)?;
         let item = self.server.add(path, &bytes, &self.holder, &[])?;
         self.record(path, &item.current, false);
+        self.write_export_properties(path, &item.id, item.current.number, &bytes);
         set_read_only(&local, true)?;
         self.save_state()?;
         Ok(item)
@@ -1014,6 +1055,7 @@ impl<'s> Workspace<'s> {
             None => self.server.check_in(&lf.item, &lf.version, &bytes, &self.holder, &[], keep)?,
         };
         self.record(path, &version, keep);
+        self.write_export_properties(path, &lf.item, version.number, &bytes);
         if !keep {
             set_read_only(&local, true)?;
         }

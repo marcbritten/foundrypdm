@@ -145,6 +145,8 @@ extensions = ["pdf", "dxf", "dwg"]
 # write <name>.step.fusion.json. With a sidecar that matches, a check-in needs no --saved. A check-in refuses a
 # file whose sidecar names another design. Use checkin --other-design to take it. The check-in note names the
 # program's version of the design. The sidecar stays on this computer. The agent does not check it in.
+# At each new version, the agent keeps the design and version fields as item properties export.<field>.
+# So the design check also works on a computer that did not export the file.
 [[connector]]
 id = "cad-export"
 kind = "export"

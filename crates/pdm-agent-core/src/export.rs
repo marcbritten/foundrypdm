@@ -8,7 +8,9 @@
 //! - A check-in note names the program's own version of the design.
 //! - With `auto_checkin` on, the always-running agent checks in a complete save on its own.
 //!
-//! The sidecar stays on this computer. The agent does not check it in.
+//! The sidecar stays on this computer. The agent does not check it in. At each new version, the
+//! agent keeps the sidecar's design and version as item properties `export.<field>` (see
+//! [`property_key`]). The design check on another computer reads them.
 
 use crate::config::{ConnectorConfig, SidecarConfig};
 use crate::connector::{Connector, ConnectorInfo, ConnectorStatus, Operation, Result, extension_of};
@@ -29,6 +31,28 @@ pub const MAX_SIDECAR_BYTES: u64 = 1024 * 1024;
 pub const EXPORT_QUIET: Duration = Duration::from_secs(2);
 /// How long the agent waits for a sidecar that names the file's content, before it stops and tells the user.
 pub const SIDECAR_WAIT: Duration = Duration::from_secs(60);
+
+/// The item property that keeps the sidecar field `field` in the PDM: `export.<field>`.
+pub fn property_key(field: &str) -> String {
+    format!("export.{field}")
+}
+
+/// A sidecar value as an item property: a whole number stays a number, other text stays text.
+pub fn property_value(text: &str) -> Value {
+    match text.parse::<i64>() {
+        Ok(n) => Value::from(n),
+        Err(_) => Value::from(text),
+    }
+}
+
+/// The text of an item property that names a design: a non-empty string as is, a number as its digits.
+pub fn property_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
 
 /// What the agent needs to read the sidecar of one export type.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -384,6 +408,17 @@ mod tests {
         assert_eq!(spec().read(&file, "x"), SidecarRead::Unreadable("it has no text field step_sha256".into()));
         let file = sidecar_file(dir.path(), "[1, 2]");
         assert_eq!(spec().read(&file, "x"), SidecarRead::Unreadable("it is not a JSON object".into()));
+    }
+
+    #[test]
+    fn a_sidecar_field_becomes_an_item_property() {
+        assert_eq!(property_key("design_id"), "export.design_id");
+        assert_eq!(property_value("12"), serde_json::json!(12));
+        assert_eq!(property_value("v2"), serde_json::json!("v2"));
+        assert_eq!(property_text(&serde_json::json!("D-7")), Some("D-7".into()));
+        assert_eq!(property_text(&serde_json::json!(5)), Some("5".into()));
+        assert_eq!(property_text(&serde_json::json!("")), None);
+        assert_eq!(property_text(&serde_json::json!(null)), None);
     }
 
     #[test]

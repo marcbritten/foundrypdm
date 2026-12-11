@@ -1,6 +1,7 @@
 //! An export connector through the workspace flows: a sidecar that names the export's SHA-256
 //! makes a save complete, the sidecar's design is checked at check-in, the check-in note names the
-//! program's version, and a missing or stale sidecar asks the user.
+//! program's version, a missing or stale sidecar asks the user, and each new version keeps the
+//! design and the version as item properties.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -9,7 +10,7 @@ use pdm_agent_core::export::ExportConnector;
 use pdm_agent_core::hash::sha256_bytes;
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::registry::Registry;
-use pdm_agent_core::server::{Holder, MemoryServer, Server};
+use pdm_agent_core::server::{Holder, Item, Lease, Link, MemoryServer, Server, Version};
 use pdm_agent_core::store::DesignRecord;
 use pdm_agent_core::workspace::{CheckIn, Workspace, WorkspaceError};
 use std::path::{Path, PathBuf};
@@ -239,4 +240,113 @@ fn a_download_keeps_the_items_design() {
     write_export(root.path(), "Proj/Desk.step", b"v3", Some("D2"), 1);
     let r = check_in_answering(&mut ws, &mut reg, &path, false, false);
     assert!(matches!(&r, Err(WorkspaceError::OtherDesign { why, .. }) if why.contains("another design (D2)")), "{r:?}");
+}
+
+#[test]
+fn each_new_version_keeps_the_design_and_version_as_item_properties() {
+    let root = tempfile::tempdir().unwrap();
+    let server = MemoryServer::new();
+    let mut reg = registry();
+    let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+    ws.set_sidecars(reg.sidecars());
+    let path = p("Proj/Desk.step");
+    write_export(root.path(), "Proj/Desk.step", b"v1", Some("D1"), 3);
+    let item = ws.add(&path).unwrap();
+    let props = server.properties(&item.id).unwrap();
+    assert_eq!(props.get("export.design_id"), Some(&serde_json::json!("D1")));
+    assert_eq!(props.get("export.design_version"), Some(&serde_json::json!(3)));
+
+    ws.check_out(&path).unwrap();
+    write_export(root.path(), "Proj/Desk.step", b"v2", Some("D1"), 4);
+    check_in_answering(&mut ws, &mut reg, &path, false, true).unwrap();
+    assert_eq!(server.properties(&item.id).unwrap().get("export.design_version"), Some(&serde_json::json!(4)));
+    assert!(ws.take_warnings().is_empty());
+}
+
+#[test]
+fn another_computer_reads_the_design_from_the_item() {
+    let server = MemoryServer::new();
+    let path = p("Proj/Desk.step");
+    {
+        let root = tempfile::tempdir().unwrap();
+        let reg = registry();
+        let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+        ws.set_sidecars(reg.sidecars());
+        write_export(root.path(), "Proj/Desk.step", b"v1", Some("D1"), 1);
+        ws.add(&path).unwrap();
+    }
+
+    // A second computer has no record and no sidecar of version 1.
+    let root = tempfile::tempdir().unwrap();
+    let mut reg = registry();
+    let mut ws = Workspace::open(root.path(), &server, Holder { user: "engineer".into(), host: "PC2".into() }).unwrap();
+    ws.set_sidecars(reg.sidecars());
+    ws.check_out(&path).unwrap();
+    assert_eq!(ws.state().get(&path).unwrap().design, DesignRecord::Unknown);
+
+    write_export(root.path(), "Proj/Desk.step", b"v2", Some("D2"), 1);
+    let r = check_in_answering(&mut ws, &mut reg, &path, false, true);
+    assert!(matches!(&r, Err(WorkspaceError::OtherDesign { why, .. }) if why.contains("another design (D2)")), "{r:?}");
+
+    write_export(root.path(), "Proj/Desk.step", b"v2", Some("D1"), 2);
+    let r = check_in_answering(&mut ws, &mut reg, &path, false, true);
+    assert!(matches!(&r, Ok(CheckIn::NewVersion(v)) if v.number == 2), "{r:?}");
+}
+
+/// The development server, but it keeps no item properties (the trait's default answers).
+struct NoProperties(MemoryServer);
+
+impl Server for NoProperties {
+    fn item(&self, id: &str) -> pdm_agent_core::server::Result<Item> {
+        self.0.item(id)
+    }
+    fn find(&self, path: &ProjectPath) -> pdm_agent_core::server::Result<Option<Item>> {
+        self.0.find(path)
+    }
+    fn version_of(&self, item: &str, id: &str) -> pdm_agent_core::server::Result<Version> {
+        self.0.version_of(item, id)
+    }
+    fn download(&self, version: &str) -> pdm_agent_core::server::Result<Vec<u8>> {
+        self.0.download(version)
+    }
+    fn add(&self, path: &ProjectPath, bytes: &[u8], by: &Holder, links: &[Link]) -> pdm_agent_core::server::Result<Item> {
+        self.0.add(path, bytes, by, links)
+    }
+    fn check_out(&self, item: &str, holder: &Holder) -> pdm_agent_core::server::Result<Lease> {
+        self.0.check_out(item, holder)
+    }
+    fn release(&self, item: &str, holder: &Holder) -> pdm_agent_core::server::Result<()> {
+        self.0.release(item, holder)
+    }
+    fn check_in(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep: bool) -> pdm_agent_core::server::Result<Version> {
+        self.0.check_in(item, base, bytes, holder, links, keep)
+    }
+    fn items(&self) -> pdm_agent_core::server::Result<Vec<Item>> {
+        self.0.items()
+    }
+    fn versions(&self, item: &str) -> pdm_agent_core::server::Result<Vec<Version>> {
+        self.0.versions(item)
+    }
+}
+
+#[test]
+fn a_server_without_properties_checks_in_with_a_warning() {
+    let root = tempfile::tempdir().unwrap();
+    let server = NoProperties(MemoryServer::new());
+    let mut reg = registry();
+    let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+    ws.set_sidecars(reg.sidecars());
+    let path = p("Proj/Desk.step");
+    write_export(root.path(), "Proj/Desk.step", b"v1", Some("D1"), 1);
+    ws.add(&path).unwrap();
+    let warnings = ws.take_warnings();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("Proj/Desk.step is version 1 in the PDM, but its item property export.design_id was not written"), "{warnings:?}");
+    assert!(ws.take_warnings().is_empty(), "a warning is given once");
+
+    ws.check_out(&path).unwrap();
+    write_export(root.path(), "Proj/Desk.step", b"v2", Some("D1"), 2);
+    let r = check_in_answering(&mut ws, &mut reg, &path, false, false);
+    assert!(matches!(&r, Ok(CheckIn::NewVersion(v)) if v.number == 2), "{r:?}");
+    assert!(ws.take_warnings().iter().any(|w| w.contains("version 2 in the PDM")));
 }
