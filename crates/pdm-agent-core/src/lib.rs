@@ -31,6 +31,7 @@ pub mod hash;
 pub mod lock;
 pub mod mcp;
 pub mod paths;
+pub mod props;
 pub mod registry;
 pub mod server;
 pub mod stamp;

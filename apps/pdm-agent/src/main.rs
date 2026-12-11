@@ -16,7 +16,7 @@
 //! PDM commands, against the PDM server (the configuration's [server]) or a development server in a folder:
 //! pdm-agent [--config FILE] [--root DIR] [--dev-server DIR]
 //!     add <file> | checkout <file> | checkin <file> [--keep] [--saved] [--other-design]
-//!     | undo-checkout <file> [--discard] | take-over <file> | get <file> | status | items
+//!     | undo-checkout <file> [--discard] | take-over <file> | get <file> | properties <file> | status | items
 //!     | mcp                                 serve the PDM's MCP tools on stdio
 //!     | cam-push <piece> [--connector ID]   pin the checked-in version, build its CAM job
 //!     | cam-jobs | cam-refresh <piece>      list jobs; bring a piece's jobs to its current version
@@ -109,7 +109,7 @@ mod view;
 const USAGE: &str = "usage: pdm-agent [--config FILE] connectors | watch <folder> [--seconds N] | open <file> [--read-only] | check-config
        pdm-agent channel-status | follow [--seconds N] | hash <file>
        pdm-agent [--config FILE] [--root DIR] [--dev-server DIR] add <file> | checkout <file> | checkin <file> [--keep] [--saved] [--other-design]
-           | undo-checkout <file> [--discard] | take-over <file> | get <file> | status | items | mcp --in-process | serve [--renew-secs N] [--no-tray]
+           | undo-checkout <file> [--discard] | take-over <file> | get <file> | properties <file> | status | items | mcp --in-process | serve [--renew-secs N] [--no-tray]
            | cam-push <piece> [--connector ID] | cam-jobs | cam-refresh <piece> | cam-status <job> | cam-post <job> --out FILE
            | cam-programs [<job>] | cam-pull <record> [--out FILE] [--replace]
            | split <design>

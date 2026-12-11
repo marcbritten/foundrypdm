@@ -188,46 +188,53 @@ impl DesignStamp for SolidCraftStamp {
     }
 
     fn write(&self, file: &Path, key: &str, id: &str) -> Result<(), String> {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let script = std::env::temp_dir().join(format!("pdm-agent-stamp-{}-{nanos}.json", std::process::id()));
-        let body = serde_json::json!({"commands": [{"command": "document.metadata.set", "params": {"key": key, "value": {"design": id}}}]});
-        std::fs::write(&script, body.to_string()).map_err(|e| format!("{}: {e}", script.display()))?;
-        // The CLI writes `<file>.bak` over whatever is there: a user's own goes aside first.
-        let bak = PathBuf::from(format!("{}.bak", file.display()));
-        let kept = if bak.exists() {
-            let aside = PathBuf::from(format!("{}.pdm-keep-{nanos}", bak.display()));
-            std::fs::rename(&bak, &aside).map_err(|e| format!("couldn't move {} aside: {e}", bak.display()))?;
-            Some(aside)
-        } else {
-            None
-        };
-        let mut cmd = Command::new(&self.cli);
-        cmd.arg("run").arg(&script).arg("--in").arg(file).arg("--save").arg(file).arg("--quiet").arg("--allow-errors");
-        let ran = run_limited(cmd, WRITE_LIMIT);
-        let _ = std::fs::remove_file(&script);
-        // The CLI's backup of the unstamped design goes; the user's comes back.
-        let _ = std::fs::remove_file(&bak);
-        if let Some(aside) = kept
-            && let Err(e) = std::fs::rename(&aside, &bak)
-        {
-            return Err(format!("couldn't put {} back from {}: {e}", bak.display(), aside.display()));
-        }
-        match ran {
-            Err(e) => Err(format!("couldn't run {}: {e}", self.cli.display())),
-            Ok((_, _, true)) => Err(format!("{} was stopped after {} s", self.cli.display(), WRITE_LIMIT.as_secs())),
-            Ok((Some(0), _, false)) => Ok(()),
-            Ok((code, tail, false)) => Err(format!("{} failed (exit {code:?}): {tail}", self.cli.display())),
-        }
+        run_metadata_set(&self.cli, file, serde_json::json!({"key": key, "value": {"design": id}}))
+    }
+}
+
+/// Run `solidcraft-cli run` with one `document.metadata.set` call whose params are `params`, on
+/// `file` in place, as the module documentation says: the `.bak` rule, the time limit, and the
+/// error texts.
+pub(crate) fn run_metadata_set(cli: &Path, file: &Path, params: Value) -> Result<(), String> {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let script = std::env::temp_dir().join(format!("pdm-agent-metadata-{}-{nanos}.json", std::process::id()));
+    let body = serde_json::json!({"commands": [{"command": "document.metadata.set", "params": params}]});
+    std::fs::write(&script, body.to_string()).map_err(|e| format!("{}: {e}", script.display()))?;
+    // The CLI writes `<file>.bak` over whatever is there: a user's own goes aside first.
+    let bak = PathBuf::from(format!("{}.bak", file.display()));
+    let kept = if bak.exists() {
+        let aside = PathBuf::from(format!("{}.pdm-keep-{nanos}", bak.display()));
+        std::fs::rename(&bak, &aside).map_err(|e| format!("couldn't move {} aside: {e}", bak.display()))?;
+        Some(aside)
+    } else {
+        None
+    };
+    let mut cmd = Command::new(cli);
+    cmd.arg("run").arg(&script).arg("--in").arg(file).arg("--save").arg(file).arg("--quiet").arg("--allow-errors");
+    let ran = run_limited(cmd, WRITE_LIMIT);
+    let _ = std::fs::remove_file(&script);
+    // The CLI's backup of the unstamped design goes; the user's comes back.
+    let _ = std::fs::remove_file(&bak);
+    if let Some(aside) = kept
+        && let Err(e) = std::fs::rename(&aside, &bak)
+    {
+        return Err(format!("couldn't put {} back from {}: {e}", bak.display(), aside.display()));
+    }
+    match ran {
+        Err(e) => Err(format!("couldn't run {}: {e}", cli.display())),
+        Ok((_, _, true)) => Err(format!("{} was stopped after {} s", cli.display(), WRITE_LIMIT.as_secs())),
+        Ok((Some(0), _, false)) => Ok(()),
+        Ok((code, tail, false)) => Err(format!("{} failed (exit {code:?}): {tail}", cli.display())),
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A ZIP with these entries, Deflate or stored, as SolidCraft writes them.
-    fn zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    pub(crate) fn zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
         let (mut out, mut central) = (Vec::new(), Vec::new());
         for (name, data, deflate) in entries {
             let packed = if *deflate { miniz_oxide::deflate::compress_to_vec(data, 6) } else { data.to_vec() };

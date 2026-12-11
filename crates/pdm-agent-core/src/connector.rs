@@ -209,6 +209,12 @@ pub trait Connector: Send {
         false
     }
 
+    /// Reading and writing the design properties in the program's design files, if it can
+    /// ([`crate::props`]).
+    fn design_properties(&self) -> Option<Arc<dyn crate::props::DesignProperties>> {
+        None
+    }
+
     fn open_documents(&mut self) -> Result<Vec<OpenDocument>> {
         Err(unsupported(Operation::OpenDocuments))
     }

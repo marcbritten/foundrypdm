@@ -2008,6 +2008,8 @@ mod tests {
 
     // ── markers ────────────────────────────────────────────────────────
 
+    // The folder name holds `"` from `{:?}`. Windows refuses `"` in a file name.
+    #[cfg(not(windows))]
     #[test]
     fn marker_round_trips_and_gates_the_check() {
         let dir = std::env::temp_dir().join(format!(

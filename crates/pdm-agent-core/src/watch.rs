@@ -151,6 +151,17 @@ pub fn same_lock(a: &LockState, b: &LockState, now: u64) -> bool {
     }
 }
 
+/// Whether an event means something arrived in the watched folder: a create, or a rename whose
+/// new name is in the folder (on Linux, a move in from elsewhere is `Modify(Name(To))`, or
+/// `Both` when the move stays in the tree).
+fn arrives(kind: &notify::EventKind) -> bool {
+    use notify::event::{ModifyKind, RenameMode};
+    matches!(
+        kind,
+        notify::EventKind::Create(_) | notify::EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both | RenameMode::Any))
+    )
+}
+
 /// Every file under `dir`, hidden folders aside. The watcher classifies them.
 fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut folders = vec![dir.to_path_buf()];
@@ -264,11 +275,11 @@ impl SaveWatcher {
             match self.rx.recv_timeout(left.min(tick)) {
                 Ok(Ok(event)) => {
                     let now = Instant::now();
-                    let created = matches!(event.kind, notify::EventKind::Create(_));
+                    let arrived = arrives(&event.kind);
                     for path in event.paths {
                         // On Linux a new folder can be filled before the OS watch reaches it, so
                         // no event comes for its files. It is read again once it is quiet.
-                        if created && path.is_dir() {
+                        if arrived && path.is_dir() {
                             self.folders.touch(path, now);
                             continue;
                         }
@@ -464,5 +475,38 @@ mod tests {
         assert!(!same_lock(&held(100), &held(300), 300), "one is stale at 300, the other isn't");
         assert!(!same_lock(&held(100), &LockState::Absent, 100));
         assert!(same_lock(&LockState::Unreadable("a".into()), &LockState::Unreadable("b".into()), 0));
+    }
+
+    #[test]
+    fn a_move_in_counts_as_an_arrival() {
+        use notify::event::{CreateKind, DataChange, ModifyKind, RenameMode};
+        use notify::EventKind;
+        assert!(arrives(&EventKind::Create(CreateKind::Folder)));
+        assert!(arrives(&EventKind::Modify(ModifyKind::Name(RenameMode::To))));
+        assert!(arrives(&EventKind::Modify(ModifyKind::Name(RenameMode::Both))));
+        assert!(!arrives(&EventKind::Modify(ModifyKind::Name(RenameMode::From))), "a move out is not an arrival");
+        assert!(!arrives(&EventKind::Modify(ModifyKind::Data(DataChange::Content))));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_moved_into_the_root_is_rescanned() {
+        let outside = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let folder = outside.path().join("Plate");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("Plate.sc"), "model").unwrap();
+        let mut watcher = SaveWatcher::new(root.path(), WatchOptions::new(&["sc"])).unwrap();
+        std::fs::rename(&folder, root.path().join("Plate")).unwrap();
+        let mut saved = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while saved.is_empty() && Instant::now() < deadline {
+            for event in watcher.poll(Duration::from_millis(200)) {
+                if let FolderEvent::Saved { path, .. } = event {
+                    saved.push(path);
+                }
+            }
+        }
+        assert!(saved.iter().any(|p| p.ends_with("Plate.sc")), "{saved:?}");
     }
 }

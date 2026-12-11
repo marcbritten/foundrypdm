@@ -109,6 +109,13 @@ pub struct Item {
     pub lease: Option<Lease>,
 }
 
+/// An item's own fields that design properties map to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ItemFields {
+    pub part_number: Option<String>,
+    pub description: Option<String>,
+}
+
 /// Why the server refused or failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerError {
@@ -431,6 +438,33 @@ pub trait Server: Send + Sync {
     fn properties(&self, _item: &str) -> Result<BTreeMap<String, serde_json::Value>> {
         Ok(BTreeMap::new())
     }
+    /// The item's part number and description (`GET /items/{id}`).
+    fn item_fields(&self, _item: &str) -> Result<ItemFields> {
+        Err(ServerError::NoRoute("GET /items/{id}".into()))
+    }
+    /// Change the item's description (`PUT /items/{id}`).
+    fn set_description(&self, _item: &str, _text: &str) -> Result<()> {
+        Err(ServerError::NoRoute("PUT /items/{id}".into()))
+    }
+    /// Whether an item of the organization, archived ones too, has exactly this part number.
+    fn part_number_taken(&self, _number: &str) -> Result<bool> {
+        Err(ServerError::NoRoute("GET /items?q=".into()))
+    }
+    /// Add an item at `path`, with `fields` in the create call. The server gives the item's part
+    /// number to `first` ("" when it has none), and `first` returns the bytes of version 1. When
+    /// `first` fails, no version is made, and the error says why.
+    fn add_numbered(
+        &self,
+        path: &ProjectPath,
+        by: &Holder,
+        links: &[Link],
+        fields: &ItemFields,
+        first: &mut dyn FnMut(&str) -> std::result::Result<Vec<u8>, String>,
+    ) -> Result<Item> {
+        let _ = fields;
+        let bytes = first("").map_err(ServerError::Other)?;
+        self.add(path, &bytes, by, links)
+    }
     /// Whether the server offers an optional feature (`GET /capabilities`). A server that does not
     /// say has none.
     fn offers(&self, _feature: &str) -> bool {
@@ -524,6 +558,9 @@ struct Inner {
     /// Test switch: `add` refuses any path that contains this text.
     #[serde(skip)]
     refused_adds: Option<String>,
+    /// Test switch: property and description writes fail as if the server could not be reached.
+    #[serde(skip)]
+    refuse_property_writes: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -532,6 +569,10 @@ struct ItemRecord {
     path: ProjectPath,
     versions: Vec<Version>,
     lease: Option<Lease>,
+    #[serde(default)]
+    part_number: String,
+    #[serde(default)]
+    description: String,
 }
 
 impl ItemRecord {
@@ -651,6 +692,13 @@ impl MemoryServer {
     pub fn refuse_adds_containing(&self, text: &str) {
         if let Ok(mut i) = self.inner.lock() {
             i.refused_adds = Some(text.to_string());
+        }
+    }
+
+    /// Test switch: property and description writes fail, as when the server cannot be reached.
+    pub fn refuse_property_writes(&self, on: bool) {
+        if let Ok(mut i) = self.inner.lock() {
+            i.refuse_property_writes = on;
         }
     }
 
@@ -887,6 +935,9 @@ impl Server for MemoryServer {
 
     fn set_property(&self, item: &str, key: &str, value: &serde_json::Value) -> Result<()> {
         let mut inner = self.lock()?;
+        if inner.refuse_property_writes {
+            return Err(ServerError::Unavailable("the test server refuses property writes".into()));
+        }
         if !inner.items.contains_key(item) {
             return Err(ServerError::NotFound(format!("item {item}")));
         }
@@ -900,6 +951,84 @@ impl Server for MemoryServer {
             return Err(ServerError::NotFound(format!("item {item}")));
         }
         Ok(inner.properties.get(item).cloned().unwrap_or_default())
+    }
+
+    fn item_fields(&self, item: &str) -> Result<ItemFields> {
+        let inner = self.lock()?;
+        let record = inner.items.get(item).ok_or_else(|| ServerError::NotFound(format!("item {item}")))?;
+        Ok(ItemFields { part_number: Some(record.part_number.clone()), description: Some(record.description.clone()) })
+    }
+
+    fn set_description(&self, item: &str, text: &str) -> Result<()> {
+        let mut inner = self.lock()?;
+        if inner.refuse_property_writes {
+            return Err(ServerError::Unavailable("the test server refuses property writes".into()));
+        }
+        let record = inner.items.get_mut(item).ok_or_else(|| ServerError::NotFound(format!("item {item}")))?;
+        record.description = text.to_string();
+        self.persist(&inner, None)
+    }
+
+    fn part_number_taken(&self, number: &str) -> Result<bool> {
+        Ok(self.lock()?.items.values().any(|r| r.part_number == number))
+    }
+
+    fn add_numbered(
+        &self,
+        path: &ProjectPath,
+        by: &Holder,
+        links: &[Link],
+        fields: &ItemFields,
+        first: &mut dyn FnMut(&str) -> std::result::Result<Vec<u8>, String>,
+    ) -> Result<Item> {
+        // The part number is chosen under the lock, then `first` runs without it.
+        let number = {
+            let inner = self.lock()?;
+            if inner.items.values().any(|i| i.path.key() == path.key()) {
+                return Err(ServerError::Exists(path.clone()));
+            }
+            if inner.refused_adds.as_deref().is_some_and(|text| path.as_str().contains(text)) {
+                return Err(ServerError::Other(format!("the test server refuses {path}")));
+            }
+            match fields.part_number.as_deref().filter(|s| !s.is_empty()) {
+                Some(given) => {
+                    if inner.items.values().any(|i| i.part_number == given) {
+                        return Err(ServerError::Other(format!("part number {given} is taken")));
+                    }
+                    given.to_string()
+                }
+                None => {
+                    let mut n = inner.next_id + 1;
+                    loop {
+                        let candidate = format!("PN-{n:06}");
+                        if !inner.items.values().any(|i| i.part_number == candidate) {
+                            break candidate;
+                        }
+                        n += 1;
+                    }
+                }
+            }
+        };
+        let bytes = first(&number).map_err(ServerError::Other)?;
+        let mut inner = self.lock()?;
+        if inner.items.values().any(|i| i.path.key() == path.key()) {
+            return Err(ServerError::Exists(path.clone()));
+        }
+        inner.next_id += 1;
+        let id = format!("i{}", inner.next_id);
+        let v = MemoryServer::new_version(&mut inner, &id, 1, &bytes, by, links);
+        let record = ItemRecord {
+            id: id.clone(),
+            path: path.clone(),
+            versions: vec![v.clone()],
+            lease: None,
+            part_number: number,
+            description: fields.description.clone().unwrap_or_default(),
+        };
+        let item = record.item().ok_or_else(|| ServerError::Other("an item with no version".into()))?;
+        inner.items.insert(id, record);
+        self.persist(&inner, Some((&v.sha256, &bytes)))?;
+        Ok(item)
     }
 
     fn offers(&self, feature: &str) -> bool {
@@ -1011,21 +1140,7 @@ impl Server for MemoryServer {
     }
 
     fn add(&self, path: &ProjectPath, bytes: &[u8], by: &Holder, links: &[Link]) -> Result<Item> {
-        let mut inner = self.lock()?;
-        if inner.items.values().any(|i| i.path.key() == path.key()) {
-            return Err(ServerError::Exists(path.clone()));
-        }
-        if inner.refused_adds.as_deref().is_some_and(|text| path.as_str().contains(text)) {
-            return Err(ServerError::Other(format!("the test server refuses {path}")));
-        }
-        inner.next_id += 1;
-        let id = format!("i{}", inner.next_id);
-        let v = MemoryServer::new_version(&mut inner, &id, 1, bytes, by, links);
-        let record = ItemRecord { id: id.clone(), path: path.clone(), versions: vec![v.clone()], lease: None };
-        let item = record.item().ok_or_else(|| ServerError::Other("an item with no version".into()))?;
-        inner.items.insert(id, record);
-        self.persist(&inner, Some((&v.sha256, bytes)))?;
-        Ok(item)
+        self.add_numbered(path, by, links, &ItemFields::default(), &mut |_| Ok(bytes.to_vec()))
     }
 
     fn check_out(&self, item: &str, holder: &Holder) -> Result<Lease> {
@@ -1242,6 +1357,70 @@ mod tests {
         let same = s.check_in_noted(&other.id, &other.current.id, b"same", &me(), &[], true, "not kept").unwrap();
         assert_eq!(same.id, other.current.id);
         assert_eq!(s.note(&same.id), None, "an unchanged check-in keeps no note");
+    }
+
+    #[test]
+    fn an_add_gets_a_number_and_keeps_its_fields() {
+        let s = MemoryServer::new();
+        let plain = s.add(&p("A/Plain.sc"), b"one", &me(), &[]).unwrap();
+        let pn = s.item_fields(&plain.id).unwrap().part_number.unwrap();
+        assert!(pn.starts_with("PN-"), "{pn}");
+
+        let fields = ItemFields { part_number: Some("ACME-1".into()), description: Some("Bracket".into()) };
+        let mut seen = String::new();
+        let item = s
+            .add_numbered(&p("A/Bracket.sc"), &me(), &[], &fields, &mut |number| {
+                seen = number.to_string();
+                Ok(b"two".to_vec())
+            })
+            .unwrap();
+        assert_eq!(seen, "ACME-1");
+        assert_eq!(s.item_fields(&item.id).unwrap(), fields);
+
+        assert!(s.add_numbered(&p("A/Other.sc"), &me(), &[], &fields, &mut |_| Ok(b"x".to_vec())).is_err());
+        assert!(s.part_number_taken("ACME-1").unwrap());
+        assert!(!s.part_number_taken("acme-1").unwrap());
+    }
+
+    #[test]
+    fn a_failed_first_makes_no_item() {
+        let s = MemoryServer::new();
+        let err = s.add_numbered(&p("A/Bracket.sc"), &me(), &[], &ItemFields::default(), &mut |_| Err("no".into())).unwrap_err();
+        assert_eq!(err, ServerError::Other("no".into()));
+        assert!(s.find(&p("A/Bracket.sc")).unwrap().is_none());
+    }
+
+    #[test]
+    fn descriptions_and_refused_property_writes() {
+        let s = MemoryServer::new();
+        let item = s.add(&p("A/B.sc"), b"one", &me(), &[]).unwrap();
+        s.set_description(&item.id, "Bracket").unwrap();
+        assert_eq!(s.item_fields(&item.id).unwrap().description.as_deref(), Some("Bracket"));
+
+        s.refuse_property_writes(true);
+        assert!(matches!(s.set_description(&item.id, "Plate"), Err(ServerError::Unavailable(_))));
+        assert!(matches!(s.set_property(&item.id, "license", &serde_json::json!("MIT")), Err(ServerError::Unavailable(_))));
+        assert_eq!(s.item_fields(&item.id).unwrap().description.as_deref(), Some("Bracket"));
+        assert!(s.properties(&item.id).unwrap().is_empty());
+
+        s.refuse_property_writes(false);
+        s.set_description(&item.id, "Plate").unwrap();
+        s.set_property(&item.id, "license", &serde_json::json!("MIT")).unwrap();
+        assert_eq!(s.item_fields(&item.id).unwrap().description.as_deref(), Some("Plate"));
+        assert_eq!(s.properties(&item.id).unwrap().get("license"), Some(&serde_json::json!("MIT")));
+    }
+
+    #[test]
+    fn a_folder_server_keeps_part_numbers_and_descriptions() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = {
+            let s = MemoryServer::open_dir(dir.path()).unwrap();
+            let fields = ItemFields { part_number: Some("ACME-2".into()), description: Some("Plate".into()) };
+            s.add_numbered(&p("A/B.sc"), &me(), &[], &fields, &mut |_| Ok(b"one".to_vec())).unwrap().id
+        };
+        let s = MemoryServer::open_dir(dir.path()).unwrap();
+        assert_eq!(s.item_fields(&id).unwrap(), ItemFields { part_number: Some("ACME-2".into()), description: Some("Plate".into()) });
+        assert!(s.part_number_taken("ACME-2").unwrap());
     }
 
     fn a_nest(id: &str, status: &str, sheets: Vec<u32>) -> NestInfo {

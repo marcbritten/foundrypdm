@@ -20,7 +20,7 @@ use pdm_agent_core::config::is_loopback_url;
 use pdm_agent_core::hash::sha256_bytes;
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::server::{
-    AgentJob, AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, Lease, Link, NestInfo, Result, Server, ServerError, Version,
+    AgentJob, AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, ItemFields, Lease, Link, NestInfo, Result, Server, ServerError, Version,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -509,14 +509,35 @@ impl Server for HttpServer {
         Ok(reply.body)
     }
 
-    fn add(&self, path: &ProjectPath, bytes: &[u8], by: &Holder, links: &[Link]) -> Result<Item> {
+    fn add_numbered(
+        &self,
+        path: &ProjectPath,
+        by: &Holder,
+        links: &[Link],
+        fields: &ItemFields,
+        first: &mut dyn FnMut(&str) -> std::result::Result<Vec<u8>, String>,
+    ) -> Result<Item> {
         let host = self.acting(by)?;
-        let reply = self.send("POST", "/items/by-path", Body::Json(json!({ "path": path.as_str() })))?;
-        let item_id = if reply.ok() {
-            text(&reply.json()["item"], "id")?
+        // Without a part number the server numbers the item. Empty fields are not sent.
+        let mut body = json!({ "path": path.as_str() });
+        if let Some(number) = fields.part_number.as_deref().filter(|n| !n.is_empty()) {
+            body["part_number"] = json!(number);
+        }
+        if let Some(description) = fields.description.as_deref().filter(|d| !d.is_empty()) {
+            body["description"] = json!(description);
+        }
+        let reply = self.send("POST", "/items/by-path", Body::Json(body))?;
+        let (item_id, number) = if reply.ok() {
+            let answer = reply.json();
+            let id = text(&answer["item"], "id")?;
+            (id, answer["item"]["part_number"].as_str().unwrap_or_default().to_string())
         } else {
             match (reply.status, reply.reason().as_deref()) {
-                (409, Some("path_taken")) => self.resumable(path)?.ok_or_else(|| ServerError::Exists(path.clone()))?,
+                (409, Some("path_taken")) => {
+                    let id = self.resumable(path)?.ok_or_else(|| ServerError::Exists(path.clone()))?;
+                    let number = self.item_fields(&id)?.part_number.unwrap_or_default();
+                    (id, number)
+                }
                 (404, Some("no_project")) => {
                     let project = path.as_str().split('/').next().unwrap_or_default();
                     return Err(ServerError::Other(format!(
@@ -526,9 +547,46 @@ impl Server for HttpServer {
                 _ => return Err(refusal(&reply)),
             }
         };
+        // Nothing is checked out or uploaded when the bytes can't be made.
+        let bytes = first(&number).map_err(ServerError::Other)?;
         self.check_out(&item_id, by)?;
-        self.upload_and_check_in(&item_id, None, path.file_name(), bytes, host, links, false, None)?;
+        self.upload_and_check_in(&item_id, None, path.file_name(), &bytes, host, links, false, None)?;
         self.item(&item_id)
+    }
+
+    fn add(&self, path: &ProjectPath, bytes: &[u8], by: &Holder, links: &[Link]) -> Result<Item> {
+        self.add_numbered(path, by, links, &ItemFields::default(), &mut |_| Ok(bytes.to_vec()))
+    }
+
+    fn item_fields(&self, item: &str) -> Result<ItemFields> {
+        let v = self.get_json(&format!("/items/{}", seg(item)?))?;
+        Ok(ItemFields {
+            part_number: v["item"]["part_number"].as_str().map(str::to_string),
+            description: v["item"]["description"].as_str().map(str::to_string),
+        })
+    }
+
+    fn set_description(&self, item: &str, description: &str) -> Result<()> {
+        self.json_call("PUT", &format!("/items/{}", seg(item)?), Body::Json(json!({ "description": description })))?;
+        Ok(())
+    }
+
+    /// Reads up to 50 pages of 200. The server matches `q` as a substring, so the exact
+    /// comparison is made here.
+    fn part_number_taken(&self, number: &str) -> Result<bool> {
+        for page in 1..=50 {
+            let v = self.get_json(&format!("/items?q={}&include_archived=true&limit=200&page={page}", query(number)))?;
+            let rows = v["items"].as_array().cloned().unwrap_or_default();
+            if rows.iter().any(|row| row["part_number"].as_str() == Some(number)) {
+                return Ok(true);
+            }
+            if v["has_more"].as_bool() != Some(true) {
+                return Ok(false);
+            }
+        }
+        Err(ServerError::Other(format!(
+            "more than 10000 items match part number {number:?}; the agent can't tell whether it is taken"
+        )))
     }
 
     fn check_out(&self, item: &str, holder: &Holder) -> Result<Lease> {

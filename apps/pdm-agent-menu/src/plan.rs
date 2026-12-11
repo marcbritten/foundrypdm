@@ -106,6 +106,7 @@ mod tests {
             sha256: "0".repeat(64),
             checked_out,
             design: Default::default(),
+            properties: Default::default(),
         }
     }
 

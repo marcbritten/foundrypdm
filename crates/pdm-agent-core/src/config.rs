@@ -122,6 +122,12 @@ pub struct AgentConfig {
     /// own check-outs as before, and tells no one about the others.
     #[serde(default = "lease_watch_by_default")]
     pub lease_watch: bool,
+    /// Copy the design properties that the design program allows (SolidCraft: project, revision,
+    /// author, organization, description, material, finish, license) between each design and its
+    /// item on the server, and send a new design's part number when it is added. Default on. Off:
+    /// the agent does not read or write them.
+    #[serde(default = "design_properties_by_default")]
+    pub design_properties: bool,
 }
 
 /// The job kinds a CAM runner may claim.
@@ -184,6 +190,10 @@ fn lease_watch_by_default() -> bool {
     true
 }
 
+fn design_properties_by_default() -> bool {
+    true
+}
+
 impl Default for AgentConfig {
     /// The same as an empty configuration file: the lease watch is on.
     fn default() -> Self {
@@ -200,6 +210,7 @@ impl Default for AgentConfig {
             cam: None,
             runner: None,
             lease_watch: true,
+            design_properties: true,
         }
     }
 }
@@ -399,6 +410,7 @@ impl AgentConfig {
             cam: None,
             runner: None,
             lease_watch: true,
+            design_properties: true,
             connectors: vec![ConnectorConfig {
                 id: "solidcraft".into(),
                 kind: ConnectorKind::Solidcraft,
@@ -999,6 +1011,15 @@ sha256_field = "sha256"
         assert!(AgentConfig::from_toml("").unwrap().lease_watch);
         assert!(!AgentConfig::from_toml("lease_watch = false").unwrap().lease_watch);
         assert!(AgentConfig::from_toml("lease_watch = \"no\"").is_err());
+    }
+
+    #[test]
+    fn the_design_properties_are_on_unless_the_configuration_turns_them_off() {
+        assert!(AgentConfig::default().design_properties);
+        assert!(AgentConfig::default_config().design_properties);
+        assert!(AgentConfig::from_toml("").unwrap().design_properties);
+        assert!(!AgentConfig::from_toml("design_properties = false").unwrap().design_properties);
+        assert!(AgentConfig::from_toml("design_properties = \"no\"").is_err());
     }
 
     #[test]

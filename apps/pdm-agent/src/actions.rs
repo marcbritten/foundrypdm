@@ -126,6 +126,16 @@ fn not_done(name: &str, why: String) -> Outcome {
 }
 
 /// Runs the MCP change tool `tool` as the user's own action (no Allow prompt).
+/// `text`, then each line that the design property step reported (`properties` in a tool's
+/// result), so the user sees a pull that waits or a part number that the agent wrote.
+fn with_properties(mut text: String, v: &Value) -> String {
+    for line in v["properties"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        text.push(' ');
+        text.push_str(line);
+    }
+    text
+}
+
 fn call(tools: &mut PdmTools<'_, '_>, tool: &str, args: Value) -> Result<Value, String> {
     tools.change_tool(tool, &args, Caller::User).unwrap_or_else(|| Err(format!("the PDM has no tool {tool}")))
 }
@@ -160,7 +170,7 @@ pub fn run(tools: &mut PdmTools<'_, '_>, settings: &Settings, name: &str, path: 
     let path = path.unwrap_or_default();
     match name {
         "add" => match call(tools, "pdm_add", json!({"path": path})) {
-            Ok(v) => Outcome::done("Added to the PDM", and_warnings(&v, format!("{} is in the PDM as version 1. The file is read-only now.", show(&v, "added")))),
+            Ok(v) => Outcome::done("Added to the PDM", and_warnings(&v, with_properties(format!("{} is in the PDM as version 1. The file is read-only now.", show(&v, "added")), &v))),
             Err(why) => not_done(name, why),
         },
         "checkout" => match call(tools, "pdm_check_out", json!({"path": path})) {
@@ -169,7 +179,7 @@ pub fn run(tools: &mut PdmTools<'_, '_>, settings: &Settings, name: &str, path: 
                 if let Some(k) = v["kept_changes_from_version"].as_u64() {
                     text.push_str(&format!(" Your changes from version {k} are kept. Check-in is refused until you merge version {}.", show(&v, "version")));
                 }
-                Outcome::done("Checked out", text)
+                Outcome::done("Checked out", with_properties(text, &v))
             }
             Err(why) => not_done(name, why),
         },
@@ -181,11 +191,11 @@ pub fn run(tools: &mut PdmTools<'_, '_>, settings: &Settings, name: &str, path: 
                     let p = show(&v, "checked_in");
                     if v["unchanged"] == true {
                         let tail = if keep { "" } else { " The check-out is given back." };
-                        Outcome::done("Checked in", format!("{p} did not change, so the PDM made no new version.{tail}"))
+                        Outcome::done("Checked in", with_properties(format!("{p} did not change, so the PDM made no new version.{tail}"), &v))
                     } else if keep {
-                        Outcome::done("Checked in", and_warnings(&v, format!("{p} is version {} now. It is still checked out to you.", show(&v, "version"))))
+                        Outcome::done("Checked in", and_warnings(&v, with_properties(format!("{p} is version {} now. It is still checked out to you.", show(&v, "version")), &v)))
                     } else {
-                        Outcome::done("Checked in", and_warnings(&v, format!("{p} is version {} now. The file is read-only now.", show(&v, "version"))))
+                        Outcome::done("Checked in", and_warnings(&v, with_properties(format!("{p} is version {} now. The file is read-only now.", show(&v, "version")), &v)))
                     }
                 }
                 Err(why) => not_done(name, why),
@@ -444,6 +454,16 @@ fn pull_programs(tools: &mut PdmTools<'_, '_>) -> Outcome {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_property_lines_follow_the_text() {
+        let v = json!({"properties": ["Wrote the server's values into the design: material.", "Part number A-1 is another item's."]});
+        assert_eq!(
+            with_properties("Bracket.sc is checked out.".into(), &v),
+            "Bracket.sc is checked out. Wrote the server's values into the design: material. Part number A-1 is another item's."
+        );
+        assert_eq!(with_properties("No lines.".into(), &json!({})), "No lines.");
+    }
 
     #[test]
     fn only_the_file_actions_need_a_path() {

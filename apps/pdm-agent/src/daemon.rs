@@ -22,7 +22,7 @@ use crate::Failure;
 use crate::activity::{Activity, Local, Note};
 use crate::cam_queue;
 use crate::mcp_server::{Approver, NotReady, PdmTools};
-use crate::pipe::{self, ConnectError, CreateError, Endpoint, Listener, Mode, PipeStream};
+use crate::pipe::{self, ConnectError, CreateError, Endpoint, Listener, Mode, PipeStream, ServeLock};
 use pdm_agent_core::config::{AgentConfig, RunnerConfig};
 use pdm_agent_core::export::{AutoCheckIn, EXPORT_QUIET, PendingExports, SIDECAR_WAIT, auto_check_in};
 use pdm_agent_core::paths::ProjectPath;
@@ -30,7 +30,7 @@ use pdm_agent_core::registry::Registry;
 use pdm_agent_core::server::{Holder, MemoryServer, Server, ServerError};
 use pdm_agent_core::store::State;
 use pdm_agent_core::watch::{FolderEvent, SaveWatcher, WatchOptions};
-use pdm_agent_core::workspace::{LeaseSeen, Renewal, Workspace};
+use pdm_agent_core::workspace::{LeaseSeen, Renewal, Workspace, WorkspaceError};
 use serde_json::{Value, json};
 use pdm_agent_http::tokens::TokenStore;
 use std::collections::{BTreeMap, BTreeSet};
@@ -214,21 +214,62 @@ pub enum Started {
     AlreadyRunning(Value),
 }
 
+/// Which check found the other holder: the data folder lock, or the pipe name.
+#[derive(Clone, Copy)]
+enum HeldBy {
+    Lock,
+    Pipe,
+}
+
+/// Decide what a `serve` that found the other holder does on this pass. `Some` means `serve` must
+/// return that answer: the other agent answered `status`, or the deadline passed. `None` means
+/// keep waiting.
+fn wait_or_report(ep: &Endpoint, until: Instant, held_by: HeldBy) -> Option<Result<Option<Started>, Failure>> {
+    match control(ep, "status") {
+        Ok(status) => Some(Ok(Some(Started::AlreadyRunning(status)))),
+        Err(why) if Instant::now() >= until => Some(Err(match held_by {
+            HeldBy::Lock => Failure::Other(format!(
+                "another PDM agent holds this data folder, but its status did not answer within 10 s ({why}). Not starting."
+            )),
+            HeldBy::Pipe => Failure::Other(format!("another program holds the PDM agent's pipe name and isn't the agent ({why}); not starting")),
+        })),
+        Err(_) => None,
+    }
+}
+
 /// Run the agent until `stop`. `Ok(Some(..))` when one was already running.
 pub fn serve(ep: &Endpoint, opts: Options) -> Result<Option<Started>, Failure> {
-    let mut listener = match Listener::create(ep) {
-        Ok(l) => l,
-        Err(CreateError::InUse) => {
-            return match control(ep, "status") {
-                Ok(status) => Ok(Some(Started::AlreadyRunning(status))),
-                Err(why) => Err(Failure::Other(format!(
-                    "another program holds the PDM agent's pipe name and isn't the agent ({why}); not starting"
-                ))),
-            };
-        }
-        Err(CreateError::Io(e)) => return Err(Failure::Other(format!("can't create the PDM agent's pipe: {e}"))),
-    };
     pipe::prepare_data_dir(&ep.data_dir).map_err(|e| Failure::Other(format!("{}: {e}", ep.data_dir.display())))?;
+    // One deadline for both waits below. A holder may start at the same moment and not answer yet.
+    let until = Instant::now() + Duration::from_secs(10);
+    // One agent per data folder. The lock is held until this function ends, and it is taken before
+    // the socket is touched, so only this agent can remove a stale socket. It is declared before the
+    // listener, so the listener's socket file goes first. A `serve` that waits tries again to take
+    // the lock, so it starts when the other agent dies during its start or ends.
+    let _serve_lock = loop {
+        match ServeLock::take(ep) {
+            Ok(Some(lock)) => break lock,
+            Ok(None) => {
+                if let Some(answer) = wait_or_report(ep, until, HeldBy::Lock) {
+                    return answer;
+                }
+            }
+            Err(e) => return Err(Failure::Other(format!("can't lock the PDM agent's data folder: {e}"))),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut listener = loop {
+        match Listener::create(ep) {
+            Ok(l) => break l,
+            Err(CreateError::InUse) => {
+                if let Some(answer) = wait_or_report(ep, until, HeldBy::Pipe) {
+                    return answer;
+                }
+            }
+            Err(CreateError::Io(e)) => return Err(Failure::Other(format!("can't create the PDM agent's pipe: {e}"))),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     let token = Arc::new(pipe::random_hex(32).map_err(|e| Failure::Other(e.to_string()))?);
     pipe::write_token(ep, &token).map_err(|e| Failure::Other(format!("{}: {e}", ep.token_file().display())))?;
     let log = Log::open(&ep.log_file());
@@ -558,10 +599,12 @@ fn tell_renewal(r: &Renewal, status: &Shared, log: &Log) {
     let warning = match r {
         Renewal::Renewed(_) => return,
         Renewal::Ended(path) => format!(
-            "the check-out of {path} ended on the server (undone in the web portal, or it lapsed); the local copy is read-only again"
+            "the check-out of {path} ended on the server (undone in the web portal, or it lapsed). The local copy is read-only again."
         ),
-        Renewal::TakenBack(path) => format!("the check-out of {path} ended on the server; your edits are kept, so this PC checked it out again"),
-        Renewal::Lost { path, holder } => format!("lost the check-out of {path}: {holder} has it now; local edits are kept"),
+        Renewal::TakenBack(path) => format!(
+            "the check-out of {path} ended on the server. The file has edits, is open in a program, or is missing here, so this PC checked it out again."
+        ),
+        Renewal::Lost { path, holder } => format!("lost the check-out of {path}: {holder} has it now. Local edits are kept."),
         Renewal::Failed { path, why } => format!("couldn't renew the check-out of {path}: {why}"),
     };
     log.line(&warning);
@@ -757,6 +800,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
         ws.set_lock_conventions(registry.lock_conventions());
         ws.set_design_stamp(opts.config.design_stamp_key.clone(), registry.design_stamps());
         ws.set_sidecars(registry.sidecars());
+        ws.set_design_properties(if opts.config.design_properties { registry.design_properties() } else { Vec::new() });
         log_renewals(&ws.renew_leases(), status, log);
         with(status, |s| s.last_check = Some(utc_now()));
         states.set(status, log, "ready".into(), Some(user.clone()));
@@ -781,6 +825,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
             floor_dir: opts.config.floor_dir.clone(),
             solidcraft_cli: crate::pdm::solidcraft_cli(&opts.config),
             cam_pool: opts.config.cam.as_ref().and_then(|c| c.runner_pool.clone()),
+            program_extension: opts.config.program_extension.clone(),
         };
         loop {
             let job = match pending.take() {
@@ -879,6 +924,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
                         });
                         states.set(status, log, "ready".into(), Some(user.clone()));
                         send_waiting_cam_records(tools.workspace, log);
+                        send_waiting_properties(tools.workspace, log);
                         warn_withdrawn(tools.workspace, &mut warned_withdrawn, status, log);
                         cam_duties(&mut tools, opts.config.runner.as_ref(), &mut cam_asks, status, log);
                         if opts.config.lease_watch {
@@ -1123,8 +1169,8 @@ fn audit_failed(e: &ServerError, watch: &mut LeaseWatch, log: &Log) {
 /// - Held by this account on another computer, and not checked out here: one notice to check the
 ///   check-out in the web portal or on that PC, or to take it over here.
 /// - Held elsewhere, and checked out here: the check-out is lost, as the renewal says.
-/// - Free, and checked out here: the check-out ends here, or the lease is taken back when the local
-///   copy has edits, as the renewal does.
+/// - Free, and checked out here: the check-out ends here when the local copy can end, or the lease
+///   is taken back otherwise, as the renewal does.
 /// - Held here, or held by another account on a file not checked out here: nothing.
 ///
 /// A holder is noticed once: the same holder text on the next tick says nothing.
@@ -1164,17 +1210,22 @@ fn check_lease(ws: &mut Workspace, path: &ProjectPath, item: &str, watch: &mut L
     }
 }
 
-/// A check-out here whose lease is free on the server. Without local edits, it ends here. With
-/// local edits, the lease is taken back, and the edits are kept.
+/// A check-out here whose lease is free on the server. It ends here when
+/// [`Workspace::may_end_here`] is true. Otherwise the check-out is made again here, as the renewal
+/// does. A lease that another computer holds by then is reported as lost. This never takes over a
+/// lease: a take-over asks the user first.
 fn free_check_out(ws: &mut Workspace, path: &ProjectPath, status: &Shared, log: &Log) {
-    match ws.has_local_edits(path) {
-        Ok(true) => match ws.take_over(path) {
-            Ok(_) => tell_renewal(&Renewal::TakenBack(path.clone()), status, log),
-            Err(e) => log.line(&format!("the check-out of {path} couldn't be taken back: {e}")),
-        },
-        Ok(false) => match ws.end_check_out_here(path) {
+    match ws.may_end_here(path) {
+        Ok(true) => match ws.end_check_out_here(path) {
             Ok(_) => tell_renewal(&Renewal::Ended(path.clone()), status, log),
             Err(e) => log.line(&format!("the check-out of {path} couldn't be ended here: {e}")),
+        },
+        Ok(false) => match ws.check_out(path) {
+            Ok(_) => tell_renewal(&Renewal::TakenBack(path.clone()), status, log),
+            Err(WorkspaceError::Server(ServerError::LeasedByOther(l))) => {
+                tell_renewal(&Renewal::Lost { path: path.clone(), holder: l.holder }, status, log)
+            }
+            Err(e) => log.line(&format!("the check-out of {path} couldn't be taken back: {e}")),
         },
         Err(e) => log.line(&format!("the check-out of {path} couldn't be checked: {e}")),
     }
@@ -1235,6 +1286,20 @@ fn send_waiting_cam_records(ws: &Workspace, log: &Log) {
             }
         }
         Err(e) => log.line(&format!("the CAM records couldn't be read: {e}")),
+    }
+}
+
+/// On the tick, with the server answering: send the design values that wait, and log what went.
+fn send_waiting_properties(ws: &mut Workspace, log: &Log) {
+    match ws.send_waiting_properties() {
+        Ok(sent) => {
+            for (path, note) in sent {
+                if !note.pushed.is_empty() {
+                    log.line(&format!("{path}: sent the design's values to the server: {}", note.pushed.join(", ")));
+                }
+            }
+        }
+        Err(e) => log.line(&format!("the waiting design values could not be sent: {e}")),
     }
 }
 
@@ -1368,6 +1433,85 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(h.join().unwrap(), "serve ended cleanly");
+    }
+
+    /// Four `serve` calls at once: one agent starts, and the other three report it as running.
+    #[cfg(unix)]
+    #[test]
+    fn four_serves_at_once_start_one_agent() {
+        let (data, root, server_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        drop(MemoryServer::open_dir(server_dir.path()).unwrap());
+        let ep = Endpoint::in_dir(data.path()).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let store = Arc::new(MemoryTokenStore::default());
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut threads: Vec<std::thread::JoinHandle<bool>> = Vec::new();
+        for _ in 0..4 {
+            let (theirs, barrier) = (ep.clone(), Arc::clone(&barrier));
+            let opts = options(root.path(), Source::Dev(server_dir.path().to_path_buf()), store.clone(), &asked);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                match serve(&theirs, opts) {
+                    Ok(Some(Started::AlreadyRunning(_))) => true,
+                    Ok(None) => false,
+                    Err(Failure::Other(m)) => panic!("serve failed: {m}"),
+                    Err(_) => panic!("serve failed"),
+                }
+            }));
+        }
+
+        // Wait for the one agent that won, then for the three that lost.
+        let until = Instant::now() + Duration::from_secs(30);
+        while control(&ep, "status").is_err() {
+            assert!(Instant::now() < until, "no agent started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        state_becomes(&ep, |s| s == "ready");
+        let until = Instant::now() + Duration::from_secs(30);
+        while threads.iter().filter(|h| h.is_finished()).count() < 3 {
+            assert!(Instant::now() < until, "three serves didn't return");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(threads.iter().filter(|h| h.is_finished()).count(), 3, "exactly three serves returned");
+        let winner = threads.iter().position(|h| !h.is_finished()).unwrap();
+        let winner = threads.remove(winner);
+        for h in threads {
+            assert!(h.join().unwrap(), "a serve that lost the start reports AlreadyRunning");
+        }
+
+        assert_eq!(control(&ep, "stop").unwrap()["stopping"], true);
+        let until = Instant::now() + Duration::from_secs(30);
+        while !winner.is_finished() {
+            assert!(Instant::now() < until, "the agent didn't stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!winner.join().unwrap(), "the agent that started served, then stopped");
+    }
+
+    /// The agent that holds the lock dies before it answers: a waiting serve takes the lock and starts.
+    #[cfg(unix)]
+    #[test]
+    fn a_serve_starts_when_the_holder_dies_during_its_start() {
+        let (data, root, server_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        drop(MemoryServer::open_dir(server_dir.path()).unwrap());
+        let ep = Endpoint::in_dir(data.path()).unwrap();
+        pipe::prepare_data_dir(&ep.data_dir).unwrap();
+        let lock = ServeLock::take(&ep).unwrap().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1000));
+            drop(lock);
+        });
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let opts = options(root.path(), Source::Dev(server_dir.path().to_path_buf()), Arc::new(MemoryTokenStore::default()), &asked);
+        let theirs = ep.clone();
+        let h = std::thread::spawn(move || matches!(serve(&theirs, opts), Ok(None)));
+        let until = Instant::now() + Duration::from_secs(8);
+        while control(&ep, "status").is_err() {
+            assert!(Instant::now() < until, "no agent started within 8 s, although the lock was free after 1 s");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(control(&ep, "stop").unwrap()["stopping"], true);
+        assert!(h.join().unwrap(), "the waiting serve served, then stopped");
     }
 
     /// Through the real pipe: the agent starts, answers MCP, asks before a change, refuses a
@@ -2396,7 +2540,28 @@ mod tests {
         assert_eq!(std::fs::read(ws.local_path(&path)).unwrap(), b"v2 edited here", "the edits are kept");
         let notes = lease_watch_notices(&status, "Check-out ended");
         assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].contains("your edits are kept"), "{}", notes[0]);
+        assert!(notes[0].contains("The file has edits"), "{}", notes[0]);
+    }
+
+    #[test]
+    fn free_check_out_never_takes_a_lease_held_elsewhere() {
+        let (root, logs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = MemoryServer::new();
+        let mut ws = Workspace::open(root.path(), &server, lease_watch_me()).unwrap();
+        let (path, item) = lease_watch_add(&mut ws, "Hinge.sc");
+        ws.check_out(&path).unwrap();
+        std::fs::write(ws.local_path(&path), b"v2 edited here").unwrap();
+        // The same account takes the lease on another computer after the watch read it as free.
+        server.lease_as(&item, &lease_watch_portal());
+        let (status, log) = (lease_watch_status(), Log::open(&logs.path().join("agent.log")));
+        free_check_out(&mut ws, &path, &status, &log);
+        let holder = server.find(&path).unwrap().unwrap().lease.unwrap().holder;
+        assert_eq!(holder, lease_watch_portal(), "the lease stays on the other computer");
+        assert!(ws.state().get(&path).unwrap().checked_out, "the record is still checked out here");
+        assert_eq!(std::fs::read(ws.local_path(&path)).unwrap(), b"v2 edited here", "the edits are kept");
+        let notes = lease_watch_notices(&status, "Check-out lost");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("Hinge.sc") && notes[0].contains("browser-pc"), "{}", notes[0]);
     }
 
     #[test]
