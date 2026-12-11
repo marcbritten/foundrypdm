@@ -475,6 +475,7 @@ fn serve_mcp(config: &AgentConfig, ws: &mut Workspace) -> Result<(), Failure> {
         floor_dir: config.floor_dir.clone(),
         solidcraft_cli: solidcraft_cli(config),
         cam_pool: config.cam.as_ref().and_then(|c| c.runner_pool.clone()),
+        program_extension: config.program_extension.clone(),
     };
     let stdin = std::io::stdin();
     pdm_agent_mcp_lite::server::serve(&mut tools, std::io::BufReader::new(stdin.lock()), std::io::stdout().lock())

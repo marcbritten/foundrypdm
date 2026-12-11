@@ -702,6 +702,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
             floor_dir: opts.config.floor_dir.clone(),
             solidcraft_cli: crate::pdm::solidcraft_cli(&opts.config),
             cam_pool: opts.config.cam.as_ref().and_then(|c| c.runner_pool.clone()),
+            program_extension: opts.config.program_extension.clone(),
         };
         loop {
             let job = match pending.take() {
