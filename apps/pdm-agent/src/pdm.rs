@@ -38,10 +38,12 @@ pub fn report_renewals(renewals: &[pdm_agent_core::workspace::Renewal]) {
         match r {
             Renewal::Renewed(_) => {}
             Renewal::Ended(path) => eprintln!(
-                "note: the check-out of {path} ended on the server (undone in the web portal, or it lapsed); the local copy is read-only again"
+                "note: the check-out of {path} ended on the server (undone in the web portal, or it lapsed). The local copy is read-only again."
             ),
             Renewal::TakenBack(path) => {
-                eprintln!("note: the check-out of {path} ended on the server; your edits are kept, so this PC checked it out again")
+                eprintln!(
+                    "note: the check-out of {path} ended on the server. The file has edits, is open in a program, or is missing here, so this PC checked it out again."
+                )
             }
             Renewal::Lost { path, holder } => eprintln!(
                 "warning: your check-out of {path} lapsed and {holder} has it now; your local edits are kept, but checking in will be refused until it's given back"
@@ -473,6 +475,7 @@ fn serve_mcp(config: &AgentConfig, ws: &mut Workspace) -> Result<(), Failure> {
         floor_dir: config.floor_dir.clone(),
         solidcraft_cli: solidcraft_cli(config),
         cam_pool: config.cam.as_ref().and_then(|c| c.runner_pool.clone()),
+        program_extension: config.program_extension.clone(),
     };
     let stdin = std::io::stdin();
     pdm_agent_mcp_lite::server::serve(&mut tools, std::io::BufReader::new(stdin.lock()), std::io::stdout().lock())

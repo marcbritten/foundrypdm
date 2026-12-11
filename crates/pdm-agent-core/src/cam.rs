@@ -1501,6 +1501,37 @@ pub fn may_do_cam(ws: &Workspace) -> Result<(), CamError> {
     }
 }
 
+/// Types that a program name may not take. The agent keeps models, CAM jobs, sheets and nest files
+/// under these types, so a program must not overwrite one.
+pub const REFUSED_PROGRAM_EXTENSIONS: [&str; 7] = ["sc", "step", "stp", "camproj", "dxf", "nest", "json"];
+
+/// Why a program name is refused by its type, or `None`. With `expected` (the configuration's
+/// `program_extension`), a name with any other type is refused too.
+pub fn refused_program_extension(name: &str, expected: Option<&str>) -> Option<String> {
+    // A name with no type has an empty one: it passes the list, but not a configured type.
+    let ext = name.trim().rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+    if REFUSED_PROGRAM_EXTENSIONS.contains(&ext.as_str()) {
+        return Some(format!("`out` {name} has the type .{ext}, which the agent keeps for models, CAM jobs, sheets and nests, so a program can't take it"));
+    }
+    let expected = expected?.trim().trim_start_matches('.').to_ascii_lowercase();
+    (!expected.is_empty() && ext != expected).then(|| format!("`out` {name} must have the type .{expected}, the program_extension of this PC's configuration"))
+}
+
+#[cfg(test)]
+mod program_name_tests {
+    use super::refused_program_extension;
+
+    #[test]
+    fn a_configured_program_type_refuses_other_types_and_no_type() {
+        assert!(refused_program_extension("Box.sbp", Some("sbp")).is_none());
+        assert!(refused_program_extension("Box.SBP", Some(".sbp")).is_none());
+        assert!(refused_program_extension("Box.nc", Some("sbp")).is_some());
+        assert!(refused_program_extension("Box", Some("sbp")).is_some());
+        assert!(refused_program_extension("Box", None).is_none());
+        assert!(refused_program_extension("Box.sc", None).is_some());
+    }
+}
+
 /// A pulled program's file name in the floor folder: a plain file name with its type, at most 120
 /// characters, not hidden. Used for the name a record carries and for a name an MCP client gives,
 /// so neither can point outside the floor folder.
