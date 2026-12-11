@@ -5,6 +5,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::Arc;
+
 use pdm_agent_core::fsutil::{is_read_only, set_read_only};
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::server::{Holder, MemoryServer, Server, ServerError};
@@ -175,4 +177,72 @@ fn a_forced_release_ends_only_the_same_accounts_lease() {
     s.lease_as(&item.id, &engineer());
     assert!(matches!(s.release_forced(&item.id, &designer()), Err(ServerError::LeasedByOther(_))));
     assert_eq!(s.item(&item.id).unwrap().lease.unwrap().holder, engineer());
+}
+
+/// A lock convention that says every document is open in a program, as a program with the file
+/// open would.
+struct AlwaysOpen;
+
+impl pdm_agent_core::lock::LockConvention for AlwaysOpen {
+    fn lock_for(&self, d: &std::path::Path) -> std::path::PathBuf {
+        d.with_file_name(format!("{}.lck", d.file_name().unwrap().to_string_lossy()))
+    }
+    fn document_for(&self, _lock_file: &std::path::Path) -> Option<std::path::PathBuf> {
+        None
+    }
+    fn read(&self, _lock_file: &std::path::Path) -> pdm_agent_core::lock::LockState {
+        let now = pdm_agent_core::lock::now_secs();
+        pdm_agent_core::lock::LockState::Held(pdm_agent_core::lock::LockInfo {
+            user: "pe".into(),
+            host: "PE-PC".into(),
+            app: "TestCAD".into(),
+            opened: now,
+            refreshed: now,
+            stale_after: 180,
+            pid: None,
+        })
+    }
+}
+
+#[test]
+fn an_open_document_is_taken_back_not_ended() {
+    let s = MemoryServer::new();
+    let root = tempfile::tempdir().unwrap();
+    let mut a = Workspace::open(root.path(), &s, designer()).unwrap();
+    let locks: Vec<Arc<dyn pdm_agent_core::lock::LockConvention>> = vec![Arc::new(AlwaysOpen)];
+    a.set_lock_conventions(locks);
+    let path = p("Lease/I.sc");
+    write(&a, &path, b"v1");
+    let item = a.add(&path).unwrap();
+    a.check_out(&path).unwrap();
+
+    // The portal undid the check-out. The file is open in a program, so the check-out is not ended.
+    s.drop_lease(&item.id);
+    assert_eq!(a.renew_leases(), vec![Renewal::TakenBack(path.clone())]);
+    assert_eq!(s.item(&item.id).unwrap().lease.unwrap().holder, designer(), "the lease is back here");
+    assert!(a.state().get(&path).unwrap().checked_out, "the record is checked out here");
+    assert_eq!(std::fs::read(a.local_path(&path)).unwrap(), b"v1", "the local copy is unchanged");
+    assert!(!is_read_only(&a.local_path(&path)).unwrap(), "the file stays writable");
+    let err = a.end_check_out_here(&path).unwrap_err();
+    assert!(err.to_string().contains("is open in a program"), "{err}");
+}
+
+#[test]
+fn a_missing_file_is_taken_back_not_ended() {
+    let s = MemoryServer::new();
+    let root = tempfile::tempdir().unwrap();
+    let mut a = Workspace::open(root.path(), &s, designer()).unwrap();
+    let path = p("Lease/J.sc");
+    write(&a, &path, b"v1");
+    let item = a.add(&path).unwrap();
+    a.check_out(&path).unwrap();
+
+    // The file is gone, as it can be during an editor's atomic save.
+    set_read_only(&a.local_path(&path), false).unwrap();
+    std::fs::remove_file(a.local_path(&path)).unwrap();
+    s.drop_lease(&item.id);
+    assert_eq!(a.renew_leases(), vec![Renewal::TakenBack(path.clone())]);
+    assert_eq!(s.item(&item.id).unwrap().lease.unwrap().holder, designer(), "the lease is back here");
+    assert!(a.state().get(&path).unwrap().checked_out, "the record is checked out here");
+    assert_eq!(std::fs::read(a.local_path(&path)).unwrap(), b"v1", "the latest version is local again");
 }

@@ -23,6 +23,8 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A sign-in as kept: the token, whose it is, and when it expires (as the server said).
 /// Its `Debug` leaves the token out, so a log line or an error can't show it.
@@ -110,8 +112,8 @@ impl TokenStore for MemoryTokenStore {
 /// The folder is created private (0700) when it is missing. A folder of this user that others can
 /// read is set to 0700. The file is written 0600 under a temporary name and then renamed over the
 /// old file, so a failed write keeps the old sign-in. It refuses a folder or file that another
-/// user owns, a token file that another user can read, and a symbolic link. Its errors never show
-/// a token.
+/// user owns, a token file that another user can read, and a symbolic link. Each change holds an
+/// exclusive lock on `tokens.lock` in the same folder. Its errors never show a token.
 #[cfg(unix)]
 pub struct FileTokenStore {
     dir: PathBuf,
@@ -182,17 +184,48 @@ impl FileTokenStore {
         }
     }
 
+    /// Run `f` under the exclusive lock on `tokens.lock`, so no other process changes the file
+    /// between its read and its write. With `create` unset and no folder yet, `f` runs without a lock:
+    /// there is no file to change.
+    fn locked<T>(&self, create: bool, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        if !self.folder_ready(create)? {
+            return f();
+        }
+        let path = self.dir.join("tokens.lock");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| format!("couldn't open the lock file {}: {e}", path.display()))?;
+        lock.lock().map_err(|e| format!("couldn't lock the token file: {e}"))?;
+        f()
+    }
+
+    /// A new temporary file for the sign-in, mode 0600. Its name has the process id and a time
+    /// stamp, so a file that a killed process left behind does not block this write.
+    fn temp_file(&self) -> Result<(PathBuf, fs::File), String> {
+        let pid = std::process::id();
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let mut attempt = 0u32;
+        loop {
+            let temp = self.dir.join(format!("tokens.json.tmp-{pid}-{stamp}-{attempt}"));
+            match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp) {
+                Ok(out) => return Ok((temp, out)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 4 => attempt += 1,
+                Err(e) => return Err(format!("couldn't write the token file {}: {e}", temp.display())),
+            }
+        }
+    }
+
     /// Replace the file with `map`: write a 0600 temporary file, then rename it over the file.
     fn save(&self, map: Map<String, Value>) -> Result<(), String> {
         self.folder_ready(true)?;
         let file = self.file();
-        let temp = self.dir.join(format!("tokens.json.tmp-{}", std::process::id()));
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)
-            .map_err(|e| format!("couldn't write the token file {}: {e}", temp.display()))?;
+        let (temp, mut out) = self.temp_file()?;
         let body = Value::Object(map).to_string();
         let written = out.write_all(body.as_bytes()).and_then(|()| out.sync_all()).and_then(|()| fs::rename(&temp, &file));
         if let Err(e) = written {
@@ -214,17 +247,21 @@ impl TokenStore for FileTokenStore {
     }
 
     fn put(&self, server: &str, token: &StoredToken) -> Result<(), String> {
-        let mut map = self.read_map()?.unwrap_or_default();
-        map.insert(credential_name(server), token.to_value());
-        self.save(map)
+        self.locked(true, || {
+            let mut map = self.read_map()?.unwrap_or_default();
+            map.insert(credential_name(server), token.to_value());
+            self.save(map)
+        })
     }
 
     fn delete(&self, server: &str) -> Result<(), String> {
-        let Some(mut map) = self.read_map()? else { return Ok(()) };
-        if map.remove(&credential_name(server)).is_some() {
-            self.save(map)?;
-        }
-        Ok(())
+        self.locked(false, || {
+            let Some(mut map) = self.read_map()? else { return Ok(()) };
+            if map.remove(&credential_name(server)).is_some() {
+                self.save(map)?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -424,6 +461,22 @@ mod tests {
         store.put("https://pdm.example", &t).unwrap();
         assert_eq!(mode_of(&dir), 0o700);
         assert_eq!(store.get("https://pdm.example").unwrap(), Some(t));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_temp_file_does_not_block_a_token_put() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("agent");
+        let store = FileTokenStore::new(dir.clone());
+        let t = StoredToken { token: "pdm_x".into(), user: "a@b".into(), expires_at: None };
+        store.put("https://pdm.example", &t).unwrap();
+        // The name an older build used, left by a process that was killed.
+        std::fs::write(dir.join(format!("tokens.json.tmp-{}", std::process::id())), "leftover").unwrap();
+        let u = StoredToken { token: "pdm_y".into(), user: "c@d".into(), expires_at: None };
+        store.put("https://two.example", &u).unwrap();
+        assert_eq!(store.get("https://pdm.example").unwrap(), Some(t));
+        assert_eq!(store.get("https://two.example").unwrap(), Some(u));
     }
 
     #[cfg(unix)]
