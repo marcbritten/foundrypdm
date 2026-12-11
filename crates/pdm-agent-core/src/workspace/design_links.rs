@@ -1,0 +1,285 @@
+//! The files a design links, sent as the references of each new version at add and check-in.
+
+use super::{Result, Workspace, WorkspaceError};
+use crate::links::{DesignLinks, LinkTarget, link_target};
+use crate::paths::ProjectPath;
+use crate::server::{Link, LinkKind, Unresolved, Uses, collapse_links, collapse_unresolved};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+/// The most references a version takes, versions and unresolved names together.
+const MAX_REFERENCES: usize = 5000;
+/// The longest unresolved name the server gets, in bytes.
+const MAX_UNRESOLVED_NAME: usize = 1024;
+
+/// What the reference step did for one file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReferenceNote {
+    /// How many versions in the PDM the new version uses.
+    pub sent: usize,
+    /// Files the agent added to the PDM first, because the file links them (all levels).
+    pub added: Vec<ProjectPath>,
+    /// Links that are not in the PDM: the path as the file holds it, and why.
+    pub unresolved: Vec<(String, String)>,
+    /// Other things the user should know.
+    pub notes: Vec<String>,
+}
+
+impl ReferenceNote {
+    pub fn is_empty(&self) -> bool {
+        self.sent == 0 && self.added.is_empty() && self.unresolved.is_empty() && self.notes.is_empty()
+    }
+
+    /// One plain sentence for each thing that happened.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.sent > 0 {
+            out.push(format!("The new version uses {} file(s) in the PDM.", self.sent));
+        }
+        if !self.added.is_empty() {
+            let list: Vec<String> = self.added.iter().map(ToString::to_string).collect();
+            out.push(format!("The agent added {} to the PDM first, because the design links them.", list.join(", ")));
+        }
+        for (name, why) in &self.unresolved {
+            out.push(format!("{name} is not in the PDM ({why})."));
+        }
+        out.extend(self.notes.iter().cloned());
+        out
+    }
+}
+
+/// The links of one file, sorted before anything changes. `Workspace::link_plan` gives it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkPlan {
+    /// Links to versions that the agent knows (rules 1 and 3).
+    pub(super) links: Vec<Link>,
+    /// Files to add first (rule 4), with the kind and the link text.
+    pub(super) to_add: Vec<(ProjectPath, LinkKind, String)>,
+    /// Links that are not in the PDM, and why (rules 3 to 7).
+    pub(super) unresolved: Vec<(Unresolved, String)>,
+    /// Linked files with an edit of the user's (rule 2), or with other bytes than the server's (rule 3).
+    pub changed: Vec<ProjectPath>,
+    /// Files to add that are open in a program (rule 4).
+    pub open: Vec<ProjectPath>,
+    /// Files that the files to add link, at every level below, that are added with them.
+    pub(super) deeper: Vec<ProjectPath>,
+    /// Other things the user should know.
+    pub(super) notes: Vec<String>,
+}
+
+impl LinkPlan {
+    /// The files to add first, at every level, each once: the linked files, then theirs.
+    pub fn files_to_add(&self) -> Vec<ProjectPath> {
+        let mut out = Vec::new();
+        for path in self.to_add.iter().map(|(path, _, _)| path).chain(&self.deeper) {
+            push_path(&mut out, path.clone());
+        }
+        out
+    }
+}
+
+/// Adds `path` to `list` unless it is there already.
+fn push_path(list: &mut Vec<ProjectPath>, path: ProjectPath) {
+    if !list.iter().any(|p| p.key() == path.key()) {
+        list.push(path);
+    }
+}
+
+/// The reason for a link that is not in the PDM and is not added.
+const MISSING_HERE: &str = "missing here";
+
+impl Workspace<'_> {
+    /// Read the links of design files with these readers (from `Registry::design_links`). An empty list turns the step off.
+    pub fn set_design_links(&mut self, readers: Vec<Arc<dyn DesignLinks>>) {
+        self.design_links = readers;
+    }
+
+    /// The reader for `path`'s type, when its links are read.
+    pub(super) fn links_for(&self, path: &ProjectPath) -> Option<Arc<dyn DesignLinks>> {
+        let ext = path.file_name().rsplit_once('.')?.1.to_ascii_lowercase();
+        self.design_links.iter().find(|r| r.extensions().contains(&ext)).map(Arc::clone)
+    }
+
+    /// The links of the local file at `path`, sorted as an add or check-in would send them. It
+    /// changes nothing.
+    pub fn link_plan(&self, path: &ProjectPath) -> Result<LinkPlan> {
+        let bytes = std::fs::read(self.local_path(path))?;
+        let mut plan = self.plan_links(path, &bytes, &BTreeSet::new())?;
+        self.plan_deeper(path, &mut plan, &BTreeSet::new())?;
+        Ok(plan)
+    }
+
+    /// The plan of an add or check-in: [`Workspace::plan_links`], with the files to add checked at
+    /// every level, refused when a file at any level is not ready. It changes nothing.
+    pub(super) fn plan_ready(&self, path: &ProjectPath, bytes: &[u8], adding: &BTreeSet<String>) -> Result<LinkPlan> {
+        let mut plan = self.plan_links(path, bytes, adding)?;
+        self.plan_deeper(path, &mut plan, adding)?;
+        Self::refuse_unready(path, &plan)?;
+        Ok(plan)
+    }
+
+    /// Read the files to add, and the files they link, at every level below, before anything is
+    /// added. A file there that is changed or open goes into `plan.changed` or `plan.open`, and a
+    /// file there to add goes into `plan.deeper`.
+    fn plan_deeper(&self, path: &ProjectPath, plan: &mut LinkPlan, adding: &BTreeSet<String>) -> Result<()> {
+        let mut seen = adding.clone();
+        seen.insert(path.key());
+        let mut queue = plan.files_to_add();
+        while let Some(child) = queue.pop() {
+            if !seen.insert(child.key()) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(self.local_path(&child)) else { continue };
+            let below = self.plan_links(&child, &bytes, &seen)?;
+            let more = below.files_to_add();
+            for p in below.changed {
+                push_path(&mut plan.changed, p);
+            }
+            for p in below.open {
+                push_path(&mut plan.open, p);
+            }
+            for p in more {
+                if !plan.to_add.iter().any(|(q, _, _)| q.key() == p.key()) {
+                    push_path(&mut plan.deeper, p.clone());
+                }
+                queue.push(p);
+            }
+        }
+        Ok(())
+    }
+
+    /// The links of `bytes`, the file at `path`, sorted (rules 1 to 7 and 12). `adding` holds the
+    /// files that this add is adding further up. It changes nothing.
+    pub(super) fn plan_links(&self, path: &ProjectPath, bytes: &[u8], adding: &BTreeSet<String>) -> Result<LinkPlan> {
+        let mut plan = LinkPlan::default();
+        if !self.server.keeps_links() {
+            return Ok(plan);
+        }
+        let Some(reader) = self.links_for(path) else { return Ok(plan) };
+        let found = match reader.read(bytes) {
+            Ok(found) => found,
+            Err(why) => {
+                plan.notes.push(format!("The links of {path} don't read ({why}). The new version has no references."));
+                return Ok(plan);
+            }
+        };
+        for link in found {
+            let kind = if link.from_drawing { LinkKind::Drawing } else { LinkKind::Model };
+            let text = link.path;
+            let child = match link_target(&self.root, path, &text) {
+                LinkTarget::Outside => {
+                    plan.unresolved.push((Unresolved { name: text, kind }, "outside the PDM folder".into()));
+                    continue;
+                }
+                LinkTarget::UnderRoot(child) => child,
+            };
+            // Rule 6: the file itself is left out. Rule 7: a file that this add is adding is a cycle.
+            if child.key() == path.key() {
+                continue;
+            }
+            if adding.contains(&child.key()) {
+                plan.unresolved.push((Unresolved { name: text, kind }, "links back to a file that is being added".into()));
+                continue;
+            }
+            if let Some(lf) = self.state.get(&child) {
+                if self.has_local_edits(&child)? {
+                    push_path(&mut plan.changed, child);
+                } else {
+                    plan.links.push(Link { item: lf.item.clone(), version: lf.version.clone(), kind });
+                }
+                continue;
+            }
+            if let Some(item) = self.server.find(&child)? {
+                match self.local_sha(&child)? {
+                    Some(sha) if sha == item.current.sha256 => {
+                        plan.links.push(Link { item: item.id.clone(), version: item.current.id.clone(), kind });
+                    }
+                    Some(_) => push_path(&mut plan.changed, child),
+                    None => plan.unresolved.push((Unresolved { name: text, kind }, MISSING_HERE.into())),
+                }
+                continue;
+            }
+            if !self.local_path(&child).is_file() {
+                plan.unresolved.push((Unresolved { name: text, kind }, MISSING_HERE.into()));
+                continue;
+            }
+            if self.ensure_not_open(&child).is_err() {
+                push_path(&mut plan.open, child.clone());
+            }
+            // One file, one add: a drawing's link becomes a model's when another link names it as one.
+            match plan.to_add.iter_mut().find(|(p, _, _)| p.key() == child.key()) {
+                Some((_, existing, _)) => {
+                    if *existing == LinkKind::Drawing {
+                        *existing = kind;
+                    }
+                }
+                None => plan.to_add.push((child, kind, text)),
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Refuse when the plan names a file that is not ready (rule 2 and rule 4's open files).
+    pub(super) fn refuse_unready(path: &ProjectPath, plan: &LinkPlan) -> Result<()> {
+        if plan.changed.is_empty() && plan.open.is_empty() {
+            return Ok(());
+        }
+        Err(WorkspaceError::LinkedNotReady { path: path.clone(), changed: plan.changed.clone(), open: plan.open.clone() })
+    }
+
+    /// Add the plan's files first (rule 4), and build the uses of the new version. A file that a
+    /// sibling already added is linked as it is. A failed add becomes an unresolved name.
+    pub(super) fn add_linked(&mut self, plan: LinkPlan, adding: &mut BTreeSet<String>, note: &mut ReferenceNote) -> Uses {
+        let mut links = plan.links;
+        let mut unresolved = plan.unresolved;
+        note.notes.extend(plan.notes);
+        for (child, kind, text) in plan.to_add {
+            if let Some(lf) = self.state.get(&child) {
+                links.push(Link { item: lf.item.clone(), version: lf.version.clone(), kind });
+                continue;
+            }
+            match self.add_inner(&child, adding) {
+                Ok(added) => {
+                    links.push(Link { item: added.item.id.clone(), version: added.item.current.id.clone(), kind });
+                    // What the linked file's own reference step found is said with its name.
+                    for (name, why) in &added.references.unresolved {
+                        note.notes.push(format!("{child} links {name}, which is not in the PDM ({why})."));
+                    }
+                    for line in &added.references.notes {
+                        note.notes.push(format!("{child}: {line}"));
+                    }
+                    note.added.push(child);
+                    note.added.extend(added.references.added);
+                }
+                Err(e) => {
+                    if let WorkspaceError::AfterAdding { added, .. } = &e {
+                        note.added.extend(added.iter().cloned());
+                    }
+                    unresolved.push((Unresolved { name: text, kind }, format!("not added: {e}")));
+                }
+            }
+        }
+        let mut names = Vec::new();
+        for (entry, why) in unresolved {
+            note.unresolved.push((entry.name.clone(), why));
+            if entry.name.len() > MAX_UNRESOLVED_NAME || entry.name.chars().any(char::is_control) {
+                note.notes.push(format!("{}: the name is too long or has a control character, so the server does not get it.", entry.name));
+            } else {
+                names.push(entry);
+            }
+        }
+        let uses = Uses {
+            links: collapse_links(&links).into_iter().map(|(link, _)| link).collect(),
+            unresolved: if self.server.keeps_unresolved() {
+                collapse_unresolved(&names).into_iter().map(|(entry, _)| entry).collect()
+            } else {
+                Vec::new()
+            },
+        };
+        if uses.len() > MAX_REFERENCES {
+            note.notes.push(format!("The design links more than {MAX_REFERENCES} files, so the new version has no references."));
+            return Uses::default();
+        }
+        uses
+    }
+}

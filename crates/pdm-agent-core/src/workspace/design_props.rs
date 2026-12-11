@@ -1,7 +1,7 @@
 //! The design property step of the workspace flows ([`crate::props`]): which side changed, the
 //! writes into the design, and what the user sees.
 
-use super::{Chooser, Item, Result, Workspace, WorkspaceError};
+use super::{Chooser, Item, ReferenceNote, Result, Workspace, WorkspaceError};
 use crate::hash::sha256_bytes;
 use crate::paths::ProjectPath;
 use crate::props::{self, Agreed, Conflict, DESCRIPTION, DesignProperties, DesignValues, PART_NUMBER, SYNCED, Side, Step};
@@ -645,7 +645,13 @@ impl Workspace<'_> {
     /// the create call, and the stamp goes into the design before the create. The server's part
     /// number is written into the design after the create, in its own write. If that write fails,
     /// the add goes on without it. The properties go to the server after the add.
-    pub(super) fn add_copying(&mut self, path: &ProjectPath, p: Arc<dyn DesignProperties>) -> Result<(Item, PropertyNote)> {
+    pub(super) fn add_copying(
+        &mut self,
+        path: &ProjectPath,
+        p: Arc<dyn DesignProperties>,
+        uses: &Uses,
+        references: &mut ReferenceNote,
+    ) -> Result<(Item, PropertyNote)> {
         self.ensure_not_open(path)?;
         let local = self.local_path(path);
         let bytes = std::fs::read(&local)?;
@@ -679,15 +685,18 @@ impl Workspace<'_> {
         if let Some((key, s, id)) = stamp.as_ref() {
             self.stamp_local(path, key, s, id)?;
         }
-        let server = self.server;
-        let holder = self.holder.clone();
         let mut failed: Option<String> = None;
         let mut sent = String::new();
-        let mut first = |number: &str| {
-            sent = number.to_string();
-            self.first_version(path, &p, write_number, number, &mut failed)
-        };
-        let item = match server.add_numbered(path, &holder, &Uses::default(), &fields, &mut first) {
+        let mut refs = uses.clone();
+        let mut result = self.add_once(path, &p, &refs, &fields, write_number, &mut failed, &mut sent);
+        if let Err(ServerError::ReferencesRefused(why)) = &result {
+            references.notes.push(format!("The server refused the references ({why}), so version 1 has none."));
+            // The first try may have written the number into the design: the retry writes it again.
+            failed = None;
+            refs = Uses::default();
+            result = self.add_once(path, &p, &refs, &fields, write_number, &mut failed, &mut sent);
+        }
+        let item = match result {
             Ok(item) => item,
             Err(e) => {
                 // The part number was taken after the check: retry once with the server's number,
@@ -703,11 +712,7 @@ impl Workspace<'_> {
                 fields.part_number = None;
                 // The retry writes its own number, so a failure of the first try no longer counts.
                 failed = None;
-                let mut retry = |n: &str| {
-                    sent = n.to_string();
-                    self.first_version(path, &p, true, n, &mut failed)
-                };
-                server.add_numbered(path, &holder, &Uses::default(), &fields, &mut retry)?
+                self.add_once(path, &p, &refs, &fields, true, &mut failed, &mut sent)?
             }
         };
         self.record(path, &item.current, false);
@@ -731,6 +736,26 @@ impl Workspace<'_> {
         note.absorb(self.after_add(path, item.current.number, false));
         self.save_state()?;
         Ok((item, note))
+    }
+
+    /// One try of the add of a design: the server numbers it, and `first` writes version 1 with
+    /// `write_number`. The number the server gave is kept in `sent`, and a failed write in `failed`.
+    #[allow(clippy::too_many_arguments)]
+    fn add_once(
+        &self,
+        path: &ProjectPath,
+        p: &Arc<dyn DesignProperties>,
+        uses: &Uses,
+        fields: &ItemFields,
+        write_number: bool,
+        failed: &mut Option<String>,
+        sent: &mut String,
+    ) -> std::result::Result<Item, ServerError> {
+        let mut first = |number: &str| {
+            *sent = number.to_string();
+            self.first_version(path, p, write_number, number, &mut *failed)
+        };
+        self.server.add_numbered(path, &self.holder, uses, fields, &mut first)
     }
 
     /// The bytes of version 1 of a design that is being added. With `write_number`, the server's

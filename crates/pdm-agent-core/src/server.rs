@@ -675,6 +675,9 @@ struct Inner {
     /// Test switch: a check-in or add that sends links or unresolved references is refused.
     #[serde(skip)]
     refuse_references: bool,
+    /// Test switch: the server keeps no version links, as upstream without `version_references`.
+    #[serde(skip)]
+    no_links: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -821,6 +824,13 @@ impl MemoryServer {
     pub fn refuse_references(&self, on: bool) {
         if let Ok(mut i) = self.inner.lock() {
             i.refuse_references = on;
+        }
+    }
+
+    /// Test switch: the server keeps no version links, as upstream without `version_references`.
+    pub fn keep_no_links(&self, on: bool) {
+        if let Ok(mut i) = self.inner.lock() {
+            i.no_links = on;
         }
     }
 
@@ -1028,6 +1038,10 @@ impl Server for MemoryServer {
 
     fn keeps_unresolved(&self) -> bool {
         true
+    }
+
+    fn keeps_links(&self) -> bool {
+        !self.lock().is_ok_and(|i| i.no_links)
     }
 
     fn cam_programs(&self, job: Option<&str>) -> Result<Vec<CamProgram>> {
