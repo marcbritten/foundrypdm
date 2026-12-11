@@ -1255,6 +1255,9 @@ pub struct FileRevision {
     pub released_at: DateTime<Utc>,
     pub release_note: String,
     pub scheme: String,
+    /// The item's part number, description and properties at the release. None for a release made
+    /// before snapshots.
+    pub snapshot: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -1909,6 +1912,9 @@ pub struct ApprovalRequestSummary {
     pub assignees: Vec<Uuid>,
     pub status: String,
     pub created_at: DateTime<Utc>,
+    /// The values that approving the request releases. None for a request made before
+    /// snapshots.
+    pub release_snapshot: Option<serde_json::Value>,
 }
 
 // ── Event outbox ─────────────────────────────────────────────────────────

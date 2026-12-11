@@ -4377,7 +4377,8 @@ pub async fn add_comment(
 
 // ── Revisions ───────────────────────────────────────────────────────────
 
-/// GET /items/{item_id}/revisions — released revision labels for an item.
+/// GET /items/{item_id}/revisions: the item's released revisions, each with the snapshot of the values
+/// it released (null for a release made before snapshots).
 pub async fn list_revisions(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -4795,6 +4796,7 @@ pub async fn release(
             "revision": revision.label,
             "version_seq": head.seq,
             "user_id": user.id,
+            "revision_id": revision.id,
         }),
     )
     .await?;
@@ -6643,6 +6645,7 @@ pub async fn decide_approval_handler(
                     "version_seq": version_seq,
                     "user_id": user.id,
                     "approval_request": request_id,
+                    "revision_id": rev.id,
                 }),
             )
             .await?;

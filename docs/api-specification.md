@@ -185,19 +185,23 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
 - `POST /items/{id}/release` `{ version_id?, label?, note?, assignee_ids? }` → `{ revision }`. No label (or a blank one)
   takes the next label. A version gets one revision label: releasing or asking to release a version that has one
   is 409, and so is a second pending approval request for the same version.
-- `GET /items/{id}/revisions` → `{ revisions }` in release order. `GET /items/{id}/revisions/next` → `{ label }`: the
-  label a release with no label gets now (after the latest release, A to Z then AA, skipping labels in use and
-  labels that pending approval requests ask for).
-  `version_id` is the version the caller means to release. If it is no longer the newest version,
-  the answer is `409` and nothing is released. A `version_id` that is not one of the item's versions
-  gets `404`. When releases need approval, the answer is
-  `{ status: "pending_approval", approval_request }` and the request keeps the version, label and
-  note. A label that the item already has, or that a pending request already asks for, gets `409`.
-  Approving the request (`POST /approvals/{id}/decide`) releases that version with that label and
-  note. Rejecting it moves the item from review back to WIP. A request without them (made by an
-  older server or by `POST /approvals`) releases the newest version with the next label and the
-  approver's note. The decision and the release are one step: if the release fails, the
-  request stays pending and the item does not change.
+- `GET /items/{id}/revisions` → `{ revisions }` in release order. Each revision has `snapshot`: the item's
+  `part_number`, `description` and `properties` (each `{ key, value_type, value }`, sorted by key) at the release.
+  A release made before snapshots has `snapshot: null`. No route changes a snapshot.
+  `GET /items/{id}/revisions/next` → `{ label }`: the label a release with no label gets now (after the latest
+  release, A to Z then AA, skipping labels in use and labels that pending approval requests ask for). `version_id`
+  is the version the caller means to release. If it is no longer the newest version, the answer is `409` and
+  nothing is released. A `version_id` that is not one of the item's versions gets `404`. When releases need
+  approval, the answer is `{ status: "pending_approval", approval_request }` and the request keeps the version,
+  label and note. A label that the item already has, or that a pending request already asks for, gets `409`.
+  Approving the request (`POST /approvals/{id}/decide`) releases that version with that label and note. Rejecting
+  it moves the item from review back to WIP. A request without them (made by an older server or by
+  `POST /approvals`) releases the newest version with the next label and the approver's note. The decision and the
+  release are one step: if the release fails, the request stays pending and the item does not change. Every request
+  with an item stores the item's values when it is made (`release_snapshot` in `GET /approvals`), also a request
+  made by `POST /approvals`, and the release keeps those values. If the values change before the decision, an
+  approve answers `409` with reason `release_values_changed` and changes nothing. Reject the request, then ask
+  again. A request made before snapshots releases the values at approval.
 - `GET /items/{id}/revisions/{label}/blob` streams the original bytes of the version pinned to
   the released label, with the same digest header as the version download. Encode the label as
   one path segment. The route requires access to the item and returns `404` for unreleased labels,

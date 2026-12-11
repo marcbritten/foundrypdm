@@ -2535,13 +2535,26 @@ function feed(events, max){
 }
 
 // ── approvals (shared by dashboard widget, approval center, detail) ─────
+// The approval requests the lists show, by id, so the decision dialog can show what a request releases.
+const APPR_SEEN = {};
 async function decideApproval(id, decision){
   const approve = decision === "approve";
+  let extra;
+  if (approve){
+    const a = APPR_SEEN[id];
+    if (a && a.release_snapshot){
+      extra = "<p class='modal-note'>Approving releases these values:</p>" +
+        snapshotTable(a.release_snapshot);
+    } else if (a){
+      extra = "<p class='modal-note'>This request has no stored values. " +
+        "The release keeps the values at approval.</p>";
+    }
+  }
   const f = await openModal(approve ? "Approve release" : "Reject release",
     [{ id:"note", label:"Note (optional)", type:"textarea",
        placeholder: approve ? "e.g. meets the release criteria" : "e.g. the hole positions are wrong" }],
     { label: approve ? "Approve" : "Reject", busyLabel: approve ? "Approving…" : "Rejecting…",
-      onSubmit: v => api("POST", "/approvals/" + id + "/decide", { decision, note: v.note || null }) });
+      onSubmit: v => api("POST", "/approvals/" + id + "/decide", { decision, note: v.note || null }) }, extra);
   if (!f) return;
   // The approval leaves the list in place; the release itself happens on the item's page.
   if (approve) toast("Approved. The item is released.", "ok");
@@ -5006,7 +5019,9 @@ function collabChips(){
 function apprMiniTable(list){
   if (!list.length) return "<div class='empty'>Nothing waits for you. Approval requests that you made or that name you appear here.</div>";
   return "<table><thead><tr><th>Item</th><th>Requested by</th><th>Since</th><th></th></tr></thead><tbody>" +
-    list.map(a => "<tr class='clickable' data-aid='" + a.id + "'>" +
+    list.map(a => {
+      APPR_SEEN[a.id] = a;
+      return "<tr class='clickable' data-aid='" + a.id + "'>" +
       "<td class='mono'>" + esc(a.item_part_number || "no item") + "</td>" +
       "<td class='muted'>" + esc(a.requested_by_name || "—") + "</td>" +
       "<td class='muted'>" + fmtTime(a.created_at) + "</td>" +
@@ -5014,7 +5029,8 @@ function apprMiniTable(list){
       (isRole("editor") ?
         "<button class='small' data-ap='" + a.id + "'>Approve</button> " +
         "<button class='small' data-rj='" + a.id + "'>Reject</button>" : "") +
-      "</td></tr>").join("") +
+      "</td></tr>";
+    }).join("") +
     "</tbody></table>";
 }
 // The words people see for the worker's job kinds. An unknown kind shows in plain words (humanize).
@@ -6623,6 +6639,7 @@ function apprFullTable(list){
   return "<table><thead><tr><th>Item</th><th>Requester</th><th>Assignees</th>" +
     "<th>Status</th><th>Since</th><th></th></tr></thead><tbody>" +
     list.map(a => {
+      APPR_SEEN[a.id] = a;
       const requester = a.requested_by_name ||
         (UMAP[a.requested_by] ? (UMAP[a.requested_by].display_name || UMAP[a.requested_by].email) : "—");
       const assignees = (a.assignees || [])
@@ -10301,11 +10318,29 @@ async function releaseItemNow(){
   // Redrawn once the dialog has closed and given focus back, so the redraw keeps that focus.
   if (f && CUR_RELOAD) CUR_RELOAD();
 }
+// The values a release snapshot holds, as a small table: part number, description, then each property.
+function snapshotTable(s){
+  const val = v => v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+  const rows = [
+    "<tr><td class='muted'>Part number</td><td><span class='mono'>" + esc(s.part_number) + "</span></td></tr>",
+    "<tr><td class='muted'>Description</td><td>" + esc(s.description) + "</td></tr>"
+  ].concat((s.properties || []).map(p =>
+    "<tr><td class='mono muted'>" + esc(p.key) + "</td><td>" + esc(val(p.value)) + "</td></tr>"));
+  return "<table class='snapshot'><tbody>" + rows.join("") + "</tbody></table>";
+}
+
+// The Values cell of a revision: the values it released, or "not recorded" for a release made
+// before releases kept them.
+function revisionValuesCell(r){
+  if (!r || r.snapshot == null) return "<span class='dim'>not recorded</span>";
+  return "<details><summary>Show values</summary>" + snapshotTable(r.snapshot) + "</details>";
+}
+
 function tabRevisions(box){
   const revs = DETAIL.revs, vs = DETAIL.data.versions || [];
   const byId = {}; vs.forEach(v => byId[v.id] = v);
   box.innerHTML = revs.length ?
-    "<table><thead><tr><th>Revision</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>File</th></tr></thead><tbody>" +
+    "<table><thead><tr><th>Revision</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>Values</th><th>File</th></tr></thead><tbody>" +
     revs.map(r => {
       const vv = byId[r.version_id];
       return "<tr>" +
@@ -10316,11 +10351,12 @@ function tabRevisions(box){
       "<td class='muted'>" + esc((UMAP[r.released_by] && (UMAP[r.released_by].display_name || UMAP[r.released_by].email)) || "—") + "</td>" +
       "<td class='muted' title='" + fmtDate(r.released_at) + "'>" + fmtTime(r.released_at) + "</td>" +
       "<td class='muted'>" + esc(r.release_note || "") + "</td>" +
+      "<td>" + revisionValuesCell(r) + "</td>" +
       "<td>" + (vv ? "<button class='small' data-revision-download='" + esc(r.id) + "'>Download</button>" : "") + "</td></tr>";
     }).join("") +
     "</tbody></table>" +
     "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>A revision is a label that a release puts on one version. " +
-    "It never changes, and a release never overwrites a version.</div>" :
+    "It never changes, and a release never overwrites a version. Each release keeps the part number, description and properties that it released.</div>" :
     "<div class='empty'>No revisions yet. Use “Release revision” in the header to release the current version " +
     "(the labels go A, B, C…).</div>";
   box.querySelectorAll("[data-revision-download]").forEach(button => button.addEventListener("click", () => {
