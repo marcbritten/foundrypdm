@@ -49,6 +49,11 @@ impl Registry {
         self.connectors.iter().filter_map(|c| c.design_properties()).collect()
     }
 
+    /// Every connector's design link reader.
+    pub fn design_links(&self) -> Vec<std::sync::Arc<dyn crate::links::DesignLinks>> {
+        self.connectors.iter().filter_map(|c| c.design_links()).collect()
+    }
+
     /// Every connector's lock-file convention.
     pub fn lock_conventions(&self) -> Vec<std::sync::Arc<dyn crate::lock::LockConvention>> {
         self.connectors.iter().filter_map(|c| c.lock_convention()).collect()

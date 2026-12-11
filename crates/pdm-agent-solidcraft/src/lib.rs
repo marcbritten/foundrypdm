@@ -12,6 +12,7 @@
 
 pub mod channel;
 pub mod connector;
+pub mod links;
 pub mod lockfile;
 pub mod split;
 pub mod props;

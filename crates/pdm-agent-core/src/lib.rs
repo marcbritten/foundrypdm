@@ -26,6 +26,7 @@ pub mod connector;
 pub mod files;
 pub mod fsutil;
 pub mod hash;
+pub mod links;
 pub mod lock;
 pub mod mcp;
 pub mod paths;

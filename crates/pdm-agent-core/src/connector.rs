@@ -203,6 +203,11 @@ pub trait Connector: Send {
         None
     }
 
+    /// Reading the links of the program's design files, if it can ([`crate::links`]).
+    fn design_links(&self) -> Option<Arc<dyn crate::links::DesignLinks>> {
+        None
+    }
+
     fn open_documents(&mut self) -> Result<Vec<OpenDocument>> {
         Err(unsupported(Operation::OpenDocuments))
     }

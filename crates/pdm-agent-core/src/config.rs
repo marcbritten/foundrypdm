@@ -120,6 +120,9 @@ pub struct AgentConfig {
     /// the agent does not read or write them.
     #[serde(default = "design_properties_by_default")]
     pub design_properties: bool,
+    /// Send the files each design links as the version's references at add and check-in (default true).
+    #[serde(default = "design_references_by_default")]
+    pub design_references: bool,
 }
 
 /// The job kinds a CAM runner may claim.
@@ -186,6 +189,10 @@ fn design_properties_by_default() -> bool {
     true
 }
 
+fn design_references_by_default() -> bool {
+    true
+}
+
 impl Default for AgentConfig {
     /// The same as an empty configuration file: the lease watch is on.
     fn default() -> Self {
@@ -203,6 +210,7 @@ impl Default for AgentConfig {
             runner: None,
             lease_watch: true,
             design_properties: true,
+            design_references: true,
         }
     }
 }
@@ -373,6 +381,7 @@ impl AgentConfig {
             runner: None,
             lease_watch: true,
             design_properties: true,
+            design_references: true,
             connectors: vec![ConnectorConfig {
                 id: "solidcraft".into(),
                 kind: ConnectorKind::Solidcraft,
@@ -871,6 +880,15 @@ kind = "solidcraft"
         assert!(AgentConfig::from_toml("").unwrap().design_properties);
         assert!(!AgentConfig::from_toml("design_properties = false").unwrap().design_properties);
         assert!(AgentConfig::from_toml("design_properties = \"no\"").is_err());
+    }
+
+    #[test]
+    fn the_design_references_are_on_unless_the_configuration_turns_them_off() {
+        assert!(AgentConfig::default().design_references);
+        assert!(AgentConfig::default_config().design_references);
+        assert!(AgentConfig::from_toml("").unwrap().design_references);
+        assert!(!AgentConfig::from_toml("design_references = false").unwrap().design_references);
+        assert!(AgentConfig::from_toml("design_references = \"no\"").is_err());
     }
 
     #[test]

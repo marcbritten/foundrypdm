@@ -51,12 +51,20 @@ fn u32_at(b: &[u8], at: usize) -> Option<usize> {
     b.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
 }
 
-/// One file of a ZIP, by name, through the central directory. Stored and Deflate entries only;
-/// no ZIP64.
-pub fn zip_entry(zip: &[u8], name: &str, max: usize) -> Result<Vec<u8>, String> {
+/// The fields of one central directory entry that a reader needs.
+#[derive(Clone, Copy)]
+struct CentralEntry {
+    method: usize,
+    csize: usize,
+    usize_: usize,
+    local: usize,
+}
+
+/// Walks a ZIP's central directory, and gives `pick` each entry's name and fields until `pick`
+/// answers `Some`, which the walk returns. Stored and Deflate entries only; no ZIP64.
+fn walk_central<T>(zip: &[u8], mut pick: impl FnMut(&[u8], CentralEntry) -> Option<T>) -> Result<Option<T>, String> {
     const EOCD: usize = 0x0605_4b50;
     const CENTRAL: usize = 0x0201_4b50;
-    const LOCAL: usize = 0x0403_4b50;
     let bad = |what: &str| format!("not a readable ZIP: {what}");
     // The end record sits in the last 22 bytes plus at most a 65535-byte comment.
     let earliest = zip.len().saturating_sub(22 + 65_535);
@@ -83,33 +91,55 @@ pub fn zip_entry(zip: &[u8], name: &str, max: usize) -> Result<Vec<u8>, String> 
             return Err(bad("central directory entry"));
         };
         let entry_name = zip.get(at + 46..at + 46 + nlen).ok_or_else(|| bad("entry name"))?;
-        if entry_name == name.as_bytes() {
-            if csize == 0xFFFF_FFFF || usize_ == 0xFFFF_FFFF || local == 0xFFFF_FFFF {
-                return Err(bad("ZIP64 isn't read"));
-            }
-            if usize_ > max {
-                return Err(format!("{name} is {usize_} bytes, over the {max} read"));
-            }
-            if u32_at(zip, local) != Some(LOCAL) {
-                return Err(bad("local header"));
-            }
-            let (ln, lx) = (u16_at(zip, local + 26), u16_at(zip, local + 28));
-            let (Some(ln), Some(lx)) = (ln, lx) else { return Err(bad("local header")) };
-            let start = local + 30 + ln + lx;
-            let data = zip.get(start..start + csize).ok_or_else(|| bad("entry data"))?;
-            let out = match method {
-                0 => data.to_vec(),
-                8 => miniz_oxide::inflate::decompress_to_vec_with_limit(data, max).map_err(|e| format!("{name} doesn't inflate: {e:?}"))?,
-                m => return Err(format!("{name} is compressed with method {m}, which isn't read")),
-            };
-            if out.len() != usize_ {
-                return Err(format!("{name} inflated to {} bytes, not {usize_}", out.len()));
-            }
-            return Ok(out);
+        if let Some(found) = pick(entry_name, CentralEntry { method, csize, usize_, local }) {
+            return Ok(Some(found));
         }
         at += 46 + nlen + xlen + clen;
     }
-    Err(format!("no {name} in it"))
+    Ok(None)
+}
+
+/// The names of the entries in a ZIP, in the order its central directory keeps them.
+pub fn zip_names(zip: &[u8]) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    walk_central::<()>(zip, |name, _| {
+        names.push(String::from_utf8_lossy(name).into_owned());
+        None
+    })?;
+    Ok(names)
+}
+
+/// One file of a ZIP, by name, through the central directory. Stored and Deflate entries only;
+/// no ZIP64.
+pub fn zip_entry(zip: &[u8], name: &str, max: usize) -> Result<Vec<u8>, String> {
+    const LOCAL: usize = 0x0403_4b50;
+    let bad = |what: &str| format!("not a readable ZIP: {what}");
+    let found = walk_central(zip, |entry_name, e| (entry_name == name.as_bytes()).then_some(e))?;
+    let Some(CentralEntry { method, csize, usize_, local }) = found else {
+        return Err(format!("no {name} in it"));
+    };
+    if csize == 0xFFFF_FFFF || usize_ == 0xFFFF_FFFF || local == 0xFFFF_FFFF {
+        return Err(bad("ZIP64 isn't read"));
+    }
+    if usize_ > max {
+        return Err(format!("{name} is {usize_} bytes, over the {max} read"));
+    }
+    if u32_at(zip, local) != Some(LOCAL) {
+        return Err(bad("local header"));
+    }
+    let (ln, lx) = (u16_at(zip, local + 26), u16_at(zip, local + 28));
+    let (Some(ln), Some(lx)) = (ln, lx) else { return Err(bad("local header")) };
+    let start = local + 30 + ln + lx;
+    let data = zip.get(start..start + csize).ok_or_else(|| bad("entry data"))?;
+    let out = match method {
+        0 => data.to_vec(),
+        8 => miniz_oxide::inflate::decompress_to_vec_with_limit(data, max).map_err(|e| format!("{name} doesn't inflate: {e:?}"))?,
+        m => return Err(format!("{name} is compressed with method {m}, which isn't read")),
+    };
+    if out.len() != usize_ {
+        return Err(format!("{name} inflated to {} bytes, not {usize_}", out.len()));
+    }
+    Ok(out)
 }
 
 /// The design's `document.json`: from the ZIP container, or the file itself when it is plain JSON.
