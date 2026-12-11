@@ -58,7 +58,9 @@ pub enum WorkspaceError {
     /// The design's stamp couldn't be read, or couldn't be written when adding.
     Stamp { path: ProjectPath, why: String },
     Missing(ProjectPath),
-    /// A lease change that the file's state or the lease doesn't allow. Nothing was changed on the server.
+    /// A lease change that the file's state or the lease doesn't allow. Nothing was changed on the
+    /// server, with one exception: a take-over released the lease on the other computer, and the
+    /// check-out here then failed. `why` says so, and nobody holds the lease.
     LeaseRefused { path: ProjectPath, why: String },
     Server(ServerError),
     Io(String),
@@ -327,8 +329,9 @@ pub enum LeaseSeen {
 pub enum Renewal {
     /// Still this PC's: the server moved its expiry on.
     Renewed(ProjectPath),
-    /// Free on the server, and the local copy has no edits: the check-out ended here (undone in the
-    /// web portal, or lapsed). The file is read-only at the newest version.
+    /// Free on the server, and [`Workspace::may_end_here`] is true: the local file is there, has no
+    /// edits, and isn't open in a program. The check-out ended here (undone in the web portal, or
+    /// lapsed). The file is read-only at the newest version.
     Ended(ProjectPath),
     /// Free on the server, and the local copy has edits, is open in a program, or is missing: the
     /// lease was taken back here, and the local copy is kept.
