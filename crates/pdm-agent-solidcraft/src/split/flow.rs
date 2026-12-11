@@ -125,9 +125,6 @@ pub struct SplitReport {
     /// Project paths of part items under this design's parts folder that this split did not make.
     /// They stay in the PDM.
     pub gone: Vec<String>,
-    /// Why the component data could not be read. Always None: a failed component run stops the
-    /// split before it writes anything.
-    pub components_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -886,7 +883,6 @@ fn split_with_work(
         bodies: body_reports,
         parts,
         gone,
-        components_note: None,
     })
 }
 

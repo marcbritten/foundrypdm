@@ -1223,7 +1223,6 @@ fn a_design_without_components_splits_as_before() {
         vec![bom_row("normal", 0, 1, None)],
     ));
     let report = run_split(&mut ws, &design, &cli);
-    assert_eq!(report.components_note, None);
     assert!(report.bodies.iter().all(|b| b.state == "part" && b.component.is_none()));
     let summary: Vec<(String, usize, String)> = report
         .parts
