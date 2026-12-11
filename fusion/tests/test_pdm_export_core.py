@@ -403,6 +403,13 @@ class ExportCoreTests(unittest.TestCase):
                 core.load_settings(path)
             self.assertIn(str(path), str(context.exception))
 
+    def test_settings_file_with_a_byte_order_mark(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            text = EXAMPLE_SETTINGS.read_text(encoding="utf-8")
+            path.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
+            self.assertEqual(core.load_settings(path).target, "pdm")
+
     def test_set_export_on_save_keeps_other_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "settings.json"

@@ -273,9 +273,12 @@ def parse_settings(obj: dict[str, Any], path: Path | None = None) -> Settings:
 
 
 def _read_json_object(path: Path) -> dict[str, Any]:
-    """Read a UTF-8 JSON object from the path. Raise SettingsError on failure."""
+    """Read a UTF-8 JSON object from the path. Raise SettingsError on failure.
+
+    The file can start with a byte order mark. Notepad can save one.
+    """
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         raise SettingsError(
             f"No settings file at {path}. Copy settings.example.json there and set the values."
