@@ -60,7 +60,7 @@ The add-in first writes each file under a hidden temporary name. The names start
 
 The sidecar is written before the STEP file. When the PDM agent sees the new STEP file, its sidecar already holds the file's hash. If the STEP file cannot move into place, the add-in puts the old sidecar back and shows a message. The sidecar then still matches the STEP file in the folder.
 
-The PDM agent reads the sidecar through its `export` connector (see `apps/pdm-agent/agent.example.toml`). The agent does not check in the sidecar.
+The PDM agent reads the sidecar through its `export` connector (see `apps/pdm-agent/agent.example.toml`). The agent does not check in the sidecar. At each new version, the agent keeps the design id and the Fusion version as item properties of the STEP file: `export.fusion_file_id` and `export.fusion_version`. The body list stays on the local computer.
 
 ## The read-only rule
 
