@@ -1,0 +1,64 @@
+{
+  "commands": [
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 400,
+        "width": 300,
+        "height": 19,
+        "corner": [
+          0,
+          0,
+          0
+        ],
+        "body_name": "Ell"
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 200,
+        "width": 150,
+        "height": 19,
+        "corner": [
+          200,
+          150,
+          0
+        ],
+        "operation": "cut",
+        "targets": [
+          "Ell"
+        ]
+      }
+    },
+    {
+      "command": "component.from_bodies",
+      "params": {
+        "bodies": [
+          "Ell"
+        ]
+      }
+    },
+    {
+      "command": "component.mirror",
+      "params": {
+        "components": [
+          "Ell"
+        ],
+        "plane": {
+          "origin": [
+            1000,
+            0,
+            0
+          ],
+          "normal": [
+            1,
+            0,
+            0
+          ]
+        },
+        "as": "opposite_hand"
+      }
+    }
+  ]
+}

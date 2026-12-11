@@ -1,0 +1,247 @@
+{
+  "commands": [
+    {
+      "command": "component.create",
+      "params": {
+        "name": "CompA",
+        "activate": true
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 500,
+        "width": 300,
+        "height": 19,
+        "corner": [
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "command": "component.activate",
+      "params": {
+        "component": "root"
+      }
+    },
+    {
+      "command": "component.create",
+      "params": {
+        "name": "CompB",
+        "activate": true
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 400,
+        "width": 250,
+        "height": 19,
+        "corner": [
+          1000,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "command": "component.activate",
+      "params": {
+        "component": "root"
+      }
+    },
+    {
+      "command": "component.create",
+      "params": {
+        "name": "CompC",
+        "activate": true
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 450,
+        "width": 300,
+        "height": 19,
+        "corner": [
+          0,
+          1000,
+          0
+        ],
+        "body_name": "Panel"
+      }
+    },
+    {
+      "command": "component.activate",
+      "params": {
+        "component": "root"
+      }
+    },
+    {
+      "command": "component.create",
+      "params": {
+        "name": "CompD",
+        "activate": true
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 350,
+        "width": 200,
+        "height": 19,
+        "corner": [
+          1000,
+          1000,
+          0
+        ],
+        "body_name": "Panel"
+      }
+    },
+    {
+      "command": "component.activate",
+      "params": {
+        "component": "root"
+      }
+    },
+    {
+      "command": "component.create",
+      "params": {
+        "name": "Del",
+        "activate": true
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 300,
+        "width": 300,
+        "height": 19,
+        "corner": [
+          0,
+          2000,
+          0
+        ],
+        "body_name": "DelBody"
+      }
+    },
+    {
+      "command": "component.activate",
+      "params": {
+        "component": "root"
+      }
+    },
+    {
+      "command": "occurrence.copy",
+      "params": {
+        "component": "Del",
+        "translate": [
+          1000,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "command": "occurrence.copy",
+      "params": {
+        "component": "Del",
+        "translate": [
+          2000,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "command": "component.create",
+      "params": {
+        "name": "Sub",
+        "activate": true
+      }
+    },
+    {
+      "command": "component.create",
+      "params": {
+        "name": "Leaf",
+        "parent": "Sub",
+        "activate": true
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 250,
+        "width": 150,
+        "height": 19,
+        "corner": [
+          0,
+          4000,
+          0
+        ],
+        "body_name": "LeafBody"
+      }
+    },
+    {
+      "command": "component.activate",
+      "params": {
+        "component": "root"
+      }
+    },
+    {
+      "command": "occurrence.copy",
+      "params": {
+        "component": "Sub",
+        "translate": [
+          1000,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "command": "component.create",
+      "params": {
+        "name": "Qty",
+        "activate": true
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 200,
+        "width": 100,
+        "height": 19,
+        "corner": [
+          0,
+          6000,
+          0
+        ],
+        "body_name": "QtyBody"
+      }
+    },
+    {
+      "command": "component.activate",
+      "params": {
+        "component": "root"
+      }
+    },
+    {
+      "command": "component.metadata.set",
+      "params": {
+        "component": "Qty",
+        "bom_quantity": "4"
+      }
+    },
+    {
+      "command": "selection.delete",
+      "params": {
+        "occurrences": [
+          14
+        ]
+      }
+    }
+  ]
+}

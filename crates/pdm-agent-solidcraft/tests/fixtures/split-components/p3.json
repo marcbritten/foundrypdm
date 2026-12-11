@@ -1,0 +1,281 @@
+{
+  "commands": [
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 400,
+        "width": 300,
+        "height": 19,
+        "corner": [
+          0,
+          0,
+          0
+        ],
+        "body_name": "Ell"
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 200,
+        "width": 150,
+        "height": 19,
+        "corner": [
+          200,
+          150,
+          0
+        ],
+        "operation": "cut",
+        "targets": [
+          "Ell"
+        ]
+      }
+    },
+    {
+      "command": "component.from_bodies",
+      "params": {
+        "bodies": [
+          "Ell"
+        ]
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 500,
+        "width": 300,
+        "height": 19,
+        "corner": [
+          0,
+          1000,
+          0
+        ],
+        "body_name": "Rect"
+      }
+    },
+    {
+      "command": "component.from_bodies",
+      "params": {
+        "bodies": [
+          "Rect"
+        ]
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 300,
+        "width": 200,
+        "height": 19,
+        "corner": [
+          0,
+          2000,
+          0
+        ],
+        "body_name": "Normal"
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 300,
+        "width": 200,
+        "height": 19,
+        "corner": [
+          0,
+          2500,
+          0
+        ],
+        "body_name": "Bought"
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 300,
+        "width": 200,
+        "height": 19,
+        "corner": [
+          0,
+          3000,
+          0
+        ],
+        "body_name": "Ref"
+      }
+    },
+    {
+      "command": "component.from_bodies",
+      "params": {
+        "bodies": [
+          "Normal",
+          "Bought",
+          "Ref"
+        ]
+      }
+    },
+    {
+      "command": "component.rename",
+      "params": {
+        "component": "Normal",
+        "name": "Normal"
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 600,
+        "width": 400,
+        "height": 19,
+        "corner": [
+          0,
+          4000,
+          0
+        ],
+        "body_name": "ShelfA"
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 600,
+        "width": 400,
+        "height": 19,
+        "corner": [
+          1000,
+          4000,
+          0
+        ],
+        "body_name": "ShelfB"
+      }
+    },
+    {
+      "command": "component.from_bodies",
+      "params": {
+        "bodies": [
+          "ShelfA",
+          "ShelfB"
+        ]
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 600,
+        "width": 400,
+        "height": 19,
+        "corner": [
+          0,
+          5000,
+          0
+        ],
+        "body_name": "RootPanel"
+      }
+    },
+    {
+      "command": "component.mirror",
+      "params": {
+        "components": [
+          "Ell"
+        ],
+        "plane": {
+          "origin": [
+            1000,
+            0,
+            0
+          ],
+          "normal": [
+            1,
+            0,
+            0
+          ]
+        },
+        "as": "instance"
+      }
+    },
+    {
+      "command": "component.mirror",
+      "params": {
+        "components": [
+          "Rect"
+        ],
+        "plane": {
+          "origin": [
+            1000,
+            0,
+            0
+          ],
+          "normal": [
+            1,
+            0,
+            0
+          ]
+        },
+        "as": "instance"
+      }
+    },
+    {
+      "command": "occurrence.copy",
+      "params": {
+        "component": "Normal",
+        "translate": [
+          1000,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "command": "component.metadata.set",
+      "params": {
+        "component": "Bought",
+        "bom_type": "purchased"
+      }
+    },
+    {
+      "command": "component.metadata.set",
+      "params": {
+        "component": "Ref",
+        "bom_type": "reference"
+      }
+    },
+    {
+      "command": "component.metadata.set",
+      "params": {
+        "component": "ShelfA",
+        "part_number": "SH-1"
+      }
+    },
+    {
+      "command": "component.metadata.set",
+      "params": {
+        "component": "ShelfB",
+        "part_number": "SH-2"
+      }
+    },
+    {
+      "command": "material.assign",
+      "params": {
+        "bodies": [
+          "ShelfB"
+        ],
+        "material": "Steel"
+      }
+    },
+    {
+      "command": "material.assign",
+      "params": {
+        "bodies": [
+          "RootPanel"
+        ],
+        "material": "Aluminum"
+      }
+    },
+    {
+      "command": "occurrence.bom_type",
+      "params": {
+        "occurrence": 33,
+        "bom_type": "purchased"
+      }
+    }
+  ]
+}

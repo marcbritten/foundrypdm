@@ -1,0 +1,212 @@
+{
+  "commands": [
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 500,
+        "width": 300,
+        "height": 19,
+        "corner": [
+          0,
+          0,
+          0
+        ],
+        "body_name": "Body1"
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 400,
+        "width": 200,
+        "height": 19,
+        "corner": [
+          600,
+          0,
+          0
+        ],
+        "body_name": "Body2"
+      }
+    },
+    {
+      "command": "component.from_bodies",
+      "params": {
+        "bodies": [
+          "Body1"
+        ]
+      }
+    },
+    {
+      "command": "component.from_bodies",
+      "params": {
+        "bodies": [
+          "Body2"
+        ]
+      }
+    },
+    {
+      "command": "component.rename",
+      "params": {
+        "component": "Body1",
+        "name": "PanelA"
+      }
+    },
+    {
+      "command": "component.rename",
+      "params": {
+        "component": "Body2",
+        "name": "PanelB"
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 300,
+        "width": 300,
+        "height": 19,
+        "corner": [
+          0,
+          1000,
+          0
+        ],
+        "body_name": "P1"
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 300,
+        "width": 150,
+        "height": 19,
+        "corner": [
+          400,
+          1000,
+          0
+        ],
+        "body_name": "P2"
+      }
+    },
+    {
+      "command": "component.create",
+      "params": {
+        "name": "Pair",
+        "activate": false
+      }
+    },
+    {
+      "command": "component.move_bodies",
+      "params": {
+        "bodies": [
+          "P1",
+          "P2"
+        ],
+        "component": "Pair"
+      }
+    },
+    {
+      "command": "occurrence.copy",
+      "params": {
+        "component": "Pair",
+        "translate": [
+          1500,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "command": "component.create",
+      "params": {
+        "name": "Outer",
+        "activate": true
+      }
+    },
+    {
+      "command": "component.create",
+      "params": {
+        "name": "Inner",
+        "parent": "Outer"
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 250,
+        "width": 250,
+        "height": 19,
+        "corner": [
+          0,
+          2000,
+          0
+        ],
+        "body_name": "InnerBody"
+      }
+    },
+    {
+      "command": "component.activate",
+      "params": {
+        "component": "root"
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 400,
+        "width": 300,
+        "height": 19,
+        "corner": [
+          0,
+          3000,
+          0
+        ],
+        "body_name": "Ell"
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 200,
+        "width": 150,
+        "height": 19,
+        "corner": [
+          200,
+          3150,
+          0
+        ],
+        "operation": "cut",
+        "targets": [
+          "Ell"
+        ]
+      }
+    },
+    {
+      "command": "component.from_bodies",
+      "params": {
+        "bodies": [
+          "Ell"
+        ]
+      }
+    },
+    {
+      "command": "solid.mirror",
+      "params": {
+        "bodies": [
+          "Ell"
+        ],
+        "plane": {
+          "origin": [
+            1000,
+            0,
+            0
+          ],
+          "normal": [
+            1,
+            0,
+            0
+          ]
+        },
+        "combine": false
+      }
+    }
+  ]
+}
