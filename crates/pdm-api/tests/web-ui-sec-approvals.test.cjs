@@ -44,7 +44,7 @@ test("a release sends the version on screen with its label and note, and approva
   assert.equal(h.posts.length, 1);
   const [url, body] = h.posts[0];
   assert.equal(url, "/items/item/release");
-  assert.deepEqual({ ...body }, { version_id: "v7", label: "B", note: "for the fit check" });
+  assert.deepEqual({ ...body }, { version_id: "v7", kind: "production", label: "B", note: "for the fit check" });
   assert.match(h.note(), /Where releases need approval, the approval releases v7 with the label and note entered here\. An empty label gets the next label, and an empty note gets the approver's note\./);
   assert.doesNotMatch(h.note(), /not kept/);
   assert.equal(h.notices.at(-1)[0], "Sent for approval. Approval releases v7 as revision B.");
@@ -54,6 +54,6 @@ test("an empty label is sent as no label, and the message says the next label is
   const h = releaseHarness({ label: "", note: "" });
   await h.ctx.releaseItem();
   const [, body] = h.posts[0];
-  assert.deepEqual({ ...body }, { version_id: "v7", label: null, note: null });
+  assert.deepEqual({ ...body }, { version_id: "v7", kind: "production", label: null, note: null });
   assert.equal(h.notices.at(-1)[0], "Sent for approval. Approval releases v7 with the next revision label.");
 });

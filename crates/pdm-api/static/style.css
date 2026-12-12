@@ -111,6 +111,8 @@ input:focus, select:focus, textarea:focus { outline:none; border-color:var(--acc
 .hidden { display:none !important; }
 .muted { color:var(--dim); }
 .mono { font-family:var(--font-mono); font-size:var(--fs-sm); }
+table.snapshot { margin:6px 0 0; font-size:var(--fs-sm); }
+table.snapshot td { padding:2px 8px 2px 0; }
 /* Numbers people compare down a column (guideline Y6): same-width digits, right-aligned. */
 .num { font-variant-numeric:tabular-nums; text-align:right; }
 /* A select with a long option stays inside its row on narrow screens and at larger text sizes. */

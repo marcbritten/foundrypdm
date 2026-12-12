@@ -8,11 +8,15 @@
 //!   uploads with the version it started from (the server refuses a stale base), and makes the
 //!   file read-only again.
 //! - **Undo check-out** gives the lease back. Local changes are kept unless asked to discard them. A discard first moves the changed file to `.pdm-agent/recovered/<UTC time>/<project path>`.
+//! - **Export files** (a connector with a sidecar) are saved when their sidecar names their
+//!   SHA-256. Their design check reads the sidecar. A check-in note names the program's version.
+//!   Each new version keeps the sidecar's design and version as item properties.
 //!
 //! The read-only attribute is a hint for the user and the programs. The lock is the server's
 //! lease and its stale-base check.
 
 use crate::connector::{OpenDocument, Operation};
+use crate::export::{SidecarRead, SidecarSpec, property_key, property_text, property_value};
 use crate::fsutil::{replace_file, replace_file_keeping_old, set_read_only};
 use crate::hash::{sha256_bytes, sha256_file};
 use crate::lock::{LockConvention, LockState, now_secs};
@@ -222,6 +226,9 @@ pub fn saved_check(registry: &mut Registry, file: &Path) -> SavedCheck {
         return SavedCheck::CantTell("no connector handles this file type".into());
     };
     let id = c.info().id.clone();
+    if let Some(spec) = c.sidecar() {
+        return sidecar_saved(&id, &spec, file);
+    }
     let lock = c.lock_convention().map(|conv| conv.read(&conv.lock_for(file)));
     let documents = if c.operations().contains(&Operation::OpenDocuments) {
         c.open_documents().map_err(|e| format!("{id}: {e}"))
@@ -240,6 +247,23 @@ pub fn saved_check(registry: &mut Registry, file: &Path) -> SavedCheck {
         other_windows: other_windows.as_deref(),
     };
     judge_saved(file, &view, now_secs())
+}
+
+/// The saved check of a file whose program writes a sidecar: saved when the sidecar names the file's SHA-256.
+fn sidecar_saved(id: &str, spec: &SidecarSpec, file: &Path) -> SavedCheck {
+    let name = spec.file_name_for(file);
+    let sha = match sha256_file(file) {
+        Ok((sha, _)) => sha,
+        Err(e) => return SavedCheck::CantTell(format!("{}: {e}", file.display())),
+    };
+    match spec.read(file, &sha) {
+        SidecarRead::Matches { .. } => SavedCheck::Saved,
+        SidecarRead::Missing => {
+            SavedCheck::CantTell(format!("{id}: no sidecar file {name} is beside it, so the agent cannot tell that the export is complete"))
+        }
+        SidecarRead::Stale => SavedCheck::CantTell(format!("{id}: its sidecar file {name} is for other content, so the export may not be complete")),
+        SidecarRead::Unreadable(why) => SavedCheck::CantTell(format!("{id}: its sidecar file {name} does not read ({why})")),
+    }
 }
 
 /// What the agent knows about one file in its program, for [`judge_saved`].
@@ -345,6 +369,10 @@ pub struct Workspace<'s> {
     /// The design stamp key and the connectors' stamp readers and writers ([`crate::stamp`]).
     stamp_key: Option<String>,
     stamps: Vec<Arc<dyn DesignStamp>>,
+    /// The sidecar settings of the export types ([`crate::export`]).
+    sidecars: Vec<SidecarSpec>,
+    /// Problems that did not stop a flow, for the caller to show ([`Workspace::take_warnings`]).
+    warnings: Vec<String>,
     /// The design property readers and writers ([`design_props`]). Empty when the step is off.
     design_props: Vec<Arc<dyn DesignProperties>>,
 }
@@ -418,6 +446,8 @@ impl<'s> Workspace<'s> {
             last_renewal: None,
             stamp_key: None,
             stamps: Vec::new(),
+            sidecars: Vec::new(),
+            warnings: Vec::new(),
             design_props: Vec::new(),
         })
     }
@@ -600,6 +630,11 @@ impl<'s> Workspace<'s> {
         self.stamps = stamps;
     }
 
+    /// Read the sidecar files of these export types (from [`Registry::sidecars`]): for the design record, the design check and the check-in note.
+    pub fn set_sidecars(&mut self, sidecars: Vec<SidecarSpec>) {
+        self.sidecars = sidecars;
+    }
+
     /// The key and the stamp reader and writer for `path`'s type, when it is stamped.
     fn stamper(&self, path: &ProjectPath) -> Option<(String, Arc<dyn DesignStamp>)> {
         let key = self.stamp_key.clone()?;
@@ -610,6 +645,49 @@ impl<'s> Workspace<'s> {
     /// Whether files like `path` get the PDM's design stamp.
     pub fn stamps(&self, path: &ProjectPath) -> bool {
         self.stamper(path).is_some()
+    }
+
+    /// The problems since the last call that did not stop a flow, such as an item property that
+    /// was not written after a check-in. The caller shows them to the user.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    /// The sidecar settings for `path`'s type.
+    fn sidecar_for(&self, path: &ProjectPath) -> Option<&SidecarSpec> {
+        let ext = path.file_name().rsplit_once('.')?.1.to_ascii_lowercase();
+        self.sidecars.iter().find(|s| s.extensions.contains(&ext))
+    }
+
+    /// For an export type whose sidecar names the design: the design that the local sidecar names for content `sha256`.
+    /// `None` when the type has no such sidecar. `Some(None)` when no matching sidecar names a design.
+    fn sidecar_design(&self, path: &ProjectPath, sha256: &str) -> Option<Option<String>> {
+        let spec = self.sidecar_for(path)?;
+        spec.design_field.as_ref()?;
+        match spec.read(&self.local_path(path), sha256) {
+            SidecarRead::Matches { design: Some(id), .. } => Some(Some(id)),
+            _ => Some(None),
+        }
+    }
+
+    /// The stamp in the local copy of `path`, as a record.
+    fn design_of_local(&self, path: &ProjectPath) -> DesignRecord {
+        if self.sidecar_for(path).is_some_and(|s| s.design_field.is_some()) {
+            let Ok((sha, _)) = sha256_file(&self.local_path(path)) else {
+                return DesignRecord::Unknown;
+            };
+            return match self.sidecar_design(path, &sha) {
+                Some(Some(id)) => DesignRecord::Stamped(id),
+                _ => DesignRecord::Unknown,
+            };
+        }
+        match self.stamper(path) {
+            Some((key, stamp)) => match std::fs::read(self.local_path(path)) {
+                Ok(bytes) => stamp.read(&bytes, &key).into(),
+                Err(_) => DesignRecord::Unknown,
+            },
+            None => DesignRecord::Unknown,
+        }
     }
 
     /// Write `id` into the local design and check it reads back.
@@ -627,6 +705,9 @@ impl<'s> Workspace<'s> {
     /// Refuse a check-in of a file that isn't the design its base version is: stamped as another
     /// design, or with no stamp when the base had one, or with a stamp that doesn't read.
     fn check_design(&self, path: &ProjectPath, lf: &LocalFile, bytes: &[u8]) -> Result<()> {
+        if let Some(now) = self.sidecar_design(path, &sha256_bytes(bytes)) {
+            return self.check_export_design(path, lf, now);
+        }
         let Some((key, stamp)) = self.stamper(path) else { return Ok(()) };
         let base = match &lf.design {
             // Recorded before stamps were read: read the base version itself.
@@ -656,6 +737,67 @@ impl<'s> Workspace<'s> {
         }
     }
 
+    /// The design check of an export file: the design its sidecar names against the version it started from.
+    /// Two sources name the base's design: the item property (written at each new version) and this
+    /// computer's record. The check passes when either names the sidecar's design. With neither, nothing is compared.
+    fn check_export_design(&self, path: &ProjectPath, lf: &LocalFile, now: Option<String>) -> Result<()> {
+        let refuse = |why: String| -> Result<()> { Err(WorkspaceError::OtherDesign { path: path.clone(), why }) };
+        let mut known = Vec::new();
+        if let DesignRecord::Stamped(a) = &lf.design {
+            known.push(a.clone());
+        }
+        known.extend(self.item_design(path, &lf.item));
+        if known.is_empty() {
+            return Ok(());
+        }
+        match now {
+            Some(b) if known.contains(&b) => Ok(()),
+            Some(b) => {
+                let other = self
+                    .state
+                    .files
+                    .values()
+                    .find(|f| f.path.key() != path.key() && f.design == DesignRecord::Stamped(b.clone()))
+                    .map(|f| format!("its sidecar names the design of {}", f.path));
+                refuse(other.unwrap_or_else(|| format!("its sidecar names another design ({b})")))
+            }
+            None => refuse("no sidecar file names its design, and the version it started from had one".into()),
+        }
+    }
+
+    /// The design that the item's property names, for an export type whose sidecar names one.
+    /// `None` when the property is not there or does not read.
+    fn item_design(&self, path: &ProjectPath, item: &str) -> Option<String> {
+        let field = self.sidecar_for(path)?.design_field.clone()?;
+        let properties = self.server.properties(item).ok()?;
+        property_text(properties.get(&property_key(&field))?)
+    }
+
+    /// Keep the sidecar's design and version as properties of `item`, after a new version made of
+    /// `bytes`. The version is already in the PDM, so a property that is not written is a warning.
+    fn write_export_properties(&mut self, path: &ProjectPath, item: &str, number: u32, bytes: &[u8]) {
+        let Some(spec) = self.sidecar_for(path).cloned() else { return };
+        let SidecarRead::Matches { design, version } = spec.read(&self.local_path(path), &sha256_bytes(bytes)) else { return };
+        for (field, value) in [(spec.design_field, design), (spec.version_field, version)] {
+            let (Some(field), Some(value)) = (field, value) else { continue };
+            let key = property_key(&field);
+            if let Err(e) = self.server.set_property(item, &key, &property_value(&value)) {
+                self.warnings.push(format!("{path} is version {number} in the PDM, but its item property {key} was not written: {e}"));
+            }
+        }
+    }
+
+    /// The check-in note for an export file: the program's version of the design, from a sidecar that matches `bytes`.
+    fn export_note(&self, path: &ProjectPath, bytes: &[u8]) -> Option<String> {
+        let spec = self.sidecar_for(path)?;
+        let field = spec.version_field.clone()?;
+        let local = self.local_path(path);
+        match spec.read(&local, &sha256_bytes(bytes)) {
+            SidecarRead::Matches { version: Some(v), .. } => Some(format!("{field}: {v}, from the sidecar file {}", spec.file_name_for(&local))),
+            _ => None,
+        }
+    }
+
     /// For `checkin --other-design`: take the local file as the next version of `path`'s design
     /// even though its stamp differs, by writing the item's design id into it (a new one when the
     /// item had none). A person's explicit choice, so never offered to MCP clients.
@@ -663,6 +805,11 @@ impl<'s> Workspace<'s> {
         let lf = self.state.get(path).cloned().ok_or_else(|| WorkspaceError::NotInPdm(path.clone()))?;
         if !lf.checked_out {
             return Err(WorkspaceError::NotCheckedOut(path.clone()));
+        }
+        if self.sidecar_for(path).is_some_and(|s| s.design_field.is_some()) {
+            let design = self.design_of_local(path);
+            self.state.put(LocalFile { design, ..lf });
+            return self.save_state();
         }
         let Some((key, stamp)) = self.stamper(path) else { return Ok(()) };
         let base = match &lf.design {
@@ -759,10 +906,15 @@ impl<'s> Workspace<'s> {
     /// design stamp it carries.
     fn record(&mut self, path: &ProjectPath, version: &Version, checked_out: bool) {
         let bytes = std::fs::read(self.local_path(path)).ok();
-        let design = match (self.stamper(path), bytes.as_deref()) {
-            (Some((key, stamp)), Some(bytes)) => stamp.read(bytes, &key).into(),
-            _ => DesignRecord::Unknown,
-        };
+        let mut design = self.design_of_local(path);
+        // An export's sidecar names only the content this computer exported. After a download, the
+        // sidecar does not match, so the item keeps the design that its record knew.
+        if design == DesignRecord::Unknown
+            && self.sidecar_for(path).is_some_and(|s| s.design_field.is_some())
+            && let Some(old) = self.state.get(path).filter(|lf| lf.item == version.item)
+        {
+            design = old.design.clone();
+        }
         let properties = self.recorded_properties(path, bytes.as_deref());
         self.state.put(LocalFile {
             path: path.clone(),
@@ -806,6 +958,7 @@ impl<'s> Workspace<'s> {
         let bytes = std::fs::read(&local)?;
         let item = self.server.add(path, &bytes, &self.holder, &[])?;
         self.record(path, &item.current, false);
+        self.write_export_properties(path, &item.id, item.current.number, &bytes);
         set_read_only(&local, true)?;
         self.save_state()?;
         Ok((item, note))
@@ -1075,8 +1228,12 @@ impl<'s> Workspace<'s> {
             return Ok(CheckedIn { result: CheckIn::Unchanged, properties });
         }
         self.check_design(path, &lf, &bytes)?;
-        let version = self.server.check_in(&lf.item, &lf.version, &bytes, &self.holder, &[], keep)?;
+        let version = match self.export_note(path, &bytes) {
+            Some(note) => self.server.check_in_noted(&lf.item, &lf.version, &bytes, &self.holder, &[], keep, &note)?,
+            None => self.server.check_in(&lf.item, &lf.version, &bytes, &self.holder, &[], keep)?,
+        };
         self.record(path, &version, keep);
+        self.write_export_properties(path, &lf.item, version.number, &bytes);
         if !keep {
             set_read_only(&local, true)?;
         }

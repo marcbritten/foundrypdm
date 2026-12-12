@@ -18,7 +18,7 @@ Base URL in the dev image: `http://<host>:8080`.
 - `GET /capabilities`: public. `{ api, version, features }`. `api` is the API version, an integer (now `1`).
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
   that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
-  `events_stream`, `item_paths`, `laser_nests`, `lease_holders`, `nc_programs`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list.
+  `events_stream`, `item_paths`, `laser_nests`, `lease_holders`, `nc_programs`, `preliminary_release`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org, password_min_length }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -123,6 +123,7 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
 - `GET /projects/{id}/items` → `{ items: [ItemSummary] }`. **ItemSummary** includes
   `part_number`, `description`, `classification`, `lifecycle_state`, `doc_id`, `head_version_seq`,
   `head_version`, `head_revision`, `latest_revision`, `modified_by`, `locked_by`, and (new) `filename`, `mime_type`.
+  `latest_revision` is the label of the latest production release. Preliminary releases are left out.
 - `GET /items/lookup?ids=<id>,<id>,…` → `{ items: [ItemSummary] }`: up to 100 items of the caller's organization
   by id, archived items included, in part number order. Ids that name no item of the organization are left out.
   More than 100 ids, or an id that is not a UUID, gives `400`.
@@ -182,26 +183,39 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
 - `POST /cam-projects/{id}/events` (editor) takes `{ id, event, item_id, file_version_id, sha256, inputs?, warnings?, happened_at }` → `{ event, duplicate }`. `event` is `built` or `refreshed`. `id` is a UUID the client makes. `item_id` must be the item of the project's setup, and `file_version_id` must be a version of that item whose digest is `sha256`. `inputs` and `warnings` take the same shape and limits as an NC program's. `happened_at` is Unix seconds, from 2020-01-01 and at most one day ahead of the server time. A `refreshed` event moves the setup's `file_version_id` to the event's version, in the same transaction. A new row adds a `cam_project.built` or `cam_project.refreshed` audit event and answers `duplicate: false`. A resent `id` for the same project answers the stored row with `duplicate: true`. An `id` held by another project or organization answers `409 id_taken`. A version of another item or a wrong digest answers `422`. `404` for an unknown project or one of another organization.
 - `GET /cam-projects/{id}/events` (any signed-in user) → `{ events }`. The events, newest `happened_at` first. Each event has `id`, `cam_project_id`, `event`, `item_id`, `file_version_id`, `sha256`, `inputs`, `warnings`, `by_user`, `happened_at`, `received_at` and `outdated`. `outdated` is true when the item has a newer version than the event's version, or an input has a newer version than its pinned one. `404` for an unknown project.
 - `GET /items/{id}/properties`, `PUT /items/{id}/properties/{key}`.
-- `POST /items/{id}/release` `{ version_id?, label?, note?, assignee_ids? }` → `{ revision }`. No label (or a blank one)
-  takes the next label. A version gets one revision label: releasing or asking to release a version that has one
-  is 409, and so is a second pending approval request for the same version.
-- `GET /items/{id}/revisions` → `{ revisions }` in release order. `GET /items/{id}/revisions/next` → `{ label }`: the
-  label a release with no label gets now (after the latest release, A to Z then AA, skipping labels in use and
-  labels that pending approval requests ask for).
-  `version_id` is the version the caller means to release. If it is no longer the newest version,
-  the answer is `409` and nothing is released. A `version_id` that is not one of the item's versions
-  gets `404`. When releases need approval, the answer is
-  `{ status: "pending_approval", approval_request }` and the request keeps the version, label and
-  note. A label that the item already has, or that a pending request already asks for, gets `409`.
-  Approving the request (`POST /approvals/{id}/decide`) releases that version with that label and
-  note. Rejecting it moves the item from review back to WIP. A request without them (made by an
-  older server or by `POST /approvals`) releases the newest version with the next label and the
-  approver's note. The decision and the release are one step: if the release fails, the
-  request stays pending and the item does not change.
+- `POST /items/{id}/release` `{ version_id?, label?, note?, assignee_ids?, kind? }` → `{ revision }`. No label (or a blank one)
+  takes the next label. `kind` is `production` (the default) or `preliminary`. Any other text gets `400`.
+  A preliminary release gets the next label P1, P2 and so on. The number counts over the life of the item, so the labels can run P1, P2, A, P3, B. The next production label follows production labels only.
+  A typed production label of the form P and a number (P1, P01) gets `400` with reason `label_kind`. A typed preliminary label must have the form P and a number with no leading zero, and otherwise gets `400` with reason `label_kind`.
+  A version gets at most one preliminary release and one production release. A production release ends it: a second release of either kind is `409`. A second pending approval request for the same version is `409`, as before.
+  A preliminary release does not change the item's `lifecycle_state`. A production release sets `released`, as before.
+  A production release may name, in `version_id`, an older version that has a preliminary release. It releases that version, the version that was sent out for approval, also when a newer version exists. Any other version that is not the newest gets `409`.
+  A production release of a version gets `409` when a newer version already has a production release. This also applies to the approve of an older pending request: before this change that approve released the older version. Reject that request.
+- `GET /items/{id}/revisions` → `{ revisions }` in release order. The list holds both kinds. Each revision has `kind` (`production` or `preliminary`) and `snapshot`: the item's
+  `part_number`, `description` and `properties` (each `{ key, value_type, value }`, sorted by key) at the release.
+  A release made before snapshots has `snapshot: null`. No route changes a snapshot.
+  `GET /items/{id}/revisions/next?kind=` → `{ label, kind }`. Without `kind` it gives the next production label.
+  `?kind=preliminary` gives the next P label. It is the label that a release with no label gets now (after the latest
+  production release, A to Z then AA, skipping labels in use and labels that pending approval requests ask for). `version_id`
+  is the version the caller means to release. If it is no longer the newest version, the answer is `409` and
+  nothing is released, except for a production release of a version with a preliminary release (see above). A `version_id` that is not one of the item's versions gets `404`. When releases need
+  approval, the answer is `{ status: "pending_approval", approval_request }` and the request keeps the version,
+  label and note. A label that the item already has, or that a pending request already asks for, gets `409`.
+  Approving the request (`POST /approvals/{id}/decide`) releases that version with that label and note. Rejecting
+  it moves the item from review back to WIP. A request without them (made by an older server or by
+  `POST /approvals`) releases the newest version with the next label and the approver's note. The decision and the
+  release are one step: if the release fails, the request stays pending and the item does not change. Every request
+  with an item stores the item's values when it is made (`release_snapshot` in `GET /approvals`), also a request
+  made by `POST /approvals`, and the release keeps those values. If the values change before the decision, an
+  approve answers `409` with reason `release_values_changed` and changes nothing. Reject the request, then ask
+  again. A request made before snapshots releases the values at approval.
+- `require_approval_on_release` applies to both kinds. `GET /approvals` gives `release_kind` for each request. A preliminary request puts the item in review, as a production request does. For a preliminary request, approve and reject give the item the state that it had before the request. If another release request for the item is still pending, the item stays in review.
+- The `item.released` outbox row and the `item.release` audit event carry `kind`. So do the `approval.requested`
+  outbox row and the `item.release_requested` audit event of a release that needs approval.
 - `GET /items/{id}/revisions/{label}/blob` streams the original bytes of the version pinned to
   the released label, with the same digest header as the version download. Encode the label as
   one path segment. The route requires access to the item and returns `404` for unreleased labels,
-  including pending approvals.
+  including pending approvals. It serves a preliminary label too.
 
 ### External IDs (outside systems)
 
@@ -225,7 +239,7 @@ A `POST /projects` with `external_ids` is safe to retry. When the IDs already na
 - `DELETE /projects/{id}`: hard-deletes the project and its items. Needs the role that `PDM_HARD_DELETE_ROLE` names: editor by default, or admin. A lower role gets 403.
 - `DELETE /items/{id}`: hard-deletes the item and its versions. Needs the role that `PDM_HARD_DELETE_ROLE` names: editor by default, or admin. A lower role gets 403.
 - `DELETE /projects/{id}/external-ids/{system}` → `{ project }`. Needs the editor role. Removes the ID value for the system name. `404` when the project is not in the organization or has no ID value for that system name.
-- `GET /projects/{id}/releases?include_archived=` → `{ releases }`. Any member. The reply has one row for each item that has a release, with the item's latest released revision. Items without a release are left out. Archived items are left out unless `include_archived=true`. `404` for another organization's project. Each row has these objects:
+- `GET /projects/{id}/releases?include_archived=` → `{ releases }`. Any member. The reply has one row for each item that has a release, with the item's latest production release. Items without a release are left out. Preliminary releases are left out. Archived items are left out unless `include_archived=true`. `404` for another organization's project. Each row has these objects:
   - `item`: `id`, `part_number`, `description`, `lifecycle_state`, `archived_at`.
   - `revision`: `id`, `label`, `released_at`, `release_note`, `released_by`, `released_by_name`.
   - `version`: `id`, `seq`, `version`, `revision`.

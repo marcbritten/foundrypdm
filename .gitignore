@@ -13,3 +13,5 @@ docker/.build-tag
 *.key
 *.p12
 *.pfx
+# Python caches from the Fusion add-in tests.
+__pycache__/

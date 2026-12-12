@@ -957,6 +957,8 @@ function openModal(title, fields, submit, extraHtml, into){
         const isObj = typeof o === "object" && o !== null;
         op.value = isObj ? o.value : o; op.textContent = isObj ? o.label : o; el.appendChild(op); }
       if (f.value !== undefined) el.value = f.value;
+      // A field can react to a change of its own value, for example to fill another field.
+      if (f.onChange) el.addEventListener("change", () => f.onChange(el.value, inputs));
       div.appendChild(el); body.appendChild(div); inputs[f.id] = el;
     }
     const err = document.createElement("div"); err.className = "modal-err"; err.id = uid + "-err";
@@ -2535,16 +2537,34 @@ function feed(events, max){
 }
 
 // ── approvals (shared by dashboard widget, approval center, detail) ─────
+// The approval requests the lists show, by id, so the decision dialog can show what a request releases.
+const APPR_SEEN = {};
 async function decideApproval(id, decision){
   const approve = decision === "approve";
-  const f = await openModal(approve ? "Approve release" : "Reject release",
+  const a = APPR_SEEN[id];
+  const prelim = !!a && a.release_kind === "preliminary";
+  let extra;
+  if (approve){
+    if (a && a.release_snapshot){
+      extra = "<p class='modal-note'>Approving releases these values:</p>" +
+        snapshotTable(a.release_snapshot);
+    } else if (a){
+      extra = "<p class='modal-note'>This request has no stored values. " +
+        "The release keeps the values at approval.</p>";
+    }
+  }
+  if (prelim) extra = "<p class='modal-note'>This request asks for a preliminary release. The item keeps the state that it had before the request.</p>" + (extra || "");
+  const title = prelim
+    ? (approve ? "Approve preliminary release" : "Reject preliminary release")
+    : (approve ? "Approve release" : "Reject release");
+  const f = await openModal(title,
     [{ id:"note", label:"Note (optional)", type:"textarea",
        placeholder: approve ? "e.g. meets the release criteria" : "e.g. the hole positions are wrong" }],
     { label: approve ? "Approve" : "Reject", busyLabel: approve ? "Approving…" : "Rejecting…",
-      onSubmit: v => api("POST", "/approvals/" + id + "/decide", { decision, note: v.note || null }) });
+      onSubmit: v => api("POST", "/approvals/" + id + "/decide", { decision, note: v.note || null }) }, extra);
   if (!f) return;
   // The approval leaves the list in place; the release itself happens on the item's page.
-  if (approve) toast("Approved. The item is released.", "ok");
+  if (approve) toast(prelim ? "Approved. The preliminary release is made." : "Approved. The item is released.", "ok");
   ALLITEMS = [];
   CUR_RELOAD && CUR_RELOAD();
   refreshApprovalsBadge();
@@ -5006,15 +5026,19 @@ function collabChips(){
 function apprMiniTable(list){
   if (!list.length) return "<div class='empty'>Nothing waits for you. Approval requests that you made or that name you appear here.</div>";
   return "<table><thead><tr><th>Item</th><th>Requested by</th><th>Since</th><th></th></tr></thead><tbody>" +
-    list.map(a => "<tr class='clickable' data-aid='" + a.id + "'>" +
-      "<td class='mono'>" + esc(a.item_part_number || "no item") + "</td>" +
+    list.map(a => {
+      APPR_SEEN[a.id] = a;
+      return "<tr class='clickable' data-aid='" + a.id + "'>" +
+      "<td class='mono'>" + esc(a.item_part_number || "no item") +
+      (a.release_kind === "preliminary" ? " <span class='dim'>preliminary</span>" : "") + "</td>" +
       "<td class='muted'>" + esc(a.requested_by_name || "—") + "</td>" +
       "<td class='muted'>" + fmtTime(a.created_at) + "</td>" +
       "<td style='white-space:nowrap'>" +
       (isRole("editor") ?
         "<button class='small' data-ap='" + a.id + "'>Approve</button> " +
         "<button class='small' data-rj='" + a.id + "'>Reject</button>" : "") +
-      "</td></tr>").join("") +
+      "</td></tr>";
+    }).join("") +
     "</tbody></table>";
 }
 // The words people see for the worker's job kinds. An unknown kind shows in plain words (humanize).
@@ -6623,6 +6647,7 @@ function apprFullTable(list){
   return "<table><thead><tr><th>Item</th><th>Requester</th><th>Assignees</th>" +
     "<th>Status</th><th>Since</th><th></th></tr></thead><tbody>" +
     list.map(a => {
+      APPR_SEEN[a.id] = a;
       const requester = a.requested_by_name ||
         (UMAP[a.requested_by] ? (UMAP[a.requested_by].display_name || UMAP[a.requested_by].email) : "—");
       const assignees = (a.assignees || [])
@@ -6634,7 +6659,8 @@ function apprFullTable(list){
       return "<tr class='clickable' data-aid='" + a.id + "'>" +
         "<td>" + (a.item_part_number ?
           "<span class='mono'>" + esc(a.item_part_number) + "</span>" :
-          "<span class='dim'>no item</span>") + "</td>" +
+          "<span class='dim'>no item</span>") +
+        (a.release_kind === "preliminary" ? " <span class='dim'>preliminary</span>" : "") + "</td>" +
         "<td class='muted'>" + esc(requester) + "</td>" +
         "<td class='muted'>" + esc(assignees) +
           (mine && a.status === "pending" ? " <span class='dim' style='font-size:var(--fs-sm)'>(you)</span>" : "") + "</td>" +
@@ -10233,8 +10259,11 @@ async function restoreVersion(vv){
 }
 
 // ── revisions tab / release ──
-// The server picks the next label (A to Z, then AA, after the latest release) and allows one
-// label per version, so the dialog asks the server and stops early for a released version.
+// The kind of a release. Releases from older servers have none and are production releases.
+function releaseKindOf(r){ return r && r.kind === "preliminary" ? "preliminary" : "production"; }
+// The server picks the next label (A to Z, then AA, after the latest release). A version can have one
+// preliminary release and one production release. The dialog asks for both kinds and stops early only
+// for a version with a production release.
 async function releaseItem(){
   // A second click while the label loads or the dialog is open does nothing.
   if (releaseItem.busy) return;
@@ -10246,7 +10275,7 @@ async function releaseItemNow(){
   const id = DETAIL.id;
   const head = DETAIL.data.head_version;
   if (!head){ toast("Check in a version first", "err"); return; }
-  const done = (DETAIL.revs || []).find(r => r.version_id === head.id);
+  const done = (DETAIL.revs || []).find(r => r.version_id === head.id && releaseKindOf(r) === "production");
   if (done){
     // The page may be old: a newer version gets the usual "checked in after" banner instead.
     const now = (await api("GET", "/items/" + id).catch(() => ({}))).head_version;
@@ -10260,21 +10289,36 @@ async function releaseItemNow(){
     toast("v" + head.seq + " is already released as revision " + done.label + ". Check in a new version, then release that version.", "err");
     return;
   }
-  let next = "";
-  try { next = (await api("GET", "/items/" + id + "/revisions/next")).label || ""; }
+  const next = { production: "", preliminary: "" };
+  try { next.production = (await api("GET", "/items/" + id + "/revisions/next")).label || ""; }
   catch(e){}   // an empty label still gets the next label from the server
+  try { next.preliminary = (await api("GET", "/items/" + id + "/revisions/next?kind=preliminary")).label || ""; }
+  catch(e){}   // an empty label still gets the next P label from the server
   // Say exactly which version is released; the server releases the head at that moment.
   const lock = DETAIL.data.lock;
   const unresolved = await unresolvedWarningHTML(head);
+  const prelim = (DETAIL.revs || []).find(r => r.version_id === head.id && releaseKindOf(r) === "preliminary");
+  const kindNote = (prelim ? "<br>v" + esc(head.seq) + " has preliminary release " + esc(prelim.label) +
+    ". A production release of v" + esc(head.seq) + " is possible." : "") +
+    "<br>A preliminary release sends v" + esc(head.seq) + " out for approval. It gets the next P label and does not mark the item released.";
   const note = unresolved + "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
     esc(head.author_name || "someone") + " at " + clockTime(head.committed_at) + "." +
     (lock ? "<br><span style='color:var(--warn)'>This item is " + esc(lockSummary(lock)) +
       ". If a newer version is checked in first, this release stops so you can look at it.</span>" : "") +
     "<br>Where releases need approval, the approval releases v" + head.seq +
     " with the label and note entered here. An empty label gets the next label, " +
-    "and an empty note gets the approver's note.</div>";
+    "and an empty note gets the approver's note." + kindNote + "</div>";
+  // The label follows the release kind until the user types a label of their own.
+  let filled = next.production;
   const f = await openModal("Release revision", [
-    { id:"label", label:"Revision label", value: next },
+    { id:"kind", label:"Release kind", type:"select", value:"production", options:[
+      { value:"production", label:"Production release" }, { value:"preliminary", label:"Preliminary release" } ],
+      onChange: (v, inputs) => {
+        if (inputs.label.value !== filled && inputs.label.value !== "") return;
+        filled = next[v] || "";
+        inputs.label.value = filled;
+      } },
+    { id:"label", label:"Revision label", value: next.production },
     { id:"note", label:"Release note", placeholder:"optional" }
   ], { label:"Release v" + head.seq, busyLabel:"Releasing…", onSubmit: async f => {
     // A refusal (a label in use) stays in the dialog with what was typed. A newer version
@@ -10287,11 +10331,18 @@ async function releaseItemNow(){
       return;
     }
     const r = await api("POST", "/items/" + id + "/release",
-      { version_id: head.id, label: f.label || null, note: f.note || null });
+      { version_id: head.id, kind: f.kind || "production", label: f.label || null, note: f.note || null });
+    const preliminary = f.kind === "preliminary";
     if (r.status === "pending_approval"){
-      toast("Sent for approval. Approval releases v" + head.seq +
-        (f.label ? " as revision " + f.label : " with the next revision label") + ".", "ok", 8000);
+      toast(preliminary
+        ? "Sent for approval. Approval makes a preliminary release of v" + head.seq +
+          (f.label ? " as revision " + f.label : " with the next P label") + "."
+        : "Sent for approval. Approval releases v" + head.seq +
+          (f.label ? " as revision " + f.label : " with the next revision label") + ".", "ok", 8000);
       DETAIL.tab = "overview";
+    } else if (preliminary){
+      toast("Preliminary release " + (r.revision ? r.revision.label : "") + " made", "ok");
+      DETAIL.tab = "revisions";
     } else {
       toast("Released as revision " + (r.revision ? r.revision.label : ""), "ok");
       DETAIL.tab = "revisions";
@@ -10301,28 +10352,103 @@ async function releaseItemNow(){
   // Redrawn once the dialog has closed and given focus back, so the redraw keeps that focus.
   if (f && CUR_RELOAD) CUR_RELOAD();
 }
+// The values a release snapshot holds, as a small table: part number, description, then each property.
+function snapshotTable(s){
+  const val = v => v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+  const rows = [
+    "<tr><td class='muted'>Part number</td><td><span class='mono'>" + esc(s.part_number) + "</span></td></tr>",
+    "<tr><td class='muted'>Description</td><td>" + esc(s.description) + "</td></tr>"
+  ].concat((s.properties || []).map(p =>
+    "<tr><td class='mono muted'>" + esc(p.key) + "</td><td>" + esc(val(p.value)) + "</td></tr>"));
+  return "<table class='snapshot'><tbody>" + rows.join("") + "</tbody></table>";
+}
+
+// The Values cell of a revision: the values it released, or "not recorded" for a release made
+// before releases kept them.
+function revisionValuesCell(r){
+  if (!r || r.snapshot == null) return "<span class='dim'>not recorded</span>";
+  return "<details><summary>Show values</summary>" + snapshotTable(r.snapshot) + "</details>";
+}
+
+// The Release kind cell: Production, or Preliminary for a release that was sent out for approval.
+function revisionKindCell(r){
+  return releaseKindOf(r) === "preliminary" ? "<span class='state draft'>Preliminary</span>" : "Production";
+}
+// A preliminary release can become the production release of the same version, unless that version
+// already has a production release. Only editors release, and not on an archived item.
+function canPromote(r, revs){
+  if (releaseKindOf(r) !== "preliminary") return false;
+  const list = revs || [];
+  const vs = (DETAIL.data && DETAIL.data.versions) || [];
+  const seqOf = id => { const v = vs.find(x => x.id === id); return v ? v.seq : 0; };
+  if (list.some(x => x.version_id === r.version_id && releaseKindOf(x) === "production")) return false;
+  // The server refuses a promotion while a production release sits on a newer version.
+  const mine = seqOf(r.version_id);
+  if (list.some(x => releaseKindOf(x) === "production" && seqOf(x.version_id) > mine)) return false;
+  if (!isRole("editor")) return false;
+  return !(DETAIL.data && DETAIL.data.item && DETAIL.data.item.archived_at);
+}
+// Releases the version of a preliminary release as a production release. It can be an older version:
+// the version that went out for approval is the version that is released.
+async function promoteRevision(r){
+  if (promoteRevision.busy) return;
+  promoteRevision.busy = true;
+  try {
+    const id = DETAIL.id;
+    const head = DETAIL.data.head_version;
+    const vv = (DETAIL.data.versions || []).find(v => v.id === r.version_id);
+    const seq = vv ? vv.seq : "";
+    let next = "";
+    try { next = (await api("GET", "/items/" + id + "/revisions/next")).label || ""; }
+    catch(e){}   // an empty label still gets the next label from the server
+    let note = "<div class='modal-note'>Releases v" + esc(seq) + ", the version of preliminary release " + esc(r.label) + ", as a production release.";
+    if (head && head.id !== r.version_id) note += "<br>v" + esc(head.seq) + " is newer. This release does not include it.";
+    note += "<br>The release keeps the part number, description and properties that the item has now.";
+    note += "<br>Where releases need approval, the approval releases v" + esc(seq) + " with the label and note entered here.</div>";
+    const f = await openModal("Release " + r.label + " as production", [
+      { id:"label", label:"Revision label", value: next },
+      { id:"note", label:"Release note", placeholder:"optional" }
+    ], { label: "Release v" + seq, busyLabel: "Releasing…", onSubmit: async f => {
+      const res = await api("POST", "/items/" + id + "/release",
+        { version_id: r.version_id, kind: "production", label: f.label || null, note: f.note || null });
+      if (res.status === "pending_approval"){
+        toast("Sent for approval. Approval releases v" + seq + " as a production release.", "ok", 8000);
+      } else {
+        toast("Released as revision " + (res.revision ? res.revision.label : ""), "ok");
+      }
+      DETAIL.tab = "revisions";
+      refreshApprovalsBadge();
+    } }, note);
+    if (f && CUR_RELOAD) CUR_RELOAD();
+  } finally { promoteRevision.busy = false; }
+}
+
 function tabRevisions(box){
   const revs = DETAIL.revs, vs = DETAIL.data.versions || [];
   const byId = {}; vs.forEach(v => byId[v.id] = v);
   box.innerHTML = revs.length ?
-    "<table><thead><tr><th>Revision</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>File</th></tr></thead><tbody>" +
+    "<table><thead><tr><th>Revision</th><th>Release kind</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>Values</th><th>File</th></tr></thead><tbody>" +
     revs.map(r => {
       const vv = byId[r.version_id];
       return "<tr>" +
       "<td><span class='rev'>" + esc(r.label) + "</span></td>" +
+      "<td>" + revisionKindCell(r) + "</td>" +
       "<td class='muted'>" + esc(r.scheme || "") + "</td>" +
       "<td>" + (vv ? "v" + vv.seq : "—") + "</td>" +
       "<td>" + (vv ? kindBadge(vv.mime_type, vv.native_format || sourceFilename(vv, DETAIL.data)) : "—") + "</td>" +
       "<td class='muted'>" + esc((UMAP[r.released_by] && (UMAP[r.released_by].display_name || UMAP[r.released_by].email)) || "—") + "</td>" +
       "<td class='muted' title='" + fmtDate(r.released_at) + "'>" + fmtTime(r.released_at) + "</td>" +
       "<td class='muted'>" + esc(r.release_note || "") + "</td>" +
-      "<td>" + (vv ? "<button class='small' data-revision-download='" + esc(r.id) + "'>Download</button>" : "") + "</td></tr>";
+      "<td>" + revisionValuesCell(r) + "</td>" +
+      "<td>" + (canPromote(r, revs) ? "<button class='small' data-revision-promote='" + esc(r.id) + "'>Release as production</button> " : "") +
+      (vv ? "<button class='small' data-revision-download='" + esc(r.id) + "'>Download</button>" : "") + "</td></tr>";
     }).join("") +
     "</tbody></table>" +
     "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>A revision is a label that a release puts on one version. " +
-    "It never changes, and a release never overwrites a version.</div>" :
+    "It never changes, and a release never overwrites a version. Each release keeps the part number, description and properties that it released. " +
+    "A preliminary release (P1, P2 and so on) sends a version out for approval. It does not mark the item released.</div>" :
     "<div class='empty'>No revisions yet. Use “Release revision” in the header to release the current version " +
-    "(the labels go A, B, C…).</div>";
+    "(production labels go A, B, C, preliminary labels go P1, P2, P3).</div>";
   box.querySelectorAll("[data-revision-download]").forEach(button => button.addEventListener("click", () => {
     const revision = revs.find(r => r.id === button.dataset.revisionDownload);
     if (!revision) return;
@@ -10332,6 +10458,10 @@ function tabRevisions(box){
       ? "/versions/" + version.id + "/blob"
       : "/items/" + DETAIL.id + "/revisions/" + encodeURIComponent(revision.label) + "/blob";
     return downloadDesign(path, sourceFilename(version, DETAIL.data) || DETAIL.data.item.part_number);
+  }));
+  box.querySelectorAll("[data-revision-promote]").forEach(button => button.addEventListener("click", () => {
+    const revision = revs.find(r => r.id === button.dataset.revisionPromote);
+    if (revision) return promoteRevision(revision);
   }));
 }
 

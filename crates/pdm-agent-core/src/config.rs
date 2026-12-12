@@ -13,6 +13,14 @@
 //! extensions = ["pdf", "dxf"]
 //!
 //! [[connector]]
+//! id = "cad-export"
+//! kind = "export"              # exports with a sidecar file, like STEP from a CAD add-in
+//! extensions = ["step", "stp"]
+//! [connector.sidecar]
+//! suffix = ".fusion.json"
+//! sha256_field = "step_sha256"
+//!
+//! [[connector]]
 //! id = "fusion"
 //! kind = "mcp"                 # a program's own MCP server, on this computer only
 //! url = "http://127.0.0.1:27182/mcp"
@@ -229,6 +237,8 @@ pub enum ConnectorKind {
     Camcraft,
     /// Any file type, opened with its default program (or a named one). Nothing else.
     Files,
+    /// Files a program or an add-in exports, each with a sidecar file beside it that names its SHA-256. Opened like `files`.
+    Export,
     /// A program's MCP server on this computer, or a PDM plugin written as an MCP server.
     Mcp,
 }
@@ -239,6 +249,7 @@ impl ConnectorKind {
             ConnectorKind::Solidcraft => "solidcraft",
             ConnectorKind::Camcraft => "camcraft",
             ConnectorKind::Files => "files",
+            ConnectorKind::Export => "export",
             ConnectorKind::Mcp => "mcp",
         }
     }
@@ -248,7 +259,7 @@ impl ConnectorKind {
         match self {
             ConnectorKind::Solidcraft => &["sc", "solidcraft"],
             ConnectorKind::Camcraft => &["camproj"],
-            ConnectorKind::Files | ConnectorKind::Mcp => &[],
+            ConnectorKind::Files | ConnectorKind::Export | ConnectorKind::Mcp => &[],
         }
     }
 }
@@ -301,6 +312,33 @@ pub struct ConnectorConfig {
     /// connector checks them itself.
     #[serde(default)]
     pub settings: Value,
+    /// `export`: the sidecar file beside each export.
+    #[serde(default)]
+    pub sidecar: Option<SidecarConfig>,
+    /// `export`: the always-running agent checks in a complete save on its own. Default off.
+    #[serde(default)]
+    pub auto_checkin: bool,
+}
+
+/// `[connector.sidecar]` of an `export` connector: the sidecar file a program writes beside each export.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SidecarConfig {
+    /// Added to the export's file name: with `.fusion.json`, the sidecar of `A.step` is `A.step.fusion.json`.
+    pub suffix: String,
+    /// When set, the sidecar's `format` field must be this text.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// The sidecar field that holds the export's SHA-256 (hex).
+    pub sha256_field: String,
+    /// The sidecar field that names the design, for the design check at check-in. Each new version
+    /// keeps it as the item property `export.<field>`.
+    #[serde(default)]
+    pub design_field: Option<String>,
+    /// The sidecar field that names the program's own version of the design, for the check-in note.
+    /// Each new version keeps it as the item property `export.<field>`.
+    #[serde(default)]
+    pub version_field: Option<String>,
 }
 
 fn enabled_by_default() -> bool {
@@ -386,6 +424,8 @@ impl AgentConfig {
                 profile: None,
                 operations: BTreeMap::new(),
                 settings: Value::Null,
+                sidecar: None,
+                auto_checkin: false,
             }],
         }
     }
@@ -539,24 +579,59 @@ impl AgentConfig {
             if c.control_dir.is_some() && c.kind != ConnectorKind::Solidcraft {
                 problems.push(format!("{who}: control_dir is for a solidcraft connector"));
             }
+            if c.kind != ConnectorKind::Export {
+                if c.sidecar.is_some() {
+                    problems.push(format!("{who}: sidecar is for an export connector"));
+                }
+                if c.auto_checkin {
+                    problems.push(format!("{who}: auto_checkin is for an export connector"));
+                }
+            }
             match c.kind {
                 ConnectorKind::Mcp => check_mcp(c, &who, &mut problems),
                 kind => {
                     if c.url.is_some() || !c.command.is_empty() || c.profile.is_some() || !c.operations.is_empty() {
                         problems.push(format!("{who}: url, command, profile and operations are for an mcp connector, not {}", kind.name()));
                     }
-                    if kind == ConnectorKind::Files {
-                        if c.extensions.is_empty() {
+                    if kind == ConnectorKind::Files || kind == ConnectorKind::Export {
+                        if c.extensions.is_empty() && kind == ConnectorKind::Files {
                             problems.push(format!("{who}: a files connector needs its extensions"));
+                        }
+                        if c.extensions.is_empty() && kind == ConnectorKind::Export {
+                            problems.push(format!("{who}: an export connector needs its extensions"));
                         }
                         if c.cli.is_some() {
                             problems.push(format!("{who}: cli is for solidcraft and camcraft connectors"));
+                        }
+                    }
+                    if kind == ConnectorKind::Export {
+                        match &c.sidecar {
+                            None => problems.push(format!("{who}: an export connector needs [connector.sidecar] with suffix and sha256_field")),
+                            Some(s) => check_sidecar(s, &c.extensions, &who, &mut problems),
                         }
                     }
                 }
             }
         }
         if problems.is_empty() { Ok(()) } else { Err(ConfigError { problems }) }
+    }
+}
+
+/// The sidecar settings of an export connector: a suffix that makes a sidecar name, and the fields' names.
+fn check_sidecar(s: &SidecarConfig, extensions: &[String], who: &str, problems: &mut Vec<String>) {
+    let suffix = s.suffix.as_str();
+    if !suffix.starts_with('.') || suffix.chars().count() < 2 || suffix.chars().any(|ch| matches!(ch, '/' | '\\' | ':') || ch.is_control()) {
+        problems.push(format!("{who}: sidecar suffix `{suffix}` must start with a dot and hold no folder, like .fusion.json"));
+    }
+    let lower = suffix.to_ascii_lowercase();
+    if let Some(ext) = extensions.iter().find(|e| lower.ends_with(&format!(".{e}"))) {
+        problems.push(format!("{who}: sidecar suffix `{suffix}` ends in .{ext}, so a sidecar would count as an export itself"));
+    }
+    let fields = [("sha256_field", Some(s.sha256_field.as_str())), ("format", s.format.as_deref()), ("design_field", s.design_field.as_deref()), ("version_field", s.version_field.as_deref())];
+    for (name, value) in fields {
+        if value.is_some_and(|v| v.trim().is_empty()) {
+            problems.push(format!("{who}: sidecar {name} is empty"));
+        }
     }
 }
 
@@ -760,6 +835,16 @@ extensions = ["crv"]
     }
 
     #[test]
+    fn a_file_with_a_byte_order_mark_reads() {
+        // Notepad on Windows can save a UTF-8 file with a byte order mark.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("agent.toml");
+        std::fs::write(&file, "\u{feff}[[connector]]\nid = \"drawings\"\nkind = \"files\"\nextensions = [\"pdf\"]\n").unwrap();
+        let c = AgentConfig::load(&file).unwrap();
+        assert_eq!(c.connectors[0].id, "drawings");
+    }
+
+    #[test]
     fn a_tilde_is_the_users_own_folder() {
         let home = if cfg!(windows) { Path::new(r"C:\Users\pe") } else { Path::new("/home/pe") };
         let c = AgentConfig::from_toml_with_home(
@@ -853,6 +938,70 @@ kind = "solidcraft"
         )
         .unwrap();
         assert_eq!(c.enabled().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["b"]);
+    }
+
+    const EXPORTS: &str = r#"
+[[connector]]
+id = "cad-export"
+kind = "export"
+extensions = ["step", "stp"]
+auto_checkin = true
+[connector.sidecar]
+suffix = ".fusion.json"
+format = "pdm-sidecar/1"
+sha256_field = "step_sha256"
+design_field = "fusion_file_id"
+version_field = "fusion_version"
+
+[[connector]]
+id = "iges-export"
+kind = "export"
+extensions = ["iges"]
+[connector.sidecar]
+suffix = ".sc.json"
+sha256_field = "sha256"
+"#;
+
+    #[test]
+    fn an_export_connector_reads() {
+        let c = AgentConfig::from_toml(EXPORTS).unwrap();
+        let e = &c.connectors[0];
+        assert_eq!(e.kind, ConnectorKind::Export);
+        assert_eq!(e.kind.name(), "export");
+        assert_eq!(e.extensions, vec!["step", "stp"]);
+        assert!(e.auto_checkin);
+        assert_eq!(
+            e.sidecar,
+            Some(SidecarConfig {
+                suffix: ".fusion.json".into(),
+                format: Some("pdm-sidecar/1".into()),
+                sha256_field: "step_sha256".into(),
+                design_field: Some("fusion_file_id".into()),
+                version_field: Some("fusion_version".into()),
+            })
+        );
+        let plain = &c.connectors[1];
+        assert!(!plain.auto_checkin);
+        assert_eq!(plain.sidecar.as_ref().map(|s| s.format.clone()), Some(None));
+    }
+
+    #[test]
+    fn export_mistakes_are_named() {
+        let all = |text: &str| problems(text).join("\n");
+        let no_sidecar = all("[[connector]]\nid = \"x\"\nkind = \"export\"\nextensions = [\"step\"]\n");
+        assert!(no_sidecar.contains("an export connector needs [connector.sidecar] with suffix and sha256_field"), "{no_sidecar}");
+        let no_ext = all("[[connector]]\nid = \"x\"\nkind = \"export\"\n[connector.sidecar]\nsuffix = \".s.json\"\nsha256_field = \"h\"\n");
+        assert!(no_ext.contains("an export connector needs its extensions"), "{no_ext}");
+        let on_files = all("[[connector]]\nid = \"x\"\nkind = \"files\"\nextensions = [\"pdf\"]\n[connector.sidecar]\nsuffix = \".s.json\"\nsha256_field = \"h\"\n");
+        assert!(on_files.contains("sidecar is for an export connector"), "{on_files}");
+        let auto_on_solid = all("[[connector]]\nid = \"x\"\nkind = \"solidcraft\"\nauto_checkin = true\n");
+        assert!(auto_on_solid.contains("auto_checkin is for an export connector"), "{auto_on_solid}");
+        let no_dot = all("[[connector]]\nid = \"x\"\nkind = \"export\"\nextensions = [\"step\"]\n[connector.sidecar]\nsuffix = \"fusion.json\"\nsha256_field = \"h\"\n");
+        assert!(no_dot.contains("must start with a dot and hold no folder"), "{no_dot}");
+        let same_ext = all("[[connector]]\nid = \"x\"\nkind = \"export\"\nextensions = [\"json\"]\n[connector.sidecar]\nsuffix = \".fusion.json\"\nsha256_field = \"h\"\n");
+        assert!(same_ext.contains("ends in .json, so a sidecar would count as an export itself"), "{same_ext}");
+        let blank = all("[[connector]]\nid = \"x\"\nkind = \"export\"\nextensions = [\"step\"]\n[connector.sidecar]\nsuffix = \".s.json\"\nsha256_field = \" \"\n");
+        assert!(blank.contains("sidecar sha256_field is empty"), "{blank}");
     }
 
     #[test]

@@ -176,6 +176,20 @@ fn with_version_references_a_check_in_sends_references_and_reads_links_back() {
     assert_eq!(count(&seen, &format!("GET /versions/{V2}")), 0, "{seen:?}");
 }
 
+#[test]
+fn a_noted_check_in_sends_a_commit_message() {
+    let (fake, bodies) = reference_fake(Some(&["item_paths", "version_references"]));
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    let note = "fusion_version: 7, from the sidecar file part.sc.x.json";
+    server.check_in_noted(ITEM, V2, b"new", &holder, &[], false, note).unwrap();
+    let kept = bodies.lock().unwrap()[0].clone();
+    assert_eq!(kept["commit_message"], note, "{kept}");
+    server.check_in(ITEM, V2, b"new", &holder, &[], false).unwrap();
+    let plain = bodies.lock().unwrap()[1].clone();
+    assert!(plain.get("commit_message").is_none(), "{plain}");
+}
+
 /// The bytes of a new item added with one link, on a `reference_fake` with `features`: the
 /// add's check-in body.
 fn added_part_body(features: Option<&'static [&'static str]>) -> serde_json::Value {
