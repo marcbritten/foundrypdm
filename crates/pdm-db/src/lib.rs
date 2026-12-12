@@ -5165,7 +5165,8 @@ async fn audit_item_and_project(
 
 /// Adds the item and the project to an audit detail that names neither, so the change feed can
 /// filter by project. Job rows (object type `job`) are left out. A detail that is not a JSON
-/// object is left as it is, and so is a detail whose lookup fails: the event still records.
+/// object is left as it is, and so is a detail whose lookup fails: outside a transaction the
+/// event still records. Inside one, the failed lookup aborts it (see [`record_audit_in`]).
 async fn with_item_and_project(
     conn: &mut sqlx::PgConnection,
     org_id: Uuid,
@@ -5205,7 +5206,8 @@ async fn with_item_and_project(
 /// Adds the item's part number to an audit detail that names an item but not its part
 /// number, so the activity feed can name the part. A detail that already has one, a
 /// detail that is not an object, and an item that does not exist in `org_id` are left
-/// as they are. A failed lookup leaves the detail as it is too: the event still records.
+/// as they are. A failed lookup leaves the detail as it is too: outside a transaction the event
+/// still records. Inside one, the failed lookup aborts it (see [`record_audit_in`]).
 async fn with_part_number(
     conn: &mut sqlx::PgConnection,
     org_id: Uuid,
