@@ -7,7 +7,8 @@
 //!   open and no list of tabs until the channel is on (or R4's `--read-only` lands upstream).
 //! - **Always:** SolidCraft's lock-file convention for the folder watcher, and the PDM's design
 //!   stamp in `.sc` files (read here, written with `solidcraft-cli`; see [`crate::stamp`]).
-//! - **Always:** the connector exports a design to STEP with `solidcraft-cli run --in <design> --out <file.step>`.
+//! - **Always:** the connector exports a design to one flat STEP file. It lists the bodies
+//!   with `inspect.measure`, then writes every body with `file.export` and that bodies list.
 //!
 //! `ui.documents` gives each tab's name and unsaved flag but not its file, so a listed document has
 //! no path. The agent follows the channel's events (`control.subscribe`, SolidCraft 0.57.0) and reads
@@ -17,10 +18,11 @@
 
 use crate::channel::{self, ChannelError, Connection, Endpoint};
 use crate::lockfile::SolidCraftLocks;
+use crate::split::flow::{InstalledCli, SplitCli};
 use pdm_agent_core::config::ConnectorConfig;
 use pdm_agent_core::connector::{Connector, ConnectorError, ConnectorInfo, ConnectorStatus, OpenDocument, Operation, Result};
 use pdm_agent_core::lock::LockConvention;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -276,6 +278,10 @@ impl Connector for SolidCraftConnector {
         }
     }
 
+    /// Export the design as one flat STEP file. Without a bodies list, `solidcraft-cli` writes an
+    /// assembly STEP file for a design with components, and a CAM program can place such a part at
+    /// its component's origin. With the list, each body is where the design puts it. An empty list
+    /// would write the assembly file, so the export never sends one.
     fn export(&mut self, source: &Path, target: &Path, format: &str) -> Result<()> {
         if !matches!(format.to_ascii_lowercase().as_str(), "step" | "stp") {
             return Err(ConnectorError::Unsupported(Operation::Export, format!("solidcraft-cli here writes STEP only, not {format}")));
@@ -287,25 +293,65 @@ impl Connector for SolidCraftConnector {
         if let Some(dir) = target.parent() {
             std::fs::create_dir_all(dir).map_err(|e| ConnectorError::Failed(format!("{}: {e}", dir.display())))?;
         }
-        let mut cmd = Command::new(&self.cli);
-        cmd.arg("run").arg("--in").arg(source).arg("--out").arg(target).arg("--quiet");
-        let (code, tail, timed_out) = crate::stamp::run_limited(cmd, EXPORT_LIMIT)
-            .map_err(|e| ConnectorError::Failed(format!("couldn't run {}: {e}", self.cli.display())))?;
-        if timed_out {
-            return Err(ConnectorError::Failed(format!("{} was stopped after {} s", self.cli.display(), EXPORT_LIMIT.as_secs())));
-        }
-        if code != Some(0) {
-            return Err(ConnectorError::Failed(format!(
-                "{} could not export {} to STEP (exit {code:?}): {tail}",
-                self.cli.display(),
-                source.display()
-            )));
-        }
+        // The script names the path, so the CLI gets an absolute one.
+        let target = std::path::absolute(target).map_err(|e| ConnectorError::Failed(format!("{}: {e}", target.display())))?;
+        let Some(file_name) = target.file_name() else {
+            return Err(ConnectorError::Failed(format!("{} is not a file name", target.display())));
+        };
+        let work = target.with_file_name(format!(".{}.work", file_name.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&work);
+        let result = self.export_flat(source, &target, &work);
+        let _ = std::fs::remove_dir_all(&work);
+        result
+    }
+}
+
+impl SolidCraftConnector {
+    /// The two runs of the export: list the bodies, then write them all to `target`. Each run
+    /// gets its own folder under `work`.
+    fn export_flat(&self, source: &Path, target: &Path, work: &Path) -> Result<()> {
+        let cli = InstalledCli { program: self.cli.clone(), limit: EXPORT_LIMIT };
+        let list_dir = work.join("list");
+        std::fs::create_dir_all(&list_dir).map_err(|e| ConnectorError::Failed(format!("{}: {e}", list_dir.display())))?;
+        let listed = cli
+            .run(source, &[json!({"command": "inspect.measure", "params": {"names_only": true}})], &list_dir)
+            .map_err(|why| ConnectorError::Failed(format!("{} could not list the bodies of {}: {why}", self.cli.display(), source.display())))?;
+        let names = export_bodies(&listed)
+            .map_err(|why| ConnectorError::Failed(format!("{} could not export {} to STEP: {why}", self.cli.display(), source.display())))?;
+        let export_dir = work.join("export");
+        std::fs::create_dir_all(&export_dir).map_err(|e| ConnectorError::Failed(format!("{}: {e}", export_dir.display())))?;
+        cli.run(source, &[export_command(target, &names)], &export_dir)
+            .map_err(|why| ConnectorError::Failed(format!("{} could not export {} to STEP: {why}", self.cli.display(), source.display())))?;
         if !target.is_file() {
             return Err(ConnectorError::Failed(format!("{} wrote no STEP file at {}", self.cli.display(), target.display())));
         }
         Ok(())
     }
+}
+
+/// The body names of an `inspect.measure` result, each name once, in the order given. Entries
+/// without a `name` are skipped. Err: why there is no list to export.
+pub fn export_bodies(results: &[Value]) -> std::result::Result<Vec<String>, String> {
+    let bodies = results
+        .first()
+        .and_then(|r| r.get("bodies"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "it gave no body list".to_string())?;
+    let mut names: Vec<String> = Vec::new();
+    for name in bodies.iter().filter_map(|b| b.get("name").and_then(Value::as_str)) {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    if names.is_empty() {
+        return Err("the design has no bodies".to_string());
+    }
+    Ok(names)
+}
+
+/// The `file.export` command that writes the named bodies to `target` as one flat STEP file.
+pub fn export_command(target: &Path, bodies: &[String]) -> Value {
+    json!({"command": "file.export", "params": {"path": target.display().to_string(), "bodies": bodies}})
 }
 
 /// The process id a `<port>.pid` or `current.pid` file holds: its first word. A start time may follow it.
@@ -421,9 +467,42 @@ mod tests {
         std::fs::write(&source, b"x").unwrap();
         let mut c = connector_with_cli("C:/no/such/solidcraft-cli.exe");
         match c.export(&source, &dir.path().join("out").join("a.step"), "STEP") {
-            Err(ConnectorError::Failed(why)) => assert!(why.contains("couldn't run"), "{why}"),
+            Err(ConnectorError::Failed(why)) => {
+                assert!(why.contains("could not list the bodies"), "{why}");
+                assert!(why.contains("couldn't start"), "{why}");
+            }
             other => panic!("{other:?}"),
         }
+        assert!(!dir.path().join("out").join(".a.step.work").exists());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn export_bodies_takes_each_name_once_in_order() {
+        let results = vec![json!({"bodies": [{"name": "Plate"}, {"name": "Plate (part:2)"}, {"name": "Plate"}, {"definition": "x"}]})];
+        assert_eq!(export_bodies(&results).unwrap(), vec!["Plate".to_string(), "Plate (part:2)".to_string()]);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn export_bodies_refuses_an_empty_or_missing_list() {
+        let why = export_bodies(&[json!({"bodies": []})]).unwrap_err();
+        assert!(why.contains("no bodies"), "{why}");
+        for results in [vec![json!({})], vec![]] {
+            let why = export_bodies(&results).unwrap_err();
+            assert!(why.contains("no body list"), "{why}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_export_command_names_the_path_and_every_body() {
+        let target = Path::new("out").join("a.step");
+        let names = vec!["Plate".to_string(), "Plate (part:2)".to_string()];
+        assert_eq!(
+            export_command(&target, &names),
+            json!({"command": "file.export", "params": {"path": target.display().to_string(), "bodies": ["Plate", "Plate (part:2)"]}})
+        );
     }
 
     /// The installed `solidcraft-cli` writes the same STEP bytes twice, in millimetres. Only with
@@ -460,5 +539,65 @@ mod tests {
         assert!(text.starts_with("ISO-10303-21;"), "{}", text.chars().take(80).collect::<String>());
         assert!(text.contains("SI_UNIT(.MILLI.,.METRE.)"));
         assert_eq!(std::fs::read(&first).unwrap(), std::fs::read(&second).unwrap());
+    }
+
+    /// A design that links one part two times, at x 0 and x 60, exports as one flat STEP file: no
+    /// assembly usage, and both bodies where the design puts them. Only with `PDM_LIVE_SOLIDCRAFT=1`,
+    /// and with `PDM_TEST_SC_PLACE_LINK_TWO` naming that design.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn live_a_linked_part_is_exported_flat_in_its_place() {
+        if std::env::var("PDM_LIVE_SOLIDCRAFT").as_deref() != Ok("1") {
+            eprintln!("skipped: set PDM_LIVE_SOLIDCRAFT=1 to run the installed solidcraft-cli");
+            return;
+        }
+        let Some(sample) = std::env::var_os("PDM_TEST_SC_PLACE_LINK_TWO").map(PathBuf::from).filter(|p| p.is_file()) else {
+            eprintln!("skipped: set PDM_TEST_SC_PLACE_LINK_TWO to a SolidCraft design that links one part two times, at x 0 and x 60");
+            return;
+        };
+        let cli = std::env::var_os("PDM_SOLIDCRAFT_CLI").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("solidcraft-cli"));
+        let mut c = SolidCraftConnector {
+            info: ConnectorInfo { id: "solidcraft".into(), kind: "solidcraft".into(), extensions: vec!["sc".into()] },
+            program: PathBuf::from("solidcraft"),
+            control_dir: None,
+            cli: cli.clone(),
+            conn: None,
+            subscribed: false,
+            port: None,
+            failed: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // The pinned copy sits alone in its folder, so the export gets a folder with only the design.
+        let alone = dir.path().join("in");
+        std::fs::create_dir_all(&alone).unwrap();
+        let source = alone.join(sample.file_name().unwrap());
+        std::fs::copy(&sample, &source).unwrap();
+        let step = dir.path().join("out").join("linker.step");
+        c.export(&source, &step, "step").unwrap();
+
+        let text = std::fs::read_to_string(&step).unwrap();
+        assert!(text.starts_with("ISO-10303-21;"), "{}", text.chars().take(80).collect::<String>());
+        assert!(!text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE"), "the export is an assembly file");
+
+        let eval_json = dir.path().join("eval.json");
+        let status = Command::new(&cli).arg("eval").arg(&step).arg("--json-out").arg(&eval_json).arg("--quiet").status().unwrap();
+        assert!(status.success(), "eval exit {status:?}");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&eval_json).unwrap()).unwrap();
+        let bodies = v["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 2, "{v}");
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        for body in bodies {
+            let lo = body["bbox"]["min"].as_array().unwrap();
+            let hi = body["bbox"]["max"].as_array().unwrap();
+            for axis in 0..3 {
+                min[axis] = min[axis].min(lo[axis].as_f64().unwrap());
+                max[axis] = max[axis].max(hi[axis].as_f64().unwrap());
+            }
+        }
+        for (axis, (want_min, want_max)) in [(0.0, 100.0), (0.0, 30.0), (0.0, 10.0)].into_iter().enumerate() {
+            assert!((min[axis] - want_min).abs() <= 0.01, "min axis {axis}: {}", min[axis]);
+            assert!((max[axis] - want_max).abs() <= 0.01, "max axis {axis}: {}", max[axis]);
+        }
     }
 }
