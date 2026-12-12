@@ -201,6 +201,14 @@ fn plain_folder_name(name: &str, fallback: &str) -> String {
     if plain.is_empty() { fallback.to_string() } else { plain.to_string() }
 }
 
+/// `out` with the problems that did not stop the change, under `warnings`, when there are any.
+fn with_warnings(mut out: Value, warnings: Vec<String>) -> Value {
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    out
+}
+
 fn item_json(item: &Item) -> Value {
     json!({
         "id": item.id,
@@ -475,7 +483,7 @@ impl PdmTools<'_, '_> {
                 };
                 self.ask(format!("Add {p} to the PDM as a new item?{stamp}{props}"), by)?;
                 let (item, note) = self.workspace.add_with_note(&p).map_err(|e| e.to_string())?;
-                Ok(json!({"added": p.as_str(), "item": item.id, "version": 1, "properties": note.lines()}))
+                Ok(with_warnings(json!({"added": p.as_str(), "item": item.id, "version": 1, "properties": note.lines()}), self.workspace.take_warnings()))
             }),
             "pdm_check_out" => self.path(args).and_then(|p| {
                 self.ask(format!("Check out {p} (it becomes writable, and nobody else can check it in)?"), by)?;
@@ -532,10 +540,11 @@ impl PdmTools<'_, '_> {
                     }
                 })?;
                 let lines = checked.properties.lines();
-                match checked.result {
-                    CheckIn::NewVersion(v) => Ok(json!({"checked_in": p.as_str(), "version": v.number, "properties": lines})),
-                    CheckIn::Unchanged => Ok(json!({"checked_in": p.as_str(), "unchanged": true, "properties": lines})),
-                }
+                let out = match checked.result {
+                    CheckIn::NewVersion(v) => json!({"checked_in": p.as_str(), "version": v.number, "properties": lines}),
+                    CheckIn::Unchanged => json!({"checked_in": p.as_str(), "unchanged": true, "properties": lines}),
+                };
+                Ok(with_warnings(out, self.workspace.take_warnings()))
             }),
             "pdm_undo_check_out" => self.path(args).and_then(|p| {
                 let discard = flag("discard_changes");

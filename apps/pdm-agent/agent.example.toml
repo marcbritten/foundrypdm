@@ -140,6 +140,30 @@ kind = "files"
 extensions = ["pdf", "dxf", "dwg"]
 # program = "C:/Tools/viewer.exe"           # instead of the default program
 
+# Exports with a sidecar file. A program or an add-in writes a file, such as STEP. Beside it, the program writes a
+# small JSON sidecar file that names the file's SHA-256 and its design. For example, a Fusion add-in can
+# write <name>.step.fusion.json. With a sidecar that matches, a check-in needs no --saved. A check-in refuses a
+# file whose sidecar names another design. Use checkin --other-design to take it. The check-in note names the
+# program's version of the design. The sidecar stays on this computer. The agent does not check it in.
+# At each new version, the agent keeps the design and version fields as item properties export.<field>.
+# So the design check also works on a computer that did not export the file.
+[[connector]]
+id = "cad-export"
+kind = "export"
+extensions = ["step", "stp"]
+# program = "C:/Tools/step-viewer.exe"   # instead of the default program
+# With auto_checkin on, the always-running agent checks in a saved file with --keep when you hold its check-out.
+# It adds a new file and checks it out to you. It waits until the sidecar names the file's SHA-256 and the file
+# has not changed for 2 s. The sidecar can come before or after the file. A file with no sidecar is never checked
+# in on its own. It is off by default.
+auto_checkin = false
+[connector.sidecar]
+suffix = ".fusion.json"           # the sidecar of A.step is A.step.fusion.json
+format = "pdm-fusion-sidecar/1"   # the sidecar's format field must be this
+sha256_field = "step_sha256"      # the field that holds the file's SHA-256
+design_field = "fusion_file_id"   # the field that names the design, for the design check
+version_field = "fusion_version"  # the field that the check-in note names
+
 # A program's own MCP server on this computer, mapped to PDM operations.
 # url takes http:// (Streamable HTTP; no https, which a server on this computer doesn't need) or tcp:// (newline JSON over a socket, as CamCraft's
 # window serves with --mcp-port); command starts a stdio server (camcraft-cli mcp, solidcraft-cli mcp --headless).

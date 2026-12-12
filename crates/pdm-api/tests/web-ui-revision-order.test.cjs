@@ -26,7 +26,7 @@ function loadFunctions(names, globals){
 function harness(revs, nextAnswer, opts){
   const o = opts || {}, calls = [], notices = [];
   let fields = null, dialogs = 0;
-  const ctx = loadFunctions(["releaseItem", "releaseItemNow", "unresolvedWarningHTML", "lockSummary", "clockTime"], {
+  const ctx = loadFunctions(["releaseKindOf", "releaseItem", "releaseItemNow", "unresolvedWarningHTML", "lockSummary", "clockTime"], {
     DETAIL: { id: "item", revs, data: { head_version: { id: "v27", seq: 27, author_name: "Ana", committed_at: "2026-11-20T14:05:00Z" }, lock: null } },
     openModal: async (t, f, opt) => {
       dialogs++; fields = f;
@@ -36,6 +36,7 @@ function harness(revs, nextAnswer, opts){
     },
     api: async (method, url, body) => {
       calls.push([method + " " + url, body]);
+      if (url.endsWith("/revisions/next?kind=preliminary")) return { label: "P1" };
       if (url.endsWith("/revisions/next")){ if (nextAnswer instanceof Error) throw nextAnswer; return nextAnswer; }
       if (method === "POST") return { revision: { label: "AB" } };
       return { head_version: o.serverHead || { id: "v27", seq: 27 } };
@@ -99,16 +100,16 @@ test("the server orders revisions by release time and picks labels in one place"
   assert.equal((db.match(/ORDER BY fr\.released_at DESC, length\(fr\.label\) DESC, fr\.label DESC LIMIT 1/g) || []).length, 2,
     "the item list and the flat-pattern export take the revision released last");
   assert.equal((db.match(/refuse_second_label\(\s*&mut /g) || []).length, 3, "at release, at the approval request and at the decision");
-  assert.match(db, /VALUES \(\$1, \$2, \$3, \$4, \$5, \$6, clock_timestamp\(\)\)/, "the release time is the insert time");
-  assert.match(db, /pdm_core::revision::next_revision_label\(\s*&released, &reserved,?\s*\)/, "pending labels are reserved");
+  assert.match(db, /VALUES \(\$1, \$2, \$3, \$4, \$5, \$6, \$7, clock_timestamp\(\),/, "the release time is the insert time");
+  assert.match(db, /pdm_core::revision::next_label\(\s*kind,\s*&released,\s*&reserved,?\s*\)/, "pending labels are reserved");
   assert.match(routes, /\.route\("\/items\/\{item_id\}\/revisions\/next", get\(next_revision\)\)/);
-  assert.match(routes, /let label = pdm_db::next_revision_label\(&state\.pool, item_id\)\.await\?;/);
-  assert.match(routes, /asked_label\.as_deref\(\),\s*head\.id,/, "a blank label lets the server pick, under the item lock");
+  assert.match(routes, /let label = pdm_db::next_revision_label\(&state\.pool, item_id, kind\)\.await\?;/);
+  assert.match(routes, /asked_label\.as_deref\(\),\s*target_id,/, "a blank label lets the server pick, under the item lock");
 });
 
 test("the Revisions tab downloads the file by label even after the head changes", async () => {
   const downloads = [];
-  const ctx = loadFunctions(["tabRevisions", "sourceFilename"], {
+  const ctx = loadFunctions(["releaseKindOf", "revisionKindCell", "canPromote", "tabRevisions", "sourceFilename", "revisionValuesCell", "snapshotTable"], {
     DETAIL: {
       id: "item",
       revs: [{ id: "rev", label: "A / 1", version_id: "v1" }],
@@ -122,7 +123,7 @@ test("the Revisions tab downloads the file by label even after the head changes"
   });
   let click;
   const box = {
-    querySelectorAll: () => [{
+    querySelectorAll: selector => selector !== "[data-revision-download]" ? [] : [{
       dataset: { revisionDownload: "rev" },
       addEventListener(_, listener){ click = listener; },
     }],

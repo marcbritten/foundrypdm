@@ -9,6 +9,7 @@
 )]
 
 use chrono::{DateTime, Duration, Utc};
+use pdm_core::revision::ReleaseKind;
 use pdm_core::*;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -2654,8 +2655,9 @@ pub struct ProjectRelease {
     pub sha256: String,
 }
 
-/// The latest released revision of each item of the project. Items without a release are left
-/// out, and so are archived items unless `include_archived` is true.
+/// The latest production release of each item of the project. Items without a production release
+/// are left out, and so are archived items unless `include_archived` is true. A preliminary
+/// release is not the item's released revision.
 pub async fn list_project_releases(
     pool: &PgPool,
     org_id: Uuid,
@@ -2670,7 +2672,7 @@ pub async fn list_project_releases(
                 v.id AS version_id, v.seq AS version_seq, v.version, v.revision,
                 f.filename, f.mime_type, b.size_bytes, b.sha256
            FROM items i
-           JOIN file_revisions r ON r.item_id = i.id
+           JOIN file_revisions r ON r.item_id = i.id AND r.kind = 'production'
            JOIN file_versions v ON v.id = r.version_id
            JOIN files f ON f.id = v.file_id
            JOIN file_blobs b ON b.id = v.blob_id
@@ -3780,15 +3782,16 @@ pub async fn get_item(pool: &PgPool, id: Uuid, org_id: Uuid) -> Result<Option<It
 }
 
 /// Summary SELECT shared by the item listing endpoints: item columns plus the
-/// owner's name, the head version's commit time/author, the highest revision
-/// label, the live lock holder, and the head version seq / version / revision.
+/// owner's name, the head version's commit time/author, the latest production revision
+/// label (preliminary releases are left out), the live lock holder, and the head version
+/// seq / version / revision.
 const ITEM_SUMMARY_COLUMNS: &str = "SELECT i.id, i.org_id, i.project_id, i.folder_id, i.part_number,
                i.description, i.classification, i.doc_id, i.lifecycle_state, i.owner_id,
                i.created_at, i.updated_at, i.archived_at,
                COALESCE(NULLIF(ou.display_name, ''), ou.email) AS owner_name,
                hv.committed_at AS modified_at,
                COALESCE(NULLIF(mu.display_name, ''), mu.email) AS modified_by,
-               (SELECT fr.label FROM file_revisions fr WHERE fr.item_id = i.id
+               (SELECT fr.label FROM file_revisions fr WHERE fr.item_id = i.id AND fr.kind = 'production'
                  ORDER BY fr.released_at DESC, length(fr.label) DESC, fr.label DESC LIMIT 1) AS latest_revision,
                 COALESCE(NULLIF(lk.display_name, ''), lk.email) AS locked_by,
                 hv.seq AS head_version_seq,
@@ -6289,9 +6292,66 @@ pub async fn list_properties(pool: &PgPool, item_id: Uuid) -> Result<Vec<Propert
 
 // ── Revisions ────────────────────────────────────────────────────────────
 
-/// Release a version of one of the organization's items: record the revision and mark the item
-/// released, together or not at all. NotFound when the item is not the organization's or the
-/// version is not the item's.
+/// SQL for the release snapshot of the item whose id is the SQL expression `item`: its part number,
+/// description and properties (key, value type, value; sorted by key) as one jsonb object. Every
+/// snapshot is built here, so a stored one and a new one compare as jsonb.
+fn item_snapshot_sql(item: &str) -> String {
+    format!(
+        "(SELECT jsonb_build_object(
+             'part_number', i.part_number,
+             'description', i.description,
+             'properties', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                                         'key', p.prop_key, 'value_type', p.value_type, 'value', p.value)
+                                         ORDER BY p.prop_key)
+                                       FROM properties p WHERE p.item_id = i.id), '[]'::jsonb))
+           FROM items i WHERE i.id = {item})"
+    )
+}
+
+/// What differs between two release snapshots, in words: "part number", "description", and
+/// "property <key>" for each key that was added, removed or changed (value or value type).
+/// Sorted: part number, description, then the keys in order.
+pub fn changed_values(old: &serde_json::Value, new: &serde_json::Value) -> Vec<String> {
+    type Props = std::collections::BTreeMap<String, (String, serde_json::Value)>;
+    let props = |snapshot: &serde_json::Value| -> Props {
+        snapshot
+            .get("properties")
+            .and_then(|list| list.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|p| {
+                        let key = p.get("key")?.as_str()?.to_string();
+                        let value_type = p.get("value_type")?.as_str()?.to_string();
+                        let value = p.get("value").cloned().unwrap_or(serde_json::Value::Null);
+                        Some((key, (value_type, value)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut changed = Vec::new();
+    for (field, name) in [
+        ("part_number", "part number"),
+        ("description", "description"),
+    ] {
+        if old.get(field) != new.get(field) {
+            changed.push(name.to_string());
+        }
+    }
+    let (before, after) = (props(old), props(new));
+    let keys: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    for key in keys {
+        if before.get(key) != after.get(key) {
+            changed.push(format!("property {key}"));
+        }
+    }
+    changed
+}
+
+/// Release a version of one of the organization's items: record the revision, together or not
+/// at all. A production release also marks the item released. A preliminary release leaves the
+/// item's state as it is. NotFound when the item is not the organization's or the version is not
+/// the item's.
 #[allow(clippy::too_many_arguments)]
 pub async fn release_revision(
     pool: &PgPool,
@@ -6302,6 +6362,7 @@ pub async fn release_revision(
     released_by: Option<Uuid>,
     release_note: &str,
     scheme: &str,
+    kind: ReleaseKind,
 ) -> Result<FileRevision, PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     let revision = release_revision_in(
@@ -6313,6 +6374,8 @@ pub async fn release_revision(
         released_by,
         release_note,
         scheme,
+        kind,
+        None,
     )
     .await?;
     tx.commit().await.map_err(PdmError::Db)?;
@@ -6320,7 +6383,10 @@ pub async fn release_revision(
 }
 
 /// `release_revision` inside the caller's transaction, which commits or rolls back. No label
-/// means the next automatic label, picked after the item is locked.
+/// means the next automatic label of `kind`, picked after the item is locked. With `snapshot`,
+/// the revision stores it. Without, it stores the item's values now, read under the item lock.
+/// Only a production release moves the item to released. A preliminary release leaves its
+/// state alone.
 #[allow(clippy::too_many_arguments)]
 async fn release_revision_in(
     tx: &mut sqlx::PgConnection,
@@ -6331,6 +6397,8 @@ async fn release_revision_in(
     released_by: Option<Uuid>,
     release_note: &str,
     scheme: &str,
+    kind: ReleaseKind,
+    snapshot: Option<&serde_json::Value>,
 ) -> Result<FileRevision, PdmError> {
     let owned: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM items WHERE id = $1 AND org_id = $2 FOR UPDATE")
@@ -6355,87 +6423,150 @@ async fn release_revision_in(
         &mut *tx,
         item_id,
         version_id,
+        kind,
         "Check in a new version, then release that version.",
     )
     .await?;
+    refuse_older_production(&mut *tx, item_id, version_id, kind).await?;
     let label = match label {
         Some(l) => l.to_string(),
-        None => next_label_in(&mut *tx, item_id).await?,
+        None => next_label_in(&mut *tx, item_id, kind).await?,
     };
     // clock_timestamp(), not the transaction's start time: a release that waited for the item
     // lock sorts after the release that held it.
-    let revision = sqlx::query_as::<_, FileRevision>(
+    let insert_sql = format!(
         "INSERT INTO file_revisions (item_id, label, version_id, released_by, release_note, scheme,
-                                     released_at)
-         VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())
-         RETURNING id, item_id, label, version_id, released_by, released_at, release_note, scheme",
-    )
-    .bind(item_id)
-    .bind(&label)
-    .bind(version_id)
-    .bind(released_by)
-    .bind(release_note)
-    .bind(scheme)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| {
-        if e.to_string().contains("duplicate key") {
-            PdmError::Conflict(format!("revision label '{label}' already exists"))
-        } else {
-            PdmError::Db(e)
-        }
-    })?;
-    sqlx::query(
-        "UPDATE items SET lifecycle_state = 'released', updated_at = now()
-          WHERE id = $1 AND org_id = $2",
-    )
-    .bind(item_id)
-    .bind(org_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(PdmError::Db)?;
+                                     kind, released_at, snapshot)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp(),
+                 COALESCE($8::jsonb, {}))
+         RETURNING id, item_id, label, version_id, released_by, released_at, release_note, scheme,
+                   snapshot, kind",
+        item_snapshot_sql("$1")
+    );
+    let revision = sqlx::query_as::<_, FileRevision>(&insert_sql)
+        .bind(item_id)
+        .bind(&label)
+        .bind(version_id)
+        .bind(released_by)
+        .bind(release_note)
+        .bind(scheme)
+        .bind(kind.as_str())
+        .bind(snapshot)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| {
+            if e.to_string().contains("duplicate key") {
+                PdmError::Conflict(format!("revision label '{label}' already exists"))
+            } else {
+                PdmError::Db(e)
+            }
+        })?;
+    if kind == ReleaseKind::Production {
+        sqlx::query(
+            "UPDATE items SET lifecycle_state = 'released', updated_at = now()
+              WHERE id = $1 AND org_id = $2",
+        )
+        .bind(item_id)
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    }
     Ok(revision)
 }
 
-/// A version gets one revision label. A second one is refused with `next_step` after the
-/// reason, because the step differs for a release, a request and a decision.
+/// A version gets one production release. A version gets one preliminary release, and it may
+/// also get one production release. A second release is refused with `next_step` after the
+/// reason, because the step differs for a release, a request and a decision. A production
+/// release of a version with only a preliminary release is allowed.
 async fn refuse_second_label(
     tx: &mut sqlx::PgConnection,
     item_id: Uuid,
     version_id: Uuid,
+    kind: ReleaseKind,
     next_step: &str,
 ) -> Result<(), PdmError> {
-    let existing: Option<(String, i32)> = sqlx::query_as(
-        "SELECT fr.label, fv.seq FROM file_revisions fr
+    let existing: Vec<(String, String, i32)> = sqlx::query_as(
+        "SELECT fr.label, fr.kind, fv.seq FROM file_revisions fr
            JOIN file_versions fv ON fv.id = fr.version_id
           WHERE fr.item_id = $1 AND fr.version_id = $2
-          LIMIT 1",
+          ORDER BY fr.released_at",
+    )
+    .bind(item_id)
+    .bind(version_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if let Some((label, _, seq)) = existing.iter().find(|(_, k, _)| k == "production") {
+        return Err(PdmError::Conflict(format!(
+            "v{seq} is already released as revision {label}. {next_step}"
+        )));
+    }
+    let preliminary = existing.iter().find(|(_, k, _)| k == "preliminary");
+    if let (ReleaseKind::Preliminary, Some((label, _, seq))) = (kind, preliminary) {
+        return Err(PdmError::Conflict(format!(
+            "v{seq} already has preliminary release {label}. {next_step}"
+        )));
+    }
+    Ok(())
+}
+
+/// A production release of a version is refused when a newer version of the item already has a
+/// production release. The latest production release must not move back to an older version.
+/// A preliminary release is not checked.
+async fn refuse_older_production(
+    tx: &mut sqlx::PgConnection,
+    item_id: Uuid,
+    version_id: Uuid,
+    kind: ReleaseKind,
+) -> Result<(), PdmError> {
+    if kind == ReleaseKind::Preliminary {
+        return Ok(());
+    }
+    let newer: Option<(String, i32, i32)> = sqlx::query_as(
+        "SELECT fr.label, nv.seq, tv.seq FROM file_revisions fr
+           JOIN file_versions nv ON nv.id = fr.version_id
+           JOIN file_versions tv ON tv.id = $2
+          WHERE fr.item_id = $1 AND fr.kind = 'production' AND nv.seq > tv.seq
+          ORDER BY nv.seq DESC LIMIT 1",
     )
     .bind(item_id)
     .bind(version_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
-    match existing {
-        Some((label, seq)) => Err(PdmError::Conflict(format!(
-            "v{seq} is already released as revision {label}. {next_step}"
+    match newer {
+        Some((label, newer_seq, seq)) => Err(PdmError::Conflict(format!(
+            "v{newer_seq} is newer than v{seq} and is already released as revision {label}. \
+             A production release of an older version is not possible."
         ))),
         None => Ok(()),
     }
 }
 
-/// The next automatic label for an item, read in the caller's transaction: after the latest
-/// release (A to Z, then AA), skipping released labels and labels that pending approval requests
-/// ask for.
-async fn next_label_in(conn: &mut sqlx::PgConnection, item_id: Uuid) -> Result<String, PdmError> {
-    let released: Vec<String> = sqlx::query_scalar(
-        "SELECT label FROM file_revisions WHERE item_id = $1
+/// The next automatic label of `kind` for an item, read in the caller's transaction. A production
+/// label follows the production labels (A to Z, then AA). A preliminary label is P1, P2 and so on.
+/// Labels that pending approval requests ask for are skipped.
+async fn next_label_in(
+    conn: &mut sqlx::PgConnection,
+    item_id: Uuid,
+    kind: ReleaseKind,
+) -> Result<String, PdmError> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT label, kind FROM file_revisions WHERE item_id = $1
           ORDER BY released_at, length(label), label",
     )
     .bind(item_id)
     .fetch_all(&mut *conn)
     .await
     .map_err(PdmError::Db)?;
+    let released: Vec<(String, ReleaseKind)> = rows
+        .into_iter()
+        .map(|(label, text)| {
+            let kind = ReleaseKind::parse(&text).unwrap_or(ReleaseKind::Production);
+            (label, kind)
+        })
+        .collect();
     let reserved: Vec<String> = sqlx::query_scalar(
         "SELECT release_label FROM approval_requests
           WHERE item_id = $1 AND status = 'pending' AND release_label IS NOT NULL",
@@ -6444,15 +6575,17 @@ async fn next_label_in(conn: &mut sqlx::PgConnection, item_id: Uuid) -> Result<S
     .fetch_all(&mut *conn)
     .await
     .map_err(PdmError::Db)?;
-    Ok(pdm_core::revision::next_revision_label(
-        &released, &reserved,
-    ))
+    Ok(pdm_core::revision::next_label(kind, &released, &reserved))
 }
 
-/// The label that a release with no label gets now (`GET /items/{id}/revisions/next`).
-pub async fn next_revision_label(pool: &PgPool, item_id: Uuid) -> Result<String, PdmError> {
+/// The label that a release of `kind` with no label gets now (`GET /items/{id}/revisions/next`).
+pub async fn next_revision_label(
+    pool: &PgPool,
+    item_id: Uuid,
+    kind: ReleaseKind,
+) -> Result<String, PdmError> {
     let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
-    next_label_in(&mut conn, item_id).await
+    next_label_in(&mut conn, item_id, kind).await
 }
 
 /// Resolve the immutable version pinned by a release label on this item.
@@ -6471,7 +6604,8 @@ pub async fn released_version_id(
 
 pub async fn list_revisions(pool: &PgPool, item_id: Uuid) -> Result<Vec<FileRevision>, PdmError> {
     sqlx::query_as::<_, FileRevision>(
-        "SELECT id, item_id, label, version_id, released_by, released_at, release_note, scheme
+        "SELECT id, item_id, label, version_id, released_by, released_at, release_note, scheme,
+                snapshot, kind
              FROM file_revisions WHERE item_id = $1
              ORDER BY released_at, length(label), label",
     )
@@ -6759,13 +6893,17 @@ pub struct ReleaseAsk<'a> {
     pub label: Option<&'a str>,
     /// `None`: the approver's note at approval.
     pub note: Option<&'a str>,
+    /// The kind of release that approving the request makes.
+    pub kind: ReleaseKind,
 }
 
 /// Raise an approval request for one of the organization's items; NotFound for any other item.
 /// Assignees must be active users of the organization (BadRequest otherwise). With `release`,
-/// the request keeps what the release asks for and the item goes into review, together or not
-/// at all. The version must be the item's (NotFound) and the label must be new for the item
-/// (Conflict).
+/// the request keeps what the release asks for (its kind too) and the item goes into review,
+/// together or not at all. The version must be the item's (NotFound) and the label must be new
+/// for the item (Conflict). The request stores the item's values (see `item_snapshot_sql`).
+/// Approving it releases with those values. With `release`, it also stores the item's state
+/// before the request, so a preliminary decision can give that state back.
 pub async fn create_approval_request(
     pool: &PgPool,
     org_id: Uuid,
@@ -6799,9 +6937,11 @@ pub async fn create_approval_request(
             &mut tx,
             item_id,
             version_id,
+            ask.kind,
             "Check in a new version, then release that version.",
         )
         .await?;
+        refuse_older_production(&mut tx, item_id, version_id, ask.kind).await?;
         let pending_for_version: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM approval_requests
                              WHERE item_id = $1 AND status = 'pending' AND release_version_id = $2)",
@@ -6843,23 +6983,41 @@ pub async fn create_approval_request(
         }
     }
     type CreatedRow = (Uuid, Uuid, Uuid, Option<Uuid>, String, DateTime<Utc>);
-    let row: Option<CreatedRow> = sqlx::query_as(
+    // The state before the request is read only for a release. When another release request
+    // already put the item in review, the state before is the state before that first request.
+    let insert_sql = format!(
         "INSERT INTO approval_requests (org_id, item_id, requested_by, status, assignees,
-                                        release_version_id, release_label, release_note)
-             SELECT $1, $2, $3, 'pending', $4::jsonb, $5, $6, $7
+                                        release_version_id, release_label, release_note,
+                                        release_snapshot, release_kind, item_state_before)
+             SELECT $1, $2, $3, 'pending', $4::jsonb, $5, $6, $7, {snapshot}, $8,
+                    CASE WHEN $5::uuid IS NULL THEN NULL
+                         ELSE (SELECT CASE WHEN i.lifecycle_state = 'in_review'
+                                           THEN COALESCE((SELECT ar.item_state_before
+                                                            FROM approval_requests ar
+                                                           WHERE ar.item_id = i.id
+                                                             AND ar.status = 'pending'
+                                                             AND ar.release_version_id IS NOT NULL
+                                                             AND ar.item_state_before IS NOT NULL
+                                                           ORDER BY ar.created_at LIMIT 1),
+                                                         i.lifecycle_state)
+                                           ELSE i.lifecycle_state END
+                                 FROM items i WHERE i.id = $2) END
               WHERE EXISTS (SELECT 1 FROM items WHERE id = $2 AND org_id = $1)
              RETURNING id, org_id, item_id, requested_by, status, created_at",
-    )
-    .bind(org_id)
-    .bind(item_id)
-    .bind(requested_by)
-    .bind(assignees_json)
-    .bind(release.map(|ask| ask.version_id))
-    .bind(release.and_then(|ask| ask.label))
-    .bind(release.and_then(|ask| ask.note))
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(PdmError::Db)?;
+        snapshot = item_snapshot_sql("$2")
+    );
+    let row: Option<CreatedRow> = sqlx::query_as(&insert_sql)
+        .bind(org_id)
+        .bind(item_id)
+        .bind(requested_by)
+        .bind(assignees_json)
+        .bind(release.map(|ask| ask.version_id))
+        .bind(release.and_then(|ask| ask.label))
+        .bind(release.and_then(|ask| ask.note))
+        .bind(release.map_or(ReleaseKind::Production, |ask| ask.kind).as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
     let Some((id, _org, req_item, requested_by, status, created_at)) = row else {
         return Err(PdmError::NotFound(format!("item {item_id}")));
     };
@@ -6921,7 +7079,7 @@ pub async fn list_approval_requests(
     let data_sql = format!(
         "SELECT ar.id, ar.item_id, i.part_number, u.id,
                 COALESCE(NULLIF(u.display_name, ''), u.email),
-                {OWN_ASSIGNEES}, ar.status, ar.created_at
+                {OWN_ASSIGNEES}, ar.status, ar.created_at, ar.release_snapshot, ar.release_kind
              FROM approval_requests ar
              LEFT JOIN items i ON i.id = ar.item_id AND i.org_id = ar.org_id
              LEFT JOIN users u ON u.id = ar.requested_by AND u.org_id = ar.org_id
@@ -6940,6 +7098,8 @@ pub async fn list_approval_requests(
             String,
             String,
             DateTime<Utc>,
+            Option<serde_json::Value>,
+            String,
         ),
     >(&data_sql);
     q = q.bind(org_id);
@@ -6981,6 +7141,8 @@ pub async fn list_approval_requests(
                 assignees_json,
                 status,
                 created_at,
+                release_snapshot,
+                release_kind,
             )| {
                 let assignees: Vec<Uuid> =
                     serde_json::from_str(&assignees_json).unwrap_or_default();
@@ -6993,6 +7155,8 @@ pub async fn list_approval_requests(
                     assignees,
                     status,
                     created_at,
+                    release_snapshot,
+                    release_kind,
                 }
             },
         )
@@ -7017,11 +7181,17 @@ pub struct ApprovalOutcome {
 }
 
 /// Record a decision on a pending request and act on its item, in one transaction. Approving
-/// releases the item: the version, label and note the request keeps, or else the newest
-/// version, the next automatic label and `comment`. Rejecting puts the item back to
-/// WIP. If the release fails, nothing is stored: the request stays pending, the item unchanged.
+/// releases the item: the version, label, note and kind the request keeps, or else the newest
+/// version, the next automatic label and `comment`. A production release moves the item to
+/// released. A preliminary release leaves the item in review while another release request is
+/// pending, and otherwise gives the item the state it had before the request. Rejecting a
+/// production request, or a request with no release, puts the item back to WIP. Rejecting a
+/// preliminary request gives the item the state it had before the request. If the release fails,
+/// nothing is stored: the request stays pending, the item unchanged.
 /// `is_lead` authorizes non-assignees (org admin/editor) when a request has
-/// no assignees.
+/// no assignees. Approving refuses (409 `release_values_changed`) when the item's values differ
+/// from the values the request stored. A request with no stored values (made before snapshots)
+/// releases the values at approval.
 #[allow(clippy::too_many_arguments)]
 pub async fn decide_approval_request(
     pool: &PgPool,
@@ -7054,13 +7224,15 @@ pub async fn decide_approval_request(
         String,
         String,
         DateTime<Utc>,
+        String,
+        Option<String>,
     );
     // A request naming another organization's item is treated as missing. The requester and
     // assignees are answered only when they are users of this organization.
     let row: Option<LockedRow> = sqlx::query_as(&format!(
         "SELECT ar.id, ar.item_id,
                 (SELECT ru.id FROM users ru WHERE ru.id = ar.requested_by AND ru.org_id = ar.org_id),
-                ar.status, {OWN_ASSIGNEES}, ar.created_at
+                ar.status, {OWN_ASSIGNEES}, ar.created_at, ar.release_kind, ar.item_state_before
              FROM approval_requests ar
             WHERE ar.id = $1 AND ar.org_id = $2
               AND (ar.item_id IS NULL
@@ -7072,7 +7244,17 @@ pub async fn decide_approval_request(
     .fetch_optional(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
-    let Some((id, item_id, requested_by, status, assignees_json, created_at)) = row else {
+    let Some((
+        id,
+        item_id,
+        requested_by,
+        status,
+        assignees_json,
+        created_at,
+        release_kind,
+        item_state_before,
+    )) = row
+    else {
         return Err(PdmError::NotFound(format!("approval request {request_id}")));
     };
     if status != "pending" {
@@ -7110,21 +7292,49 @@ pub async fn decide_approval_request(
         .await
         .map_err(PdmError::Db)?;
 
+    let kind = ReleaseKind::parse(&release_kind).unwrap_or(ReleaseKind::Production);
     let mut released = None;
     if let Some(item_id) = item_id {
         if decision == "approve" {
-            let (asked_version, asked_label, asked_note): (
+            let read_sql = format!(
+                "SELECT release_version_id, release_label, release_note, release_snapshot,
+                        {}
+                   FROM approval_requests WHERE id = $1",
+                item_snapshot_sql("$2")
+            );
+            type AskedRow = (
                 Option<Uuid>,
                 Option<String>,
                 Option<String>,
-            ) = sqlx::query_as(
-                "SELECT release_version_id, release_label, release_note
-                   FROM approval_requests WHERE id = $1",
-            )
-            .bind(request_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(PdmError::Db)?;
+                Option<serde_json::Value>,
+                Option<serde_json::Value>,
+            );
+            let (asked_version, asked_label, asked_note, stored_snapshot, current_snapshot): AskedRow =
+                sqlx::query_as(&read_sql)
+                    .bind(request_id)
+                    .bind(item_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(PdmError::Db)?;
+            let changed_snapshot = match (&stored_snapshot, &current_snapshot) {
+                (Some(stored), Some(current)) if stored != current => Some((stored, current)),
+                _ => None,
+            };
+            if let Some((stored, current)) = changed_snapshot {
+                let changed = changed_values(stored, current).join(", ");
+                let part = current
+                    .get("part_number")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                return Err(PdmError::conflict_because(
+                    "release_values_changed",
+                    format!(
+                        "The values of {part} changed after the release request: {changed}. \
+                         The request keeps the values that the approver saw. \
+                         Reject this request, then ask for the release again."
+                    ),
+                ));
+            }
             let version: Option<(Uuid, i32)> = sqlx::query_as(
                 "SELECT v.id, v.seq FROM file_versions v JOIN files f ON f.id = v.file_id
                   WHERE f.item_id = $1 AND ($2::uuid IS NULL OR v.id = $2)
@@ -7146,10 +7356,18 @@ pub async fn decide_approval_request(
                 &mut tx,
                 item_id,
                 version_id,
+                kind,
                 "Reject this request. To release again, check in a new version and ask for its \
                  release.",
             )
             .await?;
+            // This also refuses the approve of an older pending request after a newer version was released.
+            refuse_older_production(&mut tx, item_id, version_id, kind)
+                .await
+                .map_err(|e| match e {
+                    PdmError::Conflict(m) => PdmError::Conflict(format!("{m} Reject this request.")),
+                    other => other,
+                })?;
             let note = asked_note
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| comment.to_string());
@@ -7162,6 +7380,8 @@ pub async fn decide_approval_request(
                 Some(user_id),
                 &note,
                 "alpha",
+                kind,
+                stored_snapshot.as_ref(),
             )
             .await
             .map_err(|e| match e {
@@ -7171,6 +7391,11 @@ pub async fn decide_approval_request(
                 other => other,
             })?;
             released = Some((revision, seq));
+            if kind == ReleaseKind::Preliminary {
+                restore_state_before(&mut tx, org_id, item_id, item_state_before.as_deref()).await?;
+            }
+        } else if kind == ReleaseKind::Preliminary {
+            restore_state_before(&mut tx, org_id, item_id, item_state_before.as_deref()).await?;
         } else {
             // Rejecting moves the item out of review only. A released item stays released.
             sqlx::query(
@@ -7199,6 +7424,32 @@ pub async fn decide_approval_request(
         },
         released,
     })
+}
+
+/// Give an item the state it had before a preliminary request put it in review. Only when the
+/// item is still in review and no other release request is pending. Otherwise the item keeps
+/// its state, because another request still holds it in review. `None` (a request from before
+/// the migration) gives 'wip'.
+async fn restore_state_before(
+    tx: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    item_id: Uuid,
+    state_before: Option<&str>,
+) -> Result<(), PdmError> {
+    sqlx::query(
+        "UPDATE items SET lifecycle_state = COALESCE($3::text, 'wip'), updated_at = now()
+          WHERE id = $1 AND org_id = $2 AND lifecycle_state = 'in_review'
+            AND NOT EXISTS (SELECT 1 FROM approval_requests ar
+                             WHERE ar.item_id = $1 AND ar.status = 'pending'
+                               AND ar.release_version_id IS NOT NULL)",
+    )
+    .bind(item_id)
+    .bind(org_id)
+    .bind(state_before)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
 }
 
 // ── Materials ────────────────────────────────────────────────────────────
@@ -9875,7 +10126,8 @@ pub async fn clear_item_flat_pattern(
 }
 
 /// Resolve several items' flat patterns at once: for each item in order,
-/// its part number, revision label, and the flat-pattern blob (if present).
+/// its part number, production revision label (preliminary releases are left out), and the
+/// flat-pattern blob (if present).
 #[derive(Debug, sqlx::FromRow)]
 pub struct FlatPatternEntry {
     pub item_id: Uuid,
@@ -9906,7 +10158,7 @@ pub async fn list_flat_patterns(
     );
     let sql = format!(
         "SELECT i.id AS item_id, i.part_number,
-                (SELECT fr.label FROM file_revisions fr WHERE fr.item_id = i.id
+                (SELECT fr.label FROM file_revisions fr WHERE fr.item_id = i.id AND fr.kind = 'production'
                  ORDER BY fr.released_at DESC, length(fr.label) DESC, fr.label DESC LIMIT 1) AS revision,
                 {spec_sha_sql} AS flat_pattern_sha,
                 (SELECT fb.size_bytes FROM file_blobs fb
@@ -11172,6 +11424,572 @@ mod tests {
     }
 
     #[test]
+    fn changed_values_names_each_part_and_property_that_differs() {
+        use serde_json::json;
+        let before = json!({
+            "part_number": "SN-1",
+            "description": "Panel",
+            "properties": [
+                { "key": "material", "value_type": "text", "value": "oak" },
+                { "key": "gone", "value_type": "text", "value": "x" },
+                { "key": "unit", "value_type": "text", "value": "mm" },
+            ],
+        });
+        assert_eq!(changed_values(&before, &before), Vec::<String>::new());
+        let described = json!({
+            "part_number": "SN-1",
+            "description": "Door",
+            "properties": before["properties"].clone(),
+        });
+        assert_eq!(changed_values(&before, &described), vec!["description"]);
+        let after = json!({
+            "part_number": "SN-2",
+            "description": "Panel",
+            "properties": [
+                { "key": "material", "value_type": "text", "value": "oak" },
+                { "key": "new", "value_type": "number", "value": 4 },
+                { "key": "unit", "value_type": "number", "value": "mm" },
+            ],
+        });
+        assert_eq!(
+            changed_values(&before, &after),
+            vec![
+                "part number",
+                "property gone",
+                "property new",
+                "property unit",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn release_snapshot_keeps_the_values_of_each_release()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("snapshot-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "s@test.invalid", "S", "editor", None).await?;
+        let project = create_project(&pool, org.id, "S", "").await?;
+        let item =
+            create_item(&pool, org.id, project.id, None, "SN-1", "Panel", "BE", None).await?;
+        let file = ensure_file(&pool, item.id, "s.scdesign", "application/octet-stream").await?;
+        // Each version needs its own blob, with a 64-digit hex sha.
+        let version = |n: u32| {
+            let pool = pool.clone();
+            let file_id = file.id;
+            let sha = format!("{}{:032}", stamp.simple(), n);
+            async move {
+                let blob = upload_blob(&pool, org.id, &sha, 1, &sha).await?;
+                create_version(&pool, file_id, blob.id, editor.id, "", None, "", n > 1).await
+            }
+        };
+        let v1 = version(1).await?;
+        upsert_property(&pool, org.id, item.id, "material", "text", &json!("oak")).await?;
+        let first = release_revision(
+            &pool,
+            org.id,
+            item.id,
+            None,
+            v1.id,
+            Some(editor.id),
+            "",
+            "alpha",
+            ReleaseKind::Production,
+        )
+        .await?;
+        assert_eq!(
+            first.snapshot,
+            Some(json!({
+                "part_number": "SN-1",
+                "description": "Panel",
+                "properties": [{ "key": "material", "value_type": "text", "value": "oak" }],
+            }))
+        );
+        upsert_property(&pool, org.id, item.id, "material", "text", &json!("ash")).await?;
+        let revisions = list_revisions(&pool, item.id).await?;
+        let kept = revisions
+            .iter()
+            .find(|r| r.id == first.id)
+            .ok_or("first revision")?;
+        assert_eq!(
+            kept.snapshot
+                .as_ref()
+                .map(|s| s["properties"][0]["value"].clone()),
+            Some(json!("oak"))
+        );
+        sqlx::query("UPDATE file_revisions SET snapshot = NULL WHERE id = $1")
+            .bind(first.id)
+            .execute(&pool)
+            .await?;
+        let revisions = list_revisions(&pool, item.id).await?;
+        let old = revisions
+            .iter()
+            .find(|r| r.id == first.id)
+            .ok_or("first revision")?;
+        assert!(
+            old.snapshot.is_none(),
+            "a release made before snapshots keeps none"
+        );
+
+        // Approval: the request stores the values the approver sees.
+        let v2 = version(2).await?;
+        let ask = ReleaseAsk {
+            version_id: v2.id,
+            label: None,
+            note: None,
+            kind: ReleaseKind::Production,
+        };
+        let req = create_approval_request(&pool, org.id, item.id, Some(editor.id), &[], Some(&ask))
+            .await?;
+        let stored: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT release_snapshot FROM approval_requests WHERE id = $1")
+                .bind(req.id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(
+            stored.as_ref().map(|s| s["properties"][0]["value"].clone()),
+            Some(json!("ash"))
+        );
+        upsert_property(&pool, org.id, item.id, "material", "text", &json!("walnut")).await?;
+        let refused =
+            decide_approval_request(&pool, org.id, req.id, editor.id, true, "approve", "").await;
+        assert!(refused.is_err(), "approve with changed values must refuse");
+        let err = refused.err().ok_or("no error")?;
+        assert!(
+            matches!(
+                err,
+                PdmError::ConflictBecause {
+                    reason: "release_values_changed",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("property material"), "{err}");
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1")
+                .bind(req.id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(status, "pending");
+        let lifecycle: String =
+            sqlx::query_scalar("SELECT lifecycle_state FROM items WHERE id = $1")
+                .bind(item.id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(lifecycle, "in_review");
+        upsert_property(&pool, org.id, item.id, "material", "text", &json!("ash")).await?;
+        let outcome =
+            decide_approval_request(&pool, org.id, req.id, editor.id, true, "approve", "").await?;
+        let (released, _) = outcome.released.ok_or("released")?;
+        assert_eq!(released.snapshot, stored);
+
+        // A request made before snapshots releases the values at approval.
+        let v3 = version(3).await?;
+        let ask = ReleaseAsk {
+            version_id: v3.id,
+            label: None,
+            note: None,
+            kind: ReleaseKind::Production,
+        };
+        let old_req =
+            create_approval_request(&pool, org.id, item.id, Some(editor.id), &[], Some(&ask))
+                .await?;
+        sqlx::query("UPDATE approval_requests SET release_snapshot = NULL WHERE id = $1")
+            .bind(old_req.id)
+            .execute(&pool)
+            .await?;
+        upsert_property(&pool, org.id, item.id, "material", "text", &json!("elm")).await?;
+        let outcome =
+            decide_approval_request(&pool, org.id, old_req.id, editor.id, true, "approve", "")
+                .await?;
+        let (released, _) = outcome.released.ok_or("released")?;
+        assert_eq!(
+            released
+                .snapshot
+                .as_ref()
+                .map(|s| s["properties"][0]["value"].clone()),
+            Some(json!("elm"))
+        );
+
+        // A plain request stores a snapshot too.
+        let plain =
+            create_approval_request(&pool, org.id, item.id, Some(editor.id), &[], None).await?;
+        let plain_snapshot: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT release_snapshot FROM approval_requests WHERE id = $1")
+                .bind(plain.id)
+                .fetch_one(&pool)
+                .await?;
+        assert!(
+            plain_snapshot.is_some(),
+            "a plain request stores its item's values"
+        );
+        decide_approval_request(&pool, org.id, plain.id, editor.id, true, "reject", "").await?;
+
+        for sql in [
+            "DELETE FROM items WHERE org_id = $1",
+            "DELETE FROM file_blobs WHERE org_id = $1",
+            "DELETE FROM organizations WHERE id = $1",
+        ] {
+            sqlx::query(sql).bind(org.id).execute(&pool).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn preliminary_releases_take_p_labels_and_keep_the_item_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("prelim-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "p@test.invalid", "P", "editor", None).await?;
+        let project = create_project(&pool, org.id, "P", "").await?;
+        let mime = "application/octet-stream";
+        let prod = ReleaseKind::Production;
+        let pre = ReleaseKind::Preliminary;
+
+        async fn lifecycle(pool: &PgPool, item: Uuid) -> Result<String, sqlx::Error> {
+            sqlx::query_scalar("SELECT lifecycle_state FROM items WHERE id = $1")
+                .bind(item)
+                .fetch_one(pool)
+                .await
+        }
+        async fn new_item(
+            pool: &PgPool,
+            org: Uuid,
+            project: Uuid,
+            part: &str,
+            mime: &str,
+        ) -> Result<(Uuid, Uuid), PdmError> {
+            let item = create_item(pool, org, project, None, part, "", "BE", None).await?;
+            // One project: each item needs its own file name (the path key is unique).
+            let file = ensure_file(pool, item.id, &format!("{part}.step"), mime).await?;
+            Ok((item.id, file.id))
+        }
+        // Each version gets its own blob, with a 64-digit hex sha.
+        async fn version(
+            pool: &PgPool,
+            org: Uuid,
+            file: Uuid,
+            editor: Uuid,
+            prev: Option<Uuid>,
+        ) -> Result<Uuid, PdmError> {
+            let sha = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            let blob = upload_blob(pool, org, &sha, 1, &sha).await?;
+            Ok(create_version(pool, file, blob.id, editor, "", prev, "", false)
+                .await?
+                .id)
+        }
+        let org_id = org.id;
+        let release = |item: Uuid, label: Option<&'static str>, v: Uuid, kind: ReleaseKind| {
+            let pool = pool.clone();
+            async move {
+                release_revision(&pool, org_id, item, label, v, None, "", "alpha", kind).await
+            }
+        };
+
+        // 1. Labels and state, no approval.
+        let (item, file) = new_item(&pool, org.id, project.id, "PR-1", mime).await?;
+        assert_eq!(lifecycle(&pool, item).await?, "wip");
+        let v1 = version(&pool, org.id, file, editor.id, None).await?;
+        let v2 = version(&pool, org.id, file, editor.id, Some(v1)).await?;
+        let v3 = version(&pool, org.id, file, editor.id, Some(v2)).await?;
+        assert_eq!(release(item, None, v1, pre).await?.label, "P1");
+        assert_eq!(lifecycle(&pool, item).await?, "wip");
+        assert_eq!(release(item, None, v2, pre).await?.label, "P2");
+        let promoted = release(item, None, v2, prod).await?;
+        assert_eq!((promoted.label.as_str(), promoted.kind.as_str()), ("A", "production"));
+        assert_eq!(lifecycle(&pool, item).await?, "released");
+        assert_eq!(release(item, None, v3, pre).await?.label, "P3");
+        assert_eq!(lifecycle(&pool, item).await?, "released");
+        assert_eq!(release(item, None, v3, prod).await?.label, "B");
+        let revisions = list_revisions(&pool, item).await?;
+        let kinds: Vec<&str> = revisions.iter().map(|r| r.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["preliminary", "preliminary", "production", "preliminary", "production"]
+        );
+        assert_eq!(next_revision_label(&pool, item, prod).await?, "C");
+        assert_eq!(next_revision_label(&pool, item, pre).await?, "P4");
+
+        // 2. The second-label rule. v4 has only a preliminary release, and v2 and v3 have
+        // production releases.
+        let v4 = version(&pool, org.id, file, editor.id, Some(v3)).await?;
+        assert_eq!(release(item, None, v4, pre).await?.label, "P4");
+        let r = release(item, None, v4, pre).await;
+        assert!(
+            matches!(&r, Err(PdmError::Conflict(m)) if m.contains("already has preliminary release")),
+            "{r:?}"
+        );
+        let r = release(item, None, v2, pre).await;
+        assert!(
+            matches!(&r, Err(PdmError::Conflict(m)) if m.contains("already released as revision")),
+            "{r:?}"
+        );
+        let r = release(item, None, v3, prod).await;
+        assert!(
+            matches!(&r, Err(PdmError::Conflict(m)) if m.contains("already released as revision")),
+            "{r:?}"
+        );
+        assert_eq!(release(item, None, v4, prod).await?.label, "C");
+        let r = release(item, None, v1, prod).await;
+        assert!(
+            matches!(&r, Err(PdmError::Conflict(m)) if m.contains("is newer than v1")),
+            "{r:?}"
+        );
+        let r = release(item, None, v1, pre).await;
+        assert!(
+            matches!(&r, Err(PdmError::Conflict(m)) if m.contains("already has preliminary release")),
+            "{r:?}"
+        );
+        let older = ReleaseAsk {
+            version_id: v1,
+            label: None,
+            note: None,
+            kind: prod,
+        };
+        let r = create_approval_request(&pool, org.id, item, None, &[], Some(&older)).await;
+        assert!(
+            matches!(&r, Err(PdmError::Conflict(m)) if m.contains("is newer than v1")),
+            "{r:?}"
+        );
+
+        // 3. Readers give production releases only.
+        let (item2, file2) = new_item(&pool, org.id, project.id, "PR-2", mime).await?;
+        let w1 = version(&pool, org.id, file2, editor.id, None).await?;
+        let w2 = version(&pool, org.id, file2, editor.id, Some(w1)).await?;
+        assert_eq!(release(item2, None, w1, pre).await?.label, "P1");
+        async fn readers(
+            pool: &PgPool,
+            org: Uuid,
+            project: Uuid,
+            item: Uuid,
+        ) -> Result<(Option<String>, Option<String>, Option<String>), Box<dyn std::error::Error>>
+        {
+            let summary = get_item_summary(pool, item, org).await?.ok_or("summary")?;
+            let releases = list_project_releases(pool, org, project, false).await?;
+            let listed = releases.iter().find(|r| r.item_id == item);
+            let flat = list_flat_patterns(pool, org, &[item]).await?;
+            Ok((
+                summary.latest_revision,
+                listed.map(|r| r.label.clone()),
+                flat[0].revision.clone(),
+            ))
+        }
+        let (latest, listed, flat) = readers(&pool, org.id, project.id, item2).await?;
+        assert_eq!((latest, listed, flat), (None, None, None));
+        assert_eq!(release(item2, None, w1, prod).await?.label, "A");
+        let (latest, listed, flat) = readers(&pool, org.id, project.id, item2).await?;
+        assert_eq!(
+            (latest.as_deref(), listed.as_deref(), flat.as_deref()),
+            (Some("A"), Some("A"), Some("A"))
+        );
+        assert_eq!(release(item2, None, w2, pre).await?.label, "P2");
+        let (latest, listed, flat) = readers(&pool, org.id, project.id, item2).await?;
+        assert_eq!(
+            (latest.as_deref(), listed.as_deref(), flat.as_deref()),
+            (Some("A"), Some("A"), Some("A"))
+        );
+
+        // 4. A preliminary request, approved.
+        let (item3, file3) = new_item(&pool, org.id, project.id, "PR-3", mime).await?;
+        let x1 = version(&pool, org.id, file3, editor.id, None).await?;
+        let ask = ReleaseAsk {
+            version_id: x1,
+            label: None,
+            note: None,
+            kind: pre,
+        };
+        let req = create_approval_request(&pool, org.id, item3, None, &[], Some(&ask)).await?;
+        assert_eq!(lifecycle(&pool, item3).await?, "in_review");
+        let kinds: (String, Option<String>) = sqlx::query_as(
+            "SELECT release_kind, item_state_before FROM approval_requests WHERE id = $1",
+        )
+        .bind(req.id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(kinds, ("preliminary".to_string(), Some("wip".to_string())));
+        let out =
+            decide_approval_request(&pool, org.id, req.id, editor.id, true, "approve", "").await?;
+        let (rev, _) = out.released.ok_or("no revision")?;
+        assert_eq!((rev.kind.as_str(), rev.label.as_str()), ("preliminary", "P1"));
+        assert_eq!(lifecycle(&pool, item3).await?, "wip");
+
+        // 5. A preliminary request on an item with a production release, rejected.
+        let (item4, file4) = new_item(&pool, org.id, project.id, "PR-4", mime).await?;
+        let y1 = version(&pool, org.id, file4, editor.id, None).await?;
+        let y2 = version(&pool, org.id, file4, editor.id, Some(y1)).await?;
+        release(item4, None, y1, prod).await?;
+        assert_eq!(lifecycle(&pool, item4).await?, "released");
+        let ask = ReleaseAsk {
+            version_id: y2,
+            label: None,
+            note: None,
+            kind: pre,
+        };
+        let req = create_approval_request(&pool, org.id, item4, None, &[], Some(&ask)).await?;
+        assert_eq!(lifecycle(&pool, item4).await?, "in_review");
+        decide_approval_request(&pool, org.id, req.id, editor.id, true, "reject", "").await?;
+        assert_eq!(lifecycle(&pool, item4).await?, "released");
+
+        // 6a. A preliminary request decided first, then a production request.
+        let (item5, file5) = new_item(&pool, org.id, project.id, "PR-5", mime).await?;
+        let z1 = version(&pool, org.id, file5, editor.id, None).await?;
+        let z2 = version(&pool, org.id, file5, editor.id, Some(z1)).await?;
+        let prod_ask = ReleaseAsk {
+            version_id: z1,
+            label: None,
+            note: None,
+            kind: prod,
+        };
+        let pre_ask = ReleaseAsk {
+            version_id: z2,
+            label: None,
+            note: None,
+            kind: pre,
+        };
+        let prod_req =
+            create_approval_request(&pool, org.id, item5, None, &[], Some(&prod_ask)).await?;
+        let pre_req =
+            create_approval_request(&pool, org.id, item5, None, &[], Some(&pre_ask)).await?;
+        decide_approval_request(&pool, org.id, pre_req.id, editor.id, true, "approve", "").await?;
+        assert_eq!(lifecycle(&pool, item5).await?, "in_review");
+        decide_approval_request(&pool, org.id, prod_req.id, editor.id, true, "approve", "").await?;
+        assert_eq!(lifecycle(&pool, item5).await?, "released");
+
+        // 6b. A production request decided first, then a preliminary request is rejected.
+        let (item6, file6) = new_item(&pool, org.id, project.id, "PR-6", mime).await?;
+        let q1 = version(&pool, org.id, file6, editor.id, None).await?;
+        let q2 = version(&pool, org.id, file6, editor.id, Some(q1)).await?;
+        let prod_ask = ReleaseAsk {
+            version_id: q1,
+            label: None,
+            note: None,
+            kind: prod,
+        };
+        let pre_ask = ReleaseAsk {
+            version_id: q2,
+            label: None,
+            note: None,
+            kind: pre,
+        };
+        let prod_req =
+            create_approval_request(&pool, org.id, item6, None, &[], Some(&prod_ask)).await?;
+        let pre_req =
+            create_approval_request(&pool, org.id, item6, None, &[], Some(&pre_ask)).await?;
+        decide_approval_request(&pool, org.id, prod_req.id, editor.id, true, "approve", "").await?;
+        assert_eq!(lifecycle(&pool, item6).await?, "released");
+        decide_approval_request(&pool, org.id, pre_req.id, editor.id, true, "reject", "").await?;
+        assert_eq!(lifecycle(&pool, item6).await?, "released");
+
+        // 6c. Two preliminary requests. The second stores the state of the first.
+        let (item7, file7) = new_item(&pool, org.id, project.id, "PR-7", mime).await?;
+        let s1 = version(&pool, org.id, file7, editor.id, None).await?;
+        let s2 = version(&pool, org.id, file7, editor.id, Some(s1)).await?;
+        let ask1 = ReleaseAsk {
+            version_id: s1,
+            label: None,
+            note: None,
+            kind: pre,
+        };
+        let ask2 = ReleaseAsk {
+            version_id: s2,
+            label: None,
+            note: None,
+            kind: pre,
+        };
+        let first = create_approval_request(&pool, org.id, item7, None, &[], Some(&ask1)).await?;
+        let second = create_approval_request(&pool, org.id, item7, None, &[], Some(&ask2)).await?;
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT item_state_before FROM approval_requests WHERE id = $1")
+                .bind(second.id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(stored.as_deref(), Some("wip"));
+        decide_approval_request(&pool, org.id, first.id, editor.id, true, "reject", "").await?;
+        assert_eq!(lifecycle(&pool, item7).await?, "in_review");
+        decide_approval_request(&pool, org.id, second.id, editor.id, true, "reject", "").await?;
+        assert_eq!(lifecycle(&pool, item7).await?, "wip");
+
+        // 7. A production request for a version that has a preliminary release.
+        let (item8, file8) = new_item(&pool, org.id, project.id, "PR-8", mime).await?;
+        let t1 = version(&pool, org.id, file8, editor.id, None).await?;
+        let _t2 = version(&pool, org.id, file8, editor.id, Some(t1)).await?;
+        assert_eq!(release(item8, None, t1, pre).await?.label, "P1");
+        let ask = ReleaseAsk {
+            version_id: t1,
+            label: None,
+            note: None,
+            kind: prod,
+        };
+        let req = create_approval_request(&pool, org.id, item8, None, &[], Some(&ask)).await?;
+        let out =
+            decide_approval_request(&pool, org.id, req.id, editor.id, true, "approve", "").await?;
+        let (rev, _) = out.released.ok_or("no revision")?;
+        assert_eq!((rev.kind.as_str(), rev.label.as_str()), ("production", "A"));
+        assert_eq!(lifecycle(&pool, item8).await?, "released");
+
+        // 8. An older pending production request is refused once a newer version is released.
+        let (item9, file9) = new_item(&pool, org.id, project.id, "PR-9", mime).await?;
+        let u1 = version(&pool, org.id, file9, editor.id, None).await?;
+        let u2 = version(&pool, org.id, file9, editor.id, Some(u1)).await?;
+        let ask_u1 = ReleaseAsk {
+            version_id: u1,
+            label: None,
+            note: None,
+            kind: prod,
+        };
+        let ask_u2 = ReleaseAsk {
+            version_id: u2,
+            label: None,
+            note: None,
+            kind: prod,
+        };
+        let r1 = create_approval_request(&pool, org.id, item9, None, &[], Some(&ask_u1)).await?;
+        let r2 = create_approval_request(&pool, org.id, item9, None, &[], Some(&ask_u2)).await?;
+        let out =
+            decide_approval_request(&pool, org.id, r2.id, editor.id, true, "approve", "").await?;
+        let (rev, _) = out.released.ok_or("no revision")?;
+        assert_eq!((rev.label.as_str(), rev.version_id), ("A", u2));
+        assert_eq!(lifecycle(&pool, item9).await?, "released");
+        let r = decide_approval_request(&pool, org.id, r1.id, editor.id, true, "approve", "").await;
+        assert!(
+            matches!(&r, Err(PdmError::Conflict(m))
+                if m.contains("is newer than v1") && m.contains("Reject this request")),
+            "{r:?}"
+        );
+        let status: String = sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1")
+            .bind(r1.id)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(status, "pending");
+        decide_approval_request(&pool, org.id, r1.id, editor.id, true, "reject", "").await?;
+        assert_eq!(lifecycle(&pool, item9).await?, "released");
+        assert_eq!(list_revisions(&pool, item9).await?.len(), 1);
+
+        // Items first: their versions, revisions and decisions point at the org's user.
+        for sql in [
+            "DELETE FROM items WHERE org_id = $1",
+            "DELETE FROM file_blobs WHERE org_id = $1",
+            "DELETE FROM organizations WHERE id = $1",
+        ] {
+            sqlx::query(sql).bind(org.id).execute(&pool).await?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn audit_events_find_the_item_they_are_about() {
         let item = Uuid::new_v4();
         let other = Some(Uuid::new_v4());
@@ -11452,6 +12270,7 @@ mod tests {
             None,
             "",
             "alpha",
+            ReleaseKind::Production,
         );
         assert!(not_found(r.await.map(|_| ())), "release another org's item");
         // A version that is not the item's leaves no revision and no state change behind.
@@ -11464,6 +12283,7 @@ mod tests {
             None,
             "",
             "alpha",
+            ReleaseKind::Production,
         );
         assert!(
             not_found(r.await.map(|_| ())),
@@ -11792,6 +12612,7 @@ mod tests {
             version_id: v1.id,
             label: Some("R1"),
             note: Some("asked"),
+            kind: ReleaseKind::Production,
         };
         let req = create_approval_request(&pool, org.id, item.id, None, &[], Some(&ask)).await?;
         assert_eq!(lifecycle(&pool, item.id).await?, "in_review");
@@ -11832,6 +12653,7 @@ mod tests {
             version_id: v2.id,
             label: Some("R1"),
             note: None,
+            kind: ReleaseKind::Production,
         };
         let r = create_approval_request(&pool, org.id, item.id, None, &[], Some(&taken)).await;
         assert!(
@@ -11844,12 +12666,14 @@ mod tests {
             version_id: v2.id,
             label: Some("R2"),
             note: None,
+            kind: ReleaseKind::Production,
         };
         let first = create_approval_request(&pool, org.id, item.id, None, &[], Some(&ask2)).await?;
         let again = ReleaseAsk {
             version_id: v2.id,
             label: Some("R3"),
             note: None,
+            kind: ReleaseKind::Production,
         };
         let r = create_approval_request(&pool, org.id, item.id, None, &[], Some(&again)).await;
         assert!(
@@ -11871,6 +12695,7 @@ mod tests {
             version_id: v3.id,
             label: Some("R2"),
             note: None,
+            kind: ReleaseKind::Production,
         };
         let r = create_approval_request(&pool, org.id, item.id, None, &[], Some(&same_label)).await;
         assert!(
@@ -11902,9 +12727,21 @@ mod tests {
             version_id: v.id,
             label: None,
             note: None,
+            kind: ReleaseKind::Production,
         };
         let req = create_approval_request(&pool, org.id, item.id, None, &[], Some(&ask)).await?;
-        release_revision(&pool, org.id, item.id, Some("B"), v.id, None, "", "alpha").await?;
+        release_revision(
+            &pool,
+            org.id,
+            item.id,
+            Some("B"),
+            v.id,
+            None,
+            "",
+            "alpha",
+            ReleaseKind::Production,
+        )
+        .await?;
         let r =
             decide_approval_request(&pool, org.id, req.id, editor.id, true, "approve", "").await;
         assert!(
@@ -11941,16 +12778,21 @@ mod tests {
             version_id: w1.id,
             label: None,
             note: None,
+            kind: ReleaseKind::Production,
         };
         let named = ReleaseAsk {
             version_id: w2.id,
             label: Some("A"),
             note: None,
+            kind: ReleaseKind::Production,
         };
         let auto_req =
             create_approval_request(&pool, org.id, item.id, None, &[], Some(&auto)).await?;
         create_approval_request(&pool, org.id, item.id, None, &[], Some(&named)).await?;
-        assert_eq!(next_revision_label(&pool, item.id).await?, "B");
+        assert_eq!(
+            next_revision_label(&pool, item.id, ReleaseKind::Production).await?,
+            "B"
+        );
         let out =
             decide_approval_request(&pool, org.id, auto_req.id, editor.id, true, "approve", "")
                 .await?;

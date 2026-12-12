@@ -654,7 +654,8 @@ pub struct ItemSummary {
     pub modified_at: Option<DateTime<Utc>>,
     /// Display name (falling back to email) of the head version's author.
     pub modified_by: Option<String>,
-    /// Label of the revision released last for the item from `file_revisions`, if any.
+    /// Label of the production revision released last for the item, if any. Preliminary releases
+    /// are left out.
     pub latest_revision: Option<String>,
     /// Display name (falling back to email) of the user holding a live lock.
     pub locked_by: Option<String>,
@@ -1255,6 +1256,12 @@ pub struct FileRevision {
     pub released_at: DateTime<Utc>,
     pub release_note: String,
     pub scheme: String,
+    /// The item's part number, description and properties at the release. None for a release made
+    /// before snapshots.
+    pub snapshot: Option<serde_json::Value>,
+    /// "production" or "preliminary" (see `revision::ReleaseKind`). Releases made before preliminary
+    /// releases are production releases.
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -1909,6 +1916,11 @@ pub struct ApprovalRequestSummary {
     pub assignees: Vec<Uuid>,
     pub status: String,
     pub created_at: DateTime<Utc>,
+    /// The values that approving the request releases. None for a request made before
+    /// snapshots.
+    pub release_snapshot: Option<serde_json::Value>,
+    /// The kind of release that approving the request makes: "production" or "preliminary".
+    pub release_kind: String,
 }
 
 // ── Event outbox ─────────────────────────────────────────────────────────

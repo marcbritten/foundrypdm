@@ -315,7 +315,23 @@ impl HttpServer {
         if v["head_version"].is_null() && mine { Ok(Some(text(&v["item"], "id")?)) } else { Ok(None) }
     }
 
-    /// Upload `bytes` and check them in from `base` (`(id, seq)`, none for a first version).
+    /// [`Server::check_in`], with an optional note for the version's history.
+    #[allow(clippy::too_many_arguments)]
+    fn check_in_with(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool, note: Option<&str>) -> Result<Version> {
+        let host = self.acting(holder)?;
+        // The item's own list, not `GET /versions/{id}`: that answer has no `item_id`, so only
+        // the list shows that `base` is a version of `item`.
+        let base_version = version_from(&self.version_row(item, base)?, item)?;
+        if base_version.item != item {
+            return Err(ServerError::Other(format!("version {base} isn't a version of item {item}")));
+        }
+        let v = self.get_json(&format!("/items/{}", seg(item)?))?;
+        let filename = text(&v["file"], "filename")?;
+        self.upload_and_check_in(item, Some((base, base_version.number)), &filename, bytes, host, links, keep_lease, note)
+    }
+
+    /// Upload `bytes` and check them in from `base` (`(id, seq)`, none for a first version). A `note`
+    /// goes in as the check-in's commit message.
     #[allow(clippy::too_many_arguments)]
     fn upload_and_check_in(
         &self,
@@ -326,6 +342,7 @@ impl HttpServer {
         host: &str,
         links: &[Link],
         keep_lease: bool,
+        note: Option<&str>,
     ) -> Result<Version> {
         let blob = self.json_call("PUT", "/blobs", Body::Bytes(bytes))?;
         let stored = text(&blob["blob"], "sha256")?;
@@ -340,6 +357,9 @@ impl HttpServer {
             "workstation": host,
             "keep_lease": keep_lease,
         });
+        if let Some(note) = note {
+            body["commit_message"] = json!(note);
+        }
         // Upstream takes the links as `references` only with `version_references`. Without it the
         // body names none, as upstream expects.
         if self.has_references() && !links.is_empty() {
@@ -530,7 +550,7 @@ impl Server for HttpServer {
         // Nothing is checked out or uploaded when the bytes can't be made.
         let bytes = first(&number).map_err(ServerError::Other)?;
         self.check_out(&item_id, by)?;
-        self.upload_and_check_in(&item_id, None, path.file_name(), &bytes, host, links, false)?;
+        self.upload_and_check_in(&item_id, None, path.file_name(), &bytes, host, links, false, None)?;
         self.item(&item_id)
     }
 
@@ -612,16 +632,12 @@ impl Server for HttpServer {
     }
 
     fn check_in(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool) -> Result<Version> {
-        let host = self.acting(holder)?;
-        // The item's own list, not `GET /versions/{id}`: that answer has no `item_id`, so only
-        // the list shows that `base` is a version of `item`.
-        let base_version = version_from(&self.version_row(item, base)?, item)?;
-        if base_version.item != item {
-            return Err(ServerError::Other(format!("version {base} isn't a version of item {item}")));
-        }
-        let v = self.get_json(&format!("/items/{}", seg(item)?))?;
-        let filename = text(&v["file"], "filename")?;
-        self.upload_and_check_in(item, Some((base, base_version.number)), &filename, bytes, host, links, keep_lease)
+        self.check_in_with(item, base, bytes, holder, links, keep_lease, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_in_noted(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool, note: &str) -> Result<Version> {
+        self.check_in_with(item, base, bytes, holder, links, keep_lease, Some(note))
     }
 
     fn items(&self) -> Result<Vec<Item>> {
