@@ -31,6 +31,8 @@ pub enum PathKind {
     Document,
     /// A lock file, of the convention at this index in [`WatchOptions::locks`].
     Lock(usize),
+    /// A sidecar file beside a document ([`WatchOptions::export_for`]).
+    Sidecar,
     /// Anything else: temp files, backups, hidden files, other file types.
     Ignored,
 }
@@ -50,6 +52,9 @@ pub struct WatchOptions {
     /// where a posted program's type depends on the post; the shop folder's machines and posts).
     /// Hidden, temp and backup files are still ignored.
     pub any_type_under: Vec<PathBuf>,
+    /// Sidecar file suffixes, lower case (such as ".fusion.json"). A file whose name is a document's name
+    /// plus one of them is a sidecar of that document.
+    pub sidecar_suffixes: Vec<String>,
 }
 
 impl fmt::Debug for WatchOptions {
@@ -60,6 +65,7 @@ impl fmt::Debug for WatchOptions {
             .field("locks", &self.locks.len())
             .field("stale_check", &self.stale_check)
             .field("any_type_under", &self.any_type_under)
+            .field("sidecar_suffixes", &self.sidecar_suffixes)
             .finish()
     }
 }
@@ -72,7 +78,24 @@ impl WatchOptions {
             locks: vec![],
             stale_check: Duration::from_secs(5),
             any_type_under: Vec::new(),
+            sidecar_suffixes: Vec::new(),
         }
+    }
+
+    /// The document that `sidecar` belongs to, when its name is a document's name plus a sidecar suffix.
+    pub fn export_for(&self, sidecar: &Path) -> Option<PathBuf> {
+        let name = sidecar.file_name()?.to_str()?;
+        let lower = name.to_ascii_lowercase();
+        for s in &self.sidecar_suffixes {
+            if !s.is_empty() && lower.len() > s.len() && lower.ends_with(s.as_str()) {
+                let stem = &name[..name.len() - s.len()];
+                let ext = Path::new(&stem.to_ascii_lowercase()).extension().and_then(|e| e.to_str()).map(str::to_string);
+                if ext.is_some_and(|e| self.extensions.contains(&e)) {
+                    return Some(sidecar.with_file_name(stem));
+                }
+            }
+        }
+        None
     }
 
     /// Classify `path`. Lock files are checked first, since many are hidden files.
@@ -89,6 +112,9 @@ impl WatchOptions {
         }
         if self.any_type_under.iter().any(|dir| crate::paths::ProjectPath::from_local(dir, path).is_some()) {
             return PathKind::Document;
+        }
+        if self.export_for(path).is_some() {
+            return PathKind::Sidecar;
         }
         match Path::new(&lower).extension().and_then(|e| e.to_str()) {
             Some(ext) if self.extensions.iter().any(|e| e == ext) => PathKind::Document,
@@ -135,6 +161,8 @@ pub enum FolderEvent {
     /// A document's lock file changed, or its lock went stale. [`LockState::is_open`] decides
     /// whether it is open.
     LockChanged { document: PathBuf, state: LockState },
+    /// A sidecar file was written beside `export`. The export itself may be unchanged.
+    SidecarChanged { export: PathBuf },
     /// The operating system's watcher or a read failed.
     Error(String),
 }
@@ -204,6 +232,7 @@ pub struct SaveWatcher {
     options: WatchOptions,
     documents: Debouncer,
     locks: Debouncer,
+    sidecars: Debouncer,
     /// New folders, read in full once they are quiet.
     folders: Debouncer,
     /// The last content reported (or primed) for each document.
@@ -227,6 +256,7 @@ impl SaveWatcher {
             options,
             documents: Debouncer::default(),
             locks: Debouncer::default(),
+            sidecars: Debouncer::default(),
             folders: Debouncer::default(),
             known: HashMap::new(),
             retries: HashMap::new(),
@@ -286,6 +316,7 @@ impl SaveWatcher {
                         match self.options.classify(&path) {
                             PathKind::Document => self.documents.touch(path, now),
                             PathKind::Lock(_) => self.locks.touch(path, now),
+                            PathKind::Sidecar => self.sidecars.touch(path, now),
                             PathKind::Ignored => {}
                         }
                     }
@@ -317,6 +348,7 @@ impl SaveWatcher {
                 match self.options.classify(&path) {
                     PathKind::Document => self.documents.touch(path, now),
                     PathKind::Lock(_) => self.locks.touch(path, now),
+                    PathKind::Sidecar => self.sidecars.touch(path, now),
                     PathKind::Ignored => {}
                 }
             }
@@ -355,6 +387,14 @@ impl SaveWatcher {
         for lock_file in self.locks.due(now, quiet) {
             if let PathKind::Lock(i) = self.options.classify(&lock_file) {
                 self.report_lock(i, &lock_file, secs, out);
+            }
+        }
+        // A sidecar is never a save: it only tells the agent that its export may now be complete.
+        for sidecar in self.sidecars.due(now, quiet) {
+            if sidecar.is_file()
+                && let Some(export) = self.options.export_for(&sidecar)
+            {
+                out.push(FolderEvent::SidecarChanged { export });
             }
         }
     }
@@ -440,6 +480,30 @@ mod tests {
         assert_eq!(k("C:/w/CAM/Plate/Plate.camproj.bak"), PathKind::Ignored);
         assert_eq!(k("C:/w/Plate.sbp"), PathKind::Ignored);
         assert_eq!(k("C:/w/CAM"), PathKind::Ignored);
+    }
+
+    #[test]
+    fn an_export_addins_temp_and_sidecar_files_are_not_documents() {
+        let o = WatchOptions::new(&["step", "stp"]);
+        assert_eq!(o.classify(Path::new("C:/PDM/.Desk.pdmtmp-4242-ab12cd34.step")), PathKind::Ignored);
+        assert_eq!(o.classify(Path::new("C:/PDM/.Desk.step.fusion.pdmtmp-4242-ab12cd34.json")), PathKind::Ignored);
+        assert_eq!(o.classify(Path::new("C:/PDM/Desk.step.fusion.json")), PathKind::Ignored);
+        assert_eq!(o.classify(Path::new("C:/PDM/Desk.STEP")), PathKind::Document);
+    }
+
+    #[test]
+    fn a_sidecar_is_classified_by_its_suffix() {
+        let o = WatchOptions { sidecar_suffixes: vec![".fusion.json".into()], ..WatchOptions::new(&["step", "stp"]) };
+        let sidecar = Path::new("C:/PDM/Desk.step.fusion.json");
+        assert_eq!(o.classify(sidecar), PathKind::Sidecar);
+        assert_eq!(o.export_for(sidecar), Some(PathBuf::from("C:/PDM/Desk.step")));
+        let upper = Path::new("C:/PDM/Desk.STEP.Fusion.JSON");
+        assert_eq!(o.classify(upper), PathKind::Sidecar);
+        assert_eq!(o.export_for(upper), Some(PathBuf::from("C:/PDM/Desk.STEP")));
+        assert_eq!(o.classify(Path::new("C:/PDM/Desk.fusion.json")), PathKind::Ignored);
+        assert_eq!(o.classify(Path::new("C:/PDM/.Desk.step.fusion.pdmtmp-4242-ab12cd34.json")), PathKind::Ignored);
+        assert_eq!(o.classify(Path::new("C:/PDM/Desk.step")), PathKind::Document);
+        assert_eq!(o.export_for(Path::new("C:/PDM/Desk.step")), None);
     }
 
     #[test]

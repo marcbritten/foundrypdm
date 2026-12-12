@@ -109,7 +109,7 @@ impl fmt::Display for Operation {
 pub struct ConnectorInfo {
     /// The configuration's id for it (`solidcraft`, `fusion`, `drawings`).
     pub id: String,
-    /// The connector kind (`solidcraft`, `camcraft`, `files`, `mcp`).
+    /// The connector kind (`solidcraft`, `camcraft`, `files`, `export`, `mcp`).
     pub kind: String,
     /// File extensions it handles, lower case, no dot.
     pub extensions: Vec<String>,
@@ -195,6 +195,18 @@ pub trait Connector: Send {
     /// ([`crate::stamp`]).
     fn design_stamp(&self) -> Option<Arc<dyn crate::stamp::DesignStamp>> {
         None
+    }
+
+    /// For a connector whose program writes a sidecar file beside each export ([`crate::export`]): how to read it.
+    /// The saved check, the design check and the check-in note use it.
+    fn sidecar(&self) -> Option<crate::export::SidecarSpec> {
+        None
+    }
+
+    /// Whether the always-running agent checks in this connector's files on its own after a complete save
+    /// (the configuration's `auto_checkin`).
+    fn auto_checkin(&self) -> bool {
+        false
     }
 
     /// Reading and writing the design properties in the program's design files, if it can
