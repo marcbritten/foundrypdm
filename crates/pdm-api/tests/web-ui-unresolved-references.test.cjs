@@ -74,7 +74,7 @@ test("the release warning says file for one unresolved reference", async () => {
 test("the release dialog adds the warning above its note, and the release call is unchanged", () => {
   assert.match(app, /const unresolved = await unresolvedWarningHTML\(head\);/);
   assert.match(app, /const note = unresolved \+ "<div class='modal-note'/);
-  assert.match(app, /api\("POST", "\/items\/" \+ id \+ "\/release",\s*\{ version_id: head\.id, label: f\.label \|\| null, note: f\.note \|\| null \}\)/);
+  assert.match(app, /api\("POST", "\/items\/" \+ id \+ "\/release",\s*\{ version_id: head\.id, kind: f\.kind \|\| "production", label: f\.label \|\| null, note: f\.note \|\| null \}\)/);
 });
 
 test("the portal reads the new route and the migration is listed", () => {
