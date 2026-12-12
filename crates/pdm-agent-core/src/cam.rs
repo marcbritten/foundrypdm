@@ -31,11 +31,12 @@
 //!   their labels are recorded; the agent can't prove a job's machine copy matches a `.mch`.
 //!   Without `shop_dir` nothing about shop files is checked, and the result says so.
 
-use crate::connector::{Connector, ConnectorError, IMPORT_MODEL_STEP, Operation, extension_of};
+use crate::connector::{CHECK_PLACE_STEP, Connector, ConnectorError, IMPORT_MODEL_STEP, Operation, extension_of};
 use crate::fsutil::{replace_file, set_read_only, write_atomic};
 use crate::hash::{sha256_bytes, sha256_file};
 use crate::lock::now_secs;
 use crate::paths::ProjectPath;
+use crate::place::{Expect, expect_for};
 use crate::registry::Registry;
 use crate::server::{CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, EditLine, ServerError};
 use crate::store::STATE_DIR;
@@ -719,6 +720,8 @@ pub struct CamPush {
     pub result: Value,
     /// When the CAM program refused the pinned copy and the job uses a STEP copy: what happened.
     pub step_copy: Option<StepCopy>,
+    /// When the agent could not measure the design's bodies: the note that the placement check did not run.
+    pub place_note: Option<String>,
 }
 
 /// A STEP job's answer: the pinned copy, the CAM program's words, and the note.
@@ -778,7 +781,8 @@ fn connector_by_id<'r>(registry: &'r mut Registry, id: &str) -> Result<&'r mut B
 /// current PDM shop files; otherwise the new job and its pinned copy are removed again.
 /// When the CAM program refuses a `.sc` pinned copy at "import model", the agent exports a STEP copy
 /// with the connector that exports `.sc` files and builds again with it. The job then links the STEP
-/// copy, and keeps the pinned `.sc` beside it.
+/// copy, and keeps the pinned `.sc` beside it. The build checks that the model is where the design puts
+/// it ([`crate::place`]): a refusal at "check model place" saves nothing and never starts the STEP copy.
 pub fn push_to_cam(
     ws: &Workspace,
     registry: &mut Registry,
@@ -822,6 +826,13 @@ pub fn push_to_cam(
     });
     if let Some(dir) = shop_dir {
         args["shop"] = shop_arg(ws.root(), dir);
+    }
+    // The placement check of the pinned copy ([`crate::place`]). The STEP try gets the same argument.
+    let mut place_note = None;
+    match expect_for(registry, &model_file, piece.as_str()) {
+        Expect::Check(v) => args["expect_bounds"] = v,
+        Expect::NotRun(note) => place_note = Some(note),
+        Expect::Skip => {}
     }
     // The first try links the pinned copy. Only a `.sc` refused at "import model" gets a STEP copy.
     let first = connector_by_id(registry, &id)?.call(Operation::CamBuildJob, &args);
@@ -924,6 +935,9 @@ pub fn push_to_cam(
     if let Some(info) = &copy_info {
         shop_warnings.push(step_note(&id, &info.refused));
     }
+    if let Some(note) = &place_note {
+        shop_warnings.push(note.clone());
+    }
     let record = CamRecord {
         id: CamRecord::new_id(),
         event: CamEvent::Built { template: template.as_ref().map(file_ref) },
@@ -940,7 +954,7 @@ pub fn push_to_cam(
     };
     records.queue(ws.root(), record, None)?;
     records.save(ws.root())?;
-    Ok(CamPush { job: job_file, model: linked_file, number: item.current.number, connector: id, result, step_copy: copy_info })
+    Ok(CamPush { job: job_file, model: linked_file, number: item.current.number, connector: id, result, step_copy: copy_info, place_note })
 }
 
 /// What [`push_sheet_to_cam`] did.
@@ -1203,6 +1217,8 @@ pub struct JobRefresh {
     /// When this run turned a `.sc` job into a STEP job, because the CAM program refused the new
     /// version: the note that its records carry.
     pub step_copy: Option<String>,
+    /// When the agent could not measure the design's bodies: the note that the placement check did not run.
+    pub place_note: Option<String>,
 }
 
 /// What the CAM program answered when asked to import a job's pinned copy again.
@@ -1217,24 +1233,47 @@ enum Asked {
 /// again when the job holds another version. A job the CAM program can't update keeps a note, and a
 /// post refuses it until it is updated. A `.sc` job whose new version the CAM program refuses at
 /// "import model" becomes a STEP job ([`relink_to_step`]). A failure stays a note on that job, so the
-/// other jobs of the piece still run.
+/// other jobs of the piece still run. The model must be where the design puts it: a refusal at
+/// "check model place" keeps the job's old copy ([`crate::place`]).
 pub fn refresh_jobs(ws: &Workspace, registry: &mut Registry, piece: &ProjectPath) -> Result<Vec<JobRefresh>, CamError> {
     let changed = refresh_pinned(ws, registry, piece)?;
     let records = CamRecords::load(ws.root())?;
     let mut jobs: Vec<CamJob> = records.jobs.values().filter(|j| j.piece.key() == piece.key()).cloned().collect();
     jobs.sort_by_key(|j| j.job.key());
     let mut done = Vec::new();
+    // The placement check of each version, measured once.
+    let mut expects: BTreeMap<String, Expect> = BTreeMap::new();
     for j in jobs {
         let pinned = changed.iter().any(|c| c.key() == j.job.key());
         let job_file = j.job.to_local(ws.root());
+        let mut place_note = None;
         let (reimported, note, step_copy) = if !job_file.exists() {
             (false, Some(format!("{} isn't there", j.job)), None)
         } else {
-            let args = json!({
+            let expect = match expects.get(j.version_digest()) {
+                Some(e) => e.clone(),
+                None => {
+                    let e = expect_for(registry, &j.pinned_copy().to_local(ws.root()), piece.as_str());
+                    expects.insert(j.version_digest().to_string(), e.clone());
+                    e
+                }
+            };
+            let check = match &expect {
+                Expect::Check(v) => Some(v.clone()),
+                Expect::NotRun(note) => {
+                    place_note = Some(note.clone());
+                    None
+                }
+                Expect::Skip => None,
+            };
+            let mut args = json!({
                 "job": job_file.display().to_string(),
                 "model": j.model.to_local(ws.root()).display().to_string(),
                 "sha256": j.model_sha256,
             });
+            if let Some(v) = &check {
+                args["expect_bounds"] = v.clone();
+            }
             // The borrow of the registry ends with this match, so a STEP copy can use it below.
             let asked = match registry.by_id(&j.connector) {
                 None => Asked::Missing(format!("no connector `{}` is set up, so the job keeps its old copy of the model: open the job in the CAM program and save it", j.connector)),
@@ -1253,18 +1292,25 @@ pub fn refresh_jobs(ws: &Workspace, registry: &mut Registry, piece: &ProjectPath
                     if step == IMPORT_MODEL_STEP && !j.is_step() && extension_of(&j.model.to_local(ws.root())).as_deref() == Some("sc") =>
                 {
                     let refused = format!("{} could not import version {} of the design: {error}", j.connector, j.number);
-                    match relink_to_step(ws, registry, &j, &error) {
+                    match relink_to_step(ws, registry, &j, &error, check.as_ref()) {
                         Ok(note) => (true, None, Some(note)),
                         Err(failed) => (false, Some(CamError::StepFallback { refused, failed }.to_string()), None),
                     }
                 }
+                Asked::Answer(Err(ConnectorError::StepFailed { step, error })) if step == CHECK_PLACE_STEP => (
+                    false,
+                    Some(format!("{} did not put version {} of the design where the design puts it, so the job keeps its old copy of the model: {error}", j.connector, j.number)),
+                    None,
+                ),
                 Asked::Answer(Err(ConnectorError::StepFailed { error, .. })) => {
                     (false, Some(format!("{} could not import version {} of the design: {error}", j.connector, j.number)), None)
                 }
                 Asked::Answer(Err(e)) => (false, Some(format!("{}: {e}", j.connector)), None),
             }
         };
-        done.push(JobRefresh { job: j.job.clone(), pinned, reimported, note, step_copy });
+        // The note matters only when the CAM program took the new version with no check.
+        let place_note = place_note.filter(|_| reimported);
+        done.push(JobRefresh { job: j.job.clone(), pinned, reimported, note, step_copy, place_note });
     }
     Ok(done)
 }
@@ -1273,7 +1319,7 @@ pub fn refresh_jobs(ws: &Workspace, registry: &mut Registry, piece: &ProjectPath
 /// (`reason`): export a STEP copy of the pinned copy, have the CAM program link the job's model to
 /// it, and record the job as a STEP job with a Refreshed record that carries the STEP note.
 /// Returns the note. After a failure the job file, the record and the folder are as they were.
-fn relink_to_step(ws: &Workspace, registry: &mut Registry, j: &CamJob, reason: &str) -> Result<String, String> {
+fn relink_to_step(ws: &Workspace, registry: &mut Registry, j: &CamJob, reason: &str, expect: Option<&Value>) -> Result<String, String> {
     let root = ws.root();
     let pinned = j.model.to_local(root);
     let bytes = std::fs::read(&pinned).map_err(|e| format!("{}: {e}", j.model))?;
@@ -1290,16 +1336,16 @@ fn relink_to_step(ws: &Workspace, registry: &mut Registry, j: &CamJob, reason: &
         replace_file(&step_file, &copy, true).map_err(|e| e.to_string())?;
         let step_sha = sha256_bytes(&copy);
         let c = connector_by_id(registry, &j.connector).map_err(|e| e.to_string())?;
-        c.call(
-            Operation::CamRefreshModel,
-            &json!({
-                "job": job_file.display().to_string(),
-                "model": step_file.display().to_string(),
-                "sha256": step_sha,
-                "linked": pinned.display().to_string(),
-            }),
-        )
-        .map_err(|e| format!("{}: {e}", j.connector))?;
+        let mut relink = json!({
+            "job": job_file.display().to_string(),
+            "model": step_file.display().to_string(),
+            "sha256": step_sha,
+            "linked": pinned.display().to_string(),
+        });
+        if let Some(v) = expect {
+            relink["expect_bounds"] = v.clone();
+        }
+        c.call(Operation::CamRefreshModel, &relink).map_err(|e| format!("{}: {e}", j.connector))?;
         let mut records = CamRecords::load(root).map_err(|e| e.to_string())?;
         let job = records.jobs.get_mut(&j.job.key()).ok_or_else(|| format!("the agent has no record of {}", j.job))?;
         job.version_sha256 = version_sha.clone();

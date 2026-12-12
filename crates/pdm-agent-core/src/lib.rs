@@ -16,6 +16,7 @@
 //! - [`store`]: the agent's record of each local copy.
 //! - [`workspace`]: check-out, check-in, undo check-out, add, get, status.
 //! - [`cam`]: pushing a piece into CAM (a pinned copy of its checked-in version) for any CAM connector.
+//! - [`place`]: the placement check of a CAM job's model, against the bodies of the pinned design.
 //! - [`paths`]: project paths, and one spelling for every way a file's path arrives.
 //! - [`lock`]: open-file lock files, as a convention each connector may supply.
 //! - [`watch`]: the folder watcher: finished saves and lock changes.
@@ -31,6 +32,7 @@ pub mod hash;
 pub mod lock;
 pub mod mcp;
 pub mod paths;
+pub mod place;
 pub mod props;
 pub mod registry;
 pub mod server;

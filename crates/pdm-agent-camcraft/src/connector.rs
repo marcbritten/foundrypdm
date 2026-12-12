@@ -2,11 +2,11 @@
 //!
 //! | Operation | How |
 //! |---|---|
-//! | `cam_build_job` `{job, model?, template?, shop?}` | A job script with no window: template, pinned model, the shop's build steps, save. Never over an existing job. `shop` `{folder, dir, root}` points the template's post and machine from another computer's shop folder at this computer's copies before the save, and the answer lists them as `repointed`. The machine is read after the save |
+//! | `cam_build_job` `{job, model?, template?, shop?, expect_bounds?}` | A job script with no window: template, pinned model, the placement check when `expect_bounds` is given, the shop's build steps, save. Never over an existing job. `shop` `{folder, dir, root}` points the template's post and machine from another computer's shop folder at this computer's copies before the save, and the answer lists them as `repointed`. The machine is read after the save |
 //! | `cam_job_status` `{job}` | `get_job` from the window that has the job open. Else a headless script: `operations()`, `report()` and the machine |
 //! | `cam_job_files` `{job}` | A job script that reads the setups, machine and operations. [`crate::script::job_files`] says which posts the job reads, with no window |
 //! | `cam_post` `{job, out, cps?}` | A job script that generates, verifies, and posts only when verify is clean, only while no window the agent knows has the job open. `cps` (this computer's post) posts with that file for this run only. Any refusal renames an output at `out` to `*.not-verified` |
-//! | `cam_refresh_model` `{job, model, sha256}` | A job script with no window that imports the pinned model again under its own name when the job holds another version, and saves the job. Refused while a CamCraft window has the job open |
+//! | `cam_refresh_model` `{job, model, sha256, linked?, expect_bounds?}` | A job script with no window that imports the pinned model again under its own name when the job holds another version, and saves the job. With `expect_bounds` the imported model is checked against the box before the save. Refused while a CamCraft window has the job open |
 //! | `open` | `camcraft-ui --mcp-port <free port> <job>`, recorded so the window can be read (0.25.0 and later) |
 //! | `open_documents` | `get_job` from each recorded window that still answers (no unsaved flag: CamCraft gives none) |
 //! | `cam_sheet_features` `{dxf, sheet}` | A job script that loads the sheet template, places the nested sheet DXF and lists its contours and the template's tools. Saves nothing |
@@ -119,6 +119,32 @@ fn failed(e: impl Into<String>) -> ConnectorError {
     ConnectorError::Failed(e.into())
 }
 
+/// The `expect_bounds` argument (2026-12-12): the box the imported model must have. Missing or null gives
+/// None (no placement check). Else `min` and `max` are arrays of three finite numbers, and `tolerance_mm`
+/// is a finite number that is not negative. Anything else is refused before the CAM program runs.
+fn expect_bounds(args: &Value) -> Result<Option<Value>> {
+    let v = match args.get("expect_bounds") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    let point = |key: &str| -> Option<[f64; 3]> {
+        let a = v.get(key)?.as_array()?;
+        if a.len() != 3 {
+            return None;
+        }
+        let mut out = [0.0; 3];
+        for (o, x) in out.iter_mut().zip(a) {
+            *o = x.as_f64().filter(|n| n.is_finite())?;
+        }
+        Some(out)
+    };
+    let tolerance = v.get("tolerance_mm").and_then(Value::as_f64).filter(|t| t.is_finite() && *t >= 0.0);
+    match (point("min"), point("max"), tolerance) {
+        (Some(min), Some(max), Some(tolerance_mm)) => Ok(Some(json!({"min": min, "max": max, "tolerance_mm": tolerance_mm}))),
+        _ => Err(failed("`expect_bounds` must be {min: [x, y, z], max: [x, y, z], tolerance_mm}")),
+    }
+}
+
 impl CamCraftConnector {
     pub fn from_config(config: &ConnectorConfig) -> CamCraftConnector {
         let (settings, problems) = parse_settings(&config.settings);
@@ -177,6 +203,8 @@ impl CamCraftConnector {
         }
     }
 
+    /// Build a job from a template and a model. With `expect_bounds`, the script checks the imported model
+    /// against that box before it saves the job.
     fn build_job(&mut self, args: &Value) -> Result<Value> {
         let v = self.ready().map_err(ConnectorError::Off)?;
         let job = arg_path(args, "job").ok_or_else(|| failed("cam_build_job needs `job`"))?;
@@ -184,6 +212,7 @@ impl CamCraftConnector {
             .or_else(|| self.settings.template.clone())
             .ok_or_else(|| ConnectorError::Unsupported(Operation::CamBuildJob, "no template: set `template` in [connector.settings]".into()))?;
         let model = arg_path(args, "model");
+        let expect = expect_bounds(args)?;
         if job.exists() {
             return Err(failed(format!("{} already exists; a job is never built over", job.display())));
         }
@@ -200,7 +229,7 @@ impl CamCraftConnector {
         }
         let (repoint, notes) = self.repoints(&template, args)?;
         let steps = with_repoints(repoint, &self.settings.build_steps);
-        let js = build_script(&BuildSpec { template: &template, model: model.as_deref(), job: &job, steps: &steps });
+        let js = build_script(&BuildSpec { template: &template, model: model.as_deref(), job: &job, steps: &steps, expect: expect.as_ref() });
         let out = self.programs.script(&js, &self.scratch(), self.settings.build).map_err(failed)?;
         if out.timed_out {
             return Err(failed(format!("the build was stopped after {} s", self.settings.build.as_secs())));
@@ -295,7 +324,7 @@ impl CamCraftConnector {
         if let Some(dir) = job.parent() {
             std::fs::create_dir_all(dir).map_err(|e| failed(format!("{}: {e}", dir.display())))?;
         }
-        let js = build_script(&BuildSpec { template: &template, model: None, job: &job, steps: &steps });
+        let js = build_script(&BuildSpec { template: &template, model: None, job: &job, steps: &steps, expect: None });
         let out = self.programs.script(&js, &self.scratch(), self.settings.build).map_err(failed)?;
         if out.timed_out {
             return Err(failed(format!("the build was stopped after {} s", self.settings.build.as_secs())));
@@ -425,13 +454,15 @@ impl CamCraftConnector {
 
     /// Import a job's pinned model again, when the job holds another version of it, and save the job.
     /// `sha256` is the pinned version's. The pinned file must be that version. With `linked`, the model
-    /// linked to that file is imported again from `model`, so the job then links `model`. A job open in
+    /// linked to that file is imported again from `model`, so the job then links `model`. With
+    /// `expect_bounds`, the imported model is checked against that box before the save. A job open in
     /// a CamCraft window is refused: CamCraft imports the linked model again there by itself.
     fn refresh_model(&mut self, args: &Value) -> Result<Value> {
         let job = arg_path(args, "job").ok_or_else(|| failed("cam_refresh_model needs `job`"))?;
         let model = arg_path(args, "model").ok_or_else(|| failed("cam_refresh_model needs `model`, the pinned copy"))?;
         let linked = arg_path(args, "linked");
         let sha = args.get("sha256").and_then(Value::as_str).ok_or_else(|| failed("cam_refresh_model needs `sha256`, the pinned version's"))?;
+        let expect = expect_bounds(args)?;
         if !job.is_file() {
             return Err(failed(format!("{} isn't there", job.display())));
         }
@@ -458,7 +489,7 @@ impl CamCraftConnector {
             None => {}
         }
         self.ready().map_err(ConnectorError::Off)?;
-        let run = self.programs.script(&refresh_model_script(&job, &model, sha, linked.as_deref()), &self.scratch(), self.settings.build).map_err(failed)?;
+        let run = self.programs.script(&refresh_model_script(&job, &model, sha, linked.as_deref(), expect.as_ref()), &self.scratch(), self.settings.build).map_err(failed)?;
         if run.timed_out {
             return Err(failed(format!("importing the model again was stopped after {} s", self.settings.build.as_secs())));
         }
@@ -628,6 +659,21 @@ mod tests {
         assert!(c.operations().is_empty());
         assert!(matches!(c.call(Operation::CamBuildJob, &json!({"job": "x"})), Err(ConnectorError::Off(_))));
         assert!(matches!(c.call(Operation::Export, &json!({})), Err(ConnectorError::Unsupported(..))));
+    }
+
+    #[test]
+    fn expect_bounds_is_checked_by_shape() {
+        assert_eq!(expect_bounds(&json!({})).unwrap(), None);
+        assert_eq!(expect_bounds(&json!({"expect_bounds": null})).unwrap(), None);
+        let ok = expect_bounds(&json!({"expect_bounds": {"min": [0, 0, 20], "max": [40, 30, 30], "tolerance_mm": 0.01}})).unwrap();
+        assert_eq!(ok, Some(json!({"min": [0.0, 0.0, 20.0], "max": [40.0, 30.0, 30.0], "tolerance_mm": 0.01})));
+        let want = "`expect_bounds` must be {min: [x, y, z], max: [x, y, z], tolerance_mm}";
+        let refused = |v: Value| expect_bounds(&json!({"expect_bounds": v})).unwrap_err().to_string();
+        assert!(refused(json!({"min": [0, 0], "max": [40, 30, 30], "tolerance_mm": 0.01})).contains(want), "two numbers");
+        assert!(refused(json!({"min": [0, 0, "0"], "max": [40, 30, 30], "tolerance_mm": 0.01})).contains(want), "a string");
+        assert!(refused("a box".into()).contains(want), "a string for the whole box");
+        assert!(refused(json!({"min": [0, 0, 0], "max": [40, 30, 30], "tolerance_mm": -0.01})).contains(want), "a negative tolerance");
+        assert!(refused(json!({"min": [0, 0, 0], "max": [40, 30, 30]})).contains(want), "no tolerance");
     }
 
     #[test]

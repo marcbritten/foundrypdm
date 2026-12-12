@@ -159,6 +159,10 @@ pub enum ConnectorError {
 /// model file of a build.
 pub const IMPORT_MODEL_STEP: &str = "import model";
 
+/// The step a CAM connector names in [`ConnectorError::StepFailed`] when the imported model is not where
+/// the design puts it ([`crate::place`]). It never starts the STEP fallback.
+pub const CHECK_PLACE_STEP: &str = "check model place";
+
 impl fmt::Display for ConnectorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -212,6 +216,11 @@ pub trait Connector: Send {
     /// Reading and writing the design properties in the program's design files, if it can
     /// ([`crate::props`]).
     fn design_properties(&self) -> Option<Arc<dyn crate::props::DesignProperties>> {
+        None
+    }
+
+    /// Measuring the bodies of the program's design files, if it can ([`crate::place`]).
+    fn body_boxes(&self) -> Option<Arc<dyn crate::place::BodyBoxes>> {
         None
     }
 

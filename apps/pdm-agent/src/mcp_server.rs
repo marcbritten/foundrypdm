@@ -605,6 +605,7 @@ impl PdmTools<'_, '_> {
                     "job": push.job.display().to_string(),
                     "model": push.model.display().to_string(),
                     "step_copy": push.step_copy.as_ref().map(|s| json!({"pinned": s.pinned.display().to_string(), "refused": s.refused, "note": s.note})),
+                    "place_note": push.place_note,
                     "version": push.number,
                     "connector": push.connector,
                     "repointed": push.result.get("repointed").cloned().unwrap_or(Value::Null),
@@ -634,7 +635,7 @@ impl PdmTools<'_, '_> {
                 self.ask(format!("Bring the CAM jobs of {p} to its checked-in version {number}: replace each job's pinned copy, and import it again into each job?"), by)?;
                 let done = pdm_agent_core::cam::refresh_jobs(self.workspace, self.registry, &p).map_err(|e| e.to_string())?;
                 Ok(json!({
-                    "jobs": done.iter().map(|r| json!({"job": r.job.as_str(), "pinned": r.pinned, "reimported": r.reimported, "note": r.note, "step_copy": r.step_copy})).collect::<Vec<_>>(),
+                    "jobs": done.iter().map(|r| json!({"job": r.job.as_str(), "pinned": r.pinned, "reimported": r.reimported, "note": r.note, "step_copy": r.step_copy, "place_note": r.place_note})).collect::<Vec<_>>(),
                     "server_record": cam_send_note(self.workspace),
                 }))
             }),

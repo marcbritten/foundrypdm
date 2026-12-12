@@ -1,13 +1,14 @@
 //! The job scripts the agent runs through `camcraft-cli script`. Each script is a short program
 //! that CamCraft runs with no window, and each one answers with its last expression as JSON.
 //!
-//! - [`build_script`]: template, then model, then the shop's build steps, then save.
+//! - [`build_script`]: template, then model, then the placement check, then the shop's build steps, then save.
 //! - [`repoint_steps`]: before the save, points a template's post and machine at this computer's shop folder.
 //! - [`report_script`]: a saved job's operations and report, with no generating.
 //! - [`files_script`] and [`job_files`]: the setups, the machine and the operations of a saved job.
 //!   The script only reads. [`job_files`] decides which posts the job reads.
 //! - [`post_script`] and [`post_verdict`]: generate, verify, and post only when verify is clean.
 //! - [`refresh_model_script`]: import a job's pinned model again when the job holds another version of it.
+//!   Both the build and the refresh check the imported model against the design's box (`PLACE_JS`).
 //!
 //! - Every value goes into a script as JSON, which JavaScript reads as it is, so no path or tool
 //!   name can turn into code. The scripts use plain ES5 and ES2015 only, because CamCraft runs them
@@ -21,6 +22,45 @@ use crate::cli::RunOutcome;
 use serde_json::{Value, json};
 use std::path::Path;
 
+/// The placement check (2026-12-12): the imported model must be where the design puts it (`EXPECT`, in mm).
+/// It is shared by the build and the refresh scripts. Plain ES5 and ES2015 only.
+const PLACE_JS: &str = r#"// The placement check: the imported model must be where the design puts it (EXPECT, in mm).
+function norm(p) { return p.split("\\").join("/").toLowerCase(); }
+const AXES = ["x", "y", "z"];
+function mm(v) { return String(Math.round(v * 1000) / 1000); }
+function boxText(b) { return AXES.map(function (a, i) { return a + " " + mm(b.min[i]) + ".." + mm(b.max[i]); }).join(", "); }
+function isNum(v) { return typeof v === "number" && isFinite(v); }
+function checkPlace(path) {
+  const models = (cam.call("get_job", {summary: true}).models || []).filter(function (x) { return x.source && x.source.path && norm(x.source.path) === norm(path); });
+  if (models.length === 0) throw new Error("the job holds no model linked to " + path + ", so the agent cannot check where CamCraft put it");
+  const got = {min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity]};
+  models.forEach(function (x) {
+    const b = x.bounds;
+    if (!b || !b.min || !b.max) throw new Error("CamCraft gave no bounds for the model " + x.name);
+    for (let i = 0; i < 3; i++) {
+      if (!isNum(b.min[i]) || !isNum(b.max[i])) throw new Error("CamCraft gave no bounds for the model " + x.name);
+      got.min[i] = Math.min(got.min[i], b.min[i]);
+      got.max[i] = Math.max(got.max[i], b.max[i]);
+    }
+  });
+  let worst = 0;
+  let at = "";
+  for (let i = 0; i < 3; i++) {
+    const dmin = Math.abs(got.min[i] - EXPECT.min[i]);
+    if (dmin > worst) { worst = dmin; at = AXES[i] + " min"; }
+    const dmax = Math.abs(got.max[i] - EXPECT.max[i]);
+    if (dmax > worst) { worst = dmax; at = AXES[i] + " max"; }
+  }
+  const names = models.map(function (x) { return x.name; }).join(", ");
+  if (worst > EXPECT.tolerance_mm) {
+    throw new Error("the model " + names + " is not where the design puts it. CamCraft has it at " + boxText(got) +
+      " mm. The design has its bodies at " + boxText(EXPECT) + " mm. The largest difference is " + mm(worst) +
+      " mm (" + at + "). The design may hold a placed or linked component that CamCraft did not place.");
+  }
+  return {model: names, bounds: got, largest_difference_mm: worst};
+}
+"#;
+
 /// What to build.
 pub struct BuildSpec<'a> {
     /// A template project: the machine, the post and the tools with their controller numbers.
@@ -31,6 +71,9 @@ pub struct BuildSpec<'a> {
     pub job: &'a Path,
     /// Shop build steps after the import, each `{tool, args}` for `cam.call`.
     pub steps: &'a [Value],
+    /// The box the imported model must have, the `expect_bounds` argument: `{min, max, tolerance_mm}`.
+    /// `None`: no placement check.
+    pub expect: Option<&'a Value>,
 }
 
 fn js(v: impl Into<Value>) -> String {
@@ -42,14 +85,19 @@ fn path_js(p: &Path) -> String {
     js(p.to_string_lossy().replace('\\', "/"))
 }
 
+/// The build script: template, model, the placement check (when `expect` is set), build steps, save.
+/// The first failure stops it, so a refused check saves nothing.
 pub fn build_script(spec: &BuildSpec) -> String {
     let model = spec.model.map(path_js).unwrap_or_else(|| "null".into());
+    let expect = spec.expect.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
     format!(
-        r#"// Built by the PDM agent. Template, model, build steps, save; the first failure stops it.
+        r#"// Built by the PDM agent. Template, model, placement check, build steps, save; the first failure stops it.
 const TEMPLATE = {template};
 const MODEL = {model};
 const JOB = {job};
 const CALLS = {calls};
+const EXPECT = {expect};
+{place}
 const steps = [];
 let failed = false;
 function step(name, fn) {{
@@ -67,6 +115,7 @@ function step(name, fn) {{
 }}
 step("load template", () => cam.load(TEMPLATE));
 if (MODEL !== null) step("{import_step}", () => cam.import(MODEL));
+if (MODEL !== null && EXPECT !== null) step("{check_step}", () => checkPlace(MODEL));
 // A call may name the words CamCraft refuses it with when it was already done (`already_ok`).
 for (const c of CALLS) step("call " + c.tool, () => {{
   try {{ return cam.call(c.tool, c.args || {{}}); }}
@@ -88,7 +137,10 @@ if (!failed) {{
         template = path_js(spec.template),
         job = path_js(spec.job),
         calls = js(Value::Array(spec.steps.to_vec())),
+        expect = expect,
+        place = PLACE_JS,
         import_step = pdm_agent_core::connector::IMPORT_MODEL_STEP,
+        check_step = pdm_agent_core::connector::CHECK_PLACE_STEP,
     )
 }
 
@@ -147,18 +199,21 @@ const post = verify.ok === true ? {post} : null;
 
 /// A script that imports a job's pinned model again when the job holds another version of it.
 /// The model linked to `linked` (else `model`) is imported again from `model`, under its own name,
-/// so it replaces the old copy, and the job is saved only then. A job with no model linked to
-/// `linked` is refused. A refused import answers `ok: false` with the step "import model" and saves
-/// nothing.
-pub fn refresh_model_script(job: &Path, model: &Path, sha256: &str, linked: Option<&Path>) -> String {
+/// so it replaces the old copy, and the job is saved only then. With `expect`, the imported model
+/// must have the design's box, checked after the import and before the save. A job with no model
+/// linked to `linked` is refused. A refused import answers `ok: false` with the step "import model",
+/// and a refused check with "check model place". Either saves nothing.
+pub fn refresh_model_script(job: &Path, model: &Path, sha256: &str, linked: Option<&Path>, expect: Option<&Value>) -> String {
+    let expect = expect.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
     format!(
         r#"// Built by the PDM agent: import the job's pinned model again when the job holds another version of it.
 const JOB = {job};
 const MODEL = {model};
 const LINKED = {linked};
 const SHA = {sha};
+const EXPECT = {expect};
 cam.load({job});
-function norm(p) {{ return p.split("\\").join("/").toLowerCase(); }}
+{place}
 function linked(path) {{
   const models = cam.call("get_job", {{summary: true}}).models || [];
   return models.filter(function (x) {{ return x.source && x.source.path && norm(x.source.path) === norm(path); }})[0];
@@ -168,8 +223,12 @@ if (!m) throw new Error("the job holds no model linked to " + LINKED);
 const from = m.source.sha256;
 let refreshed = false;
 let refused = null;
+let refusedStep = "{import_step}";
 if (m.source.sha256 !== SHA || norm(LINKED) !== norm(MODEL)) {{
   try {{ cam.import(MODEL, m.name); }} catch (e) {{ refused = String(e); }}
+  if (refused === null && EXPECT !== null) {{
+    try {{ checkPlace(MODEL); }} catch (e) {{ refused = String(e); refusedStep = "{check_step}"; }}
+  }}
   if (refused === null) {{
     cam.save(JOB);
     refreshed = true;
@@ -177,14 +236,17 @@ if (m.source.sha256 !== SHA || norm(LINKED) !== norm(MODEL)) {{
 }}
 const now = refused === null ? linked(MODEL) : null;
 (refused !== null
-  ? {{ ok: false, step: "{import_step}", error: refused, model: m.name }}
+  ? {{ ok: false, step: refusedStep, error: refused, model: m.name }}
   : {{ ok: true, refreshed: refreshed, model: m.name, from_sha256: from, to_sha256: now ? now.source.sha256 : null }})
 "#,
         job = path_js(job),
         model = path_js(model),
         linked = path_js(linked.unwrap_or(model)),
         sha = js(sha256),
+        expect = expect,
+        place = PLACE_JS,
         import_step = pdm_agent_core::connector::IMPORT_MODEL_STEP,
+        check_step = pdm_agent_core::connector::CHECK_PLACE_STEP,
     )
 }
 
@@ -418,6 +480,7 @@ mod tests {
             model: Some(Path::new("C:/PDM/CAM/A\"); evil(); (\"/model/A.sc")),
             job: Path::new("C:/PDM/CAM/A/A.camproj"),
             steps: &steps,
+            expect: None,
         });
         assert!(s.contains(r#"const TEMPLATE = "C:/Shop/Router.camproj";"#), "{s}");
         assert!(s.contains(r#"const MODEL = "C:/PDM/CAM/A\"); evil(); (\"/model/A.sc";"#), "a quote in a path stays inside the string: {s}");
@@ -427,15 +490,15 @@ mod tests {
 
     #[test]
     fn no_model_means_no_import() {
-        let s = build_script(&BuildSpec { template: Path::new("t.camproj"), model: None, job: Path::new("j.camproj"), steps: &[] });
+        let s = build_script(&BuildSpec { template: Path::new("t.camproj"), model: None, job: Path::new("j.camproj"), steps: &[], expect: None });
         assert!(s.contains("const MODEL = null;"));
     }
 
     #[test]
     fn the_machine_is_read_after_the_save_outside_the_steps() {
-        let s = build_script(&BuildSpec { template: Path::new("t.camproj"), model: None, job: Path::new("j.camproj"), steps: &[] });
+        let s = build_script(&BuildSpec { template: Path::new("t.camproj"), model: None, job: Path::new("j.camproj"), steps: &[], expect: None });
         let save = s.find("step(\"save job\"").unwrap();
-        let read = s.find("cam.call(\"get_job\", {summary: true})").unwrap();
+        let read = s.rfind("cam.call(\"get_job\", {summary: true})").unwrap();
         assert!(save < read && s.contains("if (!failed)"), "{s}");
     }
 
@@ -468,7 +531,7 @@ mod tests {
 
     #[test]
     fn the_build_script_names_the_import_step_with_the_shared_constant() {
-        let s = build_script(&BuildSpec { template: Path::new("t.camproj"), model: Some(Path::new("C:/m.sc")), job: Path::new("j.camproj"), steps: &[] });
+        let s = build_script(&BuildSpec { template: Path::new("t.camproj"), model: Some(Path::new("C:/m.sc")), job: Path::new("j.camproj"), steps: &[], expect: None });
         assert!(s.contains(&format!("step(\"{}\"", pdm_agent_core::connector::IMPORT_MODEL_STEP)), "{s}");
     }
 
@@ -498,7 +561,7 @@ mod tests {
 
     #[test]
     fn refresh_model_script_imports_the_linked_model_again_only_when_it_changed() {
-        let s = refresh_model_script(Path::new(r"C:\Jobs\Plate.camproj"), Path::new(r#"C:\Jobs\model\Pl"ate.sc"#), "ab12", None);
+        let s = refresh_model_script(Path::new(r"C:\Jobs\Plate.camproj"), Path::new(r#"C:\Jobs\model\Pl"ate.sc"#), "ab12", None, None);
         assert!(s.contains(r#"cam.load("C:/Jobs/Plate.camproj");"#), "{s}");
         assert!(s.contains(r#"const MODEL = "C:/Jobs/model/Pl\"ate.sc";"#), "a quote in a path stays inside the string: {s}");
         assert!(s.contains(r#"const LINKED = "C:/Jobs/model/Pl\"ate.sc";"#), "{s}");
@@ -520,6 +583,7 @@ mod tests {
             Path::new(r"C:\Jobs\model\Plate.step"),
             "cd34",
             Some(Path::new(r"C:\Jobs\model\Plate.sc")),
+            None,
         );
         assert!(s.contains(r#"const MODEL = "C:/Jobs/model/Plate.step";"#), "{s}");
         assert!(s.contains(r#"const LINKED = "C:/Jobs/model/Plate.sc";"#), "{s}");
@@ -528,7 +592,8 @@ mod tests {
         let import = s.find("try { cam.import(MODEL, m.name); }").unwrap();
         let save = s.find("cam.save(JOB)").unwrap();
         assert!(import < save, "{s}");
-        assert!(s.contains(r#"step: "import model""#), "{s}");
+        assert!(s.contains(r#"let refusedStep = "import model";"#), "{s}");
+        assert!(s.contains("step: refusedStep"), "{s}");
         assert!(!s.contains("?.") && !s.contains("??"), "boa needs plain ES2015: {s}");
     }
 
@@ -549,6 +614,54 @@ mod tests {
         let s = post_script(Path::new("C:/Jobs/a.camproj"), Path::new("C:/Out/a.sbp"), Some(Path::new(r#"C:\PDM\Shop\a "b".cps"#)));
         assert!(s.contains(r#"cam.post({to: "C:/Out/a.sbp", cps: "C:/PDM/Shop/a \"b\".cps"})"#), "{s}");
         assert!(!s.contains("cam.save") && !s.contains("set_setup_post"), "the job file is not changed: {s}");
+    }
+
+    #[test]
+    fn the_build_checks_the_model_place_after_the_import_and_before_the_steps_and_save() {
+        let expect = json!({"min": [0.0, 0.0, 20.0], "max": [40.0, 30.0, 30.0], "tolerance_mm": 0.01});
+        let steps = vec![json!({"tool": "fit_stock", "args": {"margin": 2}})];
+        let s = build_script(&BuildSpec {
+            template: Path::new("t.camproj"),
+            model: Some(Path::new("C:/m.sc")),
+            job: Path::new("j.camproj"),
+            steps: &steps,
+            expect: Some(&expect),
+        });
+        assert!(s.contains(&format!("const EXPECT = {expect};")), "{s}");
+        let import = s.find("step(\"import model\"").unwrap();
+        let check = s.find("step(\"check model place\"").unwrap();
+        let calls = s.find("for (const c of CALLS)").unwrap();
+        let save = s.find("step(\"save job\"").unwrap();
+        assert!(import < check && check < calls && calls < save, "{s}");
+        assert!(!s.contains("?.") && !s.contains("??"), "boa needs plain ES2015: {s}");
+    }
+
+    #[test]
+    fn a_build_without_an_expectation_says_so_in_its_script() {
+        let s = build_script(&BuildSpec { template: Path::new("t.camproj"), model: Some(Path::new("C:/m.sc")), job: Path::new("j.camproj"), steps: &[], expect: None });
+        assert!(s.contains("const EXPECT = null;"), "{s}");
+    }
+
+    #[test]
+    fn the_refresh_checks_the_place_before_the_save_and_names_the_refused_step() {
+        let expect = json!({"min": [0.0, 0.0, 0.0], "max": [40.0, 30.0, 10.0], "tolerance_mm": 0.01});
+        let s = refresh_model_script(
+            Path::new(r"C:\Jobs\Plate.camproj"),
+            Path::new(r"C:\Jobs\model\Plate.step"),
+            "cd34",
+            Some(Path::new(r"C:\Jobs\model\Plate.sc")),
+            Some(&expect),
+        );
+        assert!(s.contains(&format!("const EXPECT = {expect};")), "{s}");
+        let import = s.find("try { cam.import(MODEL, m.name); }").unwrap();
+        let check = s.find("checkPlace(MODEL);").unwrap();
+        let save = s.find("cam.save(JOB)").unwrap();
+        assert!(import < check && check < save, "{s}");
+        assert!(s.contains(r#"let refusedStep = "import model";"#), "{s}");
+        assert!(s.contains(r#"refusedStep = "check model place";"#), "{s}");
+        assert!(s.contains("step: refusedStep"), "{s}");
+        let without = refresh_model_script(Path::new("C:/Jobs/a.camproj"), Path::new("C:/Jobs/model/a.sc"), "ab", None, None);
+        assert!(without.contains("const EXPECT = null;"), "{without}");
     }
 
     /// A shop folder on this computer with `files` in it.
