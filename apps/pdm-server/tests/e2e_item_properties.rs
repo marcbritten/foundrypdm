@@ -196,24 +196,41 @@ async fn e2e_property_delete_and_audit() {
     let newest = sets.last().expect("newest event");
     assert_eq!(newest["detail"]["old_value"], "oak");
     assert_eq!(newest["detail"]["new_value"], "ash");
+
+    // 7. The same value with a new value type records one event.
+    let (s, _) = send(
+        &c,
+        Method::PUT,
+        &path,
+        &editor,
+        Some(json!({ "value": "ash", "value_type": "string" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "same value, new type");
+    let sets = audit_events(&c, &item, "item.property_set").await;
+    assert_eq!(sets.len(), 3, "three property_set events");
+    let newest = sets.last().expect("newest event");
+    assert_eq!(newest["detail"]["old_value"], "ash");
+    assert_eq!(newest["detail"]["new_value"], "ash");
+    assert_eq!(newest["detail"]["value_type"], "string");
     let newest_id = newest["id"].as_i64().expect("audit id");
 
-    // 7. Open the stream after the newest event, so only later events arrive.
+    // 8. Open the stream after the newest event, so only later events arrive.
     let mut events = Events::open(&c, &admin, Some(newest_id)).await;
 
-    // 8. Only an editor may delete the property.
+    // 9. Only an editor may delete the property.
     let (s, _) = send(&c, Method::DELETE, &path, &viewer, None).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "viewer may not delete");
     let (s, _) = send(&c, Method::DELETE, &path, &operator, None).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "operator may not delete");
 
-    // 9. The editor deletes it and gets the removed row.
+    // 10. The editor deletes it and gets the removed row.
     let (s, v) = send(&c, Method::DELETE, &path, &editor, None).await;
     assert_eq!(s, StatusCode::OK, "editor deletes: {v}");
     assert_eq!(v["property"]["prop_key"], "material");
     assert_eq!(v["property"]["value"], "ash");
 
-    // 10. The stream reports the delete for this item. An event about an item names the item as
+    // 11. The stream reports the delete for this item. An event about an item names the item as
     // its object.
     let seen = events
         .until(Duration::from_secs(20), |e| {
@@ -227,7 +244,7 @@ async fn e2e_property_delete_and_audit() {
         "property_deleted on the stream within 20 seconds"
     );
 
-    // 11. The property is gone, and the audit trail keeps its last value.
+    // 12. The property is gone, and the audit trail keeps its last value.
     let (s, v) = send(
         &c,
         Method::GET,
@@ -247,12 +264,12 @@ async fn e2e_property_delete_and_audit() {
     assert_eq!(deleted[0]["detail"]["key"], "material");
     assert_eq!(deleted[0]["detail"]["old_value"], "ash");
 
-    // 12. A second delete finds nothing.
+    // 13. A second delete finds nothing.
     let (s, v) = send(&c, Method::DELETE, &path, &editor, None).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "second delete");
     assert_eq!(v["error"]["code"], "not_found", "{}", error_message(&v));
 
-    // 13. A random item has no such property.
+    // 14. A random item has no such property.
     let (s, _) = send(
         &c,
         Method::DELETE,

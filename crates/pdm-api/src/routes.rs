@@ -4659,29 +4659,16 @@ pub async fn set_property(
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
     let value_type = body.value_type.unwrap_or_else(|| "text".to_string());
-    let (prop, old) =
-        pdm_db::upsert_property(&state.pool, org, item_id, &key, &value_type, &body.value).await?;
-    let changed = old
-        .as_ref()
-        .is_none_or(|o| o.value != prop.value || o.value_type != prop.value_type);
-    if changed {
-        pdm_db::record_audit(
-            &state.pool,
-            org,
-            Some(user.id),
-            "",
-            "item.property_set",
-            "item",
-            Some(item_id),
-            Some(serde_json::json!({
-                "key": key,
-                "old_value": old.as_ref().map(|o| o.value.clone()),
-                "new_value": prop.value,
-                "value_type": prop.value_type,
-            })),
-        )
-        .await?;
-    }
+    let prop = pdm_db::set_property(
+        &state.pool,
+        org,
+        item_id,
+        &key,
+        &value_type,
+        &body.value,
+        Some(user.id),
+    )
+    .await?;
     Ok(serde_json::json!({ "property": prop }).into())
 }
 
@@ -4696,22 +4683,7 @@ pub async fn delete_property(
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
     owned_item(&state, org, item_id).await?;
-    let prop = pdm_db::delete_property(&state.pool, org, item_id, &key).await?;
-    pdm_db::record_audit(
-        &state.pool,
-        org,
-        Some(user.id),
-        "",
-        "item.property_deleted",
-        "item",
-        Some(item_id),
-        Some(serde_json::json!({
-            "key": key,
-            "old_value": prop.value,
-            "value_type": prop.value_type,
-        })),
-    )
-    .await?;
+    let prop = pdm_db::delete_property(&state.pool, org, item_id, &key, Some(user.id)).await?;
     Ok(serde_json::json!({ "property": prop }).into())
 }
 

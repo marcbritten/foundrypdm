@@ -183,10 +183,10 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
 - `GET /cam-projects/{id}/events` (any signed-in user) → `{ events }`. The events, newest `happened_at` first. Each event has `id`, `cam_project_id`, `event`, `item_id`, `file_version_id`, `sha256`, `inputs`, `warnings`, `by_user`, `happened_at`, `received_at` and `outdated`. `outdated` is true when the item has a newer version than the event's version, or an input has a newer version than its pinned one. `404` for an unknown project.
 - `GET /items/{id}/properties`, `PUT /items/{id}/properties/{key}` (editor) `{ value, value_type? }` → `{ property }`.
   A set that changes the value or its type adds an `item.property_set` audit event with `key`,
-  `old_value` (null for a new key), `new_value` and `value_type`. A set with the same value and type adds none.
+  `old_value` (null for a new key), `new_value` and `value_type`. A set with the same value and type adds none. The change and its audit event commit together.
 - `DELETE /items/{id}/properties/{key}` (editor) → `{ property }`, the removed row. It adds an
-  `item.property_deleted` audit event with `key`, `old_value` and `value_type`. An unknown key, or an item of
-  another organization, answers `404`. `GET /capabilities` lists `property_delete`.
+  `item.property_deleted` audit event with `key`, `old_value` and `value_type`. The change and its audit event
+  commit together. An unknown key, or an item of another organization, answers `404`. `GET /capabilities` lists `property_delete`.
   Both audit events reach `GET /events/stream`.
 - `POST /items/{id}/release` `{ version_id?, label?, note?, assignee_ids? }` → `{ revision }`. No label (or a blank one)
   takes the next label. A version gets one revision label: releasing or asking to release a version that has one
