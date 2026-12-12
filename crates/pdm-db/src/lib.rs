@@ -6099,6 +6099,62 @@ pub async fn list_properties(pool: &PgPool, item_id: Uuid) -> Result<Vec<Propert
 
 // ── Revisions ────────────────────────────────────────────────────────────
 
+/// SQL for the release snapshot of the item whose id is the SQL expression `item`: its part number,
+/// description and properties (key, value type, value; sorted by key) as one jsonb object. Every
+/// snapshot is built here, so a stored one and a new one compare as jsonb.
+fn item_snapshot_sql(item: &str) -> String {
+    format!(
+        "(SELECT jsonb_build_object(
+             'part_number', i.part_number,
+             'description', i.description,
+             'properties', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                                         'key', p.prop_key, 'value_type', p.value_type, 'value', p.value)
+                                         ORDER BY p.prop_key)
+                                       FROM properties p WHERE p.item_id = i.id), '[]'::jsonb))
+           FROM items i WHERE i.id = {item})"
+    )
+}
+
+/// What differs between two release snapshots, in words: "part number", "description", and
+/// "property <key>" for each key that was added, removed or changed (value or value type).
+/// Sorted: part number, description, then the keys in order.
+pub fn changed_values(old: &serde_json::Value, new: &serde_json::Value) -> Vec<String> {
+    type Props = std::collections::BTreeMap<String, (String, serde_json::Value)>;
+    let props = |snapshot: &serde_json::Value| -> Props {
+        snapshot
+            .get("properties")
+            .and_then(|list| list.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|p| {
+                        let key = p.get("key")?.as_str()?.to_string();
+                        let value_type = p.get("value_type")?.as_str()?.to_string();
+                        let value = p.get("value").cloned().unwrap_or(serde_json::Value::Null);
+                        Some((key, (value_type, value)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut changed = Vec::new();
+    for (field, name) in [
+        ("part_number", "part number"),
+        ("description", "description"),
+    ] {
+        if old.get(field) != new.get(field) {
+            changed.push(name.to_string());
+        }
+    }
+    let (before, after) = (props(old), props(new));
+    let keys: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    for key in keys {
+        if before.get(key) != after.get(key) {
+            changed.push(format!("property {key}"));
+        }
+    }
+    changed
+}
+
 /// Release a version of one of the organization's items: record the revision and mark the item
 /// released, together or not at all. NotFound when the item is not the organization's or the
 /// version is not the item's.
@@ -6123,6 +6179,7 @@ pub async fn release_revision(
         released_by,
         release_note,
         scheme,
+        None,
     )
     .await?;
     tx.commit().await.map_err(PdmError::Db)?;
@@ -6130,7 +6187,8 @@ pub async fn release_revision(
 }
 
 /// `release_revision` inside the caller's transaction, which commits or rolls back. No label
-/// means the next automatic label, picked after the item is locked.
+/// means the next automatic label, picked after the item is locked. With `snapshot`, the revision
+/// stores it. Without, it stores the item's values now, read under the item lock.
 #[allow(clippy::too_many_arguments)]
 async fn release_revision_in(
     tx: &mut sqlx::PgConnection,
@@ -6141,6 +6199,7 @@ async fn release_revision_in(
     released_by: Option<Uuid>,
     release_note: &str,
     scheme: &str,
+    snapshot: Option<&serde_json::Value>,
 ) -> Result<FileRevision, PdmError> {
     let owned: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM items WHERE id = $1 AND org_id = $2 FOR UPDATE")
@@ -6174,27 +6233,32 @@ async fn release_revision_in(
     };
     // clock_timestamp(), not the transaction's start time: a release that waited for the item
     // lock sorts after the release that held it.
-    let revision = sqlx::query_as::<_, FileRevision>(
+    let insert_sql = format!(
         "INSERT INTO file_revisions (item_id, label, version_id, released_by, release_note, scheme,
-                                     released_at)
-         VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())
-         RETURNING id, item_id, label, version_id, released_by, released_at, release_note, scheme",
-    )
-    .bind(item_id)
-    .bind(&label)
-    .bind(version_id)
-    .bind(released_by)
-    .bind(release_note)
-    .bind(scheme)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| {
-        if e.to_string().contains("duplicate key") {
-            PdmError::Conflict(format!("revision label '{label}' already exists"))
-        } else {
-            PdmError::Db(e)
-        }
-    })?;
+                                     released_at, snapshot)
+         VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp(),
+                 COALESCE($7::jsonb, {}))
+         RETURNING id, item_id, label, version_id, released_by, released_at, release_note, scheme,
+                   snapshot",
+        item_snapshot_sql("$1")
+    );
+    let revision = sqlx::query_as::<_, FileRevision>(&insert_sql)
+        .bind(item_id)
+        .bind(&label)
+        .bind(version_id)
+        .bind(released_by)
+        .bind(release_note)
+        .bind(scheme)
+        .bind(snapshot)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| {
+            if e.to_string().contains("duplicate key") {
+                PdmError::Conflict(format!("revision label '{label}' already exists"))
+            } else {
+                PdmError::Db(e)
+            }
+        })?;
     sqlx::query(
         "UPDATE items SET lifecycle_state = 'released', updated_at = now()
           WHERE id = $1 AND org_id = $2",
@@ -6281,7 +6345,8 @@ pub async fn released_version_id(
 
 pub async fn list_revisions(pool: &PgPool, item_id: Uuid) -> Result<Vec<FileRevision>, PdmError> {
     sqlx::query_as::<_, FileRevision>(
-        "SELECT id, item_id, label, version_id, released_by, released_at, release_note, scheme
+        "SELECT id, item_id, label, version_id, released_by, released_at, release_note, scheme,
+                snapshot
              FROM file_revisions WHERE item_id = $1
              ORDER BY released_at, length(label), label",
     )
@@ -6575,7 +6640,8 @@ pub struct ReleaseAsk<'a> {
 /// Assignees must be active users of the organization (BadRequest otherwise). With `release`,
 /// the request keeps what the release asks for and the item goes into review, together or not
 /// at all. The version must be the item's (NotFound) and the label must be new for the item
-/// (Conflict).
+/// (Conflict). The request stores the item's values (see `item_snapshot_sql`). Approving it
+/// releases with those values.
 pub async fn create_approval_request(
     pool: &PgPool,
     org_id: Uuid,
@@ -6653,23 +6719,26 @@ pub async fn create_approval_request(
         }
     }
     type CreatedRow = (Uuid, Uuid, Uuid, Option<Uuid>, String, DateTime<Utc>);
-    let row: Option<CreatedRow> = sqlx::query_as(
+    let insert_sql = format!(
         "INSERT INTO approval_requests (org_id, item_id, requested_by, status, assignees,
-                                        release_version_id, release_label, release_note)
-             SELECT $1, $2, $3, 'pending', $4::jsonb, $5, $6, $7
+                                        release_version_id, release_label, release_note,
+                                        release_snapshot)
+             SELECT $1, $2, $3, 'pending', $4::jsonb, $5, $6, $7, {}
               WHERE EXISTS (SELECT 1 FROM items WHERE id = $2 AND org_id = $1)
              RETURNING id, org_id, item_id, requested_by, status, created_at",
-    )
-    .bind(org_id)
-    .bind(item_id)
-    .bind(requested_by)
-    .bind(assignees_json)
-    .bind(release.map(|ask| ask.version_id))
-    .bind(release.and_then(|ask| ask.label))
-    .bind(release.and_then(|ask| ask.note))
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(PdmError::Db)?;
+        item_snapshot_sql("$2")
+    );
+    let row: Option<CreatedRow> = sqlx::query_as(&insert_sql)
+        .bind(org_id)
+        .bind(item_id)
+        .bind(requested_by)
+        .bind(assignees_json)
+        .bind(release.map(|ask| ask.version_id))
+        .bind(release.and_then(|ask| ask.label))
+        .bind(release.and_then(|ask| ask.note))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
     let Some((id, _org, req_item, requested_by, status, created_at)) = row else {
         return Err(PdmError::NotFound(format!("item {item_id}")));
     };
@@ -6731,7 +6800,7 @@ pub async fn list_approval_requests(
     let data_sql = format!(
         "SELECT ar.id, ar.item_id, i.part_number, u.id,
                 COALESCE(NULLIF(u.display_name, ''), u.email),
-                {OWN_ASSIGNEES}, ar.status, ar.created_at
+                {OWN_ASSIGNEES}, ar.status, ar.created_at, ar.release_snapshot
              FROM approval_requests ar
              LEFT JOIN items i ON i.id = ar.item_id AND i.org_id = ar.org_id
              LEFT JOIN users u ON u.id = ar.requested_by AND u.org_id = ar.org_id
@@ -6750,6 +6819,7 @@ pub async fn list_approval_requests(
             String,
             String,
             DateTime<Utc>,
+            Option<serde_json::Value>,
         ),
     >(&data_sql);
     q = q.bind(org_id);
@@ -6791,6 +6861,7 @@ pub async fn list_approval_requests(
                 assignees_json,
                 status,
                 created_at,
+                release_snapshot,
             )| {
                 let assignees: Vec<Uuid> =
                     serde_json::from_str(&assignees_json).unwrap_or_default();
@@ -6803,6 +6874,7 @@ pub async fn list_approval_requests(
                     assignees,
                     status,
                     created_at,
+                    release_snapshot,
                 }
             },
         )
@@ -6831,7 +6903,9 @@ pub struct ApprovalOutcome {
 /// version, the next automatic label and `comment`. Rejecting puts the item back to
 /// WIP. If the release fails, nothing is stored: the request stays pending, the item unchanged.
 /// `is_lead` authorizes non-assignees (org admin/editor) when a request has
-/// no assignees.
+/// no assignees. Approving refuses (409 `release_values_changed`) when the item's values differ
+/// from the values the request stored. A request with no stored values (made before snapshots)
+/// releases the values at approval.
 #[allow(clippy::too_many_arguments)]
 pub async fn decide_approval_request(
     pool: &PgPool,
@@ -6923,18 +6997,45 @@ pub async fn decide_approval_request(
     let mut released = None;
     if let Some(item_id) = item_id {
         if decision == "approve" {
-            let (asked_version, asked_label, asked_note): (
+            let read_sql = format!(
+                "SELECT release_version_id, release_label, release_note, release_snapshot,
+                        {}
+                   FROM approval_requests WHERE id = $1",
+                item_snapshot_sql("$2")
+            );
+            type AskedRow = (
                 Option<Uuid>,
                 Option<String>,
                 Option<String>,
-            ) = sqlx::query_as(
-                "SELECT release_version_id, release_label, release_note
-                   FROM approval_requests WHERE id = $1",
-            )
-            .bind(request_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(PdmError::Db)?;
+                Option<serde_json::Value>,
+                Option<serde_json::Value>,
+            );
+            let (asked_version, asked_label, asked_note, stored_snapshot, current_snapshot): AskedRow =
+                sqlx::query_as(&read_sql)
+                    .bind(request_id)
+                    .bind(item_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(PdmError::Db)?;
+            let changed_snapshot = match (&stored_snapshot, &current_snapshot) {
+                (Some(stored), Some(current)) if stored != current => Some((stored, current)),
+                _ => None,
+            };
+            if let Some((stored, current)) = changed_snapshot {
+                let changed = changed_values(stored, current).join(", ");
+                let part = current
+                    .get("part_number")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                return Err(PdmError::conflict_because(
+                    "release_values_changed",
+                    format!(
+                        "The values of {part} changed after the release request: {changed}. \
+                         The request keeps the values that the approver saw. \
+                         Reject this request, then ask for the release again."
+                    ),
+                ));
+            }
             let version: Option<(Uuid, i32)> = sqlx::query_as(
                 "SELECT v.id, v.seq FROM file_versions v JOIN files f ON f.id = v.file_id
                   WHERE f.item_id = $1 AND ($2::uuid IS NULL OR v.id = $2)
@@ -6972,6 +7073,7 @@ pub async fn decide_approval_request(
                 Some(user_id),
                 &note,
                 "alpha",
+                stored_snapshot.as_ref(),
             )
             .await
             .map_err(|e| match e {
@@ -10614,6 +10716,222 @@ mod tests {
             "a queued preview is reused, read back with every column"
         );
         // Items first: their versions point at the org's user.
+        for sql in [
+            "DELETE FROM items WHERE org_id = $1",
+            "DELETE FROM file_blobs WHERE org_id = $1",
+            "DELETE FROM organizations WHERE id = $1",
+        ] {
+            sqlx::query(sql).bind(org.id).execute(&pool).await?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_values_names_each_part_and_property_that_differs() {
+        use serde_json::json;
+        let before = json!({
+            "part_number": "SN-1",
+            "description": "Panel",
+            "properties": [
+                { "key": "material", "value_type": "text", "value": "oak" },
+                { "key": "gone", "value_type": "text", "value": "x" },
+                { "key": "unit", "value_type": "text", "value": "mm" },
+            ],
+        });
+        assert_eq!(changed_values(&before, &before), Vec::<String>::new());
+        let described = json!({
+            "part_number": "SN-1",
+            "description": "Door",
+            "properties": before["properties"].clone(),
+        });
+        assert_eq!(changed_values(&before, &described), vec!["description"]);
+        let after = json!({
+            "part_number": "SN-2",
+            "description": "Panel",
+            "properties": [
+                { "key": "material", "value_type": "text", "value": "oak" },
+                { "key": "new", "value_type": "number", "value": 4 },
+                { "key": "unit", "value_type": "number", "value": "mm" },
+            ],
+        });
+        assert_eq!(
+            changed_values(&before, &after),
+            vec![
+                "part number",
+                "property gone",
+                "property new",
+                "property unit",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn release_snapshot_keeps_the_values_of_each_release()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("snapshot-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "s@test.invalid", "S", "editor", None).await?;
+        let project = create_project(&pool, org.id, "S", "").await?;
+        let item =
+            create_item(&pool, org.id, project.id, None, "SN-1", "Panel", "BE", None).await?;
+        let file = ensure_file(&pool, item.id, "s.scdesign", "application/octet-stream").await?;
+        // Each version needs its own blob, with a 64-digit hex sha.
+        let version = |n: u32| {
+            let pool = pool.clone();
+            let file_id = file.id;
+            let sha = format!("{}{:032}", stamp.simple(), n);
+            async move {
+                let blob = upload_blob(&pool, org.id, &sha, 1, &sha).await?;
+                create_version(&pool, file_id, blob.id, editor.id, "", None, "", n > 1).await
+            }
+        };
+        let v1 = version(1).await?;
+        upsert_property(&pool, org.id, item.id, "material", "text", &json!("oak")).await?;
+        let first = release_revision(
+            &pool,
+            org.id,
+            item.id,
+            None,
+            v1.id,
+            Some(editor.id),
+            "",
+            "alpha",
+        )
+        .await?;
+        assert_eq!(
+            first.snapshot,
+            Some(json!({
+                "part_number": "SN-1",
+                "description": "Panel",
+                "properties": [{ "key": "material", "value_type": "text", "value": "oak" }],
+            }))
+        );
+        upsert_property(&pool, org.id, item.id, "material", "text", &json!("ash")).await?;
+        let revisions = list_revisions(&pool, item.id).await?;
+        let kept = revisions
+            .iter()
+            .find(|r| r.id == first.id)
+            .ok_or("first revision")?;
+        assert_eq!(
+            kept.snapshot
+                .as_ref()
+                .map(|s| s["properties"][0]["value"].clone()),
+            Some(json!("oak"))
+        );
+        sqlx::query("UPDATE file_revisions SET snapshot = NULL WHERE id = $1")
+            .bind(first.id)
+            .execute(&pool)
+            .await?;
+        let revisions = list_revisions(&pool, item.id).await?;
+        let old = revisions
+            .iter()
+            .find(|r| r.id == first.id)
+            .ok_or("first revision")?;
+        assert!(
+            old.snapshot.is_none(),
+            "a release made before snapshots keeps none"
+        );
+
+        // Approval: the request stores the values the approver sees.
+        let v2 = version(2).await?;
+        let ask = ReleaseAsk {
+            version_id: v2.id,
+            label: None,
+            note: None,
+        };
+        let req = create_approval_request(&pool, org.id, item.id, Some(editor.id), &[], Some(&ask))
+            .await?;
+        let stored: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT release_snapshot FROM approval_requests WHERE id = $1")
+                .bind(req.id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(
+            stored.as_ref().map(|s| s["properties"][0]["value"].clone()),
+            Some(json!("ash"))
+        );
+        upsert_property(&pool, org.id, item.id, "material", "text", &json!("walnut")).await?;
+        let refused =
+            decide_approval_request(&pool, org.id, req.id, editor.id, true, "approve", "").await;
+        assert!(refused.is_err(), "approve with changed values must refuse");
+        let err = refused.err().ok_or("no error")?;
+        assert!(
+            matches!(
+                err,
+                PdmError::ConflictBecause {
+                    reason: "release_values_changed",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("property material"), "{err}");
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1")
+                .bind(req.id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(status, "pending");
+        let lifecycle: String =
+            sqlx::query_scalar("SELECT lifecycle_state FROM items WHERE id = $1")
+                .bind(item.id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(lifecycle, "in_review");
+        upsert_property(&pool, org.id, item.id, "material", "text", &json!("ash")).await?;
+        let outcome =
+            decide_approval_request(&pool, org.id, req.id, editor.id, true, "approve", "").await?;
+        let (released, _) = outcome.released.ok_or("released")?;
+        assert_eq!(released.snapshot, stored);
+
+        // A request made before snapshots releases the values at approval.
+        let v3 = version(3).await?;
+        let ask = ReleaseAsk {
+            version_id: v3.id,
+            label: None,
+            note: None,
+        };
+        let old_req =
+            create_approval_request(&pool, org.id, item.id, Some(editor.id), &[], Some(&ask))
+                .await?;
+        sqlx::query("UPDATE approval_requests SET release_snapshot = NULL WHERE id = $1")
+            .bind(old_req.id)
+            .execute(&pool)
+            .await?;
+        upsert_property(&pool, org.id, item.id, "material", "text", &json!("elm")).await?;
+        let outcome =
+            decide_approval_request(&pool, org.id, old_req.id, editor.id, true, "approve", "")
+                .await?;
+        let (released, _) = outcome.released.ok_or("released")?;
+        assert_eq!(
+            released
+                .snapshot
+                .as_ref()
+                .map(|s| s["properties"][0]["value"].clone()),
+            Some(json!("elm"))
+        );
+
+        // A plain request stores a snapshot too.
+        let plain =
+            create_approval_request(&pool, org.id, item.id, Some(editor.id), &[], None).await?;
+        let plain_snapshot: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT release_snapshot FROM approval_requests WHERE id = $1")
+                .bind(plain.id)
+                .fetch_one(&pool)
+                .await?;
+        assert!(
+            plain_snapshot.is_some(),
+            "a plain request stores its item's values"
+        );
+        decide_approval_request(&pool, org.id, plain.id, editor.id, true, "reject", "").await?;
+
         for sql in [
             "DELETE FROM items WHERE org_id = $1",
             "DELETE FROM file_blobs WHERE org_id = $1",

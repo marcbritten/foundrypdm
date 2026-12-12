@@ -99,7 +99,7 @@ test("the server orders revisions by release time and picks labels in one place"
   assert.equal((db.match(/ORDER BY fr\.released_at DESC, length\(fr\.label\) DESC, fr\.label DESC LIMIT 1/g) || []).length, 2,
     "the item list and the flat-pattern export take the revision released last");
   assert.equal((db.match(/refuse_second_label\(\s*&mut /g) || []).length, 3, "at release, at the approval request and at the decision");
-  assert.match(db, /VALUES \(\$1, \$2, \$3, \$4, \$5, \$6, clock_timestamp\(\)\)/, "the release time is the insert time");
+  assert.match(db, /VALUES \(\$1, \$2, \$3, \$4, \$5, \$6, clock_timestamp\(\),/, "the release time is the insert time");
   assert.match(db, /pdm_core::revision::next_revision_label\(\s*&released, &reserved,?\s*\)/, "pending labels are reserved");
   assert.match(routes, /\.route\("\/items\/\{item_id\}\/revisions\/next", get\(next_revision\)\)/);
   assert.match(routes, /let label = pdm_db::next_revision_label\(&state\.pool, item_id\)\.await\?;/);
@@ -108,7 +108,7 @@ test("the server orders revisions by release time and picks labels in one place"
 
 test("the Revisions tab downloads the file by label even after the head changes", async () => {
   const downloads = [];
-  const ctx = loadFunctions(["tabRevisions", "sourceFilename"], {
+  const ctx = loadFunctions(["tabRevisions", "sourceFilename", "revisionValuesCell", "snapshotTable"], {
     DETAIL: {
       id: "item",
       revs: [{ id: "rev", label: "A / 1", version_id: "v1" }],

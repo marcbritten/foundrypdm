@@ -66,7 +66,7 @@ test("lifecycle states each get their own word and class; obsolete and released 
 test("approval statuses read as words, in the color of what happened", () => {
   const start = app.indexOf("function apprFullTable(");
   const c = load([...BADGE, "APPROVAL_STATES", "apprFullTable"],
-    { UMAP: {}, myId: () => "u1", isRole: () => true, fmtTime: () => "now" });
+    { UMAP: {}, myId: () => "u1", isRole: () => true, fmtTime: () => "now", APPR_SEEN: {} });
   // The server stores a decided request's status as the decision itself.
   const h = c.apprFullTable([{ id: "a", status: "reject" }, { id: "b", status: "approve" },
     { id: "c", status: "pending" }, { id: "d", status: "withdrawn" }]);
