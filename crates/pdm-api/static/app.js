@@ -2895,7 +2895,11 @@ function itemMenuEntries(it){
   const ed = isRole("editor"), pid = it._project_id || it.project_id || ROUTE.pid;
   const onPage = ROUTE.name === "detail" && DETAIL.id === it.id;
   const entries = [];
-  if (!onPage) entries.push({ label:"Open details", key:"↵", act: () => openDetail(it.id) });
+  if (!onPage){
+    entries.push({ label:"Open details", key:"↵", act: () => openDetail(it.id) });
+    // The quick preview needs a stored file to show; an item without a version has none.
+    if (it.head_version_seq) entries.push({ label:"Preview", act: () => quickPreview(it.id) });
+  }
   if (it.head_version_seq) entries.push({ label:"Download latest", act: () => downloadLatest(it) });
   const editor = PdmEditors.forFile(it.mime_type, it.filename);
   if (it.head_version_seq && editor) entries.push({ label:"Open in " + editor.label + " (web)", act: () => openWebEditor(it.id) });
@@ -9969,9 +9973,13 @@ async function tabOverview(box){
 // ── preview tab (rendered PNG with pan/zoom; 2D for image/PDF/DXF) ───────
 let PZV = null;
 let DXF_PREVIEW_DISPOSE = null;
-function setupPanzoom(port, img, hint){
+// ctl wires the zoom buttons and the zoom label when the host has them:
+// { zin, zout, fit, one, label }. Any of them may be missing (the quick preview and
+// the item page each pass their own); wheel and drag pan/zoom work without them.
+function setupPanzoom(port, img, ctl){
+  ctl = ctl || {};
   PZV = { port: port, img: img, s: 1, x: 0, y: 0 };
-  const zlab = $("pvzlab");
+  const zlab = ctl.label;
   function applyPZ(){
     img.style.transform = "translate(" + PZV.x + "px," + PZV.y + "px) scale(" + PZV.s + ")";
     if (zlab) zlab.textContent = Math.round(PZV.s * 100) + "%";
@@ -10016,12 +10024,11 @@ function setupPanzoom(port, img, hint){
     PZV.apply();
   };
   port.onpointerup = port.onpointercancel = () => { drag = null; };
-  const zin = $("pvzin"), zout = $("pvzout"), fitb = $("pvfit"), o100 = $("pv100");
+  const zin = ctl.zin, zout = ctl.zout, fitb = ctl.fit, o100 = ctl.one;
   if (zin) zin.onclick = () => PZV && PZV.zoomAt(0, 0, 1.25);
   if (zout) zout.onclick = () => PZV && PZV.zoomAt(0, 0, 0.8);
   if (fitb) fitb.onclick = () => PZV && PZV.fit();
   if (o100) o100.onclick = () => PZV && PZV.one();
-  if (hint) hint.textContent = "Rendered preview of this version. Drag to pan · scroll to zoom. Use Regenerate preview to apply the current renderer style.";
 }
 async function tabPreview(box){
   const d = DETAIL.data, head = d.head_version;
@@ -10057,7 +10064,7 @@ async function tabPreview(box){
         "<button id='pvdwn' style='width:100%'>⬇ Download file</button>" +
         "<div id='pvscweb'></div>" +
         "<div id='pvnative'></div>" +
-        (isRole("editor") ? "<button id='pvregen' style='width:100%'>Regenerate preview</button>" : "") +
+        (isRole("editor") ? "<button id='pvregen' style='width:100%' title='Render the preview again with the current Preview renderer style'>Regenerate preview</button>" : "") +
         (PdmEditors.forFile(head.mime_type || (d.file && d.file.mime_type), d.file && d.file.filename) ?
           "<button id='pvwebeditor' style='width:100%'>Open in web editor</button>" : "") +
       "</div>" +
@@ -10079,6 +10086,7 @@ async function tabPreview(box){
   await loadPreview($("pvver").value);
 }
 async function loadPreview(vid){
+  // A preview that is replaced (or no longer exists) lets go of its DXF viewer first.
   if (DXF_PREVIEW_DISPOSE){ DXF_PREVIEW_DISPOSE(); DXF_PREVIEW_DISPOSE = null; }
   PZV = null;
   const canvas = $("pvcanvas"), port = $("pvport"), hint = $("pvhint");
@@ -10089,9 +10097,6 @@ async function loadPreview(vid){
     canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big'>◻</span><div>No version selected.</div></div>";
     return;
   }
-  canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big spinner'></span><div>loading preview…</div></div>";
-  if (hint) hint.textContent = "";
-  const fn = sourceFilename(vv,d) || d.item.filename || "";
   if ($("pvnative")){ $("pvnative").innerHTML=nativeAction(vv,d); wireNativeActions($("pvnative")); }
   const scweb = $("pvscweb");
   if (scweb){
@@ -10105,26 +10110,63 @@ async function loadPreview(vid){
     $("pvregen").classList.toggle("hidden",!serverPreviewAllowed(vv,d));
     $("pvregen").onclick=()=>regenerateVersionPreview(vv.id,$("pvregen"));
   }
-  const k = kindInfo(vv.mime_type, fn);
-  const controls = port.parentElement.querySelector(".pv-ctl");
-  if (controls) controls.classList.toggle("hidden", k.label === "DXF" || k.label === "PDF");
+  await renderVersionPreview({
+    canvas: canvas, port: port, hint: hint,
+    ctl: { zin: $("pvzin"), zout: $("pvzout"), fit: $("pvfit"), one: $("pv100"), label: $("pvzlab") },
+    ctlGroup: port.parentElement ? port.parentElement.querySelector(".pv-ctl") : null,
+    urls: PREVIEW_URLS,
+  }, vv, d);
+}
+// The object URLs of the last preview render on the item page. A new render revokes them
+// once its loading state has replaced the old markup; the quick preview revokes its own
+// when its dialog closes.
+const PREVIEW_URLS = [];
+// Show one version's stored file in a preview surface, picking the viewer by file kind:
+// an image pans and zooms, a PDF opens in the browser's viewer, a DXF draws in CADCraft,
+// and other CAD shows the server's rendered preview (or says why there is none). The
+// item page's Preview tab and the vault browser's quick preview both use it, so the two
+// never drift. host = { canvas, port, hint, ctl, ctlGroup, urls }: ctl wires the zoom
+// buttons ({zin,zout,fit,one,label}, see setupPanzoom); ctlGroup is the zoom button
+// column, hidden for the viewers that bring their own controls; urls collects the object
+// URLs and is emptied of the previous render's URLs when this render starts.
+async function renderVersionPreview(host, vv, d){
+  if (DXF_PREVIEW_DISPOSE){ DXF_PREVIEW_DISPOSE(); DXF_PREVIEW_DISPOSE = null; }
+  PZV = null;
+  const canvas = host.canvas, port = host.port, hint = host.hint;
+  if (!canvas) return;
+  const fn = sourceFilename(vv, d) || (d.item && d.item.filename) || "";
+  canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big spinner'></span><div>loading preview…</div></div>";
+  if (hint) hint.textContent = "";
+  // The old markup is gone with the loading state: its object URLs can go now.
+  if (host.urls){ for (const u of host.urls) URL.revokeObjectURL(u); host.urls.length = 0; }
   // Remove handlers from an image preview before mounting an interactive viewer.
-  port.onwheel = port.onpointerdown = port.onpointermove = port.onpointerup = port.onpointercancel = null;
+  if (port) port.onwheel = port.onpointerdown = port.onpointermove = port.onpointerup = port.onpointercancel = null;
+  const k = kindInfo(vv.mime_type, fn);
+  if (host.ctlGroup) host.ctlGroup.classList.toggle("hidden", k.label === "DXF" || k.label === "PDF");
+  const track = u => { if (host.urls) host.urls.push(u); };
   try {
     if (k.cls === "img"){
       const buf = await api("GET", "/versions/" + vv.id + "/blob");
       const url = URL.createObjectURL(new Blob([buf], { type: vv.mime_type || "image/png" }));
-      canvas.innerHTML = "<img id='pvimg' src='" + url + "' alt='preview'>";
+      track(url);
+      canvas.innerHTML = "";
+      const img = document.createElement("img");
+      img.alt = "preview"; img.src = url;
+      canvas.appendChild(img);
       if (hint) hint.textContent = "Image. Drag to pan, scroll to zoom.";
-      setupPanzoom(port, $("pvimg"), hint);
+      if (port) setupPanzoom(port, img, host.ctl);
     } else if (k.label === "PDF"){
       const buf = await api("GET", "/versions/" + vv.id + "/blob");
       const url = URL.createObjectURL(new Blob([buf], { type: "application/pdf" }));
-      canvas.innerHTML = "<iframe src='" + url + "' title='pdf preview'></iframe>";
+      track(url);
+      canvas.innerHTML = "";
+      const frame = document.createElement("iframe");
+      frame.src = url; frame.title = "PDF preview";
+      canvas.appendChild(frame);
       if (hint) hint.textContent = "PDF preview. Use the pan and zoom controls of the PDF viewer.";
     } else if (k.label === "DXF"){
-      DXF_PREVIEW_DISPOSE = PdmEditors.preview({ container:canvas,
-        name:fn || d.item.part_number + ".dxf",
+      DXF_PREVIEW_DISPOSE = PdmEditors.preview({ container: canvas,
+        name: fn || d.item.part_number + ".dxf",
         load: async signal => {
           const r = await fetch("/versions/" + vv.id + "/blob", {
             headers:{ Authorization:"Bearer " + TOKEN }, signal,
@@ -10142,8 +10184,13 @@ async function loadPreview(vid){
         if (r.ok) url = URL.createObjectURL(await r.blob());
       }
       if (url){
-        canvas.innerHTML = "<img id='pvimg' class='model-preview' src='" + url + "' alt='rendered preview'>";
-        setupPanzoom(port, $("pvimg"), hint);
+        track(url);
+        canvas.innerHTML = "";
+        const img = document.createElement("img");
+        img.className = "model-preview"; img.alt = "rendered preview"; img.src = url;
+        canvas.appendChild(img);
+        if (hint) hint.textContent = "Rendered preview of this version. Drag to pan · scroll to zoom.";
+        if (port) setupPanzoom(port, img, host.ctl);
       } else if (vv.thumbnail_error){
         canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big'>!</span>" +
           "<div>No rendered preview for v" + vv.seq + ".</div>" +
@@ -10161,6 +10208,149 @@ async function loadPreview(vid){
       "<div>Preview failed: " + esc(e.message) + "</div>" +
       "<div class='pv-hint'>You can still download the file (⬇).</div></div>";
   }
+}
+
+// ── quick preview (vault browser) ────────────────────────────────────────
+// The Preview entry in an item's context and ⋮ menus opens the stored file in place,
+// without leaving the list: the same viewers as the item page's Preview tab (one shared
+// renderer, renderVersionPreview), a picker for the item's stored versions, and a
+// download for the selected one. Every byte comes from the same signed, organization-
+// scoped routes the item page uses (GET /items/{id}, /versions/{id}/blob and
+// /versions/{id}/thumbnail), so preview and download carry the same access rules.
+// Formats without a viewer say so and offer the download.
+async function quickPreview(itemId){
+  let d;
+  try { d = await api("GET", "/items/" + itemId); }
+  catch(e){ toast("Could not open the preview: " + e.message, "err"); return; }
+  const it = d.item, vs = d.versions || [], head = d.head_version;
+  const opener = document.activeElement;
+  // The object URLs of this dialog's previews, revoked when it closes. A new render
+  // revokes the previous one's URLs once its loading state has replaced the old markup.
+  const urls = [];
+  const uid = "qpv" + Math.random().toString(36).slice(2, 8);
+  const wrap = document.createElement("dialog");
+  wrap.className = "modal-backdrop quickpv-backdrop";
+  wrap.setAttribute("aria-labelledby", uid + "-t");
+  const win = document.createElement("div"); win.className = "modal quickpv";
+  const headBar = document.createElement("div"); headBar.className = "modal-head";
+  const ht = document.createElement("h3"); ht.id = uid + "-t";
+  ht.textContent = itemName(it) + " · " + it.part_number;
+  headBar.appendChild(ht);
+  const x = document.createElement("button"); x.type = "button"; x.className = "modal-x"; x.textContent = "✕";
+  x.setAttribute("aria-label", "Close preview"); x.title = "Close"; headBar.appendChild(x);
+  const body = document.createElement("div"); body.className = "modal-body quickpv-body";
+
+  // The version picker and the file's kind and size, over the preview surface.
+  const metaRow = document.createElement("div"); metaRow.className = "row qpv-meta";
+  let sel = null;
+  if (vs.length){
+    const lab = document.createElement("label"); lab.className = "dim"; lab.textContent = "Version";
+    lab.htmlFor = uid + "-ver";
+    sel = document.createElement("select"); sel.id = uid + "-ver"; sel.style.maxWidth = "380px";
+    for (const vv of vs){
+      const op = document.createElement("option"); op.value = vv.id;
+      op.textContent = "v" + vv.seq + " · " + (vv.author_name || "?") + " · " + fmtTime(vv.committed_at) +
+        (["PDF", "DXF"].includes(kindInfo(vv.mime_type, sourceFilename(vv, d)).label) ? "" :
+          vv.thumbnail_sha256 ? "" : vv.thumbnail_error ? " · no preview" : " · no image yet");
+      sel.appendChild(op);
+    }
+    metaRow.appendChild(lab); metaRow.appendChild(sel);
+  }
+  const shown = head || vs[0] || null;
+  const meta = document.createElement("span"); meta.className = "dim grow";
+  if (shown) meta.innerHTML = kindBadge(shown.mime_type, sourceFilename(shown, d)) +
+    " · " + bytes(shown.size_bytes) + " · " + vs.length + (vs.length === 1 ? " version" : " versions");
+  else meta.textContent = "No file yet";
+  metaRow.appendChild(meta);
+  body.appendChild(metaRow);
+
+  const pvwrap = document.createElement("div"); pvwrap.className = "pv-wrap";
+  const vport = document.createElement("div"); vport.className = "pv-vport";
+  const vcanvas = document.createElement("div"); vcanvas.className = "pv-canvas";
+  vport.appendChild(vcanvas);
+  const side = document.createElement("div"); side.className = "pv-side";
+  const ctlRow = document.createElement("div"); ctlRow.className = "pv-ctl";
+  const mkBtn = (txt, title) => { const b = document.createElement("button");
+    b.type = "button"; b.textContent = txt; if (title) b.title = title; return b; };
+  const bIn = mkBtn("＋", "Zoom in"), bOut = mkBtn("−", "Zoom out");
+  const zlab = document.createElement("span"); zlab.className = "zlabel"; zlab.textContent = "…";
+  const bFit = mkBtn("Fit", "Fit to view"), b100 = mkBtn("100%", "Actual size");
+  ctlRow.appendChild(bIn); ctlRow.appendChild(bOut); ctlRow.appendChild(zlab);
+  ctlRow.appendChild(bFit); ctlRow.appendChild(b100);
+  const hint = document.createElement("div"); hint.className = "pv-hint";
+  const dl = document.createElement("button"); dl.type = "button"; dl.id = uid + "-dl"; dl.style.width = "100%";
+  dl.innerHTML = kindSvg("ic-download") + " Download";
+  const scwebBox = document.createElement("div");
+  const detailsBtn = document.createElement("button"); detailsBtn.type = "button";
+  detailsBtn.style.width = "100%"; detailsBtn.textContent = "Open details";
+  side.appendChild(ctlRow); side.appendChild(hint); side.appendChild(dl);
+  side.appendChild(scwebBox); side.appendChild(detailsBtn);
+  pvwrap.appendChild(vport); pvwrap.appendChild(side);
+  body.appendChild(pvwrap);
+
+  let gone = false;
+  const shut = () => {
+    if (gone) return; gone = true;
+    if (DXF_PREVIEW_DISPOSE){ DXF_PREVIEW_DISPOSE(); DXF_PREVIEW_DISPOSE = null; }
+    PZV = null;
+    for (const u of urls) URL.revokeObjectURL(u);
+    urls.length = 0;
+    if (wrap.open && wrap.close) wrap.close();
+    wrap.remove();
+    if (opener && opener.isConnected && opener.focus) opener.focus();
+  };
+  x.onclick = shut;
+  // Escape (the dialog's cancel) and a click on the dimmed backdrop close the preview.
+  wrap.addEventListener("cancel", e => { e.preventDefault(); shut(); });
+  wrap.onmousedown = e => { if (e.target === wrap) shut(); };
+
+  const selected = () => (sel ? vs.find(vv => vv.id === sel.value) : null) || head || vs[0] || null;
+  // Renders run one after another: switching versions quickly keeps the last choice on
+  // screen instead of letting a slow earlier read finish on top of it.
+  let rendering = Promise.resolve();
+  const renderSelectedNow = async () => {
+    const vv = selected();
+    if (!vv) return;
+    scwebBox.innerHTML = "";
+    if (solidcraftWebOpenable(vv, d)){
+      const b = document.createElement("button"); b.type = "button"; b.style.width = "100%";
+      b.title = "Open this version in the SolidCraft web CAD app. Check in there adds the edited design as a new version.";
+      b.textContent = "Edit in SolidCraft web";
+      b.onclick = () => openSolidcraftWeb(it.id, vv.id);
+      scwebBox.appendChild(b);
+    }
+    await renderVersionPreview({
+      canvas: vcanvas, port: vport, hint: hint,
+      ctl: { zin: bIn, zout: bOut, fit: bFit, one: b100, label: zlab },
+      ctlGroup: ctlRow,
+      urls: urls,
+    }, vv, d);
+  };
+  const renderSelected = () => { rendering = rendering.then(renderSelectedNow); return rendering; };
+  dl.onclick = () => {
+    const vv = selected();
+    if (vv) downloadDesign("/versions/" + vv.id + "/blob", versionDownloadName(vv, d));
+  };
+  detailsBtn.onclick = () => { shut(); openDetail(it.id); };
+
+  if (!vs.length){
+    // S6: the empty state names what is missing and the next step; the download says why.
+    vcanvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big'>◻</span>" +
+      "<div>This item has no file yet.</div>" +
+      "<div class='pv-hint'>Upload a file or check in a design; it appears here at once.</div></div>";
+    ctlRow.classList.add("hidden");
+    dl.disabled = true; dl.title = "There is no file to download yet";
+  } else {
+    if (sel){ sel.value = head ? head.id : vs[0].id; sel.onchange = () => renderSelected(); }
+    await renderSelected();
+  }
+
+  win.appendChild(headBar); win.appendChild(body);
+  wrap.appendChild(win);
+  document.body.appendChild(wrap);
+  if (typeof wrap.showModal === "function") wrap.showModal();
+  else wrap.setAttribute("open", "");
+  if (sel) sel.focus(); else x.focus();
 }
 
 // ── versions tab ──

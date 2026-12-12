@@ -631,6 +631,16 @@ dialog.modal-backdrop::backdrop { background:transparent; }
   border:1px solid var(--line); border-radius:8px; color:var(--dim); }
 .pv-empty .big { font-size:var(--icon-xl); }
 
+/* ── Quick preview (vault browser): the Preview tab's viewers inside a dialog ── */
+/* The window is wider than a form dialog so the preview surface keeps its room; the
+   .pv-* classes above do the rest, and the phone break below stacks them as there. */
+.quickpv { width:min(1100px, 94vw); min-width:min(400px, 94vw); max-width:min(1100px, 94vw); }
+.quickpv-body { display:flex; flex-direction:column; gap:var(--sp-1); }
+.quickpv .pv-vport { height:min(62vh, 520px); }
+.quickpv .qpv-meta { margin:0 0 var(--sp-2); }
+.quickpv .pv-side { gap:var(--sp-2); }
+@media (max-width: 900px){ .quickpv .pv-vport { height:min(52vh, 380px); } }
+
 /* ── Comments ── */
 .comments { display:flex; flex-direction:column; gap:10px; max-width:760px; }
 .comment { background:var(--panel); border:1px solid var(--line); border-radius:8px;

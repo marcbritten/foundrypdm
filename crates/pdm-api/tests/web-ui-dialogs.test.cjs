@@ -294,14 +294,17 @@ const item = o => Object.assign({ id:"i1", part_number:"BE-1", project_id:"p1", 
   lifecycle_state:"released", archived_at:null, locked_by:null }, o);
 
 test("viewers get no edit or destructive entries", () => {
-  assert.deepEqual(labels(menuCtx("viewer").itemMenuEntries(item())), ["Open details", "Download latest"]);
+  assert.deepEqual(labels(menuCtx("viewer").itemMenuEntries(item())),
+    ["Open details", "Preview", "Download latest"]);
   assert.deepEqual(labels(menuCtx("viewer").itemMenuEntries(item({ locked_by:"Me" }))),
-    ["Open details", "Download latest", "Undo checkout"], "anyone may let go of their own checkout");
+    ["Open details", "Preview", "Download latest", "Undo checkout"], "anyone may let go of their own checkout");
+  assert.deepEqual(labels(menuCtx("viewer").itemMenuEntries(item({ head_version_seq:null }))),
+    ["Open details"], "an item without a version has nothing to preview or download");
 });
 
 test("editors get one list for both menus, with honest labels and the archived state", () => {
   const ed = menuCtx("editor");
-  assert.deepEqual(labels(ed.itemMenuEntries(item())), ["Open details", "Download latest", "Check out",
+  assert.deepEqual(labels(ed.itemMenuEntries(item())), ["Open details", "Preview", "Download latest", "Check out",
     "Open to check in a new version", "Move to folder…", "Assign owner…", "Set as main assembly",
     "Open to release", "Mark obsolete…", "Archive", "Delete…"]);
   const archived = labels(ed.itemMenuEntries(item({ archived_at:"2026-01-01" })));

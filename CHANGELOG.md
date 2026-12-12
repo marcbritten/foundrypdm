@@ -5,6 +5,15 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Added
+- **Quick preview in the vault browser.** An item's right-click and ⋮ menus (Items, Search and
+  the project explorer) gain a **Preview** entry: it opens the stored file in a dialog without
+  leaving the list. Images pan and zoom, PDFs open in the browser's viewer, DXFs draw in CADCraft
+  and designs show the server's rendered preview; a picker browses the item's stored versions and
+  downloads the selected one, so formats without a viewer still download. The dialog reads through
+  the same signed, organization-scoped routes as the item page (`GET /items/{id}`,
+  `/versions/{id}/blob`, `/versions/{id}/thumbnail`), so preview and download carry the same
+  access rules. The item page's Preview tab is unchanged; both share one preview renderer, and a
+  replaced preview now releases the object URLs and viewers of the one it replaces.
 - **Ending background tasks** (migration 0044 adds `jobs.cancel_requested`; `onshape_folder_sync`
   gains the same flag). A queued task ends at once and settles to the new `cancelled` status (shown
   as *Ended* in the portal); a running task gets `cancel_requested`, and the worker's watchdog kills
