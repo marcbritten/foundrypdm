@@ -2339,6 +2339,7 @@ function feedIcon(action){
     "user.created":"ic-settings", "user.login":"ic-settings", "user.token_created":"ic-settings",
     "item.created":"ic-plus", "item.updated":"ic-plus", "item.archived":"ic-warning",
     "item.unarchived":"ic-warning", "item.deleted":"ic-warning",
+    "item.property_set":"ic-plus", "item.property_deleted":"ic-warning",
   };
   return m[action] || "ic-activity";
 }
@@ -2356,6 +2357,7 @@ const EVENT_LABELS = {
   "item.lifecycle_transitioned":"changed the state of {t}",
   "item.comment":"commented on {t}",
   "item.archived":"archived {t}", "item.unarchived":"unarchived {t}", "item.deleted":"deleted {t}",
+  "item.property_set":"changed a property of {t}", "item.property_deleted":"deleted a property of {t}",
   "item.sheet_metal":"changed the sheet-metal settings of {t}",
   "item.flat_pattern":"attached a flat pattern to {t}",
   "item.flat_pattern_generate":"requested a flat pattern for {t}",
@@ -2428,6 +2430,7 @@ const DETAIL_LABELS = {
   description:"Description", display_name:"Name", email:"Email", role:"Role", active:"Active",
   token_name:"API token", workstation:"Workstation", assignees:"Assignees", owner_id:"Owner", url:"Link",
   size_bytes:"Size", system:"System", external_id:"External ID", previous:"Replaced", status:"Status",
+  key:"Property", old_value:"Old value", new_value:"New value", value_type:"Type",
 };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function clipText(s, n){ s = String(s); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
@@ -9842,6 +9845,34 @@ async function tabSheetMetal(box){
   };
 }
 
+// The rows of the Properties card. An editor gets a Delete button on each row that the server
+// did not compute. The button holds the row's index, never the key, because a key can hold any text.
+function propertyRows(list, canEdit){
+  if (!list.length) return "<tr><td class='dim' colspan='5'>No custom properties stored.</td></tr>";
+  return list.map((p, i) => {
+    const label = "Delete property " + esc(p.prop_key || "");
+    return "<tr><td class='mono muted'>" + esc(p.prop_key || "") + "</td>" +
+      "<td>" + esc(typeof p.value === "object" ? JSON.stringify(p.value) : String(p.value != null ? p.value : "")) + "</td>" +
+      "<td class='dim'>" + esc(p.value_type || "") + "</td>" +
+      (p.computed ? "<td class='dim' title='computed by the server'>⚙</td>" : "<td></td>") +
+      (canEdit && !p.computed
+        ? "<td><button class='small danger' data-prop-del='" + i + "' aria-label='" + label + "' title='" + label + "'>Delete</button></td>"
+        : "<td></td>") +
+      "</tr>";
+  }).join("");
+}
+
+// Asks before it deletes one property of an item. Resolves true when the server deleted it.
+async function deleteProperty(itemId, key){
+  const ok = await openModal("Delete property " + key + "?", [],
+    { label:"Delete property", busyLabel:"Deleting…", danger:true, onSubmit: async () => {
+      await api("DELETE", "/items/" + itemId + "/properties/" + encodeURIComponent(key));
+      return true;
+    } },
+    "<p class='modal-note'>Deletes the property <b>" + esc(key) + "</b> from this item. The activity log keeps its last value.</p>");
+  return !!ok;
+}
+
 // ── overview tab ──
 async function tabOverview(box){
   const d = DETAIL.data, it = d.item, head = d.head_version;
@@ -9890,13 +9921,7 @@ async function tabOverview(box){
       "<div class='card'>" +
         "<h3 class='dim' style='margin:0 0 10px;font-size:var(--fs-sm)'>Properties</h3>" +
         "<table style='margin:0 0 8px'><tbody>" +
-          (list.length ? list.map(p =>
-            "<tr><td class='mono muted'>" + esc(p.prop_key || "") + "</td>" +
-            "<td>" + esc(typeof p.value === "object" ? JSON.stringify(p.value) : String(p.value != null ? p.value : "")) + "</td>" +
-            "<td class='dim'>" + esc(p.value_type || "") + "</td>" +
-            (p.computed ? "<td class='dim' title='computed by the server'>⚙</td>" : "<td></td>") +
-            "</tr>").join("") :
-            "<tr><td class='dim' colspan='3'>No custom properties stored.</td></tr>") +
+          propertyRows(list, isRole("editor")) +
         "</tbody></table>" +
         "<div class='row'>" +
           "<input id='pk' placeholder='key' style='width:140px'>" +
@@ -9918,6 +9943,14 @@ async function tabOverview(box){
       CUR_RELOAD && CUR_RELOAD();
     } catch(e){ toast("Save: " + e.message, "err"); }
   };
+  box.querySelectorAll("[data-prop-del]").forEach(b => b.onclick = async () => {
+    const p = list[Number(b.dataset.propDel)];
+    if (!p) return;
+    if (await deleteProperty(it.id, p.prop_key)){
+      toast("Property " + p.prop_key + " deleted", "ok");
+      CUR_RELOAD && CUR_RELOAD();
+    }
+  });
   $("padd").onclick = async () => {
     const k = $("pk").value.trim();
     if (!k){ toast("Property key required", "err"); return; }

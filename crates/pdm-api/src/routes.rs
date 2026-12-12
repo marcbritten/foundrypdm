@@ -454,6 +454,7 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "lease_holders",
         "nc_programs",
         "preliminary_release",
+        "property_delete",
         "unresolved_references",
         "version_references",
     ];
@@ -4676,7 +4677,8 @@ pub async fn get_properties(
     Ok(serde_json::json!({ "properties": props }).into())
 }
 
-/// PUT /items/{item_id}/properties/{key}
+/// PUT /items/{item_id}/properties/{key}. A change of the value or its type records
+/// `item.property_set`. A write with the same value and type records nothing.
 pub async fn set_property(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -4684,10 +4686,33 @@ pub async fn set_property(
     Json(body): Json<SetPropertyReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
-    require_role(&authed, "editor")?;
+    let user = require_role(&authed, "editor")?.clone();
     let value_type = body.value_type.unwrap_or_else(|| "text".to_string());
-    let prop =
-        pdm_db::upsert_property(&state.pool, org, item_id, &key, &value_type, &body.value).await?;
+    let prop = pdm_db::set_property(
+        &state.pool,
+        org,
+        item_id,
+        &key,
+        &value_type,
+        &body.value,
+        Some(user.id),
+    )
+    .await?;
+    Ok(serde_json::json!({ "property": prop }).into())
+}
+
+/// DELETE /items/{item_id}/properties/{key}: removes one property (editor) and answers
+/// `{ property }`, the removed row. Records `item.property_deleted` with the key and the old
+/// value. 404 when the item is not the organization's or has no such key.
+pub async fn delete_property(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((item_id, key)): Path<(Uuid, String)>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_role(&authed, "editor")?.clone();
+    owned_item(&state, org, item_id).await?;
+    let prop = pdm_db::delete_property(&state.pool, org, item_id, &key, Some(user.id)).await?;
     Ok(serde_json::json!({ "property": prop }).into())
 }
 
@@ -10960,7 +10985,10 @@ pub fn api_router() -> Router<AppState> {
         .route("/items/{item_id}/checkin", post(checkin))
         .route("/items/{item_id}/versions", get(list_item_versions))
         .route("/items/{item_id}/properties", get(get_properties))
-        .route("/items/{item_id}/properties/{key}", put(set_property))
+        .route(
+            "/items/{item_id}/properties/{key}",
+            put(set_property).delete(delete_property),
+        )
         .route("/items/{item_id}/release", post(release))
         .route("/items/{item_id}/revisions", get(list_revisions))
         .route("/items/{item_id}/revisions/next", get(next_revision))
@@ -11323,6 +11351,13 @@ mod tests {
         for text in [Some("Preliminary"), Some("draft")] {
             let err = super::release_kind(text).err();
             assert_eq!(err.as_ref().map(|e| e.0.status_code()), Some(400));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_property_delete() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"property_delete"));
         }
     }
 

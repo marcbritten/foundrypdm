@@ -5055,7 +5055,7 @@ fn audit_detail_uuid(detail: Option<&serde_json::Value>, key: &str) -> Option<Uu
 
 /// The item that a production job or a print job makes, read from its row.
 async fn job_item(
-    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
     org_id: Uuid,
     object_type: &str,
     object_id: Option<Uuid>,
@@ -5075,7 +5075,7 @@ async fn job_item(
     let found = sqlx::query_scalar::<_, Option<Uuid>>(sql)
         .bind(id)
         .bind(org_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(PdmError::Db)?;
     Ok(found.flatten())
@@ -5083,7 +5083,7 @@ async fn job_item(
 
 /// The project of one row, found by a query that takes the row id and the organization.
 async fn project_of_row(
-    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
     org_id: Uuid,
     sql: &str,
     id: Uuid,
@@ -5091,7 +5091,7 @@ async fn project_of_row(
     sqlx::query_scalar::<_, Uuid>(sql)
         .bind(id)
         .bind(org_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(PdmError::Db)
 }
@@ -5099,7 +5099,7 @@ async fn project_of_row(
 /// The item and project ids that an audit detail lacks, found from the event's object and
 /// detail. Each id is returned under its detail key, and only when it is found.
 async fn audit_item_and_project(
-    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
     org_id: Uuid,
     object_type: &str,
     object_id: Option<Uuid>,
@@ -5108,7 +5108,7 @@ async fn audit_item_and_project(
     let mut added = Vec::new();
     let mut item = audit_detail_uuid(detail, "item_id");
     if item.is_none() {
-        item = job_item(pool, org_id, object_type, object_id).await?;
+        item = job_item(&mut *conn, org_id, object_type, object_id).await?;
         if let Some(id) = item {
             added.push(("item_id", id));
         }
@@ -5126,7 +5126,7 @@ async fn audit_item_and_project(
                 let from_item = match item_candidate {
                     Some(id) => {
                         project_of_row(
-                            pool,
+                            &mut *conn,
                             org_id,
                             "SELECT project_id FROM items WHERE id = $1 AND org_id = $2",
                             id,
@@ -5145,7 +5145,7 @@ async fn audit_item_and_project(
                         };
                         match nest {
                             Some(id) => project_of_row(
-                                pool,
+                                &mut *conn,
                                 org_id,
                                 "SELECT project_id FROM laser_nests WHERE id = $1 AND org_id = $2",
                                 id,
@@ -5165,9 +5165,10 @@ async fn audit_item_and_project(
 
 /// Adds the item and the project to an audit detail that names neither, so the change feed can
 /// filter by project. Job rows (object type `job`) are left out. A detail that is not a JSON
-/// object is left as it is, and so is a detail whose lookup fails: the event still records.
+/// object is left as it is, and so is a detail whose lookup fails: outside a transaction the
+/// event still records. Inside one, the failed lookup aborts it (see [`record_audit_in`]).
 async fn with_item_and_project(
-    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
     org_id: Uuid,
     object_type: &str,
     object_id: Option<Uuid>,
@@ -5176,7 +5177,8 @@ async fn with_item_and_project(
     if object_type == "job" || !detail.as_ref().is_none_or(|d| d.is_object()) {
         return detail;
     }
-    let lookup = audit_item_and_project(pool, org_id, object_type, object_id, detail.as_ref());
+    let lookup =
+        audit_item_and_project(&mut *conn, org_id, object_type, object_id, detail.as_ref());
     let added = match lookup.await {
         Ok(added) => added,
         Err(e) => {
@@ -5204,9 +5206,10 @@ async fn with_item_and_project(
 /// Adds the item's part number to an audit detail that names an item but not its part
 /// number, so the activity feed can name the part. A detail that already has one, a
 /// detail that is not an object, and an item that does not exist in `org_id` are left
-/// as they are. A failed lookup leaves the detail as it is too: the event still records.
+/// as they are. A failed lookup leaves the detail as it is too: outside a transaction the event
+/// still records. Inside one, the failed lookup aborts it (see [`record_audit_in`]).
 async fn with_part_number(
-    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
     org_id: Uuid,
     object_type: &str,
     object_id: Option<Uuid>,
@@ -5228,7 +5231,7 @@ async fn with_part_number(
     )
     .bind(item_id)
     .bind(org_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     {
         Ok(found) => found,
@@ -5261,11 +5264,71 @@ pub async fn record_audit(
     object_id: Option<Uuid>,
     detail: Option<serde_json::Value>,
 ) -> Result<AuditEvent, PdmError> {
-    let detail = with_item_and_project(pool, org_id, object_type, object_id, detail).await;
-    let detail = with_part_number(pool, org_id, object_type, object_id, detail).await;
-    let event = sqlx::query_as::<_, AuditEvent>(
-        "INSERT INTO audit_events (org_id, actor_id, agent_id, action, object_type, object_id, detail)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+    let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
+    let event = insert_audit_in(
+        &mut conn,
+        org_id,
+        actor_id,
+        agent_id,
+        action,
+        object_type,
+        object_id,
+        detail,
+    )
+    .await?;
+    notify_audit(&mut conn, &event).await;
+    Ok(event)
+}
+
+/// Records an audit event inside the caller's transaction `tx`, with its hint. Postgres sends
+/// the hint at the commit, and drops the row and the hint on a rollback. Any failure returns an
+/// error, so the caller's change rolls back with its event. A failed lookup of the item or the
+/// project aborts the transaction too, so the insert then fails.
+#[allow(clippy::too_many_arguments)]
+async fn record_audit_in(
+    tx: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    actor_id: Option<Uuid>,
+    agent_id: &str,
+    action: &str,
+    object_type: &str,
+    object_id: Option<Uuid>,
+    detail: Option<serde_json::Value>,
+) -> Result<AuditEvent, PdmError> {
+    let event = insert_audit_in(
+        &mut *tx,
+        org_id,
+        actor_id,
+        agent_id,
+        action,
+        object_type,
+        object_id,
+        detail,
+    )
+    .await?;
+    send_audit_hint(&mut *tx, &event).await?;
+    Ok(event)
+}
+
+/// Writes an audit row on `conn`, without its hint. It adds the item, the project and the part
+/// number to the detail, and it sets `at` with `clock_timestamp()`, because `now()` is the start
+/// of the transaction, which can be before a lock wait. Then `at` follows the same order as `id`.
+#[allow(clippy::too_many_arguments)]
+async fn insert_audit_in(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    actor_id: Option<Uuid>,
+    agent_id: &str,
+    action: &str,
+    object_type: &str,
+    object_id: Option<Uuid>,
+    detail: Option<serde_json::Value>,
+) -> Result<AuditEvent, PdmError> {
+    let detail = with_item_and_project(&mut *conn, org_id, object_type, object_id, detail).await;
+    let detail = with_part_number(&mut *conn, org_id, object_type, object_id, detail).await;
+    sqlx::query_as::<_, AuditEvent>(
+        "INSERT INTO audit_events (org_id, actor_id, agent_id, action, object_type, object_id, detail, at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())
          RETURNING id, org_id, actor_id, agent_id, action, object_type, object_id, detail, at",
     )
     .bind(org_id)
@@ -5275,11 +5338,9 @@ pub async fn record_audit(
     .bind(object_type)
     .bind(object_id)
     .bind(detail)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await
-    .map_err(PdmError::Db)?;
-    notify_audit(pool, &event).await;
-    Ok(event)
+    .map_err(PdmError::Db)
 }
 
 /// Postgres channel that carries an [`AuditHint`] for every new audit row. The API listens on it
@@ -5330,23 +5391,26 @@ impl AuditHint {
     }
 }
 
+/// Sends the hint of an audit row on `conn`. Inside a transaction an error here must reach the
+/// caller, because a failed statement makes Postgres turn the COMMIT into a rollback with no
+/// error.
+async fn send_audit_hint(conn: &mut sqlx::PgConnection, ev: &AuditEvent) -> Result<(), PdmError> {
+    let payload = serde_json::to_string(&AuditHint::of(ev))
+        .map_err(|e| PdmError::Internal(format!("audit hint not encoded: {e}")))?;
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(AUDIT_CHANNEL)
+        .bind(payload)
+        .execute(&mut *conn)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(())
+}
+
 /// Tell listeners about a new audit row. Best effort: the change and its audit row are saved
 /// already, so a failed notification is logged and never fails the caller (clients catch up from
 /// `GET /audit?since=` when they reconnect).
-async fn notify_audit(pool: &PgPool, ev: &AuditEvent) {
-    let payload = match serde_json::to_string(&AuditHint::of(ev)) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!(error = %e, audit_id = ev.id, "audit hint not encoded");
-            return;
-        }
-    };
-    if let Err(e) = sqlx::query("SELECT pg_notify($1, $2)")
-        .bind(AUDIT_CHANNEL)
-        .bind(payload)
-        .execute(pool)
-        .await
-    {
+async fn notify_audit(conn: &mut sqlx::PgConnection, ev: &AuditEvent) {
+    if let Err(e) = send_audit_hint(conn, ev).await {
         tracing::warn!(error = %e, audit_id = ev.id, "audit hint not sent");
     }
 }
@@ -6061,19 +6125,38 @@ pub async fn record_job_attempt(
 
 // ── Properties ───────────────────────────────────────────────────────────
 
-/// Set a property on one of the organization's items; NotFound for any other item.
-pub async fn upsert_property(
-    pool: &PgPool,
+/// Lock one of the organization's items and write one property: NotFound for any other item.
+/// Returns the row after the write and the row before it (`None` when the key was new).
+async fn write_property_in(
+    tx: &mut sqlx::PgConnection,
     org_id: Uuid,
     item_id: Uuid,
     key: &str,
     value_type: &str,
     value: &serde_json::Value,
-) -> Result<Property, PdmError> {
-    sqlx::query_as::<_, Property>(
+) -> Result<(Property, Option<Property>), PdmError> {
+    let locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM items WHERE id = $1 AND org_id = $2 FOR NO KEY UPDATE")
+            .bind(item_id)
+            .bind(org_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+    if locked.is_none() {
+        return Err(PdmError::NotFound(format!("item {item_id}")));
+    }
+    let old = sqlx::query_as::<_, Property>(
+        "SELECT id, item_id, prop_key, value_type, value, computed, updated_at
+           FROM properties WHERE item_id = $1 AND prop_key = $2",
+    )
+    .bind(item_id)
+    .bind(key)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let new = sqlx::query_as::<_, Property>(
         "INSERT INTO properties (item_id, prop_key, value_type, value)
-         SELECT $1, $2, $3, $4
-          WHERE EXISTS (SELECT 1 FROM items WHERE id = $1 AND org_id = $5)
+         VALUES ($1, $2, $3, $4)
          ON CONFLICT (item_id, prop_key)
          DO UPDATE SET value_type = EXCLUDED.value_type, value = EXCLUDED.value, updated_at = now()
          RETURNING id, item_id, prop_key, value_type, value, computed, updated_at",
@@ -6082,11 +6165,120 @@ pub async fn upsert_property(
     .bind(key)
     .bind(value_type)
     .bind(value)
-    .bind(org_id)
-    .fetch_optional(pool)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok((new, old))
+}
+
+/// Set a property on one of the organization's items; NotFound for any other item. Records no
+/// audit row: imports use it, and the property routes use [`set_property`]. The item row is
+/// locked for the write, so two writes to one item take turns.
+pub async fn upsert_property(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+    key: &str,
+    value_type: &str,
+    value: &serde_json::Value,
+) -> Result<Property, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let (new, _old) = write_property_in(&mut tx, org_id, item_id, key, value_type, value).await?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(new)
+}
+
+/// Set a property on one of the organization's items; NotFound for any other item. A change of
+/// the value or its type records `item.property_set` (`key`, `old_value` (null for a new key),
+/// `new_value`, `value_type`) in the same transaction. A write with the same value and type
+/// records nothing. The item row stays locked until the commit, so two writes to one item take
+/// turns and their audit rows have the same order. If the audit row fails, nothing changes.
+pub async fn set_property(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+    key: &str,
+    value_type: &str,
+    value: &serde_json::Value,
+    actor_id: Option<Uuid>,
+) -> Result<Property, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let (new, old) = write_property_in(&mut tx, org_id, item_id, key, value_type, value).await?;
+    let changed = old
+        .as_ref()
+        .is_none_or(|o| o.value != new.value || o.value_type != new.value_type);
+    if changed {
+        record_audit_in(
+            &mut tx,
+            org_id,
+            actor_id,
+            "",
+            "item.property_set",
+            "item",
+            Some(item_id),
+            Some(serde_json::json!({
+                "key": key,
+                "old_value": old.as_ref().map(|o| o.value.clone()),
+                "new_value": new.value,
+                "value_type": new.value_type,
+            })),
+        )
+        .await?;
+    }
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(new)
+}
+
+/// Delete one property of one of the organization's items and return the removed row. NotFound
+/// when the item is not the organization's or has no property with this key. Records
+/// `item.property_deleted` (`key`, `old_value`, `value_type`) in the same transaction. The item
+/// row stays locked until the commit, so two writes to one item take turns. If the audit row
+/// fails, nothing changes.
+pub async fn delete_property(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+    key: &str,
+    actor_id: Option<Uuid>,
+) -> Result<Property, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM items WHERE id = $1 AND org_id = $2 FOR NO KEY UPDATE")
+            .bind(item_id)
+            .bind(org_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+    if locked.is_none() {
+        return Err(PdmError::NotFound(format!("item {item_id}")));
+    }
+    let removed = sqlx::query_as::<_, Property>(
+        "DELETE FROM properties WHERE item_id = $1 AND prop_key = $2
+         RETURNING id, item_id, prop_key, value_type, value, computed, updated_at",
+    )
+    .bind(item_id)
+    .bind(key)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(PdmError::Db)?
-    .ok_or_else(|| PdmError::NotFound(format!("item {item_id}")))
+    .ok_or_else(|| PdmError::NotFound(format!("property {key}")))?;
+    record_audit_in(
+        &mut tx,
+        org_id,
+        actor_id,
+        "",
+        "item.property_deleted",
+        "item",
+        Some(item_id),
+        Some(serde_json::json!({
+            "key": key,
+            "old_value": removed.value,
+            "value_type": removed.value_type,
+        })),
+    )
+    .await?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(removed)
 }
 
 pub async fn list_properties(pool: &PgPool, item_id: Uuid) -> Result<Vec<Property>, PdmError> {
@@ -10830,6 +11022,363 @@ mod tests {
         assert_eq!(pagination(Some(u32::MAX), None), (u32::MAX / 50, 50));
         assert_eq!(pagination(Some(0), None), (1, 50));
         assert_eq!(pagination(None, Some(200)), (1, 200));
+    }
+
+    /// The property audit rows of one item, oldest id first: (id, action, detail, at).
+    async fn property_audit_rows(
+        pool: &PgPool,
+        org_id: Uuid,
+        item_id: Uuid,
+    ) -> Result<Vec<(i64, String, serde_json::Value, DateTime<Utc>)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT id, action, detail, at FROM audit_events
+              WHERE org_id = $1 AND object_id = $2 AND action LIKE 'item.property_%'
+              ORDER BY id",
+        )
+        .bind(org_id)
+        .bind(item_id)
+        .fetch_all(pool)
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn property_set_and_delete_record_one_audit_row_each()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("prop-audit-{stamp}")).await?;
+        let other = create_org(&pool, &format!("prop-audit-other-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "pa@test.invalid", "PA", "editor", None).await?;
+        let project = create_project(&pool, org.id, "P", "").await?;
+        let item = create_item(&pool, org.id, project.id, None, "PD-1", "", "BE", None).await?;
+
+        // 1. A new key records one row with no old value.
+        let set = set_property(
+            &pool,
+            org.id,
+            item.id,
+            "material",
+            "text",
+            &serde_json::json!("oak"),
+            Some(editor.id),
+        )
+        .await?;
+        assert_eq!(set.value, serde_json::json!("oak"));
+        let rows = property_audit_rows(&pool, org.id, item.id).await?;
+        assert_eq!(rows.len(), 1, "rows after the first set: {rows:?}");
+        assert_eq!(rows[0].1, "item.property_set");
+        assert_eq!(rows[0].2["key"], serde_json::json!("material"));
+        assert!(rows[0].2["old_value"].is_null(), "rows: {rows:?}");
+        assert_eq!(rows[0].2["new_value"], serde_json::json!("oak"));
+        assert_eq!(rows[0].2["value_type"], serde_json::json!("text"));
+        assert_eq!(rows[0].2["part_number"], serde_json::json!("PD-1"));
+        assert_eq!(
+            rows[0].2["project_id"],
+            serde_json::json!(project.id.to_string())
+        );
+
+        // 2. The same value and type records nothing.
+        set_property(
+            &pool,
+            org.id,
+            item.id,
+            "material",
+            "text",
+            &serde_json::json!("oak"),
+            Some(editor.id),
+        )
+        .await?;
+        assert_eq!(property_audit_rows(&pool, org.id, item.id).await?.len(), 1);
+
+        // 3. The same value with a new type records one row.
+        set_property(
+            &pool,
+            org.id,
+            item.id,
+            "material",
+            "string",
+            &serde_json::json!("oak"),
+            Some(editor.id),
+        )
+        .await?;
+        let rows = property_audit_rows(&pool, org.id, item.id).await?;
+        assert_eq!(rows.len(), 2, "rows: {rows:?}");
+        assert_eq!(rows[1].2["old_value"], serde_json::json!("oak"));
+        assert_eq!(rows[1].2["new_value"], serde_json::json!("oak"));
+        assert_eq!(rows[1].2["value_type"], serde_json::json!("string"));
+
+        // 4. A new value records one row.
+        set_property(
+            &pool,
+            org.id,
+            item.id,
+            "material",
+            "string",
+            &serde_json::json!("ash"),
+            Some(editor.id),
+        )
+        .await?;
+        let rows = property_audit_rows(&pool, org.id, item.id).await?;
+        assert_eq!(rows.len(), 3, "rows: {rows:?}");
+        assert_eq!(rows[2].2["old_value"], serde_json::json!("oak"));
+        assert_eq!(rows[2].2["new_value"], serde_json::json!("ash"));
+
+        // 5. The import path writes the value and records nothing.
+        let imported = upsert_property(
+            &pool,
+            org.id,
+            item.id,
+            "material",
+            "text",
+            &serde_json::json!("elm"),
+        )
+        .await?;
+        assert_eq!(imported.value, serde_json::json!("elm"));
+        assert_eq!(property_audit_rows(&pool, org.id, item.id).await?.len(), 3);
+
+        // 6. A delete records one row with the old value.
+        let removed = delete_property(&pool, org.id, item.id, "material", Some(editor.id)).await?;
+        assert_eq!(removed.value, serde_json::json!("elm"));
+        let rows = property_audit_rows(&pool, org.id, item.id).await?;
+        assert_eq!(rows.len(), 4, "rows: {rows:?}");
+        assert_eq!(rows[3].1, "item.property_deleted");
+        assert_eq!(rows[3].2["old_value"], serde_json::json!("elm"));
+        assert_eq!(rows[3].2["value_type"], serde_json::json!("text"));
+        assert_eq!(rows[3].2["part_number"], serde_json::json!("PD-1"));
+        let left = list_properties(&pool, item.id).await?;
+        assert!(left.iter().all(|p| p.prop_key != "material"));
+
+        // 7. A second delete finds nothing and records nothing.
+        let again = delete_property(&pool, org.id, item.id, "material", Some(editor.id)).await;
+        assert!(matches!(again, Err(PdmError::NotFound(_))), "second delete");
+        assert_eq!(property_audit_rows(&pool, org.id, item.id).await?.len(), 4);
+
+        // 8. Another org's writes are refused and record nothing.
+        let r = set_property(
+            &pool,
+            other.id,
+            item.id,
+            "material",
+            "text",
+            &serde_json::json!("x"),
+            Some(editor.id),
+        )
+        .await;
+        assert!(matches!(r, Err(PdmError::NotFound(_))), "set across orgs");
+        let r = delete_property(&pool, other.id, item.id, "material", Some(editor.id)).await;
+        assert!(
+            matches!(r, Err(PdmError::NotFound(_))),
+            "delete across orgs"
+        );
+        let r = upsert_property(
+            &pool,
+            other.id,
+            item.id,
+            "material",
+            "text",
+            &serde_json::json!("x"),
+        )
+        .await;
+        assert!(matches!(r, Err(PdmError::NotFound(_))), "write across orgs");
+        assert_eq!(property_audit_rows(&pool, org.id, item.id).await?.len(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn property_change_rolls_back_when_its_audit_row_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("prop-rollback-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "pr@test.invalid", "PR", "editor", None).await?;
+        let project = create_project(&pool, org.id, "P", "").await?;
+        let item = create_item(&pool, org.id, project.id, None, "PR-1", "", "BE", None).await?;
+        set_property(
+            &pool,
+            org.id,
+            item.id,
+            "material",
+            "text",
+            &serde_json::json!("oak"),
+            Some(editor.id),
+        )
+        .await?;
+        assert_eq!(property_audit_rows(&pool, org.id, item.id).await?.len(), 1);
+
+        // Refuse the audit rows of this org only: other tests share the database.
+        let tag = org.id.simple().to_string();
+        sqlx::query(&format!(
+            "CREATE FUNCTION refuse_audit_{tag}() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'audit refused by the test'; END $$"
+        ))
+        .execute(&pool)
+        .await?;
+        sqlx::query(&format!(
+            "CREATE TRIGGER refuse_audit_{tag} BEFORE INSERT ON audit_events FOR EACH ROW \
+             WHEN (NEW.org_id = '{}') EXECUTE FUNCTION refuse_audit_{tag}()",
+            org.id
+        ))
+        .execute(&pool)
+        .await?;
+
+        let r = set_property(
+            &pool,
+            org.id,
+            item.id,
+            "material",
+            "text",
+            &serde_json::json!("ash"),
+            Some(editor.id),
+        )
+        .await;
+        assert!(r.is_err(), "a refused audit row fails the set");
+        let left = list_properties(&pool, item.id).await?;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].value, serde_json::json!("oak"));
+        assert_eq!(property_audit_rows(&pool, org.id, item.id).await?.len(), 1);
+
+        let r = delete_property(&pool, org.id, item.id, "material", Some(editor.id)).await;
+        assert!(r.is_err(), "a refused audit row fails the delete");
+        let left = list_properties(&pool, item.id).await?;
+        assert_eq!(left.len(), 1, "the property stays: {left:?}");
+        assert_eq!(left[0].value, serde_json::json!("oak"));
+        assert_eq!(property_audit_rows(&pool, org.id, item.id).await?.len(), 1);
+
+        sqlx::query(&format!("DROP TRIGGER refuse_audit_{tag} ON audit_events"))
+            .execute(&pool)
+            .await?;
+        sqlx::query(&format!("DROP FUNCTION refuse_audit_{tag}()"))
+            .execute(&pool)
+            .await?;
+
+        set_property(
+            &pool,
+            org.id,
+            item.id,
+            "material",
+            "text",
+            &serde_json::json!("ash"),
+            Some(editor.id),
+        )
+        .await?;
+        let rows = property_audit_rows(&pool, org.id, item.id).await?;
+        assert_eq!(rows.len(), 2, "rows: {rows:?}");
+        assert_eq!(rows[1].2["old_value"], serde_json::json!("oak"));
+        assert_eq!(rows[1].2["new_value"], serde_json::json!("ash"));
+
+        delete_property(&pool, org.id, item.id, "material", Some(editor.id)).await?;
+        let rows = property_audit_rows(&pool, org.id, item.id).await?;
+        assert_eq!(rows.len(), 3, "rows: {rows:?}");
+        assert_eq!(rows[2].1, "item.property_deleted");
+        assert_eq!(rows[2].2["old_value"], serde_json::json!("ash"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn concurrent_property_writes_record_one_chain_of_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("prop-chain-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "pc@test.invalid", "PC", "editor", None).await?;
+        let project = create_project(&pool, org.id, "P", "").await?;
+        let item = create_item(&pool, org.id, project.id, None, "PC-1", "", "BE", None).await?;
+        set_property(
+            &pool,
+            org.id,
+            item.id,
+            "material",
+            "text",
+            &serde_json::json!("v0"),
+            Some(editor.id),
+        )
+        .await?;
+
+        let mut handles = Vec::new();
+        for i in 1..=16 {
+            let pool = pool.clone();
+            let (org_id, item_id, editor_id) = (org.id, item.id, editor.id);
+            handles.push(tokio::spawn(async move {
+                if i % 4 == 0 {
+                    delete_property(&pool, org_id, item_id, "material", Some(editor_id))
+                        .await
+                        .map(|_| ())
+                } else {
+                    set_property(
+                        &pool,
+                        org_id,
+                        item_id,
+                        "material",
+                        "text",
+                        &serde_json::json!(format!("v{i}")),
+                        Some(editor_id),
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            }));
+        }
+        for handle in handles {
+            match handle.await? {
+                Ok(()) => {}
+                // A delete after the key is gone finds nothing.
+                Err(PdmError::NotFound(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        let rows = property_audit_rows(&pool, org.id, item.id).await?;
+        let mut cur: Option<serde_json::Value> = None;
+        let mut last_at: Option<DateTime<Utc>> = None;
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(prev) = last_at {
+                assert!(row.3 >= prev, "at goes down at row {index}: {rows:?}");
+            }
+            last_at = Some(row.3);
+            match row.1.as_str() {
+                "item.property_set" => {
+                    let old = cur.clone().unwrap_or(serde_json::Value::Null);
+                    assert_eq!(row.2["old_value"], old, "row {index}: {rows:?}");
+                    cur = Some(row.2["new_value"].clone());
+                }
+                "item.property_deleted" => {
+                    let Some(value) = cur.clone() else {
+                        return Err(
+                            format!("row {index} deletes a key that is gone: {rows:?}").into()
+                        );
+                    };
+                    assert_eq!(row.2["old_value"], value, "row {index}: {rows:?}");
+                    cur = None;
+                }
+                other => {
+                    return Err(format!("row {index} has action {other}: {rows:?}").into());
+                }
+            }
+        }
+        let now = list_properties(&pool, item.id).await?;
+        match cur {
+            Some(value) => {
+                assert_eq!(now.len(), 1, "the property exists");
+                assert_eq!(now[0].value, value);
+            }
+            None => assert!(now.is_empty(), "the property is gone: {now:?}"),
+        }
+        Ok(())
     }
 
     #[tokio::test]

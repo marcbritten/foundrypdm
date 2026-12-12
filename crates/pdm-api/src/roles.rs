@@ -137,6 +137,7 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/items/{item_id}/checkout", Editor),
     ("POST", "/items/{item_id}/checkin", Editor),
     ("PUT", "/items/{item_id}/properties/{key}", Editor),
+    ("DELETE", "/items/{item_id}/properties/{key}", Editor),
     ("POST", "/items/{item_id}/release", Editor),
     ("POST", "/items/{item_id}/sheet-metal", Editor),
     ("POST", "/items/{item_id}/flat-pattern", Editor),
