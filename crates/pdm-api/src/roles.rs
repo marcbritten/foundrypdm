@@ -146,6 +146,7 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("PUT", "/versions/{version_id}/thumbnail", Editor),
     ("POST", "/versions/{version_id}/solidcraft", Editor),
     ("POST", "/versions/{version_id}/preview", Editor),
+    ("POST", "/versions/{version_id}/model", Editor),
     // Approvals and integrations.
     ("POST", "/approvals", Editor),
     ("POST", "/integrations/onshape/send", Editor),

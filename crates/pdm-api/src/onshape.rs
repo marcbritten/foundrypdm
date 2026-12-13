@@ -1061,6 +1061,7 @@ async fn import_to_pdm(
     let job_payload = json!({ "version_id": version.id, "item_id": item_id });
     let _ = pdm_db::enqueue_job(&state.pool, org, "design.analyze", &job_payload).await;
     let _ = pdm_db::enqueue_job(&state.pool, org, "preview.render", &job_payload).await;
+    let _ = pdm_db::enqueue_job(&state.pool, org, "preview.model", &job_payload).await;
     let _ = pdm_db::delete_lock(&state.pool, lease.id).await;
 
     for (k, v) in [

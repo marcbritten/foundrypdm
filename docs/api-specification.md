@@ -18,7 +18,7 @@ Base URL in the dev image: `http://<host>:8080`.
 - `GET /capabilities`: public. `{ api, version, features }`. `api` is the API version, an integer (now `1`).
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
   that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
-  `events_stream`, `item_paths`, `laser_nests`, `lease_holders`, `nc_programs`, `preliminary_release`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list.
+  `events_stream`, `item_paths`, `laser_nests`, `lease_holders`, `nc_programs`, `preliminary_release`, `preview_model`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org, password_min_length }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -341,6 +341,12 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
 - `GET /versions/{id}/blob` — raw bytes + `Content-Digest: sha-256=…`.
 - `GET /versions/{id}/thumbnail`, `GET /items/{id}/thumbnail` — PNG preview (**auth-gated**; 401 without
   a token, 404 when none). `PUT /versions/{id}/thumbnail` — store a client-rendered preview (raw PNG body).
+- `GET /versions/{id}/model` — the version's interactive 3D model (an OBJ mesh the worker's `preview.model`
+  job exported), raw bytes + `Content-Digest: sha-256=…` (**auth-gated**; 404 when the version has no model,
+  with the job's recorded reason when there is one). The portal's Preview tab loads it into a WebGL viewer
+  (orbit/pan/zoom/fit, bounding box and point-to-point measurement). `POST /versions/{id}/model` (editor)
+  → `{ job: Job }` queues the export again; the version carries `model_sha256`, `model_size_bytes`,
+  `model_format` and `model_error` in its version rows.
 
 ### Search / audit
 - `GET /search?q=&project?` → `{ results: [ItemSummary] }`.
@@ -538,9 +544,9 @@ writes are admin-only (403 otherwise) and are audited (`org.reading_font_updated
   the body is read (a non-admin always gets 403); bodies over 4 KiB get **413**.
 
 ### Background jobs
-Background work (CAD conversion, SolidCraft import, previews, design analysis, flat patterns, laser
-nests, Onshape import) runs as a row in the `jobs` table, driven by the worker. The worker kills a
-job's process when the job is ended.
+Background work (CAD conversion, SolidCraft import, previews, 3D model exports, design analysis, flat
+patterns, laser nests, Onshape import) runs as a row in the `jobs` table, driven by the worker. The worker
+kills a job's process when the job is ended.
 - `GET /jobs?limit=&active=` → `{ jobs: [Job] }`. `limit` defaults to 20, at most 100. `active=1`
   (or `true`/`yes`/`on`) returns only the queued and running jobs, in queue order.
   **Job** includes `id`, `kind`, `status`, `payload`, `attempts`, `max_attempts`, `last_error`,

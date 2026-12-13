@@ -120,12 +120,15 @@ function previewHarness(answer, extra){
     openSolidcraftWeb: (id, vid) => { scWebs.push([id, vid]); },
     PdmEditors: { forFile: () => null, preview: o => { disposed.push(o); return () => disposed.push("dispose"); } },
     isRole: () => false,
+    window: {},
     setTimeout: () => 0, clearTimeout: () => {},
   }, extra);
   const ctx = loadFunctions(["quickPreview", "renderVersionPreview", "setupPanzoom", "kindInfo", "kindSvg",
     "kindBadge", "sourceFilename", "versionDownloadName", "extOf", "convertibleByName", "nativeConversionAllowed",
-    "isNativeDesign", "solidcraftWebOpenable", "itemName", "bytes", "fmtTime", "esc"], globals,
-    ["CONVERTIBLE_EXTS", "CAD_EXTS", "GCODE_EXTS"]);
+    "isNativeDesign", "solidcraftWebOpenable", "itemName", "bytes", "fmtTime", "esc",
+    "fillPreviewSide", "renderDimsPanel", "measurementFacts", "fmtMM", "fmtNum", "modelExportable",
+    "modelExportPanel", "mountModelViewer", "regenerateVersionModel"], globals,
+    ["CONVERTIBLE_EXTS", "CAD_EXTS", "GCODE_EXTS", "MODEL_EXPORT_EXTS"]);
   const dialog = () => document.body.children.find(c => c.tagName === "DIALOG") || null;
   return { ctx, document, opener, calls, revoked, toasts, downloads, opened, scWebs, disposed, dialog };
 }
@@ -162,14 +165,17 @@ function renderHarness(vv, d){
   const hint = document.createElement("div");
   const calls = [], revoked = [], urls = [];
   const ctx = loadFunctions(["renderVersionPreview", "setupPanzoom", "kindInfo", "kindSvg",
-    "sourceFilename", "esc"], {
+    "sourceFilename", "esc", "fillPreviewSide", "renderDimsPanel", "measurementFacts", "fmtMM", "fmtNum",
+    "modelExportable", "modelExportPanel", "mountModelViewer", "regenerateVersionModel"], {
       document, TOKEN:"t", Blob: class { constructor(p, o){ this.type = (o || {}).type; } },
       URL: { createObjectURL: () => "blob:r" + (urls.length + 1), revokeObjectURL: u => revoked.push(u) },
       api: async (m, u) => { calls.push(m + " " + u); return new Uint8Array([1]); },
       fetch: async u => { calls.push("FETCH " + u); return { ok:true, blob: async () => ({}) }; },
       PdmEditors: { preview: () => () => calls.push("disposes") },
+      isRole: () => false,
+      window: {},
       setTimeout: () => 0,
-    }, ["CAD_EXTS", "GCODE_EXTS"]);
+    }, ["CAD_EXTS", "GCODE_EXTS", "MODEL_EXPORT_EXTS"]);
   const run = () => ctx.renderVersionPreview({ canvas, port, hint, ctlGroup, urls }, vv, d || { item:{ part_number:"BE-1" } });
   return { ctx, canvas, port, ctlGroup, hint, calls, revoked, urls, run };
 }
@@ -227,8 +233,8 @@ test("a design shows its rendered preview, or says why there is none", async () 
 
   const pending = renderHarness(scVv());
   await pending.run();
-  assert.match(pending.canvas.innerHTML, /No rendered preview for v1 yet\./);
-  assert.match(pending.canvas.innerHTML, /The server renders previews for CAD files/);
+  assert.match(pending.canvas.innerHTML, /No preview yet for v1\./);
+  assert.match(pending.canvas.innerHTML, /The server renders a preview image and exports a 3D model for CAD files/);
 });
 
 test("a failed read shows the error in place, not an empty surface", async () => {
@@ -313,7 +319,7 @@ test("a design without a rendered preview still offers the SolidCraft web app an
   const h = previewHarness(answer);
   await h.ctx.quickPreview("i1");
   const dlg = h.dialog();
-  assert.match(find(dlg, e => e._classes.has("pv-canvas")).innerHTML, /No rendered preview for v3 yet\./);
+  assert.match(find(dlg, e => e._classes.has("pv-canvas")).innerHTML, /No preview yet for v3\./);
   const scb = find(dlg, e => e.tagName === "BUTTON" && e.textContent === "Edit in SolidCraft web");
   assert(scb, "a design offers the SolidCraft web app to see the real thing");
   scb.onclick();
