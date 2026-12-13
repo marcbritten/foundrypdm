@@ -18,6 +18,19 @@ Foundry PDM server. Dates are UTC.
   `pdm-cli vault reindex` reports what a database rebuild would change. `pdm-cli vault scan
   <dir>` prints the tree's index. The design is `docs/vault-folder-tree.md`; the server does not
   write a folder vault yet.
+- **Interactive 3D viewer for models** (issue #88). The worker's new `preview.model` job exports
+  each checked-in CAD version as an OBJ mesh (`solvecraft-cli run --out model.obj`, the engine's
+  `file.export`; B-rep formats the CLI only converts are restated to STEP first) and stores it
+  content-addressed. Migration 0060 adds `file_versions.model_sha256 / model_size_bytes /
+  model_format / model_error`; a refusal records its reason there instead of dead-lettering.
+  `GET /versions/{id}/model` serves the mesh and `POST /versions/{id}/model` (editor) re-queues
+  the export; the version rows carry the new columns. The Preview tab — on the item page and in
+  the vault browser's quick preview — now mounts a vendored WebGL viewer (`static/model-viewer.js`,
+  no build step): orbit/pan/zoom/fit, Front/Top/Right/Iso views, an axis gizmo, a bounding-box
+  overlay with dimension labels and point-to-point measurement, beside a dimensions panel (the
+  mesh's bounding box and triangle count, plus the volume/mass/body count `design.analyze`
+  measured). A "Show rendered image" toggle keeps the PNG preview one click away, and a version
+  without a model offers an **Export 3D model** button (or says an export is running).
 - **Quick preview in the vault browser.** An item's right-click and ⋮ menus (Items, Search and
   the project explorer) gain a **Preview** entry: it opens the stored file in a dialog without
   leaving the list. Images pan and zoom, PDFs open in the browser's viewer, DXFs draw in CADCraft

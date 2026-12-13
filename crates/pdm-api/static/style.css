@@ -626,10 +626,35 @@ dialog.modal-backdrop::backdrop { background:transparent; }
 .pv-ctl .zlabel { font-size:var(--fs-sm); color:var(--dim); text-align:center;
   font-family:var(--font-mono); }
 .pv-hint { font-size:var(--fs-sm); color:var(--dim); line-height:1.5; }
+.pv-dims { border:1px solid var(--line); border-radius:8px; padding:7px 9px; background:var(--panel); }
+.pv-dims-t { font-size:var(--fs-sm); color:var(--dim); margin-bottom:3px; }
+.pv-dims-r { display:flex; justify-content:space-between; gap:8px; font-size:var(--fs-sm);
+  padding:1px 0; }
+.pv-dims-r .v { font-family:var(--font-mono); text-align:right; }
 .pv-empty { height:520px; display:flex; flex-direction:column; gap:10px;
   align-items:center; justify-content:center; background:transparent;
   border:1px solid var(--line); border-radius:8px; color:var(--dim); }
 .pv-empty .big { font-size:var(--icon-xl); }
+
+/* ── 3D model viewer (model-viewer.js): canvas + overlay labels inside .pv-vport ── */
+.mv-root { position:absolute; inset:0; }
+.mv-root canvas { cursor:grab; }
+.mv-root canvas:active { cursor:grabbing; }
+.mv-labels { position:absolute; inset:0; overflow:hidden; pointer-events:none; }
+.mv-dim, .mv-axis { position:absolute; left:0; top:0; pointer-events:none;
+  font-family:var(--font-mono); white-space:nowrap; }
+.mv-dim { font-size:var(--fs-sm); color:var(--fg); background:var(--panel);
+  border:1px solid var(--line); border-radius:4px; padding:1px 5px; }
+.mv-axis { font-size:var(--fs-sm); font-weight:700; }
+.mv-bar { position:absolute; top:8px; left:8px; right:8px; display:flex; flex-wrap:wrap;
+  gap:4px; pointer-events:none; }
+.mv-btn { pointer-events:auto; font-size:var(--fs-sm); padding:3px 8px; border-radius:6px;
+  border:1px solid var(--line); background:var(--panel); color:var(--fg); cursor:pointer; }
+.mv-btn:hover { background:var(--hover); }
+.mv-btn.on { border-color:var(--acc); color:var(--acc); }
+.mv-btn:focus-visible { box-shadow:var(--focus-ring); outline:none; }
+.mv-hint { position:absolute; bottom:8px; left:8px; right:8px; font-size:var(--fs-sm);
+  color:var(--dim); pointer-events:none; }
 
 /* ── Quick preview (vault browser): the Preview tab's viewers inside a dialog ── */
 /* The window is wider than a form dialog so the preview surface keeps its room; the

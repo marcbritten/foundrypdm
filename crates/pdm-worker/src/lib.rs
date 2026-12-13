@@ -13,6 +13,13 @@
 //!   A file the CLI cannot open at all records a clear reason on the version
 //!   (`thumbnail_error`) instead of dead-lettering; non-CAD files keep a clean
 //!   "no preview" state.
+//! - `preview.model` exports the committed blob as an OBJ mesh through
+//!   `solvecraft-cli run --in <file> --out <model.obj>` (the engine's
+//!   `file.export`), content-addressed like thumbnails, with the SHA-256, size
+//!   and format recorded on the file version (`model_*`). The portal's Preview
+//!   tab renders it in a WebGL viewer with orbit/pan/zoom and a dimensions
+//!   panel. Same failure rules as `preview.render`: a refused file records
+//!   `model_error`, non-CAD files stay clean, a missing CLI skips.
 //! - `cad.convert` restates convertible CAD as a stored STEP (see `convert_cad`).
 //! - `cad.solidcraft` saves a native `.sc` design beside its source version:
 //!   Dutchman (the release the org's settings reference — newest stable,
@@ -365,6 +372,12 @@ enum Outcome {
     Measurements(serde_json::Value),
     /// `preview.render` produced a stored thumbnail blob.
     Thumbnail { sha256: String, size_bytes: i64 },
+    /// `preview.model` produced a stored 3D model blob (OBJ mesh).
+    Model {
+        sha256: String,
+        size_bytes: i64,
+        format: String,
+    },
     /// `cad.convert` produced a stored converted-STEP blob.
     DerivedStep { sha256: String, size_bytes: i64 },
     /// Nothing to persist (skip or unknown kind).
@@ -387,6 +400,12 @@ async fn run_job_kind(
         )),
         "preview.render" => match render_preview(pool, store, cfg, job, cancel).await? {
             Some((sha256, size_bytes)) => Ok(Outcome::Thumbnail { sha256, size_bytes }),
+            None => Ok(Outcome::Done),
+        },
+        "preview.model" => match export_model(pool, store, cfg, job, cancel).await? {
+            Some((sha256, size_bytes, format)) => {
+                Ok(Outcome::Model { sha256, size_bytes, format })
+            }
             None => Ok(Outcome::Done),
         },
         "cad.convert" => match convert_cad(pool, store, cfg, job, cancel).await? {
@@ -449,6 +468,7 @@ fn job_stage(kind: &str) -> (&'static str, i16) {
         "laser.nest" => ("Preparing nest", 10),
         "design.analyze" => ("Measuring", 10),
         "preview.render" => ("Rendering", 10),
+        "preview.model" => ("Exporting model", 10),
         "cad.convert" => ("Converting", 10),
         "cad.solidcraft" => ("Converting to SolidCraft", 10),
         "sheet.flat-pattern" => ("Flattening", 10),
@@ -477,6 +497,9 @@ async fn run_job(pool: &PgPool, store: &Arc<BlobStore>, cfg: &WorkerConfig, job:
         Ok(Outcome::Measurements(m)) => persist_measurements(pool, job, m).await,
         Ok(Outcome::Thumbnail { sha256, size_bytes }) => {
             persist_thumbnail(pool, job, &sha256, size_bytes).await
+        }
+        Ok(Outcome::Model { sha256, size_bytes, format }) => {
+            persist_model(pool, job, &sha256, size_bytes, &format).await
         }
         Ok(Outcome::DerivedStep { sha256, size_bytes }) => {
             store_derived_step(pool, job, &sha256, size_bytes).await
@@ -653,6 +676,19 @@ async fn persist_thumbnail(
         return Err(PdmError::Validation("job has no version_id".into()));
     };
     pdm_db::store_thumbnail(pool, version_id, sha256, size_bytes).await
+}
+
+async fn persist_model(
+    pool: &PgPool,
+    job: &Job,
+    sha256: &str,
+    size_bytes: i64,
+    format: &str,
+) -> Result<(), PdmError> {
+    let Some(version_id) = version_id_from_job(job) else {
+        return Err(PdmError::Validation("job has no version_id".into()));
+    };
+    pdm_db::store_model(pool, version_id, sha256, size_bytes, format).await
 }
 
 async fn store_derived_step(
@@ -1824,6 +1860,58 @@ async fn cli_convert(
     }
 }
 
+/// `solvecraft-cli run <in> --out <model.obj>`: the exported OBJ bytes. The
+/// engine's `file.export` picks the format from the output extension, so the
+/// same command exports STEP, STL, 3MF and URDF too; this job only asks for
+/// OBJ (the web viewer's format). Tessellating a large assembly can be slow,
+/// so the budget is wider than the STEP conversion's.
+async fn cli_export(
+    cli: &str,
+    in_path: &std::path::Path,
+    out_obj: &std::path::Path,
+    cpu_cores: u32,
+    cancel: &mut Cancel,
+) -> Result<Vec<u8>, CliFailure> {
+    let mut command = limited_command(cli, cpu_cores);
+    command
+        .kill_on_drop(true)
+        .arg("run")
+        .arg(in_path)
+        .arg("--out")
+        .arg(out_obj)
+        .arg("--quiet");
+    let res = match run_process(&mut command, Some(Duration::from_secs(300)), cancel).await {
+        Ok(ProcessRun::Output(res)) => res,
+        Ok(ProcessRun::TimedOut) => {
+            return Err(CliFailure::Transient("model export timed out".into()));
+        }
+        Err(PdmError::Cancelled) => return Err(CliFailure::Cancelled),
+        Err(e) => return Err(CliFailure::Transient(e.to_string())),
+    };
+    if !res.status.success() {
+        let _ = std::fs::remove_file(out_obj);
+        return Err(CliFailure::Fatal(format!(
+            "solvecraft-cli model export failed: {}",
+            cli_error_line(&res.stderr, &res.stdout)
+        )));
+    }
+    match std::fs::read(out_obj) {
+        Ok(obj) if !obj.is_empty() => {
+            let _ = std::fs::remove_file(out_obj);
+            Ok(obj)
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(out_obj);
+            Err(CliFailure::Fatal(
+                "solvecraft-cli model export wrote an empty OBJ".into(),
+            ))
+        }
+        Err(e) => Err(CliFailure::Transient(format!(
+            "reading the exported OBJ: {e}"
+        ))),
+    }
+}
+
 /// Render a PNG thumbnail of the committed blob and store it as a
 /// content-addressed blob; returns `(sha256, size)`.
 ///
@@ -1994,6 +2082,158 @@ async fn fatal_preview(
         warn!(version = %version_id, error = %e, "recording the preview error failed");
     }
     info!(version = %version_id, error = %msg, "preview.render: no thumbnail recorded");
+    Ok(None)
+}
+
+/// Export the committed blob as an OBJ mesh and store it as a content-addressed
+/// blob; returns `(sha256, size, format)`.
+///
+/// The file's real extension decides how the CLI reaches geometry (the same
+/// [`pdm_core::preview_plan`] the thumbnail uses):
+/// - CAD files the CLI opens directly (designs, STEP/IGES, FreeCAD, Rhino,
+///   Inventor, meshes) export as-is through `file.export`;
+/// - B-rep CAD the CLI reads only through a conversion (SolidWorks, CATIA, …)
+///   — and anything whose direct export failed — is restated to STEP first,
+///   then the STEP exports as a tessellated mesh;
+/// - a file the CLI refuses both ways records the reason on the version
+///   (`model_error`) and the job completes, so the portal shows why there is
+///   no model instead of a silently-dead job;
+/// - non-CAD files (documents, images, …) keep a clean "no model" state.
+///
+/// `Ok(None)` without an error is the skipped case: the CLI is not configured,
+/// or the file type is not a CAD one.
+async fn export_model(
+    pool: &PgPool,
+    store: &Arc<BlobStore>,
+    cfg: &WorkerConfig,
+    job: &Job,
+    cancel: &mut Cancel,
+) -> Result<Option<(String, i64, String)>, PdmError> {
+    let version_id = version_id_from_job(job)
+        .ok_or_else(|| PdmError::Validation("missing version_id in job payload".into()))?;
+
+    let Some(cli) = cfg.solve_cli.as_deref() else {
+        debug!(version = %version_id, "preview.model skipped: solvecraft-cli not configured");
+        return Ok(None);
+    };
+
+    let version = pdm_db::get_version(pool, version_id)
+        .await?
+        .ok_or_else(|| PdmError::NotFound(format!("version {version_id}")))?;
+    let file = committed_file(pool, job).await?;
+    let blob = pdm_db::get_blob_by_id(pool, version.blob_id)
+        .await?
+        .ok_or_else(|| PdmError::NotFound("blob for version".into()))?;
+
+    let plan = if file.ext.is_empty() {
+        pdm_core::PreviewPlan::Direct
+    } else {
+        pdm_core::preview_plan(&file.filename)
+    };
+    if matches!(plan, pdm_core::PreviewPlan::Skip) {
+        debug!(version = %version_id, filename = %file.filename, "preview.model: not a CAD file the CLI opens; no model recorded");
+        return Ok(None);
+    }
+
+    let data = store
+        .get_by_sha(&blob.sha256)
+        .await
+        .map_err(|e| PdmError::Storage(e.to_string()))?;
+
+    // The real extension in the temp name: a `.step` written `.solvecraft`
+    // would be misread as a design.
+    let ext = if file.ext.is_empty() {
+        "solvecraft"
+    } else {
+        file.ext.as_str()
+    };
+    let tmp_in = std::env::temp_dir().join(format!("pdm-job-{job_id}.{ext}", job_id = job.id));
+    let out_obj = std::env::temp_dir().join(format!("pdm-job-{job_id}.obj", job_id = job.id));
+    let tmp_step = converted_step_path(job.id);
+    std::fs::write(&tmp_in, &data).map_err(|e| PdmError::Storage(e.to_string()))?;
+    let _ = std::fs::remove_file(&out_obj);
+    let _ = std::fs::remove_file(&tmp_step);
+
+    let obj = match cli_export(cli, &tmp_in, &out_obj, cfg.cpu_cores, cancel).await {
+        Ok(obj) => obj,
+        Err(CliFailure::Fatal(direct_err)) => {
+            // The CLI could not open the file as-is: for the B-rep CAD formats
+            // it restates as STEP, try `convert` and export the STEP instead.
+            // (For its own designs and meshes the fallback is not taken — the
+            // direct error is what gets recorded.)
+            let convertible = matches!(plan, pdm_core::PreviewPlan::Convert)
+                || pdm_core::CAD_CONVERT_EXTS.contains(&ext);
+            if !convertible {
+                let _ = std::fs::remove_file(&tmp_in);
+                let _ = std::fs::remove_file(&out_obj);
+                return fatal_model(pool, version_id, CliFailure::Fatal(direct_err)).await;
+            }
+            let via_step = match cli_convert(cli, &tmp_in, &tmp_step, cfg.cpu_cores, cancel).await {
+                Ok(()) => cli_export(cli, &tmp_step, &out_obj, cfg.cpu_cores, cancel).await,
+                Err(CliFailure::Fatal(convert_err)) => Err(CliFailure::Fatal(format!(
+                    "the CLI could not open or convert this .{ext} file — {convert_err} (exporting it directly: {direct_err})"
+                ))),
+                Err(e) => Err(e),
+            };
+            let _ = std::fs::remove_file(&tmp_in);
+            let _ = std::fs::remove_file(&tmp_step);
+            match via_step {
+                Ok(obj) => {
+                    let _ = std::fs::remove_file(&out_obj);
+                    obj
+                }
+                Err(CliFailure::Cancelled) => {
+                    let _ = std::fs::remove_file(&out_obj);
+                    return Err(PdmError::Cancelled);
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&out_obj);
+                    return fatal_model(pool, version_id, e).await;
+                }
+            }
+        }
+        Err(CliFailure::Cancelled) => {
+            let _ = std::fs::remove_file(&tmp_in);
+            let _ = std::fs::remove_file(&out_obj);
+            let _ = std::fs::remove_file(&tmp_step);
+            return Err(PdmError::Cancelled);
+        }
+        Err(CliFailure::Transient(e)) => {
+            let _ = std::fs::remove_file(&tmp_in);
+            let _ = std::fs::remove_file(&out_obj);
+            let _ = std::fs::remove_file(&tmp_step);
+            return Err(PdmError::Internal(e));
+        }
+    };
+    let _ = std::fs::remove_file(&tmp_in);
+    let _ = std::fs::remove_file(&out_obj);
+    let _ = std::fs::remove_file(&tmp_step);
+
+    let (sha, size) = store
+        .put_content_addressed(&obj)
+        .await
+        .map_err(|e| PdmError::Storage(e.to_string()))?;
+    let size =
+        i64::try_from(size).map_err(|_| PdmError::Validation("model too large".into()))?;
+    Ok(Some((sha, size, "obj".into())))
+}
+
+/// A terminal model-export failure: record the reason on the version so the
+/// portal can show it, then complete the job (no retry — the file will not
+/// export on the next attempt).
+async fn fatal_model(
+    pool: &PgPool,
+    version_id: Uuid,
+    failure: CliFailure,
+) -> Result<Option<(String, i64, String)>, PdmError> {
+    let msg = match failure {
+        CliFailure::Fatal(m) | CliFailure::Transient(m) => m,
+        CliFailure::Cancelled => "ended".into(),
+    };
+    if let Err(e) = pdm_db::store_model_error(pool, version_id, &msg).await {
+        warn!(version = %version_id, error = %e, "recording the model error failed");
+    }
+    info!(version = %version_id, error = %msg, "preview.model: no model recorded");
     Ok(None)
 }
 
@@ -2469,14 +2709,15 @@ async fn onshape_import(
     )
     .await?;
 
-    // The usual follow-ups: measurements/preview (a clean skip) and the
-    // SolidCraft conversion the import exists for. queue_solidcraft_conversion
-    // records the job id on the version so the artifact store cannot be
-    // superseded by a stale claim.
+    // The usual follow-ups: measurements/preview (a clean skip), the 3D model
+    // export and the SolidCraft conversion the import exists for.
+    // queue_solidcraft_conversion records the job id on the version so the
+    // artifact store cannot be superseded by a stale claim.
     let follow_up =
         serde_json::json!({ "version_id": version.id, "item_id": item_id, "filename": filename });
     let _ = pdm_db::enqueue_job(pool, job.org_id, "design.analyze", &follow_up).await;
     let _ = pdm_db::enqueue_job(pool, job.org_id, "preview.render", &follow_up).await;
+    let _ = pdm_db::enqueue_job(pool, job.org_id, "preview.model", &follow_up).await;
     let source = pdm_db::VersionSource {
         item_id: item.id,
         filename: filename.clone(),
@@ -2583,7 +2824,8 @@ exit 4
         let Some(cli) = script.to_str() else {
             return;
         };
-        let mut cancel = cancel_unrequested();
+        // The sender must outlive the run: a gone sender reads as an end request.
+        let (_keep, mut cancel) = cancel_idle();
         let Ok(png) = cli_snapshot(
             cli,
             &dir.path().join("model.step"),
@@ -2692,6 +2934,22 @@ exit 4
             rx,
             flag: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// A job with no pending end request, with the sender kept alive by the
+    /// caller. `cancel_unrequested` drops its sender at once, and a watch
+    /// receiver whose sender is gone resolves `changed()` immediately — which
+    /// `run_process`' race then reads as an end request. Tests that run a
+    /// process must hold the sender for the job's duration, as `run_job` does.
+    fn cancel_idle() -> (watch::Sender<bool>, Cancel) {
+        let (tx, rx) = watch::channel(false);
+        (
+            tx,
+            Cancel {
+                rx,
+                flag: Arc::new(AtomicBool::new(false)),
+            },
+        )
     }
 
     fn cfg_with_cli(cli: Option<&str>) -> WorkerConfig {
@@ -3141,5 +3399,235 @@ printf '{"ok":true,"mode":"history","history":{"rebuilt":3,"needing":3}}\n'
         };
         assert_eq!(artifact.sha256.as_deref(), Some(want.as_str()));
         assert!(artifact.error.is_none(), "no error should be recorded");
+    }
+
+    #[tokio::test]
+    async fn preview_model_without_cli_skips() {
+        let store = local_store().await;
+        let Some(store) = store else { return };
+        let Some(pool) = lazy_pool() else { return };
+        let job = job_with(
+            "preview.model",
+            serde_json::json!({ "version_id": Uuid::new_v4().to_string() }),
+        );
+        let outcome = run_job_kind(
+            &pool,
+            &store,
+            &cfg_with_cli(None),
+            &job,
+            &mut cancel_unrequested(),
+        )
+        .await;
+        assert!(matches!(outcome, Ok(Outcome::Done)));
+    }
+
+    #[tokio::test]
+    async fn preview_model_missing_version_id_fails_validation() {
+        let store = local_store().await;
+        let Some(store) = store else { return };
+        let Some(pool) = lazy_pool() else { return };
+        let job = job_with("preview.model", serde_json::json!({}));
+        let outcome = run_job_kind(
+            &pool,
+            &store,
+            &cfg_with_cli(None),
+            &job,
+            &mut cancel_unrequested(),
+        )
+        .await;
+        assert!(matches!(outcome, Err(PdmError::Validation(_))));
+    }
+
+    /// Build a version whose committed blob is `source`, for the model tests.
+    async fn model_test_version(
+        pool: &sqlx::postgres::PgPool,
+        store: &Arc<BlobStore>,
+        filename: &str,
+        source: &[u8],
+    ) -> Option<(Uuid, pdm_core::FileVersion)> {
+        let stamp = Uuid::new_v4().to_string();
+        let org = pdm_db::create_org(pool, &format!("model-test-{stamp}")).await.ok()?;
+        let user = pdm_db::create_user(pool, org.id, &format!("m-{stamp}@test.dev"), "Model Test", "editor", None).await.ok()?;
+        let project = pdm_db::create_project(pool, org.id, &format!("model-proj-{stamp}"), "").await.ok()?;
+        let item = pdm_db::create_item(pool, org.id, project.id, None, &format!("BE-MDL-{stamp}"), "", "BE", Some(user.id)).await.ok()?;
+        let file = pdm_db::ensure_file(pool, item.id, filename, "application/octet-stream").await.ok()?;
+        let (sha, size) = store.put_content_addressed(source).await.ok()?;
+        let blob = pdm_db::upload_blob(pool, org.id, &sha, i64::try_from(size).ok()?, &sha).await.ok()?;
+        let version = pdm_db::create_version(pool, file.id, blob.id, user.id, "model test", None, "", false).await.ok()?;
+        Some((item.id, version))
+    }
+
+    /// A stand-in `solvecraft-cli` whose `run` writes `payload` to the `--out`
+    /// path; anything else exits nonzero.
+    #[cfg(unix)]
+    fn fake_export_cli(dir: &std::path::Path, payload: Option<&[u8]>) -> Option<String> {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = dir.join("solvecraft-cli");
+        let script = match payload {
+            Some(bytes) => {
+                let text = String::from_utf8(bytes.to_vec()).ok()?;
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = run ] || exit 2\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --out) out=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\n[ -n \"$out\" ] || exit 3\nprintf '%s' '{}' > \"$out\"\n",
+                    text.replace('\'', "'\\''")
+                )
+            }
+            None => "#!/bin/sh\necho 'error: unsupported format' >&2\nexit 1\n".to_string(),
+        };
+        std::fs::write(&fake, script).ok()?;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).ok()?;
+        fake.to_str().map(str::to_string)
+    }
+
+    /// A `preview.model` job exports the committed blob through the CLI's
+    /// `file.export` (`run --in --out model.obj`) and stores the OBJ as a
+    /// content-addressed blob; the persist step records the SHA, size and
+    /// format on the version. Needs a live DB (PDM_TEST_DATABASE_URL); skipped
+    /// otherwise.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preview_model_exports_obj_through_the_cli() {
+        let url = std::env::var("PDM_TEST_DATABASE_URL").ok();
+        let Some(url) = url else {
+            eprintln!("PDM_TEST_DATABASE_URL not set; skipping the model export test");
+            return;
+        };
+        let pool = match PgPoolOptions::new().max_connections(4).connect(&url).await {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("cannot connect to {url}: {e}");
+                return;
+            }
+        };
+        pdm_db::migrate(&pool).await.ok();
+        let store = local_store().await;
+        let Some(store) = store else { return };
+        let Some((item_id, version)) = model_test_version(&pool, &store, "bracket.step", b"ISO-10303-21; step bytes").await else {
+            return;
+        };
+        let Ok(dir) = tempfile::tempdir() else { return };
+        let obj = b"v 0 0 0\nv 10 0 0\nv 10 20 0\nv 0 20 0\nf 1 2 3 4\n";
+        let Some(cli) = fake_export_cli(dir.path(), Some(obj)) else { return };
+        let job = job_with(
+            "preview.model",
+            serde_json::json!({
+                "version_id": version.id.to_string(),
+                "item_id": item_id.to_string(),
+                "filename": "bracket.step"
+            }),
+        );
+        let (_keep_tx, mut cancel) = cancel_idle();
+        let outcome = run_job_kind(&pool, &store, &cfg_with_cli(Some(&cli)), &job, &mut cancel).await;
+        assert!(
+            matches!(outcome, Ok(Outcome::Model { .. })),
+            "the export should produce a model: {outcome:?}"
+        );
+        let Ok(Outcome::Model { sha256, size_bytes, format }) = outcome else { return };
+        let Ok((want_sha, want_size)) = store.put_content_addressed(obj).await else { return };
+        assert_eq!(sha256, want_sha, "the OBJ is stored content-addressed");
+        assert_eq!(size_bytes, i64::try_from(want_size).unwrap_or(-1));
+        assert_eq!(format, "obj");
+        // The persist step records the columns the portal reads.
+        persist_model(&pool, &job, &sha256, size_bytes, &format).await.ok();
+        let Ok(Some(stored)) = pdm_db::get_version(&pool, version.id).await else { return };
+        assert_eq!(stored.model_sha256.as_deref(), Some(want_sha.as_str()));
+        assert_eq!(stored.model_size_bytes, Some(size_bytes));
+        assert_eq!(stored.model_format.as_deref(), Some("obj"));
+        assert_eq!(stored.model_error, None, "a success clears any earlier error");
+    }
+
+    /// A file the CLI refuses records the reason on the version (`model_error`)
+    /// and completes the job — no retry, no dead letter. Needs a live DB
+    /// (PDM_TEST_DATABASE_URL); skipped otherwise.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preview_model_records_a_fatal_refusal() {
+        let url = std::env::var("PDM_TEST_DATABASE_URL").ok();
+        let Some(url) = url else {
+            eprintln!("PDM_TEST_DATABASE_URL not set; skipping the model refusal test");
+            return;
+        };
+        let pool = match PgPoolOptions::new().max_connections(4).connect(&url).await {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("cannot connect to {url}: {e}");
+                return;
+            }
+        };
+        pdm_db::migrate(&pool).await.ok();
+        let store = local_store().await;
+        let Some(store) = store else { return };
+        // A design the CLI opens directly: no convert fallback, the refusal stands.
+        let Some((item_id, version)) = model_test_version(&pool, &store, "part.sc", b"design bytes").await else {
+            return;
+        };
+        let Ok(dir) = tempfile::tempdir() else { return };
+        let Some(cli) = fake_export_cli(dir.path(), None) else { return };
+        let job = job_with(
+            "preview.model",
+            serde_json::json!({
+                "version_id": version.id.to_string(),
+                "item_id": item_id.to_string(),
+                "filename": "part.sc"
+            }),
+        );
+        let (_keep_tx, mut cancel) = cancel_idle();
+        let outcome = run_job_kind(&pool, &store, &cfg_with_cli(Some(&cli)), &job, &mut cancel).await;
+        assert!(
+            matches!(outcome, Ok(Outcome::Done)),
+            "a refusal completes the job: {outcome:?}"
+        );
+        let Ok(Some(stored)) = pdm_db::get_version(&pool, version.id).await else { return };
+        let err = stored.model_error.unwrap_or_default();
+        assert!(err.contains("unsupported"), "the reason is recorded on the version: {err:?}");
+        assert_eq!(stored.model_sha256, None, "no model is recorded");
+    }
+
+    /// A non-CAD file keeps the clean "no model" state: the job completes with
+    /// nothing recorded, even with a CLI configured. Needs a live DB
+    /// (PDM_TEST_DATABASE_URL); skipped otherwise.
+    #[tokio::test]
+    async fn preview_model_skips_non_cad_files() {
+        let url = std::env::var("PDM_TEST_DATABASE_URL").ok();
+        let Some(url) = url else {
+            eprintln!("PDM_TEST_DATABASE_URL not set; skipping the non-CAD skip test");
+            return;
+        };
+        let pool = match PgPoolOptions::new().max_connections(4).connect(&url).await {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("cannot connect to {url}: {e}");
+                return;
+            }
+        };
+        pdm_db::migrate(&pool).await.ok();
+        let store = local_store().await;
+        let Some(store) = store else { return };
+        let Some((item_id, version)) = model_test_version(&pool, &store, "doc.pdf", b"%PDF-1.4").await else {
+            return;
+        };
+        // A CLI that would fail loudly if it were ever run: the skip must beat it.
+        let job = job_with(
+            "preview.model",
+            serde_json::json!({
+                "version_id": version.id.to_string(),
+                "item_id": item_id.to_string(),
+                "filename": "doc.pdf"
+            }),
+        );
+        let outcome = run_job_kind(
+            &pool,
+            &store,
+            &cfg_with_cli(Some("/nonexistent/solvecraft-cli")),
+            &job,
+            &mut cancel_unrequested(),
+        )
+        .await;
+        assert!(
+            matches!(outcome, Ok(Outcome::Done)),
+            "a non-CAD file skips cleanly: {outcome:?}"
+        );
+        let Ok(Some(stored)) = pdm_db::get_version(&pool, version.id).await else { return };
+        assert_eq!(stored.model_sha256, None);
+        assert_eq!(stored.model_error, None, "a skip records no error");
     }
 }

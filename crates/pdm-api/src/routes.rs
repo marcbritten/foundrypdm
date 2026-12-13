@@ -454,6 +454,7 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "lease_holders",
         "nc_programs",
         "preliminary_release",
+        "preview_model",
         "property_delete",
         "unresolved_references",
         "version_references",
@@ -3453,14 +3454,16 @@ pub async fn checkin(
     let head = checked_in.previous_head;
     let kept_lock = checked_in.lock;
 
-    // 4b. Enqueue background analysis (measurements via `solvecraft-cli eval`) and
-    //     thumbnail rendering (`solvecraft-cli snapshot`). The jobs are independent
-    //     so a missing CLI does not block analysis; the worker stores each result
-    //     on the version when it succeeds.
+    // 4b. Enqueue background analysis (measurements via `solvecraft-cli eval`),
+    //     thumbnail rendering (`solvecraft-cli snapshot`) and the interactive 3D
+    //     model export (`solvecraft-cli run --out model.obj`). The jobs are
+    //     independent so a missing CLI does not block analysis; the worker
+    //     stores each result on the version when it succeeds.
     let job_payload =
         serde_json::json!({ "version_id": version.id, "item_id": item_id, "filename":filename });
     let _ = pdm_db::enqueue_job(&state.pool, org, "design.analyze", &job_payload).await;
     let _ = pdm_db::enqueue_job(&state.pool, org, "preview.render", &job_payload).await;
+    let _ = pdm_db::enqueue_job(&state.pool, org, "preview.model", &job_payload).await;
     // Inventor, FreeCAD, Rhino, STEP and IGES files are additionally restated as STEP
     // (the worker's `cad.convert` job), so the portal and SolidCraft can open or download
     // the part without the native format.
@@ -3621,6 +3624,80 @@ pub async fn download_version_derived_step(
         .body(axum::body::Body::from(data))
         .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))?;
     Ok(response)
+}
+
+/// GET /versions/{version_id}/model — the interactive 3D model (OBJ mesh) the
+/// `preview.model` job exported for a version, if any. The portal's Preview tab
+/// loads it into a WebGL viewer; 404 says why there is none (`model_error`).
+pub async fn download_version_model(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(version_id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    owned_version_source(&state, &authed, version_id).await?;
+    let version = pdm_db::get_version(&state.pool, version_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("version {version_id}"))))?;
+    let Some(sha) = version.model_sha256.clone() else {
+        let why = version
+            .model_error
+            .as_deref()
+            .map(|e| format!(" (the model job recorded: {e})"))
+            .unwrap_or_default();
+        return Err(AppError(PdmError::NotFound(format!(
+            "version {version_id} has no 3D model{why}",
+        ))));
+    };
+    let data = state
+        .store
+        .get_by_sha(&sha)
+        .await
+        .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+    let digest = format!("sha-256={sha}");
+    let response = axum::http::Response::builder()
+        .status(200)
+        .header("content-type", "application/octet-stream")
+        .header("content-length", data.len().to_string())
+        .header("content-digest", digest)
+        .body(axum::body::Body::from(data))
+        .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))?;
+    Ok(response)
+}
+
+/// POST /versions/{version_id}/model — queue the interactive 3D model export
+/// for a version (the `preview.model` worker job), reusing a queued or running
+/// one for the same version. Mirrors `regenerate_preview`: the portal calls it
+/// when a version has no model and the file type supports one.
+pub async fn request_version_model(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(version_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "editor")?;
+    let source = owned_version_source(&state, &authed, version_id).await?;
+    if pdm_core::preview_plan(&source.filename) == pdm_core::PreviewPlan::Skip {
+        return Err(AppError(PdmError::Validation(
+            "this file type has no server-exported 3D model".into(),
+        )));
+    }
+    if !std::env::var("PDM_SOLVECRAFT_CLI").is_ok_and(|p| !p.trim().is_empty()) {
+        return Err(AppError(PdmError::BadRequest(
+            "SolidCraft CLI is not configured".into(),
+        )));
+    }
+    let job = pdm_db::queue_preview_model(&state.pool, authed.org_id, version_id, &source).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        authed.org_id,
+        Some(user.id),
+        "",
+        "version.export_model",
+        "version",
+        Some(version_id),
+        None,
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"job":job})))
 }
 
 async fn owned_version_source(
@@ -11007,6 +11084,10 @@ pub fn api_router() -> Router<AppState> {
         .route("/versions/{version_id}/used-by", get(get_version_used_by))
         .route("/versions/{version_id}/unresolved-references", get(get_version_unresolved_references))
         .route("/versions/{version_id}/blob", get(download_version_blob))
+        .route(
+            "/versions/{version_id}/model",
+            get(download_version_model).post(request_version_model),
+        )
         .route(
             "/versions/{version_id}/derived-step",
             get(download_version_derived_step),

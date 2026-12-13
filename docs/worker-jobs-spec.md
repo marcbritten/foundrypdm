@@ -1,7 +1,9 @@
 # PDM worker job spec — Increments 3–5
 
 **Scope:** `pdm-worker` job kinds `bom.extract`, `preview.model`, `release.package`, `duplicate.search`.
-**Status:** planning. No code committed. `cargo xtask ci` must pass before any PR.
+**Status:** `preview.model` is implemented (2026-12-13, OBJ-only — see §2.2). `bom.extract`,
+`release.package` and `duplicate.search` remain planning. No code committed for those;
+`cargo xtask ci` must pass before any PR.
 **Source of truth:** `pdm-web-plan.md` §1.4, §5 (P1-9/P1-12/P2-20), §6 (Increment 3); `pdm-worker/src/lib.rs`; `pdm-db/migrations/0001_init.sql`; `apps/solidcraft-cli` (the binary PDM calls `solvecraft-cli` via `PDM_SOLVECRAFT_CLI`).
 
 ---
@@ -72,6 +74,25 @@ Fallback until the CLI subcommand exists: none — do not synthesize a BOM from 
 ---
 
 ### 2.2 preview.model (Increment 5 next-wave / P1-12)
+
+> **Implemented 2026-12-13** (card:29 / issue #88), OBJ-only:
+> - The job (`preview.model`, enqueued on check-in next to `preview.render` and `design.analyze`)
+>   exports the committed blob with `solvecraft-cli run --in <file> --out <model.obj>` (the engine's
+>   `file.export`) and stores it content-addressed. glTF stays out: the CLI has no glTF writer
+>   (blocker 2 below); `model_format` is `obj`, ready for a glTF value later.
+> - Migration `0060_model_preview.sql` adds `file_versions.model_sha256 / model_size_bytes /
+>   model_format / model_error` (the `thumbnail_*` columns are untouched — separate lifecycles).
+> - B-rep CAD the CLI only reads as a conversion is restated to STEP first, then exported (the
+>   `preview.render` fallback, mirrored). A refusal records `model_error` and completes the job;
+>   a missing CLI or a non-CAD file skips cleanly.
+> - API: `GET /versions/{id}/model` serves the mesh (404 names the recorded reason);
+>   `POST /versions/{id}/model` (editor) queues the export again. The version rows carry the
+>   `model_*` columns.
+> - Portal: the Preview tab (item page and vault quick preview) mounts a vendored WebGL viewer
+>   (`crates/pdm-api/static/model-viewer.js`, no build step): orbit/pan/zoom/fit, standard views,
+>   axis gizmo, bounding-box overlay with W/H/D labels, point-to-point measurement, and a
+>   dimensions panel (mesh bbox + `design.analyze` volume/mass/bodies). The rendered PNG stays
+>   the fallback and the "Show rendered image" toggle. A/B compare is not built yet.
 
 Purpose: an interactive 3D model per version (glTF preferred, OBJ fallback), content-addressed like thumbnails, so the Preview tab becomes a real review surface.
 
