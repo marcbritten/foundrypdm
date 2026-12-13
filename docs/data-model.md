@@ -66,6 +66,12 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
 - **file_references** — cross-document refs (`pdm://`), where-used.
 - **file_locks** — exclusive checkout: `item_id`, `user_id`, `workstation`, `lease_expires_at`.
 
+The folder-backed vault (`docs/vault-folder-tree.md`, pilot in `crates/pdm-vault`) makes the mounted
+directory tree authoritative — an item is a folder with an `item.toml`, versions in `.history/`,
+releases in `revisions/<label>/` — and treats this database as an index that can be rebuilt from
+the tree (`pdm-cli vault reindex`) and migrated to/from it (`pdm-cli vault export`,
+`pdm-cli vault verify`).
+
 ## Target-model tables (present, not yet wired)
 - **BOM:** `bom_snapshots` (+ `file_references`).
 - **Change management:** `change_requests`, `change_orders`, `change_notices`, `change_affected_items`.

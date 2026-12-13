@@ -139,6 +139,14 @@ impl PdmError {
     }
 }
 
+impl From<std::io::Error> for PdmError {
+    /// An io error becomes an internal error. Code with file context (the vault, the CLI) maps
+    /// its own messages around it.
+    fn from(e: std::io::Error) -> Self {
+        PdmError::Internal(format!("io error: {e}"))
+    }
+}
+
 // ── Names ────────────────────────────────────────────────────────────────
 
 /// Why `name` can't be a project, folder or file name, or `None` when it can.

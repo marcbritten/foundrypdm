@@ -9,10 +9,15 @@
 //!   pdm-cli host-admin grant --email a@acme.com [--org acme]   (also: revoke, list)
 //!   pdm-cli update check [--json]
 //!   pdm-cli update apply [--yes]
+//!   pdm-cli vault scan <vault-dir> [--json]
+//!   pdm-cli vault export --to <dir> --org <name> [--dry-run]
+//!   pdm-cli vault verify --vault <dir> --org <name>
+//!   pdm-cli vault reindex --vault <dir> --org <name> [--json]
 //!
 //! All commands read the connection string from --database-url or PDM_DATABASE_URL.
 //! `update` talks to the Gitea instead (PDM_UPDATE_TOKEN; see the module docs
-//! in `update.rs` for its exit codes).
+//! in `update.rs` for its exit codes). `vault scan` reads a directory only; the other vault
+//! commands need the database (and `vault export` the blob store, see `vault.rs`).
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -23,6 +28,7 @@
 )]
 
 mod update;
+mod vault;
 
 use std::process::ExitCode;
 
@@ -105,6 +111,11 @@ enum Command {
         #[command(subcommand)]
         cmd: update::UpdateCmd,
     },
+    /// The folder-tree vault commands (see docs/vault-folder-tree.md).
+    Vault {
+        #[command(subcommand)]
+        cmd: vault::VaultCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -186,6 +197,22 @@ async fn main() -> ExitCode {
                 }
                 update::UpdateCmd::Apply { yes } => return update::apply(*yes).await,
             }
+        }
+        Command::Vault { cmd } => {
+            // `vault scan` reads a directory only; the rest need the database, and `export`
+            // also the blob store (PDM_STORAGE_LOCAL / the S3 settings, like the server).
+            if let vault::VaultCmd::Scan { .. } = cmd {
+                return vault::run_scan(cmd.clone()).await;
+            }
+            let url = database_url(&cli);
+            let pool = match PgPoolOptions::new().max_connections(5).connect(&url).await {
+                Ok(pool) => pool,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            return vault::run_db(cmd.clone(), &pool).await;
         }
         _ => {
             let url = database_url(&cli);
@@ -449,6 +476,10 @@ async fn run_db_command(command: &Command, pool: &sqlx::PgPool) -> Result<(), pd
 
         &Command::Update { .. } => {
             // Handled in main before the DB pool opens.
+        }
+
+        &Command::Vault { .. } => {
+            // Handled in main: `vault scan` without a pool, the rest with one.
         }
     }
 

@@ -21,6 +21,11 @@ Point-in-time inventory (2026-10-16). Source of truth for "what exists vs. what'
   preview in the PDM-only build).
 - **E2E test:** `apps/pdm-server/tests/e2e_vault.rs` driven by `e2e.sh` — two users, checkout contention,
   stale base-version 409, integrity, audit, search.
+- **Folder-backed vault (pilot):** `crates/pdm-vault` + `pdm-cli vault scan|export|verify|reindex` —
+  the mounted directory tree as the authoritative structure (`item.toml`, `.history/`,
+  `revisions/<label>/`), with a rebuildable database index and a verified, reversible migration
+  from the database and blob store. Design: `docs/vault-folder-tree.md`. The server does not write
+  a folder vault yet.
 - **CAD-side (outer SolidCraft monorepo):** `crates/pdm-client` (async Vault client, Phase-1 foundation);
   `crates/ui-egui/src/pdm.rs` (live PDM: connection, start-page Team Projects, project window with
   project switching + create project/folder + items + check-in + thumbnails, settings sync, per-design
