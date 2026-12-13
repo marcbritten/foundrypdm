@@ -20,7 +20,7 @@ use pdm_agent_core::config::is_loopback_url;
 use pdm_agent_core::hash::sha256_bytes;
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::server::{
-    AgentJob, AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, ItemFields, Lease, Link, NestInfo, Result, Server, ServerError, Version,
+    AgentJob, AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, ItemFields, Lease, Link, NestInfo, NestMount, Result, Server, ServerError, Version,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -1263,25 +1263,31 @@ pub fn keep_sign_in(
 
 /// A nest's info from `GET /laser-nests/{id}`'s answer, `{"detail": {"nest": {...}, "sheets": [...]}}`:
 /// the name, status, thickness and material from `detail.nest`, and the `sheet_index` of each
-/// entry of `detail.sheets` that has a `dxf_sha`, ascending.
+/// entry of `detail.sheets` that has a `dxf_sha`, ascending. A sheet's optional `mounts` (the
+/// mounting holes the nest placed on it, from the nest manifest) rides along in `sheet_mounts`,
+/// in the same order.
 pub fn nest_info_from_detail(v: &Value) -> Result<NestInfo> {
     let nest = &v["detail"]["nest"];
-    let mut sheets = Vec::new();
+    let mut found: Vec<(u32, Option<NestMount>)> = Vec::new();
     for sheet in v["detail"]["sheets"].as_array().ok_or_else(|| ServerError::Other("the server's answer has no `sheets`".into()))? {
         if sheet["dxf_sha"].is_null() {
             continue;
         }
         let index = sheet["sheet_index"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| ServerError::Other("a nest sheet with a DXF has no `sheet_index`".into()))?;
-        sheets.push(index);
+        let mounts = serde_json::from_value::<Option<NestMount>>(sheet["mounts"].clone())
+            .ok()
+            .flatten();
+        found.push((index, mounts));
     }
-    sheets.sort_unstable();
+    found.sort_unstable_by_key(|(index, _)| *index);
     Ok(NestInfo {
         id: text(nest, "id")?,
         name: text(nest, "name")?,
         status: text(nest, "status")?,
         thickness_mm: nest["thickness_mm"].as_f64(),
         material: nest["material"].as_str().map(str::to_string),
-        sheets,
+        sheet_mounts: found.iter().map(|(_, m)| m.clone()).collect(),
+        sheets: found.into_iter().map(|(i, _)| i).collect(),
     })
 }
 
@@ -1630,6 +1636,7 @@ fn unix_seconds(time: &str) -> Result<u64> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pdm_agent_core::server::NestMountHole;
 
     #[test]
     fn capabilities_read_the_full_answer() {
@@ -1791,6 +1798,52 @@ mod tests {
         assert_eq!(info.material.as_deref(), Some("Birch ply"));
         // Sheet 0 has no DXF, so it is left out; the rest come out ascending.
         assert_eq!(info.sheets, vec![1, 2]);
+        assert_eq!(info.sheet_mounts, vec![None, None], "a sheet without `mounts` places no holes");
+    }
+
+    #[test]
+    fn a_nest_answer_carries_the_mounts_the_nest_placed_on_its_sheets() {
+        let v = json!({"detail": {
+            "nest": {"id": "n-3", "name": "Panel C", "status": "completed", "thickness_mm": 18.0, "material": "Birch ply"},
+            "sheets": [
+                {"sheet_index": 1, "dxf_sha": "b2", "mounts": {
+                    "layer": "MOUNT",
+                    "holes": [{"x": 20.0, "y": 20.0, "diameter_mm": 8.0}],
+                    "achieved_clearance_mm": 12.5,
+                    "enough_room": true,
+                    "note": null,
+                }},
+                {"sheet_index": 0, "dxf_sha": "a1"},
+                {"sheet_index": 2, "dxf_sha": "c3", "mounts": {
+                    "holes": [{"x": 30.0, "y": 40.0, "diameter_mm": 10.0}],
+                    "achieved_clearance_mm": null,
+                    "enough_room": false,
+                    "note": "the nest leaves no room for a mounting hole",
+                }}
+            ]
+        }});
+        let info = nest_info_from_detail(&v).unwrap();
+        // The mounts ride along in the sheets' (ascending) order; the extra `layer` key is no news.
+        assert_eq!(info.sheets, vec![0, 1, 2]);
+        assert_eq!(info.sheet_mounts[0], None, "a sheet without a `mounts` entry places no holes");
+        assert_eq!(
+            info.sheet_mounts[1],
+            Some(NestMount {
+                holes: vec![NestMountHole { x: 20.0, y: 20.0, diameter_mm: 8.0 }],
+                achieved_clearance_mm: Some(12.5),
+                enough_room: true,
+                note: None,
+            })
+        );
+        assert_eq!(
+            info.sheet_mounts[2],
+            Some(NestMount {
+                holes: vec![NestMountHole { x: 30.0, y: 40.0, diameter_mm: 10.0 }],
+                achieved_clearance_mm: None,
+                enough_room: false,
+                note: Some("the nest leaves no room for a mounting hole".into()),
+            })
+        );
     }
 
     #[test]

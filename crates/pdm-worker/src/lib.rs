@@ -960,6 +960,18 @@ async fn run_laser_nest(
         .ok_or_else(|| PdmError::NotFound("laser nest".into()))?;
     let org_defaults = pdm_db::get_org_nest_defaults(pool, org).await?;
     let router_layers = router_layers_on(cfg.router_layers, org_defaults.as_ref());
+    // The sheet's mounting (hold-down) holes: the org's shop values, when it set them and the
+    // nest keeps router layers. A nest with no complete set places no holes and says nothing.
+    let mut mount_settings: Option<pdm_nesting::mount::MountHoleSettings> = None;
+    if router_layers
+        && let Some(v) = org_defaults.as_ref().and_then(|d| d.mount_holes.as_ref())
+    {
+        match serde_json::from_value::<pdm_nesting::mount::MountHoleSettings>(v.clone()) {
+            Ok(s) if s.validate().is_empty() => mount_settings = Some(s),
+            Ok(s) => debug!(nest = %nest_id, "mounting holes skipped: incomplete settings ({:?})", s.validate()),
+            Err(e) => debug!(nest = %nest_id, "mounting holes skipped: bad mount_holes settings: {e}"),
+        }
+    }
     if matches!(nest.status.as_str(), "completed" | "cancelled") {
         debug!(nest = %nest_id, "laser.nest skipped: already {}", nest.status);
         return Ok(());
@@ -1318,14 +1330,31 @@ async fn run_laser_nest(
     // Per-line labels (part_index = line order = part_rows order).
     let labels: Vec<String> = part_rows.iter().map(|r| r.label.clone()).collect();
     let mut sheet_rows = Vec::new();
+    let mut sheet_mounts: Vec<Option<pdm_nesting::mount::MountPlacement>> = Vec::new();
     for (idx, (sheet, (sw, sh))) in solve.iter().enumerate() {
         let nsheet = pdm_db::create_laser_nest_sheet(pool, org, nest_id, idx as i32).await?;
         // Export with this sheet's own stock size (definitions may differ).
         let mut sheet_cfg = ncfg.clone();
         sheet_cfg.stock_width = *sw;
         sheet_cfg.stock_height = *sh;
-        let dxf_text =
-            pdm_nesting::sheet::export_sheet_dxf(&sheet.layout, &parts, &labels, &sheet_cfg);
+        // Mounting holes: placed clear of every part's outside cut, written on the MOUNT layer.
+        let mounts = match &mount_settings {
+            Some(ms) => {
+                let mounts = pdm_nesting::mount::place_mount_holes(&sheet.layout, &parts, (*sw, *sh), ms);
+                if !mounts.enough_room {
+                    debug!(nest = %nest_id, sheet = idx, "mounting holes: {}", mounts.note.as_deref().unwrap_or("no room"));
+                }
+                Some(mounts)
+            }
+            None => None,
+        };
+        let dxf_text = match &mounts {
+            Some(m) => {
+                pdm_nesting::sheet::export_sheet_dxf_mounted(&sheet.layout, &parts, &labels, &sheet_cfg, Some(m))
+            }
+            None => pdm_nesting::sheet::export_sheet_dxf(&sheet.layout, &parts, &labels, &sheet_cfg),
+        };
+        sheet_mounts.push(mounts.clone());
         let (dxf_sha, dxf_size) = put_bytes(store, pool, org, dxf_text.as_bytes()).await?;
         let svg_text =
             pdm_nesting::sheet::export_sheet_svg(&sheet.layout, &parts, &labels, &sheet_cfg);
@@ -1375,6 +1404,7 @@ async fn run_laser_nest(
         &resolved_layers,
         &sheet_rows,
         &solve,
+        &sheet_mounts,
         seed,
         &bin,
     );
@@ -1530,6 +1560,7 @@ fn nest_manifest(
     resolved_layers: &[(String, Vec<String>, Vec<String>, Vec<String>)],
     sheet_rows: &[pdm_core::LaserNestSheet],
     solve: &[(pdm_nesting::batch::BatchSheet, (f64, f64))],
+    sheet_mounts: &[Option<pdm_nesting::mount::MountPlacement>],
     seed: Option<i64>,
     bin: &str,
 ) -> serde_json::Value {
@@ -1600,7 +1631,7 @@ fn nest_manifest(
             })
         }).collect::<Vec<_>>(),
         "sheet_defs": nest.sheet_defs,
-        "sheets": sheet_rows.iter().zip(solve.iter()).map(|(row, (s, dims))| serde_json::json!({
+        "sheets": sheet_rows.iter().zip(solve.iter()).zip(sheet_mounts.iter()).map(|((row, (s, dims)), mounts)| serde_json::json!({
             "sheet_index": row.sheet_index,
             "dxf_sha": row.dxf_sha,
             "preview_sha": row.preview_sha,
@@ -1608,6 +1639,19 @@ fn nest_manifest(
             "strip_width_mm": s.strip_width,
             "utilization": s.layout.utilization,
             "placed_count": s.layout.placements.len(),
+            // The sheet's mounting holes (the `MOUNT` layer of the DXF), with what the placement
+            // achieved; `null` when the nest placed none on this sheet.
+            "mounts": mounts.as_ref().map(|m| serde_json::json!({
+                "layer": pdm_nesting::cnc_layers::MOUNT,
+                "holes": m.holes.iter().map(|h| serde_json::json!({
+                    "x": h.x,
+                    "y": h.y,
+                    "diameter_mm": h.diameter,
+                })).collect::<Vec<_>>(),
+                "achieved_clearance_mm": m.achieved_clearance,
+                "enough_room": m.enough_room,
+                "note": m.note,
+            })),
             "placements": s.layout.placements.iter().map(|pl| serde_json::json!({
                 "part_index": pl.part_index,
                 "copy_index": pl.copy_index,

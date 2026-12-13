@@ -254,3 +254,95 @@ fn check_router_layers(out: &str, depth: f64) {
         circles("THROUGH")
     );
 }
+
+/// The sheet's mounting holes, placed clear of the panel's outside cut, come out on the `MOUNT`
+/// layer of the nested DXF, each one at least the clearance from the outline (real geometry).
+#[test]
+fn a_nested_router_sheet_gets_mount_holes_clear_of_the_outside_cut() {
+    let (raw, _depth) = flat_panel();
+    let p = router_part(&raw);
+    let w = 2438.4;
+    let h = 1219.2;
+    let parts = vec![p];
+    // The panel near a corner, leaving a border of scrap for the hold-down holes.
+    let layout = sheet::SheetLayout {
+        placements: vec![sheet::SheetPlacement {
+            part_index: 0,
+            copy_index: 0,
+            item_id: 0,
+            transform: pdm_nesting::geom::Transform {
+                reflected: false,
+                rotation_deg: 0.0,
+                tx: 200.0,
+                ty: 150.0,
+            },
+            host: None,
+        }],
+        strip_width: 0.0,
+        utilization: 0.0,
+        checked_gap_mm: None,
+    };
+    let cfg = NestConfig {
+        stock_width: w,
+        stock_height: h,
+        edge_margin: 10.0,
+        ..Default::default()
+    };
+    let mount = pdm_nesting::mount::MountHoleSettings {
+        hole_diameter: 8.0,
+        screw_head_diameter: 15.0,
+        outside_tool_diameter: 6.0,
+        safety_margin: 2.0,
+        edge_margin: 20.0,
+        target_spacing: 200.0,
+        min_holes: 4,
+        max_holes: 40,
+    };
+    let placed = pdm_nesting::mount::place_mount_holes(&layout, &parts, (w, h), &mount);
+    assert!(
+        !placed.holes.is_empty(),
+        "a sheet this size takes mounting holes: {:?}",
+        placed.note
+    );
+    assert!(placed.enough_room, "{:?}", placed.note);
+    let out = sheet::export_sheet_dxf_mounted(&layout, &parts, &[], &cfg, Some(&placed));
+    let s = dxf::parse(&out).unwrap();
+    // Every placed hole is written on the MOUNT layer.
+    let mount_circles = s.primitives.iter().filter(|p| p.layer() == cnc_layers::MOUNT).count();
+    assert_eq!(mount_circles, placed.holes.len(), "the MOUNT layer holds every placed hole");
+    // Each hole clears the panel's outline by the full clearance, on the real geometry.
+    let t = layout.placements[0].transform;
+    let outline: Vec<pdm_nesting::geom::Point> =
+        parts[0].outer.points.iter().map(|q| t.apply(*q)).collect();
+    let clearance = mount.clearance();
+    for hole in &placed.holes {
+        let d = ring_dist(pdm_nesting::geom::Point::new(hole.x, hole.y), &outline);
+        assert!(
+            d >= clearance - 1e-6,
+            "hole ({},{}) is {d} from the outline, wants {clearance}",
+            hole.x,
+            hole.y
+        );
+    }
+}
+
+/// The least distance of a point to a closed ring (its segments).
+fn ring_dist(p: pdm_nesting::geom::Point, ring: &[pdm_nesting::geom::Point]) -> f64 {
+    let n = ring.len();
+    let mut best = f64::INFINITY;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        let abx = b.x - a.x;
+        let aby = b.y - a.y;
+        let len2 = abx * abx + aby * aby;
+        let t = if len2 < 1e-18 {
+            0.0
+        } else {
+            (((p.x - a.x) * abx + (p.y - a.y) * aby) / len2).clamp(0.0, 1.0)
+        };
+        let proj = pdm_nesting::geom::Point::new(a.x + t * abx, a.y + t * aby);
+        best = best.min(p.minus(proj).len());
+    }
+    best
+}

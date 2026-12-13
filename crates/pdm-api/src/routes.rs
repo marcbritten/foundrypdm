@@ -10481,7 +10481,30 @@ pub async fn get_laser_nest(
     let detail = pdm_db::get_laser_nest_detail(&state.pool, id, org)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound("laser nest".into())))?;
-    Ok(serde_json::json!({ "detail": detail }).into())
+    let mut out = serde_json::to_value(&detail)
+        .map_err(|e| AppError(PdmError::Internal(e.to_string())))?;
+    // The mounting holes the run placed on each sheet, from the run's manifest (nests from
+    // before it kept none have none). A manifest that cannot be read leaves the detail
+    // without them: the sheet DXFs and the pull are unaffected.
+    if let Some(sha) = &detail.nest.manifest_sha
+        && let Ok(Some(blob)) = pdm_db::get_blob_by_sha(&state.pool, org, sha).await
+        && let Ok(data) = state.store.get_by_sha(&blob.sha256).await
+        && let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&data)
+        && let (Some(msheets), Some(sheets)) =
+            (manifest["sheets"].as_array(), out["sheets"].as_array_mut())
+    {
+        for sheet in sheets.iter_mut() {
+            let index = sheet["sheet_index"].as_i64().unwrap_or(-1);
+            let mount = msheets
+                .iter()
+                .find(|m| m["sheet_index"].as_i64() == Some(index))
+                .and_then(|m| (!m["mounts"].is_null()).then(|| m["mounts"].clone()));
+            if let Some(mount) = mount {
+                sheet["mounts"] = mount;
+            }
+        }
+    }
+    Ok(serde_json::json!({ "detail": out }).into())
 }
 
 /// POST /laser-nests/{id}/cancel — cancel a queued/running nest.

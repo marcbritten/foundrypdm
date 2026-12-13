@@ -305,6 +305,31 @@ pub struct NestInfo {
     pub material: Option<String>,
     /// The server's 0-based `sheet_index` of each sheet that has a DXF, ascending.
     pub sheets: Vec<u32>,
+    /// The mounting holes the nest placed on each sheet (the sheet DXF's `MOUNT` layer), in
+    /// `sheets`' order, from the nest manifest. `None` where the nest placed none.
+    pub sheet_mounts: Vec<Option<NestMount>>,
+}
+
+/// The mounting (hold-down) holes the nest placed on one sheet, and what the placement achieved.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NestMount {
+    pub holes: Vec<NestMountHole>,
+    /// The least distance (mm) of a hole centre to any part `OUTLINE`; `None` when no hole was
+    /// placed.
+    pub achieved_clearance_mm: Option<f64>,
+    /// Whether the sheet had room for the requested holes.
+    pub enough_room: bool,
+    /// When the ask could not be met, what that is.
+    pub note: Option<String>,
+}
+
+/// One mounting hole, in the sheet's stock coordinates (mm).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NestMountHole {
+    pub x: f64,
+    pub y: f64,
+    /// The hole's diameter, mm.
+    pub diameter_mm: f64,
 }
 
 /// A job the server runs on a desktop agent (`/jobs`). It is queued, then running, then done,
@@ -1424,7 +1449,8 @@ mod tests {
     }
 
     fn a_nest(id: &str, status: &str, sheets: Vec<u32>) -> NestInfo {
-        NestInfo { id: id.into(), name: "Panel A".into(), status: status.into(), thickness_mm: Some(18.0), material: Some("Birch ply".into()), sheets }
+        let sheet_mounts = vec![None; sheets.len()];
+        NestInfo { id: id.into(), name: "Panel A".into(), status: status.into(), thickness_mm: Some(18.0), material: Some("Birch ply".into()), sheet_mounts, sheets }
     }
 
     #[test]
