@@ -243,7 +243,7 @@ async fn export_item(
     item_toml.description = item.description.clone();
     item_toml.properties = properties;
     if let Some(file) = &file {
-        item_toml.file = file.filename.clone();
+        item_toml.file = safe_file_name(&file.filename, &mut report.notes);
     }
     if let Some(head) = &head {
         item_toml.head = Some(ItemHead {
@@ -354,7 +354,7 @@ async fn export_item(
     write_toml_file(&item_dir.join(ITEM_TOML), &item_toml).await?;
 
     for (revision, version) in &releases {
-        let rel_dir = item_dir.join(REVISIONS_DIR).join(&revision.label);
+        let rel_dir = item_dir.join(REVISIONS_DIR).join(revision_dir_name(revision));
         tokio::fs::create_dir_all(&rel_dir).await?;
         let bytes = blob_bytes.get(&version.sha256).cloned().ok_or_else(|| {
             pdm_core::PdmError::Validation(format!("release blob {} missing", version.sha256))
@@ -436,6 +436,38 @@ fn safe_name(name: &str, id: Uuid, notes: &mut Vec<String>) -> String {
     }
 }
 
+/// A stored file name the tree can hold. Older rows (from before the name rules) may hold a
+/// name such as `../x` or `/abs`; joining that to the item directory would write outside the
+/// tree, so it becomes `design<ext>` (or `design`), with a note.
+fn safe_file_name(name: &str, notes: &mut Vec<String>) -> String {
+    if name.is_empty() || pdm_core::name_problem(name).is_none() {
+        return name.to_string();
+    }
+    let ext = crate::layout::file_ext(name);
+    let candidate = format!("design{ext}");
+    let fallback = if pdm_core::name_problem(&candidate).is_none() {
+        candidate
+    } else {
+        "design".to_string()
+    };
+    notes.push(format!("file name '{name}' cannot be a file name in the tree; '{fallback}' was used"));
+    fallback
+}
+
+/// The directory of a release under `revisions/`: its label, or its id when the label cannot be
+/// a directory name (a label such as `../../x` would otherwise escape the item directory). The
+/// label itself stays in `release.toml`.
+fn revision_dir_name(revision: &pdm_core::FileRevision) -> String {
+    label_dir_name(&revision.label, revision.id)
+}
+
+fn label_dir_name(label: &str, id: Uuid) -> String {
+    match pdm_core::name_problem(label) {
+        None => label.to_string(),
+        Some(_) => id.to_string(),
+    }
+}
+
 /// `name`, or `name-2`, `name-3`, … while `used` (lower-cased names) already holds it. A
 /// collision gets a note.
 fn unique_name(name: &str, used: &mut BTreeSet<String>, notes: &mut Vec<String>) -> String {
@@ -465,10 +497,31 @@ fn folder_directory_map(
 ) -> BTreeMap<Uuid, PathBuf> {
     let mut used: BTreeMap<Option<Uuid>, BTreeSet<String>> = BTreeMap::new();
     let mut out: BTreeMap<Uuid, PathBuf> = BTreeMap::new();
-    for folder in folders {
+    // Parents before children: the rows come sorted by name, so a child can precede its parent.
+    // Each pass places the folders whose parent is placed (or absent); what is left after a pass
+    // that placed nothing has a missing or circular parent and goes to the project root.
+    let known: BTreeSet<Uuid> = folders.iter().map(|f| f.id).collect();
+    let mut ordered: Vec<&pdm_core::Folder> = Vec::with_capacity(folders.len());
+    let mut placed: BTreeSet<Uuid> = BTreeSet::new();
+    let mut pending: Vec<&pdm_core::Folder> = folders.iter().collect();
+    loop {
+        let (ready, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(|f| match f.parent_id {
+            Some(p) if known.contains(&p) => placed.contains(&p),
+            _ => true,
+        });
+        if ready.is_empty() {
+            ordered.extend(rest);
+            break;
+        }
+        placed.extend(ready.iter().map(|f| f.id));
+        ordered.extend(ready);
+        pending = rest;
+    }
+    for folder in ordered {
         let mut notes_here = Vec::new();
         let base = safe_name(&folder.name, folder.id, &mut notes_here);
-        let parent_dir = match folder.parent_id.and_then(|p| out.get(&p)) {
+        let placed_parent = folder.parent_id.filter(|p| out.contains_key(p));
+        let parent_dir = match placed_parent.and_then(|p| out.get(&p)) {
             Some(parent) => parent.clone(),
             None => {
                 if folder.parent_id.is_some() {
@@ -480,7 +533,7 @@ fn folder_directory_map(
                 vault_dir.join(proj_name)
             }
         };
-        let used_set = used.entry(folder.parent_id).or_default();
+        let used_set = used.entry(placed_parent).or_default();
         let dir_name = unique_name(&base, used_set, &mut notes_here);
         notes.extend(notes_here);
         out.insert(folder.id, parent_dir.join(dir_name));
@@ -672,7 +725,7 @@ pub async fn verify_export(
         let mut db_labels: BTreeSet<String> = BTreeSet::new();
         for revision in &db_revisions {
             db_labels.insert(revision.label.clone());
-            let release_path = revisions_dir.join(&revision.label).join(RELEASE_TOML);
+            let release_path = revisions_dir.join(revision_dir_name(revision)).join(RELEASE_TOML);
             let Ok(release) = read_toml_file::<ReleaseRecord>(&release_path).await else {
                 report.diffs.push(format!(
                     "item {}: revision '{}' has no release.toml in the tree",
@@ -703,7 +756,9 @@ pub async fn verify_export(
                         ));
                     }
                     if !release.file.is_empty() {
-                        let frozen = revisions_dir.join(&revision.label).join(&release.file);
+                        let frozen = revisions_dir
+                            .join(revision_dir_name(revision))
+                            .join(safe_file_name(&release.file, &mut Vec::new()));
                         match tokio::fs::try_exists(&frozen).await {
                             Ok(true) => {
                                 let on_disk = sha256_file(&frozen).await?;
@@ -809,4 +864,55 @@ async fn child_dir_names(dir: &Path) -> (Vec<String>, Option<std::io::Error>) {
     }
     out.sort();
     (out, None)
+}
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str, parent: Option<Uuid>) -> pdm_core::Folder {
+        pdm_core::Folder {
+            id: Uuid::new_v4(),
+            org_id: Uuid::nil(),
+            project_id: Uuid::nil(),
+            parent_id: parent,
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn unsafe_file_names_stay_inside_the_item_directory() {
+        let mut notes = Vec::new();
+        assert_eq!(safe_file_name("Bracket.sc", &mut notes), "Bracket.sc");
+        assert_eq!(safe_file_name("", &mut notes), "");
+        assert!(notes.is_empty());
+        assert_eq!(safe_file_name("../../etc/x.sc", &mut notes), "design.sc");
+        assert_eq!(safe_file_name("/abs/path", &mut notes), "design");
+        assert_eq!(notes.len(), 2);
+    }
+
+    #[test]
+    fn a_release_label_that_is_not_a_name_uses_the_release_id() {
+        let id = Uuid::new_v4();
+        assert_eq!(label_dir_name("A", id), "A");
+        for label in ["../../../tmp/x", "/home/x", "..", "a/b"] {
+            assert_eq!(label_dir_name(label, id), id.to_string(), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_child_sorted_before_its_parent_still_lands_under_it() {
+        let zeta = folder("Zeta", None);
+        let alpha = folder("Alpha", Some(zeta.id));
+        let mut notes = Vec::new();
+        let dirs = folder_directory_map(
+            &[alpha.clone(), zeta.clone()],
+            Path::new("/v"),
+            "P",
+            &mut notes,
+        );
+        assert_eq!(dirs[&zeta.id], Path::new("/v/P/Zeta"));
+        assert_eq!(dirs[&alpha.id], Path::new("/v/P/Zeta/Alpha"));
+        assert!(notes.is_empty(), "{notes:?}");
+    }
 }
