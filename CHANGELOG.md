@@ -30,6 +30,19 @@ Foundry PDM server. Dates are UTC.
   folder-tree export writes each part's shared-document links as `[[links]]`
   in `item.toml` and reports the documents it owns (their `files/` layout is not decided yet). The
   capability `part_documents` is listed.
+- **Remote workers: run the tools on another server or container** (issue #135). Background jobs
+  run on worker processes that claim the Postgres queue, so a worker on any machine that can reach
+  the server's Postgres and S3/MinIO store can take the heavy tools off the server box. A worker
+  names itself (`PDM_WORKER_NAME`) and claims the job kinds it lists (`PDM_WORKER_KINDS`; unset
+  claims every kind, as before): disjoint lists route each kind to one side, overlapping lists
+  share the load, and a kind no online worker lists stays queued instead of falling back silently.
+  Migration 0064 adds the `workers` registry — every worker beats into it — and the
+  System panel's new Workers card (host admins) shows each worker's name, kinds, build, host,
+  online state and running job count. The tool routing is documented in `docs/remote-workers.md`
+  (Dutchman → `cad.solidcraft`, `onshape.import`; the SolidCraft CAD CLI → analysis, previews,
+  model export, conversion and flat patterns; nesting → `laser.nest`; CamCraft jobs already run on
+  the desktop agents' pools; the ArtCraft and SolidCraft web editors run in the browser). Leases,
+  cancel, progress, retries and the audit trail work unchanged.
 - **Vault folder tree: design and pilot** (issue #84). The folder-backed vault makes the mounted
   directory tree authoritative: projects, folders and items are directories; an item is a folder
   holding a schema-versioned `item.toml` (stable id, part number, properties, tooling, links);

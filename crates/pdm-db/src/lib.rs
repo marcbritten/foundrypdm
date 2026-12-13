@@ -691,6 +691,81 @@ pub async fn set_worker_limits(
     })
 }
 
+// ── Worker registry (issue #135: remote servers / containers) ────────────
+
+/// A worker process registered in the `workers` table: the machine it runs
+/// on, the job kinds it claims (empty = every server job kind), its build and
+/// when it last beat. A worker on another server or container shows up here
+/// like any other, so the System panel can tell what runs where.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct WorkerInfo {
+    pub name: String,
+    pub kinds: Vec<String>,
+    pub build: String,
+    pub host: String,
+    pub last_seen: chrono::DateTime<chrono::Utc>,
+    pub registered_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Heartbeat: register this worker or refresh its row. `kinds` empty means the
+/// worker claims every server job kind (what a worker without a kind filter
+/// does). The row keeps the registration time, so a restart does not lose it.
+pub async fn upsert_worker(
+    pool: &PgPool,
+    name: &str,
+    kinds: &[String],
+    build: &str,
+    host: &str,
+) -> Result<(), PdmError> {
+    sqlx::query(
+        "INSERT INTO workers (name, kinds, build, host, last_seen)
+         VALUES ($1, $2, $3, $4, now())
+         ON CONFLICT (name) DO UPDATE
+            SET kinds = EXCLUDED.kinds, build = EXCLUDED.build,
+                host = EXCLUDED.host, last_seen = now()",
+    )
+    .bind(name)
+    .bind(kinds)
+    .bind(build)
+    .bind(host)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// Every registered worker, most recent heartbeat first. Rows a worker has not
+/// beaten for 30 days are pruned here; a stale worker keeps its row until
+/// then, so the panel can show it as offline with its last beat.
+pub async fn list_workers(pool: &PgPool) -> Result<Vec<WorkerInfo>, PdmError> {
+    sqlx::query("DELETE FROM workers WHERE last_seen < now() - interval '30 days'")
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    sqlx::query_as::<_, WorkerInfo>(
+        "SELECT name, kinds, build, host, last_seen, registered_at
+         FROM workers ORDER BY last_seen DESC, name",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The running jobs per worker, keyed by the name the claim stored in
+/// `jobs.locked_by`. Workers registered before a job was claimed keep an
+/// absent count until they claim one.
+pub async fn running_job_counts(pool: &PgPool) -> Result<std::collections::HashMap<String, i64>, PdmError> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT locked_by, count(*)::bigint FROM jobs
+         WHERE status = 'running' AND runner = 'server' AND locked_by <> ''
+         GROUP BY locked_by",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(rows.into_iter().collect())
+}
+
 // ── Server-wide settings (host_settings) ────────────────────────────────
 
 const HOST_GPU_POLICY: &str = "gpu_policy";
@@ -6024,9 +6099,15 @@ pub async fn enqueue_job(
 /// `running` across every worker. Anything past that stays `queued`. An
 /// advisory lock keeps two workers from both reading the same running count
 /// and starting too much work.
+///
+/// `kinds` restricts the claim to those job kinds (`None` claims every server
+/// kind): a worker configured for some kinds — a remote server or container
+/// taking the heavy ones — claims only what it lists, and the rest stay queued
+/// for the workers that list them.
 pub async fn claim_jobs(
     pool: &PgPool,
     worker_id: &str,
+    kinds: Option<&[String]>,
     limit: i64,
     max_running: i64,
 ) -> Result<Vec<Job>, PdmError> {
@@ -6055,6 +6136,7 @@ pub async fn claim_jobs(
              WHERE id IN (
                  SELECT id FROM jobs
                  WHERE status = 'queued' AND runner = 'server' AND run_after <= now()
+                   AND ($3::text[] IS NULL OR kind = ANY($3))
                  ORDER BY run_after, created_at
                  LIMIT $2
                  FOR UPDATE SKIP LOCKED
@@ -6063,6 +6145,7 @@ pub async fn claim_jobs(
     ))
     .bind(worker_id)
     .bind(room)
+    .bind(kinds)
     .fetch_all(&mut *tx)
     .await
     .map_err(PdmError::Db)?;

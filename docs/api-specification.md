@@ -74,7 +74,11 @@ Base URL in the dev image: `http://<host>:8080`.
   `solidcraft_cli` `{ present, version }`, `gpu` `{ policy }` and their own organization's
   `counts` (projects, items, files, revisions). Host admins also get `postgres`, `storage`,
   `uptime_seconds`, server-wide `counts.organizations` / `counts.users`, `pdm.releases_url`, the
-  CLI `path` and `error`, and the GPU `survey` and `error` (only their request runs it).
+  CLI `path` and `error`, the GPU `survey` and `error` (only their request runs it), and
+  `workers` — the worker registry (issue #135): one `{ name, kinds, build, host, last_seen,
+  online, running }` per worker that beat into the `workers` table, most recent beat first.
+  `kinds` empty means the worker claims every server job kind; `online` is a beat within the last
+  minute; `running` counts the jobs it holds. See [Remote workers](remote-workers.md).
   `host_details` says which. For everyone but host admins, `GET /settings/cad-cli`,
   `/settings/dutchman` and `/settings/solidcraft-web` return `path` / `dir` and `latest` as
   `null`, list only the current Dutchman channel, and make no release lookup on GitHub.

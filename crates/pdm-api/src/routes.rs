@@ -667,6 +667,35 @@ pub async fn system_info(
         }
     }
 
+    // The worker registry (issue #135): which worker processes claim jobs —
+    // including ones on another server or container — what kinds each claims
+    // and how many jobs it holds. A worker beats on every poll, so a beat
+    // older than a minute means it is not running.
+    let workers = match pdm_db::list_workers(&state.pool).await {
+        Ok(list) => {
+            let running =
+                pdm_db::running_job_counts(&state.pool).await.unwrap_or_default();
+            let now = chrono::Utc::now();
+            list.iter()
+                .map(|w| {
+                    serde_json::json!({
+                        "name": w.name,
+                        "kinds": w.kinds,
+                        "build": w.build,
+                        "host": w.host,
+                        "last_seen": w.last_seen.to_rfc3339(),
+                        "online": (now - w.last_seen).num_seconds() < 60,
+                        "running": running.get(&w.name).copied().unwrap_or(0),
+                    })
+                })
+                .collect::<Vec<_>>()
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "worker registry not read");
+            vec![]
+        }
+    };
+
     Ok(serde_json::json!({
         "host_details": true,
         "pdm": pdm,
@@ -674,6 +703,7 @@ pub async fn system_info(
         "gpu": gpu,
         "postgres": { "version": pg_version, "ok": pg_raw.is_some() },
         "storage": { "kind": storage_kind, "endpoint": storage_endpoint, "bucket": storage_bucket },
+        "workers": workers,
         "uptime_seconds": state.started_at.elapsed().as_secs(),
         "counts": {
             "organizations": orgs, "users": users,

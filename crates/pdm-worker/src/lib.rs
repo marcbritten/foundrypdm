@@ -57,6 +57,22 @@ use uuid::Uuid;
 
 use pdm_storage::BlobStore;
 
+/// The job kinds a worker can claim. `PDM_WORKER_KINDS` entries outside this
+/// list are a spelling mistake — nothing would ever claim them — so the worker
+/// says so at start. (`onshape.folder-sync` is a job kind too, but the API
+/// process runs it; no worker claims it.)
+const CLAIMABLE_KINDS: &[&str] = &[
+    "design.analyze",
+    "preview.render",
+    "preview.model",
+    "cad.convert",
+    "cad.solidcraft",
+    "sheet.flat-pattern",
+    "onshape.import",
+    "laser.nest",
+];
+const API_RUN_KINDS: &[&str] = &["onshape.folder-sync"];
+
 /// Configuration for the worker loop.
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -91,6 +107,17 @@ pub struct WorkerConfig {
     /// (`pdm_nesting::cnc_layers`), nests keep each contour's own layer through
     /// to the sheet DXF, and a part with blind features is never mirrored.
     pub router_layers: bool,
+    /// Registry name of this worker (`PDM_WORKER_NAME`; default: the `HOSTNAME`
+    /// environment variable, else `worker`). Stored in `jobs.locked_by` when a
+    /// job is claimed and in the `workers` table, so the System panel shows
+    /// which worker holds what.
+    pub name: String,
+    /// The job kinds this worker claims (`PDM_WORKER_KINDS`, comma-separated).
+    /// `None` claims every server job kind — what a worker without the
+    /// variable does. A worker on another server or container lists the kinds
+    /// it should take (the heavy ones, e.g.); the local worker lists the rest,
+    /// which is how a tool's work is offloaded away from the server box.
+    pub kinds: Option<Vec<String>>,
 }
 
 impl WorkerConfig {
@@ -118,6 +145,26 @@ impl WorkerConfig {
                 .filter(|s| !s.is_empty()),
             router_layers: std::env::var("PDM_ROUTER_LAYERS")
                 .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on")),
+            name: std::env::var("PDM_WORKER_NAME")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var("HOSTNAME")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "worker".to_string()),
+            kinds: std::env::var("PDM_WORKER_KINDS")
+                .ok()
+                .map(|s| {
+                    s.split(',')
+                        .map(|k| k.trim().to_string())
+                        .filter(|k| !k.is_empty())
+                        .collect::<Vec<String>>()
+                })
+                .filter(|k| !k.is_empty()),
         }
     }
 }
@@ -135,18 +182,53 @@ impl Worker {
 
     /// Run the worker loop until the task is cancelled (process shutdown).
     ///
-    /// Each poll reads the host's task limit. Jobs stay `queued` until a slot
-    /// under that limit is free, then run immediately — a claimed job is not
-    /// left sitting in `running` while it waits for a permit.
+    /// Each poll reads the host's task limit, beats into the worker registry
+    /// and claims queued jobs — only the kinds this worker lists, when
+    /// `PDM_WORKER_KINDS` restricts it. Jobs stay `queued` until a slot under
+    /// that limit is free, then run immediately — a claimed job is not left
+    /// sitting in `running` while it waits for a permit.
     pub async fn run_forever(&self) {
         info!(
             poll_ms = self.cfg.poll_interval.as_millis() as u64,
             batch = self.cfg.batch_size,
             concurrency = self.cfg.concurrency,
             cli = ?self.cfg.solve_cli,
+            name = %self.cfg.name,
+            kinds = ?self.cfg.kinds,
             "worker started"
         );
+        if let Some(kinds) = &self.cfg.kinds {
+            for kind in kinds {
+                if API_RUN_KINDS.contains(&kind.as_str()) {
+                    warn!(
+                        kind = %kind,
+                        "PDM_WORKER_KINDS names a kind the API process runs; no worker claims it"
+                    );
+                } else if !CLAIMABLE_KINDS.contains(&kind.as_str()) {
+                    warn!(
+                        kind = %kind,
+                        "PDM_WORKER_KINDS names an unknown kind; check the spelling (claimable kinds: {})",
+                        CLAIMABLE_KINDS.join(", ")
+                    );
+                }
+            }
+        }
+        let build = std::env::var("PDM_BUILD_TAG").unwrap_or_default();
+        let host = std::env::var("HOSTNAME").unwrap_or_default();
         loop {
+            // Heartbeat: register (or refresh) this worker so the System panel
+            // shows it. A failed beat is retried on the next poll.
+            if let Err(e) = pdm_db::upsert_worker(
+                &self.pool,
+                &self.cfg.name,
+                self.cfg.kinds.as_deref().unwrap_or(&[]),
+                &build,
+                &host,
+            )
+            .await
+            {
+                warn!(error = %e, "worker heartbeat not written");
+            }
             let limits = match pdm_db::get_worker_limits(&self.pool).await {
                 Ok(l) => l,
                 Err(e) => {
@@ -176,7 +258,14 @@ impl Worker {
                 }
                 Err(e) => warn!(error = %e, "agent job leases not settled"),
             }
-            let claimed = match pdm_db::claim_jobs(&self.pool, "inline", cfg.batch_size, max_tasks).await
+            let claimed = match pdm_db::claim_jobs(
+                &self.pool,
+                &self.cfg.name,
+                self.cfg.kinds.as_deref(),
+                cfg.batch_size,
+                max_tasks,
+            )
+            .await
             {
                 Ok(j) => j,
                 Err(e) => {
@@ -3106,6 +3195,8 @@ exit 4
             dutchman_timeout: Duration::from_secs(120),
             sparrow_cli: None,
             router_layers: false,
+            name: "test-worker".to_string(),
+            kinds: None,
         }
     }
 

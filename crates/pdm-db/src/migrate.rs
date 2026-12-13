@@ -66,6 +66,7 @@ const MIGRATION_0060: &str = include_str!("../migrations/0060_model_preview.sql"
 const MIGRATION_0061: &str = include_str!("../migrations/0061_part_documents.sql");
 const MIGRATION_0062: &str = include_str!("../migrations/0062_tool_settings.sql");
 const MIGRATION_0063: &str = include_str!("../migrations/0063_router_programs.sql");
+const MIGRATION_0064: &str = include_str!("../migrations/0064_worker_registry.sql");
 
 pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
@@ -154,6 +155,7 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
         (61, MIGRATION_0061),
         (62, MIGRATION_0062),
         (63, MIGRATION_0063),
+        (64, MIGRATION_0064),
     ];
     for (version, sql) in migrations {
         if !applied.contains(version) {
