@@ -1540,10 +1540,17 @@ pub async fn get_nest_defaults(
 pub async fn save_nest_defaults(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
-    Json(body): Json<pdm_core::NestDefaults>,
+    Json(mut body): Json<pdm_core::NestDefaults>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_admin(&authed)?;
     let org = require_org(&authed);
+    // The portal form has no mounting-hole fields: a save without them keeps the saved ones
+    // rather than wiping the shop's values.
+    if body.mount_holes.is_none() {
+        body.mount_holes = pdm_db::get_org_nest_defaults(&state.pool, org)
+            .await?
+            .and_then(|d| d.mount_holes);
+    }
     pdm_db::set_org_nest_defaults(&state.pool, org, &body).await?;
     Ok(serde_json::json!({ "defaults": body }).into())
 }

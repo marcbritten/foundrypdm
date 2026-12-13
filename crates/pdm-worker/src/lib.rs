@@ -969,7 +969,7 @@ async fn run_laser_nest(
         match serde_json::from_value::<pdm_nesting::mount::MountHoleSettings>(v.clone()) {
             Ok(s) if s.validate().is_empty() => mount_settings = Some(s),
             Ok(s) => debug!(nest = %nest_id, "mounting holes skipped: incomplete settings ({:?})", s.validate()),
-            Err(e) => debug!(nest = %nest_id, "mounting holes skipped: bad mount_holes settings: {e}"),
+            Err(e) => warn!(nest = %nest_id, "mounting holes skipped: bad mountHoles settings: {e}"),
         }
     }
     if matches!(nest.status.as_str(), "completed" | "cancelled") {

@@ -238,6 +238,9 @@ pub fn place_mount_holes(
         Point::new(x0, y1),
     ];
     for c in corners {
+        if holes.len() >= max_holes {
+            break;
+        }
         let best = cand
             .iter()
             .copied()
@@ -513,6 +516,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_most_holes_caps_the_corner_seeds_too() {
+        let (parts, pos) = centred();
+        let lay = layout(&parts, &pos);
+        let s = MountHoleSettings {
+            min_holes: 1,
+            max_holes: 2,
+            ..settings()
+        };
+        let placed = place_mount_holes(&lay, &parts, (400.0, 300.0), &s);
+        assert_eq!(placed.holes.len(), 2, "{:?}", placed.note);
     }
 
     #[test]
