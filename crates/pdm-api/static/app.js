@@ -2136,7 +2136,7 @@ function pickIcon(name, current, host){
 }
 const NAV_MENU = { items: null, close_others: false, loaded: false, iconIndex: null };
 const DETAIL = { id:null, tab:"overview", data:null, revs:[], comments:[], props:[], cmp:new Set(),
-  pvSeq:null, folderCache:null };
+  pvSeq:null, folderCache:null, docs:[] };
 const TOOL = { id:null, tab:"general", data:null, cutting:[], docs:[] };
 
 async function render(skeleton){
@@ -2340,6 +2340,8 @@ function feedIcon(action){
     "item.created":"ic-plus", "item.updated":"ic-plus", "item.archived":"ic-warning",
     "item.unarchived":"ic-warning", "item.deleted":"ic-warning",
     "item.property_set":"ic-plus", "item.property_deleted":"ic-warning",
+    "item.document_added":"ic-plus", "item.document_linked":"ic-plus",
+    "item.document_deleted":"ic-warning", "item.document_unlinked":"ic-warning",
   };
   return m[action] || "ic-activity";
 }
@@ -2358,6 +2360,8 @@ const EVENT_LABELS = {
   "item.comment":"commented on {t}",
   "item.archived":"archived {t}", "item.unarchived":"unarchived {t}", "item.deleted":"deleted {t}",
   "item.property_set":"changed a property of {t}", "item.property_deleted":"deleted a property of {t}",
+  "item.document_added":"added a document to {t}", "item.document_deleted":"deleted a document of {t}",
+  "item.document_linked":"linked a document to {t}", "item.document_unlinked":"unlinked a document from {t}",
   "item.sheet_metal":"changed the sheet-metal settings of {t}",
   "item.flat_pattern":"attached a flat pattern to {t}",
   "item.flat_pattern_generate":"requested a flat pattern for {t}",
@@ -9213,6 +9217,7 @@ function detailTabs(){
     ["overview", "Overview"],
     ["preview", "Preview"],
     ["versions", "Versions", vs || null],
+    ["files", "Files", (DETAIL.docs || []).length || null],
     ["revisions", "Revisions", (DETAIL.revs || []).length || null],
     ["mfg", "Sheet metal"],
     ["whereused", "Where used", DETAIL.whereUsedCount || null],
@@ -9481,11 +9486,12 @@ async function regenerateVersionPreview(vid,button){
 async function viewDetail(v){
   const id = ROUTE.id;
   if (!PROJECTS.length || !USERS.length) await loadCommon();
-  const [d, revs, coms, used] = await Promise.all([
+  const [d, revs, coms, used, docs] = await Promise.all([
     api("GET", "/items/" + id),
     api("GET", "/items/" + id + "/revisions").catch(() => ({ revisions: [] })),
     api("GET", "/items/" + id + "/comments").catch(() => ({ comments: [] })),
-    api("GET", "/items/" + id + "/where-used").catch(e => ({ error: e.message }))
+    api("GET", "/items/" + id + "/where-used").catch(e => ({ error: e.message })),
+    api("GET", "/items/" + id + "/documents").catch(() => ({ documents: [] }))
   ]);
   DETAIL.id = id;
   DETAIL.data = d;
@@ -9493,6 +9499,7 @@ async function viewDetail(v){
   DETAIL.comments = coms.comments || [];
   DETAIL.whereUsed = used;
   DETAIL.whereUsedCount = whereUsedCount(used);
+  DETAIL.docs = docs.documents || [];
   DETAIL.folderCache = null;
   if (ROUTE._tab){ DETAIL.tab = ROUTE._tab; delete ROUTE._tab; }
   const it = d.item, head = d.head_version, lock = d.lock;
@@ -9618,6 +9625,7 @@ async function renderDetailTab(){
   if (t === "overview" || !detailTabs().some(x => x[0] === t)) await tabOverview(box);
   else if (t === "preview") await tabPreview(box);
   else if (t === "versions") await tabVersions(box);
+  else if (t === "files") tabFiles(box);
   else if (t === "revisions") tabRevisions(box);
   else if (t === "comments") tabComments(box);
   else if (t === "activity") await tabActivity(box);
@@ -9630,7 +9638,8 @@ async function renderDetailTab(){
 function whereUsedCount(used){
   const w = used && used.where_used;
   if (!w) return null;
-  const lists = [w.nc_programs || [], w.nests || [], w.production_jobs || [], w.assemblies || []];
+  const lists = [w.nc_programs || [], w.nests || [], w.production_jobs || [],
+    w.assemblies || [], w.document_parts || []];
   const n = lists.reduce((sum, l) => sum + l.length, 0);
   if (!n) return null;
   return lists.some(l => l.length >= used.limit) ? n + "+" : n;
@@ -9665,7 +9674,8 @@ function tabWhereUsed(box){
   const head = DETAIL.data.head_version, w = used.where_used;
   const rows = whereUsedRows(w, head ? head.seq : null);
   const asm = w.assemblies || [];
-  if (!rows.length && !asm.length){
+  const docParts = w.document_parts || [];
+  if (!rows.length && !asm.length && !docParts.length){
     box.innerHTML = "<div class='empty'>No NC program, nest or production job uses this item yet. " +
       "Make NC programs and production jobs on the Manufacturing page, and nests on the Nesting page.</div>";
     return;
@@ -9692,6 +9702,18 @@ function tabWhereUsed(box){
         "<td>v" + esc(a.version) + "</td></tr>").join("") +
       "</tbody></table>" +
       (asm.length >= used.limit ? "<div class='dim' style='margin-top:8px'>The list shows its first " + used.limit + " assemblies.</div>" : "");
+  }
+  if (docParts.length){
+    // The parts that use this item as a document: the part it belongs to, and the parts that
+    // link to it as a shared document (issue #83).
+    html += "<h3 class='sec'>Documents</h3>" +
+      "<table><thead><tr><th>Part</th><th>Relation</th></tr></thead><tbody>" +
+      docParts.map(p => "<tr><td><a href='#/items/" + esc(p.item_id) + "'>" + esc(p.part_number || "Open the part") + "</a>" +
+        (p.description ? " <span class='dim'>" + esc(p.description) + "</span>" : "") + "</td>" +
+        "<td>" + (p.owned ? "Owns this document" : "Links to this document" +
+          (p.role && p.role !== "document" ? " · " + esc(p.role) : "")) + "</td></tr>").join("") +
+      "</tbody></table>" +
+      (docParts.length >= used.limit ? "<div class='dim' style='margin-top:8px'>The list shows its first " + used.limit + " parts.</div>" : "");
   }
   box.innerHTML = html;
 }
@@ -10586,6 +10608,210 @@ async function quickPreview(itemId){
   if (sel) sel.focus(); else x.focus();
 }
 
+// ── files tab (issue #83): the documents a part owns and the shared documents linked to it ──
+// An owned document is stored under the part: it is an item of its own (its versions, its
+// preview, its own page) that this list shows, and it goes with the part when the part is
+// deleted. A shared document is kept in one managed place and linked by its id, so moving the
+// document keeps the link working, and its where-used lists every part that links to it. A
+// release of the part pins the exact version of every document of this list.
+function filesRowsHtml(docs, canEdit){
+  return docs.map(doc => {
+    const name = doc.filename || "(no file)";
+    const verTxt = doc.head_version_id
+      ? "v" + doc.head_seq + " · " + doc.versions + (doc.versions === 1 ? " version" : " versions")
+      : "<span class='dim'>no version yet</span>";
+    const source = doc.owned
+      ? "<span class='badge'>Owned</span>"
+      : "<span class='dim'>Shared" +
+        (doc.role && doc.role !== "document" ? " · " + esc(doc.role) : "") + "</span>";
+    const acts = [];
+    if (doc.head_version_id) acts.push("<button class='small' data-fpreview='" + doc.document_id + "'>Preview</button>");
+    if (canEdit) acts.push("<button class='small' data-fnew='" + doc.document_id + "'>New version</button>");
+    if (canEdit && doc.owned) acts.push("<button class='small' data-fdel='" + doc.document_id + "'>Delete</button>");
+    if (canEdit && !doc.owned) acts.push("<button class='small' data-funlink='" + doc.document_id + "'>Unlink</button>");
+    return "<tr>" +
+      "<td><a href='#/items/" + doc.document_id + "'>" + esc(name) + "</a>" +
+        "<div class='dim mono' style='font-size:var(--fs-sm)'>" + esc(doc.part_number) + "</div></td>" +
+      "<td>" + kindBadge(doc.mime_type, name) + "</td>" +
+      "<td>" + source + "</td>" +
+      "<td>" + verTxt + "</td>" +
+      "<td class='muted'>" + (doc.head_committed_at ? fmtTime(doc.head_committed_at) : "—") + "</td>" +
+      "<td style='white-space:nowrap'>" + acts.join(" ") + "</td></tr>";
+  }).join("");
+}
+function tabFiles(box){
+  const docs = DETAIL.docs || [];
+  const canEdit = isRole("editor");
+  box.innerHTML =
+    (canEdit ?
+      "<div class='row' style='margin-bottom:10px'>" +
+        "<button class='small primary' id='fup'>⬆ Upload document</button>" +
+        "<button class='small' id='flink'>Link shared document…</button>" +
+        "<input type='file' id='ffile' class='hidden'>" +
+      "</div>" : "") +
+    (docs.length ?
+      "<table><thead><tr><th>Document</th><th>Type</th><th>Source</th><th>Versions</th>" +
+      "<th>Updated</th><th></th></tr></thead><tbody>" + filesRowsHtml(docs, canEdit) + "</tbody></table>" +
+      "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>A document the part owns is stored under the part and goes with it. " +
+      "A shared document is kept in one place and linked by its id: moving it keeps every link working. " +
+      "Releasing the part pins the exact version of every document of this list.</div>" :
+      "<div class='empty'>No documents yet. " +
+      (canEdit ? "Upload a document the part owns (a datasheet, a drawing, a certificate), or link a shared document kept elsewhere."
+               : "This part has no documents yet.") + "</div>");
+  if (!canEdit) return;
+  $("fup").onclick = () => $("ffile").click();
+  $("ffile").onchange = async e => {
+    const file = e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    const row = uploadPanel().add(DETAIL.data.item.part_number + ": " + file.name);
+    try {
+      const up = await uploadBlob(file, (a, b) => row.progress(a, b));
+      await api("POST", "/items/" + DETAIL.id + "/documents", {
+        filename: file.name, sha256: up.blob.sha256, mime_type: file.type || null,
+      });
+      row.done("Document uploaded");
+      ALLITEMS = []; ALLITEMS_AT = 0;
+      CUR_RELOAD && CUR_RELOAD();
+    } catch(err){ row.fail("Not uploaded: " + err.message); }
+  };
+  $("flink").onclick = async () => {
+    const pick = await linkDocumentDialog();
+    if (!pick) return;
+    try {
+      await api("POST", "/items/" + DETAIL.id + "/document-links",
+        { document_id: pick.document_id, role: pick.role });
+      toast("Document linked", "ok");
+      CUR_RELOAD && CUR_RELOAD();
+    } catch(e){ toast("Could not link the document: " + e.message, "err"); }
+  };
+  box.querySelectorAll("[data-fpreview]").forEach(b =>
+    b.addEventListener("click", () => quickPreview(b.dataset.fpreview)));
+  box.querySelectorAll("[data-fnew]").forEach(b =>
+    b.addEventListener("click", () => newDocumentVersion(b.dataset.fnew)));
+  box.querySelectorAll("[data-fdel]").forEach(b =>
+    b.addEventListener("click", () => deleteOwnedDocument(b.dataset.fdel)));
+  box.querySelectorAll("[data-funlink]").forEach(b =>
+    b.addEventListener("click", () => unlinkSharedDocument(b.dataset.funlink)));
+}
+// A new version of a document: upload, then check in on top of the version this list shows.
+// The document is an item like any other, so the same check-in flow serves it.
+async function newDocumentVersion(documentId){
+  const doc = (DETAIL.docs || []).find(x => x.document_id === documentId);
+  if (!doc) return;
+  const inp = document.createElement("input");
+  inp.type = "file";
+  inp.onchange = async () => {
+    const file = inp.files[0];
+    if (!file) return;
+    const row = uploadPanel().add(doc.part_number + ": " + file.name);
+    try {
+      const base = doc.head_version_id ? doc.head_seq : null;
+      const r = await commitVersion(documentId, base, await uploadBlob(file, (a, b) => row.progress(a, b)),
+        { commit_message: "" });
+      row.done("Checked in as v" + r.version.seq);
+      CUR_RELOAD && CUR_RELOAD();
+    } catch(err){ row.fail("Not checked in: " + err.message); }
+  };
+  inp.click();
+}
+async function deleteOwnedDocument(documentId){
+  const doc = (DETAIL.docs || []).find(x => x.document_id === documentId);
+  const name = doc ? doc.filename || doc.part_number : documentId;
+  const f = await openModal("Delete document", [], { label: "Delete", danger: true },
+    "<div class='modal-note' style='margin-bottom:10px'>Delete “" + esc(name) + "” from this part? " +
+    "The document and its versions go with it. Releases that pinned it keep their recorded version " +
+    "and hash, but the document can no longer be opened.</div>");
+  if (!f) return;
+  try {
+    await api("DELETE", "/items/" + DETAIL.id + "/documents/" + documentId);
+    toast("Document deleted", "ok");
+    CUR_RELOAD && CUR_RELOAD();
+  } catch(e){ toast("Could not delete the document: " + e.message, "err"); }
+}
+async function unlinkSharedDocument(documentId){
+  const doc = (DETAIL.docs || []).find(x => x.document_id === documentId);
+  const name = doc ? doc.filename || doc.part_number : documentId;
+  const f = await openModal("Unlink document", [], { label: "Unlink", danger: true },
+    "<div class='modal-note' style='margin-bottom:10px'>Unlink “" + esc(name) + "” from this part? " +
+    "The document stays where it is; the other parts that link to it are untouched.</div>");
+  if (!f) return;
+  try {
+    await api("DELETE", "/items/" + DETAIL.id + "/document-links/" + documentId);
+    toast("Document unlinked", "ok");
+    CUR_RELOAD && CUR_RELOAD();
+  } catch(e){ toast("Could not unlink the document: " + e.message, "err"); }
+}
+// The "Link shared document" dialog: search items by part number or description, pick one,
+// and say what it is to the part. The link names the document by its id, so a later move of
+// the document keeps the link working. Resolves to { document_id, role } or null.
+function linkDocumentDialog(){
+  return new Promise(resolve => {
+    const opener = document.activeElement;
+    let picked = null;
+    const wrap = document.createElement("dialog");
+    wrap.className = "modal-backdrop";
+    const win = document.createElement("div");
+    win.className = "modal";
+    win.innerHTML =
+      "<div class='modal-head'><h3>Link shared document</h3>" +
+      "<button type='button' class='modal-x' aria-label='Close'>✕</button></div>" +
+      "<div class='modal-body'>" +
+      "<div class='modal-note' style='margin-bottom:10px'>A shared document is kept in one place and linked from parts by its id. " +
+      "Search for the document item (a part number or a description), then link it.</div>" +
+      "<div class='row'><input id='ldq' style='flex:1' placeholder='part number or description…'>" +
+      "<button type='button' class='small' id='ldsearch'>Search</button></div>" +
+      "<div id='ldres' style='max-height:240px;overflow:auto;margin:10px 0'></div>" +
+      "<div class='row'><label class='dim' for='ldrole'>Role</label>" +
+      "<input id='ldrole' style='flex:1' value='document' placeholder='datasheet, drawing, certificate…'></div>" +
+      "</div>" +
+      "<div class='modal-foot'><button type='button' class='small' id='ldcancel'>Cancel</button>" +
+      "<button type='button' class='small primary' id='ldok' disabled>Link</button></div>";
+    wrap.appendChild(win);
+    document.body.appendChild(wrap);
+    const shut = v => {
+      if (wrap.open && wrap.close) wrap.close();
+      wrap.remove();
+      if (opener && opener.isConnected && opener.focus) opener.focus();
+      resolve(v);
+    };
+    win.querySelector(".modal-x").onclick = () => shut(null);
+    $("ldcancel").onclick = () => shut(null);
+    wrap.addEventListener("cancel", e => { e.preventDefault(); shut(null); });
+    const run = async () => {
+      const t = $("ldq").value.trim();
+      if (!t) return;
+      $("ldres").innerHTML = "<div class='skel'><span class='spinner'></span> searching…</div>";
+      try {
+        const d = await api("GET", "/search?q=" + encodeURIComponent(t) + "&limit=20");
+        const items = d.results || [];
+        picked = null;
+        $("ldok").disabled = true;
+        $("ldres").innerHTML = items.length ?
+          items.map(it =>
+            "<label class='row' style='gap:8px;padding:4px 0;border-bottom:1px solid var(--line)'>" +
+            "<input type='radio' name='ldpick' value='" + it.id + "'>" +
+            "<span><b>" + esc(it.part_number) + "</b> " + esc(it.description || "") +
+            " <span class='dim'>" + esc(it.classification || "") + "</span></span></label>").join("") :
+          "<div class='dim'>Nothing matches “" + esc(t) + "”. Documents a part owns are not listed here: " +
+          "link a document item that no part owns.</div>";
+        $("ldres").querySelectorAll("input[name=ldpick]").forEach(r =>
+          r.addEventListener("change", () => { picked = r.value; $("ldok").disabled = false; }));
+      } catch(e){ $("ldres").innerHTML = "<div class='errbox'>" + esc(e.message) + "</div>"; }
+    };
+    $("ldsearch").onclick = run;
+    $("ldq").addEventListener("keydown", e => { if (e.key === "Enter") run(); });
+    $("ldok").onclick = () => {
+      if (!picked) return;
+      const role = $("ldrole").value.trim() || "document";
+      shut({ document_id: picked, role });
+    };
+    if (typeof wrap.showModal === "function") wrap.showModal();
+    else wrap.setAttribute("open", "");
+    $("ldq").focus();
+  });
+}
+
 // ── versions tab ──
 async function tabVersions(box){
   const d = DETAIL.data, vs = d.versions || [], head = d.head_version;
@@ -10753,11 +10979,21 @@ async function releaseItemNow(){
   // Say exactly which version is released; the server releases the head at that moment.
   const lock = DETAIL.data.lock;
   const unresolved = await unresolvedWarningHTML(head);
+  // The documents the release also pins (issue #83): every document of the part at its head
+  // version now. The server pins them in the same transaction as the revision.
+  const docs = DETAIL.docs || [];
+  const docsNote = docs.length ?
+    "<div class='modal-note' style='margin-bottom:10px'>The release also pins " +
+    docs.length + (docs.length === 1 ? " document" : " documents") + ": " +
+    docs.map(x => "<span class='mono'>" + esc(x.filename || x.part_number) + "</span> v" +
+      (x.head_seq == null ? "?" : x.head_seq) + (x.owned ? "" : " (shared)") +
+      (x.head_version_id ? "" : " — no version yet, not pinned")).join(", ") +
+    ". Later versions and moves never change this release.</div>" : "";
   const prelim = (DETAIL.revs || []).find(r => r.version_id === head.id && releaseKindOf(r) === "preliminary");
   const kindNote = (prelim ? "<br>v" + esc(head.seq) + " has preliminary release " + esc(prelim.label) +
     ". A production release of v" + esc(head.seq) + " is possible." : "") +
     "<br>A preliminary release sends v" + esc(head.seq) + " out for approval. It gets the next P label and does not mark the item released.";
-  const note = unresolved + "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
+  const note = unresolved + docsNote + "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
     esc(head.author_name || "someone") + " at " + clockTime(head.committed_at) + "." +
     (lock ? "<br><span style='color:var(--warn)'>This item is " + esc(lockSummary(lock)) +
       ". If a newer version is checked in first, this release stops so you can look at it.</span>" : "") +
@@ -10825,6 +11061,18 @@ function revisionValuesCell(r){
   if (!r || r.snapshot == null) return "<span class='dim'>not recorded</span>";
   return "<details><summary>Show values</summary>" + snapshotTable(r.snapshot) + "</details>";
 }
+// The Documents cell of a revision: the documents the release pinned (issue #83) — every
+// document of the part at its exact version. Releases made before part documents pin none.
+function revisionDocumentsCell(r){
+  const ds = (r && r.documents) || [];
+  if (!ds.length) return "<span class='dim'>—</span>";
+  return "<details><summary>" + ds.length + " pinned</summary><table class='snapshot'><tbody>" +
+    ds.map(x => "<tr><td class='muted'>" + esc(x.role || "document") + "</td>" +
+      "<td><span class='mono'>" + esc(x.part_number) + "</span>" +
+      (x.shared ? " <span class='dim'>shared</span>" : "") + "</td>" +
+      "<td>" + esc(x.filename || "") + " <span class='dim'>v" + esc(x.seq) + "</span></td></tr>").join("") +
+    "</tbody></table></details>";
+}
 
 // The Release kind cell: Production, or Preliminary for a release that was sent out for approval.
 function revisionKindCell(r){
@@ -10883,7 +11131,7 @@ function tabRevisions(box){
   const revs = DETAIL.revs, vs = DETAIL.data.versions || [];
   const byId = {}; vs.forEach(v => byId[v.id] = v);
   box.innerHTML = revs.length ?
-    "<table><thead><tr><th>Revision</th><th>Release kind</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>Values</th><th>File</th></tr></thead><tbody>" +
+    "<table><thead><tr><th>Revision</th><th>Release kind</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>Values</th><th>Documents</th><th>File</th></tr></thead><tbody>" +
     revs.map(r => {
       const vv = byId[r.version_id];
       return "<tr>" +
@@ -10896,12 +11144,14 @@ function tabRevisions(box){
       "<td class='muted' title='" + fmtDate(r.released_at) + "'>" + fmtTime(r.released_at) + "</td>" +
       "<td class='muted'>" + esc(r.release_note || "") + "</td>" +
       "<td>" + revisionValuesCell(r) + "</td>" +
+      "<td>" + revisionDocumentsCell(r) + "</td>" +
       "<td>" + (canPromote(r, revs) ? "<button class='small' data-revision-promote='" + esc(r.id) + "'>Release as production</button> " : "") +
       (vv ? "<button class='small' data-revision-download='" + esc(r.id) + "'>Download</button>" : "") + "</td></tr>";
     }).join("") +
     "</tbody></table>" +
     "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>A revision is a label that a release puts on one version. " +
-    "It never changes, and a release never overwrites a version. Each release keeps the part number, description and properties that it released. " +
+    "It never changes, and a release never overwrites a version. Each release keeps the part number, description and properties that it released, " +
+    "and pins the exact version of every document of the part. " +
     "A preliminary release (P1, P2 and so on) sends a version out for approval. It does not mark the item released.</div>" :
     "<div class='empty'>No revisions yet. Use “Release revision” in the header to release the current version " +
     "(production labels go A, B, C, preliminary labels go P1, P2, P3).</div>";

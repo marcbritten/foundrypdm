@@ -142,7 +142,7 @@ test("canPromote allows a preliminary release with no production release on its 
 
 function tabHarness(revs, opts){
   const o = opts || {};
-  const ctx = loadFunctions(["releaseKindOf", "revisionKindCell", "canPromote", "tabRevisions", "sourceFilename", "revisionValuesCell", "snapshotTable"], {
+  const ctx = loadFunctions(["releaseKindOf", "revisionKindCell", "canPromote", "tabRevisions", "sourceFilename", "revisionValuesCell", "revisionDocumentsCell", "snapshotTable"], {
     DETAIL: { id: "item", revs, data: { item: { part_number: "P1" }, versions: VERSIONS, head_version: { id: "v3", seq: 3 } } },
     isRole: () => o.editor !== false,
     esc: String, kindBadge: () => "", fmtDate: () => "", fmtTime: () => "", UMAP: {},

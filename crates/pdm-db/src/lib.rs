@@ -2677,7 +2677,8 @@ pub async fn list_project_releases(
            JOIN files f ON f.id = v.file_id
            JOIN file_blobs b ON b.id = v.blob_id
            LEFT JOIN users u ON u.id = r.released_by
-          WHERE i.org_id = $1 AND i.project_id = $2 AND ($3 OR i.archived_at IS NULL)
+          WHERE i.org_id = $1 AND i.project_id = $2 AND i.document_of IS NULL
+            AND ($3 OR i.archived_at IS NULL)
           ORDER BY i.part_number, i.id, r.released_at DESC, length(r.label) DESC, r.label DESC",
     )
     .bind(org_id)
@@ -3345,7 +3346,12 @@ pub async fn list_items_paginated(
     };
 
     // Build the WHERE clause, binding values in placeholder order ($1 = org_id).
-    let mut where_clauses: Vec<String> = vec!["i.org_id = $1".to_string()];
+    let mut where_clauses: Vec<String> = vec![
+        "i.org_id = $1".to_string(),
+        // Documents a part owns are browsed from the part's file list, not the item lists
+        // (issue #83). They stay reachable by id.
+        "AND i.document_of IS NULL".to_string(),
+    ];
     let mut param: i32 = 2;
 
     if project_id.is_some() {
@@ -3883,7 +3889,7 @@ pub async fn search_items(
     };
     let sql = format!(
         "{ITEM_SUMMARY_COLUMNS}
-         WHERE i.org_id = $1 AND (
+         WHERE i.org_id = $1 AND i.document_of IS NULL AND (
              i.search_tsv @@ plainto_tsquery('english', $2)
              OR i.part_number ILIKE '%' || $2 || '%'
              OR i.description ILIKE '%' || $2 || '%'
@@ -3988,6 +3994,12 @@ pub async fn delete_item(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Item, 
                 "a version of this item is used by another item: delete that item first",
             ));
         }
+        Err(e) if is_release_document_violation(&e) => {
+            return Err(PdmError::conflict_because(
+                "version_in_use",
+                "a version of this item is pinned by a release; the release keeps it",
+            ));
+        }
         Err(e) => return Err(PdmError::Db(e)),
     };
     if res.rows_affected() == 0 {
@@ -4001,6 +4013,13 @@ pub async fn delete_item(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Item, 
 fn is_version_reference_violation(err: &sqlx::Error) -> bool {
     err.as_database_error().and_then(|db| db.constraint())
         == Some("version_references_to_version_id_fkey")
+}
+
+/// Is `err` the refusal to delete a version that a release pinned (issue #83)? Like the version
+/// reference check it is deferred, so it fails at commit; the constraint name tells it apart.
+fn is_release_document_violation(err: &sqlx::Error) -> bool {
+    err.as_database_error().and_then(|db| db.constraint())
+        == Some("release_documents_version_id_fkey")
 }
 
 // ── Lifecycle state machine ──────────────────────────────────────────────
@@ -5605,7 +5624,8 @@ pub async fn home_dashboard(
     let mine_json = serde_json::json!([user_id]);
 
     let items: i64 = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*)::bigint FROM items WHERE org_id = $1 AND archived_at IS NULL",
+        "SELECT count(*)::bigint FROM items
+          WHERE org_id = $1 AND archived_at IS NULL AND document_of IS NULL",
     )
     .bind(org_id)
     .fetch_one(pool)
@@ -5655,7 +5675,8 @@ pub async fn home_dashboard(
     .map_err(PdmError::Db)?;
 
     let released_items: i64 = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*)::bigint FROM items WHERE org_id = $1 AND lifecycle_state = 'released'",
+        "SELECT count(*)::bigint FROM items
+          WHERE org_id = $1 AND lifecycle_state = 'released' AND document_of IS NULL",
     )
     .bind(org_id)
     .fetch_one(pool)
@@ -6558,6 +6579,9 @@ async fn release_revision_in(
         .await
         .map_err(PdmError::Db)?;
     }
+    // The release also pins the part's documents (issue #83): every document it owns or links,
+    // at the head version each had at this moment. Later versions and moves never touch it.
+    pin_release_documents(&mut *tx, org_id, revision.id, item_id).await?;
     Ok(revision)
 }
 
@@ -8434,6 +8458,20 @@ pub struct WhereUsed {
     pub production_jobs: Vec<WhereUsedJob>,
     /// The items whose newest version uses a version of this item.
     pub assemblies: Vec<WhereUsedAssembly>,
+    /// The parts that use this item as a document: the part it belongs to (issue #83 owned
+    /// documents) and the parts that link to it as a shared document.
+    pub document_parts: Vec<WhereUsedDocument>,
+}
+
+/// A part that uses an item as a document (issue #83): it owns the document (`owned`, the part
+/// it belongs to) or links to it as a shared document (`role` is the link's role).
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct WhereUsedDocument {
+    pub item_id: Uuid,
+    pub part_number: String,
+    pub description: String,
+    pub owned: bool,
+    pub role: String,
 }
 
 /// An item whose newest version uses a version of the item. `version` is that version's `seq`.
@@ -8544,11 +8582,13 @@ pub async fn where_used(pool: &PgPool, org_id: Uuid, item_id: Uuid) -> Result<Wh
     .await
     .map_err(PdmError::Db)?;
     let assemblies = where_used_assemblies(pool, org_id, item_id).await?;
+    let document_parts = document_where_used(pool, org_id, item_id).await?;
     Ok(WhereUsed {
         nc_programs,
         nests,
         production_jobs,
         assemblies,
+        document_parts,
     })
 }
 
@@ -8582,6 +8622,401 @@ pub async fn where_used_assemblies(
     .fetch_all(pool)
     .await
     .map_err(PdmError::Db)
+}
+
+/// The parts that use `item_id` as a document (issue #83): the part the document belongs to
+/// (`owned`, from `items.document_of`) and the parts that link to it as a shared document
+/// (`document_links`). Ordered by part number, like the other where-used lists.
+pub async fn document_where_used(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+) -> Result<Vec<WhereUsedDocument>, PdmError> {
+    sqlx::query_as::<_, WhereUsedDocument>(
+        "SELECT p.id AS item_id, p.part_number, p.description, true AS owned, 'owned' AS role
+           FROM items p
+          WHERE p.org_id = $1 AND p.document_of = $2
+          UNION ALL
+          SELECT p.id, p.part_number, p.description, false, l.role
+            FROM document_links l
+            JOIN items p ON p.id = l.item_id
+           WHERE l.org_id = $1 AND l.document_id = $2
+           ORDER BY part_number, item_id
+           LIMIT $3",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .bind(WHERE_USED_LIMIT)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+// ── Part documents (issue #83) ───────────────────────────────────────────
+//
+// A part's documents are of two kinds. An **owned** document is an item stored under the part
+// (`items.document_of`): it is hidden from the item lists, browsed from the part's file list and
+// deleted with the part. A **shared** document is a regular item kept in one managed place;
+// parts link to it by its id (`document_links`), so moving it keeps every link working. A
+// release pins the exact version of every document of the released part (`release_documents`).
+
+/// One document in a part's file list: owned or shared, with the head version of its file.
+/// `head_version_id` is null while the document has no version yet.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct PartDocument {
+    pub document_id: Uuid,
+    pub part_number: String,
+    pub description: String,
+    pub classification: String,
+    /// True when the part owns the document, false when it links to a shared one.
+    pub owned: bool,
+    /// The link's role for a shared document; "owned" for an owned one.
+    pub role: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub head_version_id: Option<Uuid>,
+    pub head_seq: Option<i32>,
+    pub head_committed_at: Option<DateTime<Utc>>,
+    pub head_sha256: Option<String>,
+    /// How many versions the document has.
+    pub versions: i64,
+}
+
+/// The documents of `item_id`: the ones it owns and the shared ones linked to it, owned first,
+/// then by part number. Archived documents are left out. `head_version_id` is null while the
+/// document has no version yet.
+pub async fn list_part_documents(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+) -> Result<Vec<PartDocument>, PdmError> {
+    // One shape for both halves of the union: the document, its file's head version and how
+    // many versions the file has. Owned documents are marked with their role; shared ones carry
+    // the link's role.
+    const HEADS: &str = "COALESCE(f.filename, '') AS filename, COALESCE(f.mime_type, '') AS mime_type, \
+         hv.id AS head_version_id, hv.seq AS head_seq, hv.committed_at AS head_committed_at, \
+         b.sha256 AS head_sha256, \
+         (SELECT count(*) FROM file_versions v WHERE v.file_id = f.id)::bigint AS versions";
+    const JOINS: &str = "LEFT JOIN files f ON f.item_id = d.id \
+         LEFT JOIN LATERAL ( \
+             SELECT id, seq, committed_at, blob_id FROM file_versions v \
+              WHERE v.file_id = f.id ORDER BY v.seq DESC LIMIT 1 \
+         ) hv ON true \
+         LEFT JOIN file_blobs b ON b.id = hv.blob_id";
+    let sql = format!(
+        "SELECT d.id AS document_id, d.part_number, d.description, d.classification, \
+                 true AS owned, 'owned' AS role, {HEADS} \
+           FROM items d {JOINS} \
+          WHERE d.org_id = $1 AND d.document_of = $2 AND d.archived_at IS NULL \
+        UNION ALL \
+        SELECT d.id, d.part_number, d.description, d.classification, \
+                 false, l.role, {HEADS} \
+           FROM document_links l \
+           JOIN items d ON d.id = l.document_id {JOINS} \
+          WHERE l.org_id = $1 AND l.item_id = $2 AND d.archived_at IS NULL \
+          ORDER BY owned DESC, part_number, document_id",
+    );
+    sqlx::query_as::<_, PartDocument>(&sql)
+        .bind(org_id)
+        .bind(item_id)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Create a document a part owns (issue #83): the document item, its file record and its first
+/// version, in one transaction. The document is stored under the part (`document_of`), in the
+/// part's project and folder, with the part number the caller allocated. `blob_id` is the
+/// uploaded bytes; the caller verified they exist before this call. NotFound when the part is
+/// not the organization's.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_owned_document(
+    pool: &PgPool,
+    org_id: Uuid,
+    part_id: Uuid,
+    user_id: Uuid,
+    part_number: &str,
+    description: &str,
+    classification: &str,
+    filename: &str,
+    mime_type: &str,
+    blob_id: Uuid,
+) -> Result<PartDocument, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let place: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT project_id, folder_id FROM items
+          WHERE id = $1 AND org_id = $2 AND archived_at IS NULL",
+    )
+    .bind(part_id)
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let (project_id, folder_id) =
+        place.ok_or_else(|| PdmError::NotFound(format!("item {part_id}")))?;
+    let document_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO items (org_id, project_id, folder_id, part_number, description,
+                            classification, owner_id, document_of)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         RETURNING id",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .bind(folder_id)
+    .bind(part_number)
+    .bind(description)
+    .bind(classification)
+    .bind(user_id)
+    .bind(part_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| {
+        if e.to_string().contains("duplicate key") {
+            PdmError::Conflict(format!("part number {part_number} already exists"))
+        } else {
+            PdmError::Db(e)
+        }
+    })?;
+    sqlx::query("INSERT INTO files (item_id, filename, mime_type) VALUES ($1, $2, $3)")
+        .bind(document_id)
+        .bind(filename)
+        .bind(mime_type)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let native_format = std::path::Path::new(filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    sqlx::query(
+        "INSERT INTO file_versions (file_id, seq, version, revision, blob_id, author_id,
+                                    commit_message, native_format)
+         SELECT id, 1, 1, 1, $2, $3, '', $4 FROM files WHERE item_id = $1",
+    )
+    .bind(document_id)
+    .bind(blob_id)
+    .bind(user_id)
+    .bind(&native_format)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    list_part_documents(pool, org_id, part_id)
+        .await?
+        .into_iter()
+        .find(|d| d.document_id == document_id)
+        .ok_or_else(|| PdmError::Internal("the document was not stored".into()))
+}
+
+/// Link a shared document to a part (issue #83). The document must be an item of the
+/// organization that no part owns (an owned document belongs to its part; share it by creating
+/// a document item instead). Conflict when the pair is already linked or the document owns
+/// nothing. NotFound when the part or the document is not the organization's.
+pub async fn link_document(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+    document_id: Uuid,
+    role: &str,
+    user_id: Uuid,
+) -> Result<(), PdmError> {
+    if item_id == document_id {
+        return Err(PdmError::Validation(
+            "an item cannot link to itself as a document".into(),
+        ));
+    }
+    let part: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM items WHERE id = $1 AND org_id = $2 AND archived_at IS NULL",
+    )
+    .bind(item_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    if part.is_none() {
+        return Err(PdmError::NotFound(format!("item {item_id}")));
+    }
+    let document: Option<(Option<Uuid>,)> = sqlx::query_as(
+        "SELECT document_of FROM items WHERE id = $1 AND org_id = $2 AND archived_at IS NULL",
+    )
+    .bind(document_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let Some((owner,)) = document else {
+        return Err(PdmError::NotFound(format!("item {document_id}")));
+    };
+    if owner.is_some() {
+        return Err(PdmError::Conflict(
+            "that item is a document of another part; link a document item that no part owns"
+                .into(),
+        ));
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO document_links (org_id, item_id, document_id, role, created_by)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (item_id, document_id) DO NOTHING",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .bind(document_id)
+    .bind(role)
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    if inserted.rows_affected() == 0 {
+        return Err(PdmError::Conflict("that document is already linked".into()));
+    }
+    Ok(())
+}
+
+/// Unlink a shared document from a part. NotFound when the link does not exist. The document
+/// itself stays where it is; the other parts' links are untouched.
+pub async fn unlink_document(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+    document_id: Uuid,
+) -> Result<(), PdmError> {
+    let res = sqlx::query(
+        "DELETE FROM document_links WHERE org_id = $1 AND item_id = $2 AND document_id = $3",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .bind(document_id)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    if res.rows_affected() == 0 {
+        return Err(PdmError::NotFound(format!("document link {document_id}")));
+    }
+    Ok(())
+}
+
+/// The documents of a part that a release can pin (issue #83): every document it owns or
+/// links, at the head version of its file, with the file's name and the version's SHA-256.
+/// Documents without a version are left out: there is nothing to pin yet. Ordered by part
+/// number. Runs on the pool or inside the release's transaction.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct PinableDocument {
+    pub document_id: Uuid,
+    pub part_number: String,
+    pub role: String,
+    pub shared: bool,
+    pub filename: String,
+    pub version_id: Uuid,
+    pub seq: i32,
+    pub sha256: String,
+}
+
+pub async fn pinable_documents(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    item_id: Uuid,
+) -> Result<Vec<PinableDocument>, PdmError> {
+    const PINNABLE_HEADS: &str = "COALESCE(f.filename, '') AS filename, \
+         hv.id AS version_id, hv.seq AS seq, b.sha256 AS sha256";
+    const PINNABLE_JOINS: &str = "JOIN files f ON f.item_id = d.id \
+         JOIN LATERAL ( \
+             SELECT id, seq, blob_id FROM file_versions v \
+              WHERE v.file_id = f.id ORDER BY v.seq DESC LIMIT 1 \
+         ) hv ON true \
+         JOIN file_blobs b ON b.id = hv.blob_id";
+    let sql = format!(
+        "SELECT d.id AS document_id, d.part_number, 'owned' AS role, false AS shared, \
+                 {PINNABLE_HEADS} \
+           FROM items d {PINNABLE_JOINS} \
+          WHERE d.org_id = $1 AND d.document_of = $2 \
+        UNION ALL \
+        SELECT d.id, d.part_number, l.role, true, {PINNABLE_HEADS} \
+           FROM document_links l \
+           JOIN items d ON d.id = l.document_id {PINNABLE_JOINS} \
+          WHERE l.org_id = $1 AND l.item_id = $2 \
+          ORDER BY part_number, document_id",
+    );
+    sqlx::query_as::<_, PinableDocument>(&sql)
+        .bind(org_id)
+        .bind(item_id)
+        .fetch_all(conn)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// What a release pinned of a part's documents (issue #83): one row per owned or shared
+/// document, at the version the release froze. `label` is the revision's label.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct RevisionDocument {
+    pub revision_id: Uuid,
+    pub label: String,
+    pub document_id: Uuid,
+    pub part_number: String,
+    pub role: String,
+    pub shared: bool,
+    pub filename: String,
+    pub version_id: Uuid,
+    pub seq: i32,
+    pub sha256: String,
+}
+
+/// The documents pinned by the releases of `item_id`, newest release first. One query for all
+/// of the item's revisions; the caller groups them by `revision_id`.
+pub async fn revision_documents(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+) -> Result<Vec<RevisionDocument>, PdmError> {
+    sqlx::query_as::<_, RevisionDocument>(
+        "SELECT rd.revision_id, fr.label, rd.document_id, d.part_number, rd.role, rd.shared,
+                rd.filename, rd.version_id, rd.seq, rd.sha256
+           FROM release_documents rd
+           JOIN file_revisions fr ON fr.id = rd.revision_id
+           JOIN items d ON d.id = rd.document_id
+          WHERE rd.org_id = $1 AND rd.item_id = $2
+          ORDER BY fr.released_at DESC, d.part_number, rd.document_id",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Pin the documents of a released part (issue #83): every document it owns or links, at the
+/// head version it had at release time. Runs inside the release's transaction, after the
+/// revision row exists. The pinned version ids are deferred foreign keys: a document whose
+/// version a release pins cannot be hard-deleted alone, and a later version of the document
+/// never touches this release.
+async fn pin_release_documents(
+    tx: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    revision_id: Uuid,
+    item_id: Uuid,
+) -> Result<(), PdmError> {
+    let docs = pinable_documents(tx, org_id, item_id).await?;
+    for doc in docs {
+        sqlx::query(
+            "INSERT INTO release_documents (org_id, revision_id, item_id, document_id, version_id,
+                                            role, shared, filename, seq, sha256)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(org_id)
+        .bind(revision_id)
+        .bind(item_id)
+        .bind(doc.document_id)
+        .bind(doc.version_id)
+        .bind(&doc.role)
+        .bind(doc.shared)
+        .bind(&doc.filename)
+        .bind(doc.seq)
+        .bind(&doc.sha256)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    }
+    Ok(())
 }
 
 /// The CAM client that made an NC program, the messages it raised, and the input versions it

@@ -12,6 +12,9 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
 - `0027_org_branding.sql` — `org_branding_assets` (an organization's branding images).
 - `0038_outside_accounts.sql`: `users.kind` and the `project_members` table (outside accounts).
 - `0039_password_links.sql`: `password_links`, the one-time password links. Only the token's hash is stored.
+- `0061_part_documents.sql`: `items.document_of`, `document_links` and `release_documents` (part
+  documents and what a release pins); the file-name trigger leaves documents of a part out of the
+  folder-tree name namespace.
 
 ## Tenancy & identity
 - **organizations** — top-level tenant. `settings` (JSONB) holds org-wide settings, one top-level
@@ -65,6 +68,24 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
 - **file_revisions** — named labels onto versions (`label`, e.g. `A`, `B`, `REL-1`).
 - **file_references** — cross-document refs (`pdm://`), where-used.
 - **file_locks** — exclusive checkout: `item_id`, `user_id`, `workstation`, `lease_expires_at`.
+
+## Part documents (issue #83)
+A part's documents come in two kinds, and a release pins their exact versions.
+- **items.document_of** (`0061_part_documents.sql`) — the part an item is a document of. An owned
+  document is stored under its part: it is hidden from the item lists, search and counts (it stays
+  reachable by id), and it goes with the part when the part is deleted. It has no `path_key`, so it
+  never joins the folder-tree name namespace.
+- **document_links** — a part's link to a shared document: `org_id`, `item_id` (the part),
+  `document_id` (the document item), `role` (`datasheet`, …, `document` by default), `created_by`,
+  `created_at`; unique per `(item_id, document_id)`, and an item never links to itself. The link
+  names the document by its id, never by its path, so moving the document keeps every link working.
+  Both sides cascade: deleting a part removes its links, deleting a document removes its links.
+- **release_documents** — what a release pinned: one row per owned or shared document of the
+  released part, at the head version it had at release time (`revision_id` → `file_revisions`,
+  `version_id` → `file_versions`, plus `role`, `shared`, `filename`, `seq`, `sha256`). The version
+  id is a deferred foreign key, so an item whose version a release pinned cannot be hard-deleted
+  alone (409 `version_in_use`, like `version_references`); a later version of a document never
+  touches an earlier release. Rows live exactly as long as their revision.
 
 The folder-backed vault (`docs/vault-folder-tree.md`, pilot in `crates/pdm-vault`) makes the mounted
 directory tree authoritative — an item is a folder with an `item.toml`, versions in `.history/`,
