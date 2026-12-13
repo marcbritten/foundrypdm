@@ -4276,7 +4276,9 @@ pub async fn create_version(
          RETURNING id, file_id, seq, version, revision, blob_id, author_id, committed_at, commit_message,
                    base_version_id, native_format, measurements,
                    thumbnail_sha256, thumbnail_size_bytes,
-                   thumbnail_error",
+                   thumbnail_error,
+                   model_sha256, model_size_bytes,
+                   model_format, model_error",
     )
     .bind(file_id)
     .bind(next_seq)
@@ -4378,7 +4380,9 @@ pub async fn checkin_version(
         "SELECT id, file_id, seq, version, revision, blob_id, author_id, committed_at, commit_message,
                     base_version_id, native_format, measurements,
                     thumbnail_sha256, thumbnail_size_bytes,
-                    thumbnail_error
+                    thumbnail_error,
+                    model_sha256, model_size_bytes,
+                    model_format, model_error
              FROM file_versions WHERE file_id = $1 ORDER BY seq DESC LIMIT 1",
     )
     .bind(file.id)
@@ -4397,7 +4401,9 @@ pub async fn checkin_version(
          RETURNING id, file_id, seq, version, revision, blob_id, author_id, committed_at, commit_message,
                     base_version_id, native_format, measurements,
                     thumbnail_sha256, thumbnail_size_bytes,
-                    thumbnail_error",
+                    thumbnail_error,
+                    model_sha256, model_size_bytes,
+                    model_format, model_error",
     )
     .bind(file.id)
     .bind(next_seq)
@@ -4482,7 +4488,9 @@ pub async fn get_head_version(
         "SELECT id, file_id, seq, version, revision, blob_id, author_id, committed_at, commit_message,
                     base_version_id, native_format, measurements,
                     thumbnail_sha256, thumbnail_size_bytes,
-                    thumbnail_error
+                    thumbnail_error,
+                    model_sha256, model_size_bytes,
+                    model_format, model_error
              FROM file_versions WHERE file_id = $1 ORDER BY seq DESC",
     )
     .bind(file_id)
@@ -4496,7 +4504,9 @@ pub async fn list_versions(pool: &PgPool, file_id: Uuid) -> Result<Vec<FileVersi
         "SELECT id, file_id, seq, version, revision, blob_id, author_id, committed_at, commit_message,
                     base_version_id, native_format, measurements,
                     thumbnail_sha256, thumbnail_size_bytes,
-                    thumbnail_error
+                    thumbnail_error,
+                    model_sha256, model_size_bytes,
+                    model_format, model_error
              FROM file_versions WHERE file_id = $1 ORDER BY seq DESC",
     )
     .bind(file_id)
@@ -4512,6 +4522,8 @@ const VERSION_DETAIL_COLUMNS: &str = "v.id, v.file_id, v.seq, v.version, v.revis
                 v.committed_at, v.commit_message, v.base_version_id, v.native_format,
                 b.sha256, b.size_bytes, v.thumbnail_sha256,
                 v.thumbnail_error,
+                v.model_sha256, v.model_size_bytes,
+                v.model_format, v.model_error,
                 v.derived_step_sha256, v.derived_step_size_bytes,
                 v.derived_solidcraft_sha256, v.derived_solidcraft_size_bytes,
                 v.derived_solidcraft_error, v.derived_solidcraft_job_id,
@@ -4705,7 +4717,9 @@ pub async fn get_version(pool: &PgPool, id: Uuid) -> Result<Option<FileVersion>,
         "SELECT id, file_id, seq, version, revision, blob_id, author_id, committed_at, commit_message,
                     base_version_id, native_format, measurements,
                     thumbnail_sha256, thumbnail_size_bytes,
-                    thumbnail_error
+                    thumbnail_error,
+                    model_sha256, model_size_bytes,
+                    model_format, model_error
              FROM file_versions WHERE id = $1",
     )
     .bind(id)
@@ -4723,7 +4737,9 @@ pub async fn get_version_by_seq(
         "SELECT id, file_id, seq, version, revision, blob_id, author_id, committed_at, commit_message,
                     base_version_id, native_format, measurements,
                     thumbnail_sha256, thumbnail_size_bytes,
-                    thumbnail_error
+                    thumbnail_error,
+                    model_sha256, model_size_bytes,
+                    model_format, model_error
              FROM file_versions WHERE file_id = $1 AND seq = $2",
     )
     .bind(file_id)
@@ -4865,6 +4881,34 @@ pub async fn queue_preview_render(
     Ok(job)
 }
 
+/// Queue the `preview.model` job for a version (the interactive 3D model export),
+/// reusing a queued or running one for the same version instead of stacking.
+pub async fn queue_preview_model(
+    pool: &PgPool,
+    org: Uuid,
+    version_id: Uuid,
+    source: &VersionSource,
+) -> Result<Job, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let _: Uuid = sqlx::query_scalar("SELECT id FROM file_versions WHERE id = $1 FOR UPDATE")
+        .bind(version_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let pending: Option<Job> = sqlx::query_as(&format!("SELECT {JOB_COLS} FROM jobs WHERE org_id = $1 AND kind = 'preview.model' AND payload->>'version_id' = $2 AND status IN ('queued', 'running') ORDER BY created_at DESC LIMIT 1"))
+        .bind(org).bind(version_id.to_string()).fetch_optional(&mut *tx).await.map_err(PdmError::Db)?;
+    let job = match pending {
+        Some(job) => job,
+        None => {
+            let payload = serde_json::json!({"version_id":version_id,"item_id":source.item_id,"filename":source.filename});
+            sqlx::query_as(&format!("INSERT INTO jobs (org_id, kind, payload) VALUES ($1, 'preview.model', $2) RETURNING {JOB_COLS}"))
+                .bind(org).bind(payload).fetch_one(&mut *tx).await.map_err(PdmError::Db)?
+        }
+    };
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(job)
+}
+
 /// Record a converted STEP (content-addressed blob) on a version.
 pub async fn store_derived_step(
     pool: &PgPool,
@@ -4916,6 +4960,46 @@ pub async fn store_thumbnail(
     .execute(pool)
     .await
     .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// Record an exported 3D model (content-addressed OBJ blob) on a version,
+/// clearing any earlier `model_error`. The model and the thumbnail are separate
+/// deliverables: this never touches the `thumbnail_*` columns.
+pub async fn store_model(
+    pool: &PgPool,
+    version_id: Uuid,
+    sha256: &str,
+    size_bytes: i64,
+    format: &str,
+) -> Result<(), PdmError> {
+    sqlx::query(
+        "UPDATE file_versions SET model_sha256 = $2, model_size_bytes = $3, model_format = $4, model_error = NULL WHERE id = $1",
+    )
+    .bind(version_id)
+    .bind(sha256)
+    .bind(size_bytes)
+    .bind(format)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// Record why a version has no 3D model (the CLI could not open or export the
+/// file), so the portal shows the reason instead of an indefinitely-pending
+/// viewer.
+pub async fn store_model_error(
+    pool: &PgPool,
+    version_id: Uuid,
+    error: &str,
+) -> Result<(), PdmError> {
+    sqlx::query("UPDATE file_versions SET model_error = $2 WHERE id = $1")
+        .bind(version_id)
+        .bind(error)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
     Ok(())
 }
 

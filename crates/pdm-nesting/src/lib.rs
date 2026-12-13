@@ -15,6 +15,7 @@ pub mod cnc_layers;
 pub mod cutouts;
 pub mod dxf;
 pub mod geom;
+pub mod mount;
 pub mod part;
 pub mod sheet;
 pub mod solver;

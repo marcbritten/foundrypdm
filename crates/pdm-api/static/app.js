@@ -2388,6 +2388,7 @@ const EVENT_LABELS = {
   "user.token_created":"created an access token for {t}",
   "version.convert_solidcraft":"queued a design conversion of {t}",
   "version.regenerate_preview":"queued a new preview of {t}",
+  "version.export_model":"queued a 3D model export of {t}",
   "laser_nest.create":"queued a nest", "laser_nest.rerun":"re-ran a nest",
   "laser_nest.cancel":"cancelled a nest",
   "job.cancel_requested":"asked to end a background task",
@@ -5049,7 +5050,7 @@ function apprMiniTable(list){
     "</tbody></table>";
 }
 // The words people see for the worker's job kinds. An unknown kind shows in plain words (humanize).
-const JOB_KINDS = { "preview.render":"Preview", "cad.convert":"CAD conversion", "cad.solidcraft":"SolidCraft import",
+const JOB_KINDS = { "preview.render":"Preview", "preview.model":"3D model", "cad.convert":"CAD conversion", "cad.solidcraft":"SolidCraft import",
   "design.analyze":"Design analysis", "sheet.flat-pattern":"Flat pattern", "laser.nest":"Nest",
   "onshape.import":"Onshape import", "onshape.folder-sync":"Onshape folder sync" };
 // Job states in words. "dead" is a job that failed on its last attempt;
@@ -5059,7 +5060,7 @@ function jobStateLabel(s){ return ownEntry(JOB_STATES, String(s || "")) || human
 function jobKindLabel(kind){ const k = ownEntry(JOB_KINDS, String(kind || "")); return k || humanize(kind); }
 const JOB_NAMES = {
   "laser.nest":"Nest", "design.analyze":"Measure design", "preview.render":"Preview",
-  "cad.convert":"Convert CAD", "cad.solidcraft":"SolidCraft conversion",
+  "preview.model":"3D model export", "cad.convert":"Convert CAD", "cad.solidcraft":"SolidCraft conversion",
   "sheet.flat-pattern":"Flat pattern", "onshape.import":"Onshape import",
   "onshape.folder-sync":"Onshape folder sync"
 };
@@ -10061,9 +10062,11 @@ async function tabPreview(box){
           "<button id='pv100' title='Actual size'>100%</button>" +
         "</div>" +
         "<div class='pv-hint' id='pvhint'></div>" +
+        "<div id='pvside3d'></div>" +
         "<button id='pvdwn' style='width:100%'>⬇ Download file</button>" +
         "<div id='pvscweb'></div>" +
         "<div id='pvnative'></div>" +
+        "<div id='pvdims'></div>" +
         (isRole("editor") ? "<button id='pvregen' style='width:100%' title='Render the preview again with the current Preview renderer style'>Regenerate preview</button>" : "") +
         (PdmEditors.forFile(head.mime_type || (d.file && d.file.mime_type), d.file && d.file.filename) ?
           "<button id='pvwebeditor' style='width:100%'>Open in web editor</button>" : "") +
@@ -10115,6 +10118,18 @@ async function loadPreview(vid){
     ctl: { zin: $("pvzin"), zout: $("pvzout"), fit: $("pvfit"), one: $("pv100"), label: $("pvzlab") },
     ctlGroup: port.parentElement ? port.parentElement.querySelector(".pv-ctl") : null,
     urls: PREVIEW_URLS,
+    sideBox: $("pvside3d"), dimsBox: $("pvdims"),
+    itemId: DETAIL.id,
+    // After a model export lands: re-read the item so every panel sees the new
+    // version, then re-render the selected one.
+    reload: async () => {
+      const itemId = DETAIL.id;
+      const data = await api("GET", "/items/" + itemId);
+      if (DETAIL.id !== itemId) return;
+      DETAIL.data = data;
+      const sel = $("pvver");
+      if (sel) await loadPreview(sel.value);
+    },
   }, vv, d);
 }
 // The object URLs of the last preview render on the item page. A new render revokes them
@@ -10123,14 +10138,23 @@ async function loadPreview(vid){
 const PREVIEW_URLS = [];
 // Show one version's stored file in a preview surface, picking the viewer by file kind:
 // an image pans and zooms, a PDF opens in the browser's viewer, a DXF draws in CADCraft,
-// and other CAD shows the server's rendered preview (or says why there is none). The
-// item page's Preview tab and the vault browser's quick preview both use it, so the two
-// never drift. host = { canvas, port, hint, ctl, ctlGroup, urls }: ctl wires the zoom
-// buttons ({zin,zout,fit,one,label}, see setupPanzoom); ctlGroup is the zoom button
-// column, hidden for the viewers that bring their own controls; urls collects the object
-// URLs and is emptied of the previous render's URLs when this render starts.
+// and CAD shows the interactive 3D model when the worker exported one (rotate, pan, zoom,
+// fit, bounding box and point-to-point measurement), else the server's rendered preview
+// (or says why there is none). The item page's Preview tab and the vault browser's quick
+// preview both use it, so the two never drift.
+// host = { canvas, port, hint, ctl, ctlGroup, urls, sideBox?, dimsBox?, itemId?, reload?,
+//          mode?, viewer? }: ctl wires the zoom buttons ({zin,zout,fit,one,label}, see
+// setupPanzoom); ctlGroup is the zoom button column, hidden for the viewers that bring
+// their own controls; urls collects the object URLs and is emptied of the previous
+// render's URLs when this render starts; sideBox/dimsBox are side-panel slots this render
+// fills (the 3D/image toggle and the dimensions panel); mode "2d" forces the rendered
+// image over the 3D model; viewer is the live PdmModelViewer, disposed on the next render.
 async function renderVersionPreview(host, vv, d){
   if (DXF_PREVIEW_DISPOSE){ DXF_PREVIEW_DISPOSE(); DXF_PREVIEW_DISPOSE = null; }
+  if (host.viewer){ try { host.viewer.dispose(); } catch(e){} host.viewer = null; }
+  // The side slots belong to the CAD branch; every other kind starts clean.
+  if (host.sideBox) host.sideBox.innerHTML = "";
+  if (host.dimsBox) host.dimsBox.innerHTML = "";
   PZV = null;
   const canvas = host.canvas, port = host.port, hint = host.hint;
   if (!canvas) return;
@@ -10177,6 +10201,16 @@ async function renderVersionPreview(host, vv, d){
         onStatus: message => { if (hint) hint.textContent = message; },
       });
     } else {
+      // CAD: the interactive 3D model when the worker exported one; the rendered
+      // PNG stays the fallback and the "no model" state.
+      const hasModel = !!vv.model_sha256;
+      const show3d = hasModel && host.mode !== "2d" && !!window.PdmModelViewer;
+      if (show3d){
+        if (host.ctlGroup) host.ctlGroup.classList.add("hidden");
+        await mountModelViewer(host, vv, d);
+        return;
+      }
+      if (host.ctlGroup) host.ctlGroup.classList.remove("hidden");
       let url = null;
       if (vv.thumbnail_sha256){
         const r = await fetch("/versions/" + vv.id + "/thumbnail",
@@ -10195,19 +10229,191 @@ async function renderVersionPreview(host, vv, d){
         canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big'>!</span>" +
           "<div>No rendered preview for v" + vv.seq + ".</div>" +
           "<div class='pv-hint'>" + esc(vv.thumbnail_error) + "</div>" +
+          (vv.model_error ? "<div class='pv-hint'>The 3D model job recorded: " + esc(vv.model_error) + "</div>" : "") +
           "<div class='pv-hint'>You can still download the file (⬇).</div></div>";
       } else {
         canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big'>⬢</span>" +
-          "<div>No rendered preview for v" + vv.seq + " yet.</div>" +
-          "<div class='pv-hint'>The server renders previews for CAD files (designs, STEP/IGES, FreeCAD, " +
-          "Rhino, Inventor and meshes, and other B-rep CAD after conversion). The Jobs page shows the status of background jobs.</div></div>";
+          "<div>No preview yet for v" + vv.seq + ".</div>" +
+          "<div class='pv-hint'>The server renders a preview image and exports a 3D model for CAD files " +
+          "(designs, STEP/IGES, FreeCAD, Rhino, Inventor and meshes, and other B-rep CAD after conversion). " +
+          "The Jobs page shows the status of background jobs.</div></div>";
       }
+      fillPreviewSide(host, vv, d, false, null);
+      if (!hasModel) await modelExportPanel(host, vv, d);
     }
   } catch(e){
     canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big'>!</span>" +
       "<div>Preview failed: " + esc(e.message) + "</div>" +
       "<div class='pv-hint'>You can still download the file (⬇).</div></div>";
   }
+}
+
+// ── the 3D model viewer's side of the preview ──────────────────────────────
+// The worker's `preview.model` job exports an OBJ mesh per version; these helpers
+// mount it (model-viewer.js), keep the dimensions panel and the 3D/image toggle
+// in step, and offer the export when a version has no model yet.
+
+// The file types the server can export a model for — the mirror of the
+// worker's preview plan (pdm-core PREVIEW_DIRECT_EXTS + PREVIEW_CONVERT_EXTS).
+const MODEL_EXPORT_EXTS = [
+  "sc","solvecraft","solidcraft","json","step","stp","igs","iges","fcstd","3dm",
+  "ipt","iam","3mf","stl","obj","glb","gltf",
+  "sldprt","sldasm","slddrw","cgr","prt","x_t","f3d","sat","sab","smt","smb","idw","ipj","jt","wrl",
+];
+function modelExportable(vv, d){
+  return MODEL_EXPORT_EXTS.includes(extOf(sourceFilename(vv, d) || (d.file && d.file.filename) || ""));
+}
+// A dimension in millimetres, trimmed like the viewer's own labels.
+function fmtMM(v){
+  if (!Number.isFinite(v)) return "?";
+  const a = Math.abs(v);
+  const s = a >= 100 ? v.toFixed(0) : a >= 10 ? v.toFixed(1) : v.toFixed(2);
+  return s.includes(".") ? s.replace(/0+$/, "").replace(/\.$/, "") : s;
+}
+// A measured quantity (volume, mass): grouped thousands, sensible decimals.
+function fmtNum(v){
+  if (!Number.isFinite(v)) return "?";
+  const a = Math.abs(v);
+  if (a >= 1000) return Math.round(v).toLocaleString("en-US");
+  const s = a >= 10 ? v.toFixed(1) : v.toFixed(2);
+  return s.includes(".") ? s.replace(/0+$/, "").replace(/\.$/, "") : s;
+}
+// The design.analyze measurements (the JSON of solvecraft-cli eval) as panel
+// facts. The shape is the CLI's; read it leniently and show only what is there.
+function measurementFacts(m){
+  if (!m || typeof m !== "object" || Array.isArray(m) || m.skipped) return null;
+  const num = v => (typeof v === "number" && Number.isFinite(v)) ? v : null;
+  const tot = (m.total && typeof m.total === "object" && !Array.isArray(m.total)) ? m.total : {};
+  const pick = vals => { for (const v of vals){ const n = num(v); if (n !== null) return n; } return null; };
+  const vol = pick([tot.volume_mm3, tot.volume, m.volume_mm3, m.volume]);
+  const massG = pick([tot.mass_g, m.mass_g]);
+  const massKg = pick([tot.mass_kg, m.mass_kg]);
+  const massAny = pick([tot.mass, m.mass]);
+  const mass = massG !== null ? { v: massG, u: "g" }
+    : massKg !== null ? { v: massKg, u: "kg" }
+    : massAny !== null ? { v: massAny, u: "" } : null;
+  const bodies = num(m.body_count) !== null ? num(m.body_count)
+    : (Array.isArray(m.bodies) ? m.bodies.length : null);
+  return (vol !== null || mass || bodies !== null) ? { vol, mass, bodies } : null;
+}
+// The dimensions panel: the mesh's bounding box and triangle count (from the
+// viewer), then whatever design.analyze measured (volume, mass, body count).
+function renderDimsPanel(box, vv, d, dims){
+  if (!box) return;
+  const rows = [];
+  if (dims && Array.isArray(dims.extents)){
+    const e = dims.extents;
+    rows.push(["Bounding box (X × Y × Z)", fmtMM(e[0]) + " × " + fmtMM(e[1]) + " × " + fmtMM(e[2]) + " mm"]);
+    if (dims.triangles != null) rows.push(["Mesh", fmtNum(dims.triangles) + " triangles"]);
+  }
+  const facts = measurementFacts(vv && vv.measurements);
+  if (facts){
+    if (facts.vol !== null) rows.push(["Volume", fmtNum(facts.vol) + " mm³"]);
+    if (facts.mass) rows.push(["Mass", fmtNum(facts.mass.v) + (facts.mass.u ? " " + facts.mass.u : "")]);
+    if (facts.bodies !== null) rows.push(["Bodies", String(facts.bodies)]);
+  }
+  if (!rows.length){ box.innerHTML = ""; return; }
+  box.innerHTML = "<div class='pv-dims'><div class='pv-dims-t'>Dimensions</div>" +
+    rows.map(r => "<div class='pv-dims-r'><span class='dim'>" + esc(r[0]) +
+      "</span><span class='v'>" + esc(r[1]) + "</span></div>").join("") +
+    "</div>";
+}
+// The side-panel slots of a CAD preview: the 3D/image toggle (when a model
+// exists) and the dimensions panel. is3d says which surface is on screen;
+// dims is the viewer's bounding box once it has loaded one.
+function fillPreviewSide(host, vv, d, is3d, dims){
+  const side = host.sideBox;
+  if (side){
+    side.innerHTML = "";
+    if (vv.model_sha256 && window.PdmModelViewer){
+      const b = document.createElement("button");
+      b.type = "button"; b.style.width = "100%";
+      b.textContent = is3d ? "Show rendered image" : "Show 3D model";
+      b.title = is3d
+        ? "The flat render the server made of this version"
+        : "Rotate and measure the exported 3D model";
+      b.onclick = () => { host.mode = is3d ? "2d" : "3d"; renderVersionPreview(host, vv, d); };
+      side.appendChild(b);
+    }
+  }
+  renderDimsPanel(host.dimsBox, vv, d, dims);
+}
+// Mount the interactive 3D viewer for a version's exported model. On a load
+// failure or missing WebGL it falls back to the rendered image path.
+async function mountModelViewer(host, vv, d){
+  const canvas = host.canvas;
+  canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big spinner'></span><div>loading 3D model…</div></div>";
+  let text;
+  try {
+    const r = await fetch("/versions/" + vv.id + "/model",
+      { cache:"no-store", headers: { Authorization: "Bearer " + TOKEN } });
+    if (!r.ok){
+      throw new Error(r.status === 404
+        ? "The 3D model is not available for this version."
+        : "Could not load the 3D model (HTTP " + r.status + ").");
+    }
+    text = await r.text();
+  } catch(e){
+    canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big'>!</span>" +
+      "<div>" + esc(e.message) + "</div>" +
+      "<div class='pv-hint'>You can still download the file (⬇).</div></div>";
+    fillPreviewSide(host, vv, d, false, null);
+    return;
+  }
+  canvas.innerHTML = "";
+  let lastDims = null;
+  const viewer = window.PdmModelViewer.mount(canvas, {
+    text,
+    onStatus: msg => { if (host.hint) host.hint.textContent = msg || ""; },
+    // The viewer reports its bounding box as soon as the mesh is parsed (that
+    // happens inside mount); measurements keep the panel in step with it.
+    onDims: dims => { lastDims = dims; fillPreviewSide(host, vv, d, true, dims); },
+    onMeasures: () => fillPreviewSide(host, vv, d, true, lastDims),
+  });
+  if (!viewer){
+    // No WebGL here: show the rendered image instead.
+    host.mode = "2d";
+    await renderVersionPreview(host, vv, d);
+    return;
+  }
+  host.viewer = viewer;
+  fillPreviewSide(host, vv, d, true, lastDims);
+}
+// The side-panel extras of a CAD preview without a 3D model yet: while an
+// export runs, a status chip; otherwise an export button for editors.
+async function modelExportPanel(host, vv, d){
+  const side = host.sideBox;
+  if (!side || !modelExportable(vv, d) || !isRole("editor")) return;
+  let running = false;
+  try {
+    const { jobs } = await api("GET", "/jobs?active=1");
+    running = (jobs || []).some(j => j.kind === "preview.model" && j.payload && j.payload.version_id === vv.id);
+  } catch(e){ /* the job list is a nicety; the button stands without it */ }
+  if (running){
+    const chip = document.createElement("div");
+    chip.className = "pv-hint";
+    chip.textContent = "3D model export is running…";
+    side.appendChild(chip);
+    return;
+  }
+  const b = document.createElement("button");
+  b.type = "button"; b.style.width = "100%";
+  b.textContent = "Export 3D model";
+  b.title = "Export this version as an OBJ mesh the 3D viewer can rotate and measure";
+  b.onclick = () => regenerateVersionModel(host, vv, b);
+  side.appendChild(b);
+}
+// Queue the version's model export and re-render once it lands. Mirrors
+// regenerateVersionPreview (the thumbnail's own regenerate button).
+async function regenerateVersionModel(host, vv, button){
+  button.disabled = true; button.textContent = "Exporting…";
+  try {
+    const { job } = await api("POST", "/versions/" + vv.id + "/model");
+    if (!await waitForVersionJob(job.id, button)) return;
+    if (host.reload) await host.reload();
+    else toast("3D model exported — reopen the preview to see it", "ok");
+  } catch(e){ toast("3D model: " + e.message, "err", 8000); }
+  finally { button.disabled = false; button.textContent = "Export 3D model"; }
 }
 
 // ── quick preview (vault browser) ────────────────────────────────────────
@@ -10222,7 +10428,9 @@ async function quickPreview(itemId){
   let d;
   try { d = await api("GET", "/items/" + itemId); }
   catch(e){ toast("Could not open the preview: " + e.message, "err"); return; }
-  const it = d.item, vs = d.versions || [], head = d.head_version;
+  const it = d.item;
+  // vs and head are re-read by the reload path (a 3D model export landing).
+  let vs = d.versions || [], head = d.head_version;
   const opener = document.activeElement;
   // The object URLs of this dialog's previews, revoked when it closes. A new render
   // revokes the previous one's URLs once its loading state has replaced the old markup.
@@ -10243,10 +10451,11 @@ async function quickPreview(itemId){
   // The version picker and the file's kind and size, over the preview surface.
   const metaRow = document.createElement("div"); metaRow.className = "row qpv-meta";
   let sel = null;
-  if (vs.length){
-    const lab = document.createElement("label"); lab.className = "dim"; lab.textContent = "Version";
-    lab.htmlFor = uid + "-ver";
-    sel = document.createElement("select"); sel.id = uid + "-ver"; sel.style.maxWidth = "380px";
+  // The picker's options, rebuilt from `vs` (the reload path refreshes them).
+  const fillVersionOptions = () => {
+    if (!sel) return;
+    const cur = sel.value;
+    sel.innerHTML = "";
     for (const vv of vs){
       const op = document.createElement("option"); op.value = vv.id;
       op.textContent = "v" + vv.seq + " · " + (vv.author_name || "?") + " · " + fmtTime(vv.committed_at) +
@@ -10254,6 +10463,13 @@ async function quickPreview(itemId){
           vv.thumbnail_sha256 ? "" : vv.thumbnail_error ? " · no preview" : " · no image yet");
       sel.appendChild(op);
     }
+    if (cur && Array.from(sel.options).some(o => o.value === cur)) sel.value = cur;
+  };
+  if (vs.length){
+    const lab = document.createElement("label"); lab.className = "dim"; lab.textContent = "Version";
+    lab.htmlFor = uid + "-ver";
+    sel = document.createElement("select"); sel.id = uid + "-ver"; sel.style.maxWidth = "380px";
+    fillVersionOptions();
     metaRow.appendChild(lab); metaRow.appendChild(sel);
   }
   const shown = head || vs[0] || null;
@@ -10278,13 +10494,15 @@ async function quickPreview(itemId){
   ctlRow.appendChild(bIn); ctlRow.appendChild(bOut); ctlRow.appendChild(zlab);
   ctlRow.appendChild(bFit); ctlRow.appendChild(b100);
   const hint = document.createElement("div"); hint.className = "pv-hint";
+  const sideBox = document.createElement("div");
   const dl = document.createElement("button"); dl.type = "button"; dl.id = uid + "-dl"; dl.style.width = "100%";
   dl.innerHTML = kindSvg("ic-download") + " Download";
   const scwebBox = document.createElement("div");
+  const dimsBox = document.createElement("div");
   const detailsBtn = document.createElement("button"); detailsBtn.type = "button";
   detailsBtn.style.width = "100%"; detailsBtn.textContent = "Open details";
-  side.appendChild(ctlRow); side.appendChild(hint); side.appendChild(dl);
-  side.appendChild(scwebBox); side.appendChild(detailsBtn);
+  side.appendChild(ctlRow); side.appendChild(hint); side.appendChild(sideBox); side.appendChild(dl);
+  side.appendChild(scwebBox); side.appendChild(detailsBtn); side.appendChild(dimsBox);
   pvwrap.appendChild(vport); pvwrap.appendChild(side);
   body.appendChild(pvwrap);
 
@@ -10293,6 +10511,7 @@ async function quickPreview(itemId){
     if (gone) return; gone = true;
     if (DXF_PREVIEW_DISPOSE){ DXF_PREVIEW_DISPOSE(); DXF_PREVIEW_DISPOSE = null; }
     PZV = null;
+    if (qHost.viewer){ try { qHost.viewer.dispose(); } catch(e){} qHost.viewer = null; }
     for (const u of urls) URL.revokeObjectURL(u);
     urls.length = 0;
     if (wrap.open && wrap.close) wrap.close();
@@ -10305,6 +10524,25 @@ async function quickPreview(itemId){
   wrap.onmousedown = e => { if (e.target === wrap) shut(); };
 
   const selected = () => (sel ? vs.find(vv => vv.id === sel.value) : null) || head || vs[0] || null;
+  // The dialog's preview host, shared by every render so the 3D viewer and the
+  // side panels survive a version switch; `reload` re-reads the item after a
+  // 3D model export lands.
+  const qHost = {
+    canvas: vcanvas, port: vport, hint: hint,
+    ctl: { zin: bIn, zout: bOut, fit: bFit, one: b100, label: zlab },
+    ctlGroup: ctlRow,
+    urls: urls,
+    sideBox: sideBox, dimsBox: dimsBox,
+    itemId: it.id,
+    reload: async () => {
+      const data = await api("GET", "/items/" + it.id);
+      d = data;
+      vs = data.versions || [];
+      head = data.head_version;
+      fillVersionOptions();
+      await renderSelected();
+    },
+  };
   // Renders run one after another: switching versions quickly keeps the last choice on
   // screen instead of letting a slow earlier read finish on top of it.
   let rendering = Promise.resolve();
@@ -10319,12 +10557,7 @@ async function quickPreview(itemId){
       b.onclick = () => openSolidcraftWeb(it.id, vv.id);
       scwebBox.appendChild(b);
     }
-    await renderVersionPreview({
-      canvas: vcanvas, port: vport, hint: hint,
-      ctl: { zin: bIn, zout: bOut, fit: bFit, one: b100, label: zlab },
-      ctlGroup: ctlRow,
-      urls: urls,
-    }, vv, d);
+    await renderVersionPreview(qHost, vv, d);
   };
   const renderSelected = () => { rendering = rendering.then(renderSelectedNow); return rendering; };
   dl.onclick = () => {

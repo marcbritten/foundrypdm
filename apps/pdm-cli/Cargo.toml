@@ -9,6 +9,7 @@ pdm-core = { workspace = true }
 pdm-db = { workspace = true }
 pdm-storage = { workspace = true }
 pdm-update = { workspace = true }
+pdm-vault = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 clap = { workspace = true }

@@ -686,6 +686,8 @@ pub enum Role {
     Stock,
     Outline,
     Feature(Depth),
+    /// The nest's sheet hold-down holes (the `MOUNT` layer); drilled, clear of the outside cut.
+    Mount,
     /// A layer outside the convention: no depth from the model.
     Unknown,
 }
@@ -696,6 +698,7 @@ pub fn layer_role(layer: &str) -> Role {
         "STOCK" => Role::Stock,
         "OUTLINE" => Role::Outline,
         "THROUGH" => Role::Feature(Depth::Through),
+        "MOUNT" => Role::Mount,
         _ => match up.strip_prefix("DEPTH_").and_then(|d| d.parse::<f64>().ok()) {
             Some(d) if d.is_finite() && d > 0.0 => Role::Feature(Depth::Blind(d)),
             _ => Role::Unknown,
@@ -941,6 +944,7 @@ impl Features {
                 let (role, depth) = match layer_role(&c.layer) {
                     Role::Outline => ("outline", Depth::Through.json()),
                     Role::Feature(d) => ("feature", d.json()),
+                    Role::Mount => ("mount", Value::Null),
                     _ => ("unknown", Value::Null),
                 };
                 let [w, h] = c.size();
@@ -958,7 +962,7 @@ impl Features {
         json!({
             "chains": chains,
             "tools": self.tools.iter().map(|(n, d)| json!({"name": n, "diameter": d, "cutting_data_for": self.cutting.get(n).map(|rows| rows.iter().map(|r| r.material.clone()).collect::<Vec<_>>()).unwrap_or_default()})).collect::<Vec<_>>(),
-            "layers": "OUTLINE = part outline, through; THROUGH = through feature; DEPTH_<mm> = that deep from the top; other layers carry no depth from the model",
+            "layers": "OUTLINE = part outline, through; THROUGH = through feature; DEPTH_<mm> = that deep from the top; MOUNT = the sheet's hold-down holes; other layers carry no depth from the model",
             "part_gap": self.part_gap_json(),
             "cut_out_tool": "a cut-out of part outlines takes a tool no wider than part_gap.mm, or it cuts into the next part",
         })
@@ -1595,6 +1599,33 @@ pub struct NestSidecar {
     pub sheet: u32,
     pub thickness_mm: Option<f64>,
     pub material: Option<String>,
+    /// The mounting (hold-down) holes the nest placed on the sheet (the sheet DXF's `MOUNT`
+    /// layer) and the clearance they achieved; `None` when the nest placed none (or the pull
+    /// predates the field).
+    #[serde(default)]
+    pub mount: Option<SheetMount>,
+}
+
+/// The sheet's mounting holes from its `Sheet N.nest` sidecar, in stock coordinates (mm).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct SheetMount {
+    pub holes: Vec<SheetMountHole>,
+    /// The least distance (mm) of a hole centre to any part `OUTLINE`; `None` when no hole was
+    /// placed.
+    pub achieved_clearance_mm: Option<f64>,
+    /// Whether the sheet had room for the requested holes.
+    pub enough_room: bool,
+    /// When the ask could not be met, what that is.
+    pub note: Option<String>,
+}
+
+/// One mounting hole, in the sheet's stock coordinates (mm).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct SheetMountHole {
+    pub x: f64,
+    pub y: f64,
+    /// The hole's diameter, mm.
+    pub diameter_mm: f64,
 }
 
 /// The extent of the STOCK border so far: (min x, max x, min y, max y), mm.
@@ -1789,6 +1820,7 @@ mod tests {
         assert_eq!(layer_role("OUTLINE"), Role::Outline);
         assert_eq!(layer_role("Through"), Role::Feature(Depth::Through));
         assert_eq!(layer_role("DEPTH_6.35"), Role::Feature(Depth::Blind(6.35)));
+        assert_eq!(layer_role("MOUNT"), Role::Mount);
         assert_eq!(layer_role("DEPTH_-2"), Role::Unknown);
         assert_eq!(layer_role("cut"), Role::Unknown);
     }
@@ -2564,8 +2596,49 @@ mod tests {
         put(dir.path(), "Sheet 1.nest", &sidecar_json(Some(19.05)));
         assert_eq!(
             nest_sidecar(&dxf),
-            Some(NestSidecar { nest: "N-42".into(), name: "Lobby tops".into(), sheet: 1, thickness_mm: Some(19.05), material: Some("Plywood".into()) }),
+            Some(NestSidecar {
+                nest: "N-42".into(),
+                name: "Lobby tops".into(),
+                sheet: 1,
+                thickness_mm: Some(19.05),
+                material: Some("Plywood".into()),
+                // A sidecar written before the field had it reads `mount: None`.
+                mount: None,
+            }),
             "Sheet 1.dxf reads Sheet 1.nest beside it, every field"
+        );
+    }
+
+    #[test]
+    fn a_sidecar_mount_reads_back_its_holes_and_its_clearance() {
+        let dir = tempfile::tempdir().unwrap();
+        let dxf = put(dir.path(), "Sheet 1.dxf", &sheet_dxf(2438.4, 1219.2));
+        let text = json!({
+            "nest": "N-42", "name": "Lobby tops", "sheet": 1, "thickness_mm": 19.05, "material": "Plywood",
+            "mount": {
+                "holes": [
+                    { "x": 20.0, "y": 20.0, "diameter_mm": 8.0 },
+                    { "x": 2418.4, "y": 1199.2, "diameter_mm": 8.0 },
+                ],
+                "achieved_clearance_mm": 12.5,
+                "enough_room": true,
+                "note": null,
+            },
+        })
+        .to_string();
+        put(dir.path(), "Sheet 1.nest", &text);
+        assert_eq!(
+            nest_sidecar(&dxf).unwrap().mount,
+            Some(SheetMount {
+                holes: vec![
+                    SheetMountHole { x: 20.0, y: 20.0, diameter_mm: 8.0 },
+                    SheetMountHole { x: 2418.4, y: 1199.2, diameter_mm: 8.0 },
+                ],
+                achieved_clearance_mm: Some(12.5),
+                enough_room: true,
+                note: None,
+            }),
+            "the mount's holes and the clearance they achieved read back"
         );
     }
 
