@@ -75,6 +75,11 @@ pdm-agent [--config FILE] [--root DIR] [--dev-server DIR] add <file> | checkout 
 # a file that is another design (checkin --other-design takes it on purpose).
 # With shop_dir set (agent.example.toml), cam-push and cam-post use only checked-in, current shop
 # files (template; every post the job reads), and each program posted is recorded with them.
+# cam-push gives the CAM program the pinned .sc. If CamCraft refuses it at "import model", the agent
+# exports a flat STEP copy (every body, where the design puts it) and builds the job from that copy.
+# Before the save, the job script checks that the model is where the design puts it: the box around
+# every body, from solidcraft-cli eval, within 0.01 mm. If it is not, the agent refuses the job and
+# saves nothing. cam-refresh checks each new version in the same way.
 
 # The always-running agent, one per Windows user: it holds the local root, renews check-outs
 # hourly, checks the server every 30 s, watches the local root (edits, files changed without a

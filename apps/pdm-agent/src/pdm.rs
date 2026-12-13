@@ -276,6 +276,9 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                     println!("{}", step.note);
                 }
             }
+            if let Some(note) = &push.place_note {
+                println!("{note}");
+            }
             if shop.is_none() {
                 println!("shop files not checked: no shop_dir in the configuration");
             }
@@ -337,6 +340,9 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                     println!("{} now links a STEP copy of the design: {note}", r.job);
                 }
                 if let Some(note) = &r.note {
+                    println!("{}: {note}", r.job);
+                }
+                if let Some(note) = &r.place_note {
                     println!("{}: {note}", r.job);
                 }
             }
