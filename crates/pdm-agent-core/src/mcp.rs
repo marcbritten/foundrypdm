@@ -23,8 +23,8 @@
 //! | `pdm_connector_cam_job_status` | `{job}` | anything |
 //! | `pdm_connector_cam_post` | `{job, out}` | `{posted}`: the file written |
 //! | `pdm_connector_cam_job_files` | `{job}` | `{posts: [{setup, kind: "file" \| "named", path \| name}], machines: [{setup, label, embedded}], problems: [text]}`: every post the saved job reads when posted, and whether each machine entry carries the machine. With `shop_dir` set the agent won't build or post through a CAM connector without it |
-//! | `pdm_connector_cam_sheet_features` | `{dxf, sheet: {length, width, thickness}}` | `{chains: [{id, layer, role, depth, circle_diameter, size, centre_from_sheet_corner}], tools: [{name, diameter}]}`: changes nothing |
-//! | `pdm_connector_cam_build_sheet_job` | `{plan: {dxf, job, sheet, material?, operations: [{kind: "holes" \| "pocket" \| "cut_out", tool, chains, depth?}]}}` | `{job, template, operations, ...}` |
+//! | `pdm_connector_cam_sheet_features` | `{dxf, sheet: {length, width, thickness}}` | `{chains: [{id, layer, role (including "mount"), depth, circle_diameter, size, centre_from_sheet_corner}], tools: [{name, diameter}]}`: changes nothing |
+//! | `pdm_connector_cam_build_sheet_job` | `{plan: {dxf, job, sheet, material?, mode?, operations: [{kind, tool, chains, depth?, hold?}]}}` | `{job, template, operations, ...}` |
 //!
 //! A tool that fails answers with MCP's `isError`, with the reason as text. A mapped tool given no
 //! argument template gets the same arguments as the plugin tool.

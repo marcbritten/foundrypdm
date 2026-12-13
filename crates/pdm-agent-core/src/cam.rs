@@ -560,6 +560,7 @@ fn check_repointed_machines(ws: &Workspace, shop_dir: &ProjectPath, id: &str, re
 #[derive(Debug, PartialEq)]
 pub struct PostOutcome {
     pub out: PathBuf,
+    pub record_id: String,
     pub connector: String,
     /// `None` when shop files weren't checked (no `shop_dir`).
     pub shop: Option<ShopCheck>,
@@ -590,6 +591,15 @@ pub fn post_job(
         None => None,
         Some(dir) => Some(job_shop(ws, c.as_mut(), dir, job)?),
     };
+    let records = CamRecords::load(root)?;
+    if let Some(sheet) = records.sheets.get(&job.key()).filter(|sheet| sheet.built["stage"].is_number()) {
+        if shop.as_ref().map(|check| &check.posts) != Some(&sheet.posts) {
+            return Err(CamError::Shop(vec![format!("the post for router job {job} changed after build; rebuild the three programs together")]));
+        }
+        if out.exists() {
+            return Err(CamError::NotAllowed(format!("{} already exists; move it before posting the router program again", out.display())));
+        }
+    }
     if let Some(allowed) = expected {
         let now = shop.as_ref().map(|s| s.posts.as_slice()).unwrap_or_default();
         if now != allowed {
@@ -640,7 +650,9 @@ pub fn post_job(
     let number = pinned.as_ref().map(|j| j.number);
     let record = CamRecord {
         id: CamRecord::new_id(),
-        event: CamEvent::Posted { program: program_name(root, &posted), sha256: sha256_bytes(&program), size: program.len() as u64 },
+        event: CamEvent::Posted { program: program_name(root, &posted), sha256: sha256_bytes(&program), size: program.len() as u64,
+            router_sheet: sheet.as_ref().and_then(|job| serde_json::from_value(job.built["router_sheet"].clone()).ok()),
+        },
         job: job.clone(),
         piece: pinned
             .as_ref()
@@ -659,6 +671,7 @@ pub fn post_job(
         workstation: ws.holder().host.clone(),
         at: now_secs(),
     };
+    let record_id = record.id.clone();
     records.queue(root, record, Some(&program))?;
     records.posted.push(Posted {
         job: job.clone(),
@@ -674,7 +687,7 @@ pub fn post_job(
     let over = records.posted.len().saturating_sub(MAX_POSTED);
     records.posted.drain(..over);
     records.save(root)?;
-    Ok(PostOutcome { out: posted, connector: id, shop })
+    Ok(PostOutcome { out: posted, record_id, connector: id, shop })
 }
 
 /// The job's shop pins that have newer versions on the server now (template, posts), as lines.
@@ -957,6 +970,14 @@ pub fn push_to_cam(
     Ok(CamPush { job: job_file, model: linked_file, number: item.current.number, connector: id, result, step_copy: copy_info, place_note })
 }
 
+/// Router job suffixes in run order.
+pub const ROUTER_STAGES: [&str; 3] = ["1-mount", "2-inside", "3-outside"];
+
+pub fn router_job_paths(base: &Path) -> Option<[PathBuf; 3]> {
+    let stem = base.file_stem()?.to_str()?;
+    Some(ROUTER_STAGES.map(|stage| base.with_file_name(format!("{stem}-{stage}.camproj"))))
+}
+
 /// What [`push_sheet_to_cam`] did.
 #[derive(Debug)]
 pub struct SheetPush {
@@ -991,13 +1012,25 @@ pub fn push_sheet_to_cam(
     }
     let mut records = CamRecords::load(ws.root())?;
     let job_file = job.to_local(ws.root());
-    if job_file.exists() || records.jobs.contains_key(&job.key()) || records.sheets.contains_key(&job.key()) {
-        return Err(CamError::JobExists(job.clone()));
+    let router = plan["mode"] == "router_3_stage";
+    let jobs: Vec<ProjectPath> = if router {
+        let paths = router_job_paths(Path::new(job.as_str())).ok_or_else(|| CamError::Io(format!("invalid job path {job}")))?;
+        paths.iter().map(|path| ProjectPath::new(&path.to_string_lossy()).map_err(CamError::Io)).collect::<Result<_, _>>()?
+    } else {
+        vec![job.clone()]
+    };
+    for job in &jobs {
+        if job.to_local(ws.root()).exists() || records.jobs.contains_key(&job.key()) || records.sheets.contains_key(&job.key()) {
+            return Err(CamError::JobExists(job.clone()));
+        }
     }
     let sheet_file = sheet.to_local(ws.root());
     let (sha, _) = crate::hash::sha256_file(&sheet_file).map_err(|e| CamError::Io(format!("{sheet}: {e}")))?;
     // The sheet's PDM version, only when this file is that version.
     let item = ws.server().find(sheet)?.filter(|i| i.current.sha256 == sha);
+    if router && item.is_none() {
+        return Err(CamError::NotAllowed(format!("router programs require the checked-in nest sheet {sheet}")));
+    }
 
     let id = registry
         .iter_mut()
@@ -1011,71 +1044,84 @@ pub fn push_sheet_to_cam(
         args["shop"] = shop_arg(ws.root(), dir);
     }
     let result = c.call(Operation::CamBuildSheetJob, &args).map_err(|e| CamError::Connector(format!("{id}: {e}")))?;
-    let remove_job = || {
-        let _ = std::fs::remove_file(&job_file);
-        if let Some(dir) = job_file.parent() {
-            let _ = std::fs::remove_dir(dir);
-        }
-    };
-    let (template, posts, machines, warnings) = match shop_dir {
-        None => (None, Vec::new(), Vec::new(), Vec::new()),
-        Some(dir) => {
-            let mut warnings = Vec::new();
-            let checked = (|| -> Result<(ShopPin, ShopCheck), CamError> {
-                let template = result["template"].as_str().ok_or_else(|| CamError::Shop(vec![format!("{id} didn't say which template it built from")]))?;
-                let pin = shop_file(ws, dir, Path::new(template), "the template", &mut warnings).map_err(|e| CamError::Shop(vec![e]))?;
-                check_repointed_machines(ws, dir, &id, &result, &mut warnings)?;
-                if !c.operations().contains(&Operation::CamJobFiles) {
-                    return Err(CamError::Shop(vec![format!("{id} can't say which posts the job reads (it has no cam_job_files)")]));
-                }
-                let files = c.call(Operation::CamJobFiles, &json!({"job": job_file.display().to_string()})).map_err(|e| CamError::Connector(format!("{id}: {e}")))?;
-                Ok((pin, check_job_shop(ws, dir, &files)?))
-            })();
-            match checked {
-                Ok((pin, check)) => {
+    let save = (|| -> Result<(), CamError> {
+        let mut shared_posts = None;
+        for (index, job) in jobs.iter().enumerate() {
+            let job_file = job.to_local(ws.root());
+            let stage_result = &result["programs"][index];
+            if router && (stage_result["stage"] != index + 1 || !job_file.is_file() || stage_result["job"].as_str().map(Path::new) != Some(job_file.as_path())) {
+                return Err(CamError::Connector(format!("{id} did not build router program {} at {job}", index + 1)));
+            }
+            let stage_result = if router { stage_result } else { &result };
+            if router && (stage_result["router_sheet"].is_null() || stage_result["sheet_dxf_sha256"].as_str() != Some(&sha)) {
+                return Err(CamError::Io(format!("{sheet} needs its nest sidecar and must stay unchanged during the build")));
+            }
+            let (template, posts, machines, warnings) = match shop_dir {
+                None => (None, Vec::new(), Vec::new(), Vec::new()),
+                Some(dir) => {
+                    let mut warnings = Vec::new();
+                    let checked = (|| -> Result<(ShopPin, ShopCheck), CamError> {
+                        let template = stage_result["template"].as_str().ok_or_else(|| CamError::Shop(vec![format!("{id} didn't say which template it built from")]))?;
+                        let pin = shop_file(ws, dir, Path::new(template), "the template", &mut warnings).map_err(|e| CamError::Shop(vec![e]))?;
+                        check_repointed_machines(ws, dir, &id, stage_result, &mut warnings)?;
+                        if !c.operations().contains(&Operation::CamJobFiles) {
+                            return Err(CamError::Shop(vec![format!("{id} can't say which posts the job reads (it has no cam_job_files)")]));
+                        }
+                        let files = c.call(Operation::CamJobFiles, &json!({"job": job_file.display().to_string()})).map_err(|e| CamError::Connector(format!("{id}: {e}")))?;
+                        Ok((pin, check_job_shop(ws, dir, &files)?))
+                    })();
+                    let (pin, check) = checked?;
                     warnings.extend(check.warnings);
-                    warnings.extend(repoint_warnings(ws.root(), &result));
+                    warnings.extend(repoint_warnings(ws.root(), stage_result));
                     (Some(pin), check.posts, check.machines, warnings)
                 }
-                Err(e) => {
-                    remove_job();
-                    return Err(e);
-                }
+            };
+            let record = SheetJob {
+                job: job.clone(),
+                sheet: sheet.clone(),
+                sheet_sha256: sha.clone(),
+                item: item.as_ref().map(|i| i.id.clone()),
+                version: item.as_ref().map(|i| i.current.id.clone()),
+                number: item.as_ref().map(|i| i.current.number),
+                connector: id.clone(),
+                built: stage_result.clone(),
+                at: now_secs(),
+                template: template.clone(),
+                posts: posts.clone(),
+                machines: machines.clone(),
+            };
+            let server_record = CamRecord {
+                id: CamRecord::new_id(),
+                event: CamEvent::Built { template: template.as_ref().map(file_ref) },
+                job: job.clone(),
+                piece: record.piece_ref(),
+                posts: posts.iter().map(file_ref).collect(),
+                machines: machine_labels(ws.root(), &machines),
+                connector: id.clone(),
+                connector_version: connector_version(stage_result),
+                shop_checked: shop_dir.is_some(),
+                warnings,
+                workstation: ws.holder().host.clone(),
+                at: now_secs(),
+            };
+
+            if shared_posts.as_ref().is_some_and(|shared| shared != &record.posts) {
+                return Err(CamError::Shop(vec!["the router programs use different posts".into()]));
             }
+            shared_posts = Some(record.posts.clone());
+            records.sheets.insert(job.key(), record);
+            records.queue(ws.root(), server_record, None)?;
         }
-    };
-    let record = SheetJob {
-        job: job.clone(),
-        sheet: sheet.clone(),
-        sheet_sha256: sha,
-        item: item.as_ref().map(|i| i.id.clone()),
-        version: item.as_ref().map(|i| i.current.id.clone()),
-        number: item.as_ref().map(|i| i.current.number),
-        connector: id.clone(),
-        built: result.clone(),
-        at: now_secs(),
-        template: template.clone(),
-        posts: posts.clone(),
-        machines: machines.clone(),
-    };
-    let server_record = CamRecord {
-        id: CamRecord::new_id(),
-        event: CamEvent::Built { template: template.as_ref().map(file_ref) },
-        job: job.clone(),
-        piece: record.piece_ref(),
-        posts: posts.iter().map(file_ref).collect(),
-        machines: machine_labels(ws.root(), &machines),
-        connector: id.clone(),
-        connector_version: connector_version(&result),
-        shop_checked: shop_dir.is_some(),
-        warnings,
-        workstation: ws.holder().host.clone(),
-        at: now_secs(),
-    };
-    let sheet_number = record.number;
-    records.sheets.insert(job.key(), record);
-    records.queue(ws.root(), server_record, None)?;
-    records.save(ws.root())?;
+        records.save(ws.root())?;
+        Ok(())
+    })();
+    if let Err(error) = save {
+        for job in &jobs {
+            let _ = std::fs::remove_file(job.to_local(ws.root()));
+        }
+        return Err(error);
+    }
+    let sheet_number = item.as_ref().map(|i| i.current.number);
     Ok(SheetPush { job: job_file, connector: id, result, sheet_number })
 }
 
@@ -1085,6 +1131,11 @@ pub fn check_pinned(root: &Path, job: &ProjectPath) -> Result<(), CamError> {
     let records = CamRecords::load(root)?;
     if let Some(sj) = records.sheets.get(&job.key()) {
         let now = crate::hash::sha256_file(&sj.sheet.to_local(root)).map(|(sha, _)| sha).ok();
+        if let Some(expected) = sj.built["job_sha256"].as_str()
+            && sha256_file(&job.to_local(root)).map(|(sha, _)| sha).ok().as_deref() != Some(expected)
+        {
+            return Err(CamError::NotAllowed(format!("router job {job} changed after build; rebuild the three programs together")));
+        }
         return if now.as_deref() == Some(sj.sheet_sha256.as_str()) { Ok(()) } else { Err(CamError::SheetReplaced { sheet: sj.sheet.clone() }) };
     }
     let Some(j) = records.jobs.get(&job.key()) else { return Ok(()) };
@@ -1607,6 +1658,13 @@ pub fn sheet_program_name(ws: &Workspace, job: &ProjectPath, name: &str) -> Resu
     let root = ws.root();
     let records = CamRecords::load(root)?;
     let Some(sheet) = records.sheets.get(&job.key()) else { return Ok(name.to_string()) };
+    if sheet.built["stage"].is_number() {
+        let given = plain_program_name(name)?;
+        let ext = Path::new(given).extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+        let name = format!("{}.{ext}", job.stem());
+        plain_program_name(&name)?;
+        return Ok(name);
+    }
     let given = name.trim();
     let Some(nest) = nest_name_beside(&sheet.sheet.to_local(root)) else { return Ok(name.to_string()) };
     if given.is_empty() {

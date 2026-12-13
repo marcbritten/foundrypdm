@@ -1528,6 +1528,8 @@ pub struct NcProgram {
     pub failed_checks: i32,
     /// The user who recorded the program. NULL when none or the user was removed.
     pub created_by: Option<Uuid>,
+    #[serde(default)]
+    pub router_sheet: Option<serde_json::Value>,
 }
 
 /// A production job: machining a released NC program on a machine.

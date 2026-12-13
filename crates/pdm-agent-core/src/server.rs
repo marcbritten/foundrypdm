@@ -190,6 +190,14 @@ pub struct EditLine {
     pub text: String,
 }
 
+/// Which nest sheet a numbered router program cuts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterSheetRef {
+    pub nest_id: String,
+    pub sheet_index: u32,
+    pub stage: u8,
+}
+
 /// What a CAM record is about.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -199,7 +207,13 @@ pub enum CamEvent {
     /// The agent re-pinned the job to a new piece version.
     Refreshed { template: Option<CamFileRef> },
     /// The agent posted a program; its bytes go with the record.
-    Posted { program: String, sha256: String, size: u64 },
+    Posted {
+        program: String,
+        sha256: String,
+        size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        router_sheet: Option<RouterSheetRef>,
+    },
     /// A program pulled to the floor was changed on the floor PC (decided 2026-11-25: logged on the
     /// PC and on the server for the PE; the edited program itself is never sent).
     FloorEdit {
@@ -313,6 +327,9 @@ pub struct NestInfo {
 /// The mounting (hold-down) holes the nest placed on one sheet, and what the placement achieved.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NestMount {
+    /// The outside cutter diameter allowed by the mounting-hole placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_tool_diameter_mm: Option<f64>,
     pub holes: Vec<NestMountHole>,
     /// The least distance (mm) of a hole centre to any part `OUTLINE`; `None` when no hole was
     /// placed.
@@ -777,7 +794,7 @@ impl MemoryServer {
     }
 
     fn program_view(inner: &Inner, r: &CamRecord) -> Option<CamProgram> {
-        let CamEvent::Posted { program, sha256, size } = &r.event else { return None };
+        let CamEvent::Posted { program, sha256, size, .. } = &r.event else { return None };
         let current = |item: &str| inner.items.get(item).and_then(|i| i.versions.last()).map(|v| v.number);
         let piece_number = r
             .piece

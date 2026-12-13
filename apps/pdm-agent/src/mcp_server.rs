@@ -195,7 +195,7 @@ fn program_in_folder(ws: &Workspace, job: &ProjectPath, dir: &str, name: &str) -
 
 /// A nest's name as a folder name: each of `\ / : * ? " < > |` and each control character becomes
 /// `-`; leading and trailing spaces and dots go; an empty result is `fallback`.
-fn plain_folder_name(name: &str, fallback: &str) -> String {
+pub(crate) fn plain_folder_name(name: &str, fallback: &str) -> String {
     let mapped: String = name.chars().map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '-' } else { c }).collect();
     let plain = mapped.trim_matches(|c: char| c == ' ' || c == '.');
     if plain.is_empty() { fallback.to_string() } else { plain.to_string() }
@@ -301,7 +301,30 @@ impl PdmTools<'_, '_> {
         }
     }
 
-    fn read_tool(&mut self, name: &str, args: &Value) -> Option<Result<Value, String>> {
+    fn add_router_setup_sheet(&mut self, sheet: &ProjectPath, job: &ProjectPath, markdown: &str) -> Result<Value, String> {
+        use std::io::Write;
+
+        let name = format!("{}-setup.md", job.stem());
+        let path = match sheet.as_str().rsplit_once('/') {
+            Some((folder, _)) => ProjectPath::new(&format!("{folder}/{name}"))?,
+            None => ProjectPath::new(&name)?,
+        };
+        let local = self.workspace.local_path(&path);
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&local)
+            .map_err(|e| format!("{path}: {e}"))?;
+        let written = file.write_all(markdown.as_bytes());
+        drop(file);
+        let added = written.map_err(|e| e.to_string()).and_then(|()| self.workspace.add(&path).map_err(|e| e.to_string()));
+        match added {
+            Ok(item) => Ok(json!({"name": name, "version_id": item.current.id})),
+            Err(error) => {
+                self.roll_back(&[path]);
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn read_tool(&mut self, name: &str, args: &Value) -> Option<Result<Value, String>> {
         Some(match name {
             "pdm_status" => self.workspace.status().map_err(|e| e.to_string()).map(|lines| {
                 let files: Vec<Value> = lines
@@ -653,17 +676,30 @@ impl PdmTools<'_, '_> {
                     .as_array()
                     .map(|ops| ops.iter().map(|o| o["kind"].as_str().unwrap_or("?").replace('_', " ")).collect())
                     .unwrap_or_default();
+                let target = if plan["mode"] == "router_3_stage" { "three router jobs with base" } else { "the sheet job" };
                 self.ask(format!(
-                    "Build the sheet job {job} from {dxf_p}, with {} operation(s): {}? (Depths from the model's layers; cut-outs last; nothing is posted.)",
+                    "Build {target} {job} from {dxf_p}, with {} operation(s): {}? (Depths from the model's layers; cut-outs last; nothing is posted.)",
                     kinds.len(),
                     kinds.join(", ")
                 ), by)?;
                 let push = push_sheet_to_cam(self.workspace, self.registry, &jobs_dir, &dxf_p, &job, plan, self.shop_dir.as_ref()).map_err(|e| e.to_string())?;
+                let programs = push.result["programs"].as_array().map(|stages| {
+                    stages.iter().cloned().map(|mut stage| {
+                        let file = stage["job"].as_str().ok_or("the router stage has no job path")?;
+                        let path = self.workspace.resolve(Path::new(file)).map_err(|e| e.to_string())?;
+                        stage["job"] = json!(path.as_str());
+                        Ok(stage)
+                    }).collect::<Result<Vec<_>, String>>()
+                }).transpose()?;
+                let setup_file = push.result["setup_sheet"].as_str().map(|markdown| self.add_router_setup_sheet(&dxf_p, &job, markdown)).transpose()?;
                 Ok(json!({
                     "job": job.as_str(),
                     "file": push.job.display().to_string(),
                     "sheet": dxf_p.as_str(),
                     "sheet_version": push.sheet_number,
+                    "programs": programs,
+                    "setup_sheet": push.result["setup_sheet"],
+                    "setup_sheet_file": setup_file,
                     "connector": push.connector,
                     "operations": push.result.get("operations").cloned().unwrap_or(Value::Null),
                     "template": push.result.get("template").cloned().unwrap_or(Value::Null),
@@ -704,6 +740,7 @@ impl PdmTools<'_, '_> {
                 Ok(json!({
                     "posted": posted,
                     "file": done.out.display().to_string(),
+                    "record_id": done.record_id,
                     "posts": pins_json(&shop.posts),
                     "machines": shop.machines,
                     "warnings": shop.warnings,
@@ -900,7 +937,7 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         tool(
             "pdm_cam_sheet_features",
-            "Read a nested sheet DXF as CamCraft will cut it: every contour with its id, layer, role (outline / feature / unknown), depth from the model's layer (OUTLINE and THROUGH = through, DEPTH_<mm> = blind), circle diameter, size and centre; and the sheet template's tools. Use the ids in pdm_cam_sheet_job. Changes nothing.",
+            "Read a nested sheet DXF as CamCraft will cut it: every contour with its id, layer, role (mount / outline / feature / unknown), depth from the model's layer (MOUNT, OUTLINE and THROUGH = through, DEPTH_<mm> = blind), circle diameter, size and centre; and the sheet template's tools. Use the ids in pdm_cam_sheet_job. Changes nothing.",
             schema(
                 json!({
                     "dxf": {"type": "string", "description": "The nested sheet DXF, a project path"},
@@ -917,7 +954,7 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         tool(
             "pdm_cam_sheet_job",
-            "Build a CamCraft sheet job from a plan: holes (round contours, cut inside), pockets (blind contours, to the model's depth: with sheet.pockets on `pocket` (auto on CamCraft 0.29.0+), one 2D Pocket per operation that also takes the islands inside its pockets, reported as islands_added; on `circular`, round pockets only) and cut-outs (OUTLINE and THROUGH contours, through, held by tabs by part size (the shop's bands; vacuum past the last), or one hold the plan names; smallest parts first, inside cut-outs before any part is freed; always last; they ramp in along the cut at the shop's angle for the material and tool, with no lead, and their tool must be no wider than the gap the nest left between parts, pdm_cam_sheet_features' part_gap). The agent checks the plan against the sheet first and names every problem; machine, post, tools, work zero and through-cut allowance come from the shop's template and settings. Saves the job only: post it with pdm_cam_post. Asks the user.",
+            "Build a CamCraft sheet job from a plan. With mode router_3_stage, saves three numbered jobs and returns the setup sheet. Use mount_holes for MOUNT, holes/pocket/inside_cut_out for THROUGH and DEPTH_<mm>, and cut_out for OUTLINE. Single job operations: holes (round contours, cut inside), pockets (blind contours, to the model's depth: with sheet.pockets on `pocket` (auto on CamCraft 0.29.0+), one 2D Pocket per operation that also takes the islands inside its pockets, reported as islands_added; on `circular`, round pockets only) and cut-outs (OUTLINE and THROUGH contours, through, held by tabs by part size (the shop's bands; vacuum past the last), or one hold the plan names; smallest parts first, inside cut-outs before any part is freed; always last; they ramp in along the cut at the shop's angle for the material and tool, with no lead, and their tool must be no wider than the gap the nest left between parts, pdm_cam_sheet_features' part_gap). The agent checks the plan against the sheet first and names every problem; machine, post, tools, work zero and through-cut allowance come from the shop's template and settings. Saves the job only: post it with pdm_cam_post. Asks the user.",
             schema(
                 json!({
                     "plan": {
@@ -927,12 +964,13 @@ pub fn tool_list() -> Vec<Tool> {
                             "job": {"type": "string", "description": "The job to save, a .camproj in the CAM jobs folder; never one that exists"},
                             "sheet": {"type": "object", "description": "Optional. Left out, the size comes from the sheet's STOCK border and the thickness from the nest (Sheet N.nest beside the DXF, which pdm_nest_sheet_pull writes). Given, it must match both.", "properties": {"length": {"type": "number"}, "width": {"type": "number"}, "thickness": {"type": "number"}}, "required": ["length", "width", "thickness"]},
                             "material": {"type": "string", "enum": ["mdf", "plywood", "hardwood", "softwood", "acrylic", "hdpe", "plastics_pom", "aluminium_6061", "mild_steel", "stainless_304", "grey_cast_iron", "brass"], "description": "The sheet's material, a CamCraft word (none for particleboard, melamine or HPL): picks each tool's feed and stepdown from the shop's tool library (its row for the material, else its default row; the spindle speed too where the tool has a row for it), and the shop's cut-out ramp and plunge feed. Default: each tool's default row and the shop's default ramp and plunge"},
+                            "mode": {"type": "string", "enum": ["single", "router_3_stage"]},
                             "operations": {
                                 "type": "array",
                                 "items": {
                                     "type": "object",
                                     "properties": {
-                                        "kind": {"type": "string", "enum": ["holes", "pocket", "cut_out"]},
+                                        "kind": {"type": "string", "enum": ["mount_holes", "holes", "pocket", "inside_cut_out", "cut_out"]},
                                         "tool": {"type": "string", "description": "A tool of the sheet template, by name (pdm_cam_sheet_features lists them)"},
                                         "chains": {"type": "array", "items": {"type": "string"}, "description": "Contour ids from pdm_cam_sheet_features"},
                                         "depth": {"description": "Only for contours whose layer gives no depth: \"through\" or mm. A depth that disagrees with the model's is refused."},
@@ -1385,6 +1423,7 @@ mod tests {
             material: Some("Birch ply".into()),
             sheet_mounts: vec![
                 Some(pdm_agent_core::server::NestMount {
+                    outside_tool_diameter_mm: None,
                     holes: vec![
                         pdm_agent_core::server::NestMountHole { x: 20.0, y: 20.0, diameter_mm: 8.0 },
                         pdm_agent_core::server::NestMountHole { x: 2418.4, y: 1199.2, diameter_mm: 8.0 },

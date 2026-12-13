@@ -108,11 +108,11 @@ impl Approver for Recording {
 #[test]
 fn e2e_sheet_jobs() {
     let Ok(phase) = std::env::var(PHASE_VAR) else {
-        eprintln!("skipped: set {PHASE_VAR} to seed, run, queue, collect or floor to run the sheet-jobs harness");
+        eprintln!("skipped: set {PHASE_VAR} to seed, run, queue, collect, router or floor to run the sheet-jobs harness");
         return;
     };
-    if !matches!(phase.as_str(), "seed" | "run" | "queue" | "collect" | "floor") {
-        panic!("{PHASE_VAR} is `{phase}`: expected seed, run, queue, collect or floor");
+    if !matches!(phase.as_str(), "seed" | "run" | "queue" | "collect" | "router" | "floor") {
+        panic!("{PHASE_VAR} is `{phase}`: expected seed, run, queue, collect, router or floor");
     }
     let env = match read_env() {
         Ok(env) => env,
@@ -124,6 +124,7 @@ fn e2e_sheet_jobs() {
         "run" => run(&env, &mut ev),
         "queue" => queue(&env, &mut ev),
         "collect" => collect(&env, &mut ev),
+        "router" => router(&env, &mut ev),
         _ => floor(&env, &mut ev),
     };
     if let Err(e) = ev.finish(&env, &phase, outcome) {
@@ -466,7 +467,7 @@ fn group_contours(what: &str, chains: &[Value], s: &Settings) -> Result<Groups, 
         let depth = &c["depth"];
         if role == "outline" {
             g.cut.push(id);
-        } else if depth.as_str() == Some("through") {
+        } else if role != "mount" && depth.as_str() == Some("through") {
             match circle {
                 None => g.cut.push(id),
                 Some(d) if d > s.hole_tool_mm => g.holes.push(id),
@@ -598,6 +599,69 @@ fn sheet(t: &mut PdmTools<'_, '_>, env: &Env, nest: &str, n: u64, dxf: &str, pos
         "sha256": sha,
         "left_out": groups.left_out,
     }))
+}
+
+/// Live router run through the same queue payload as the nest page, including the durable
+/// setup sheet and each of the three NC downloads. Use a unique pool on the disposable server.
+fn router(env: &Env, ev: &mut Evidence) -> Result<(), String> {
+    use crate::cam_queue::{SHEET, claim, run_claimed};
+    use pdm_agent_core::config::RunnerConfig;
+
+    let nest = var("PDM_E2E_NESTS")?;
+    let extension = std::env::var("PDM_E2E_PROGRAM_EXTENSION").unwrap_or_else(|_| "nc".into());
+    let server = connect(env)?;
+    let config = config(env)?;
+    let mut ws = workspace(env, &server)?;
+    let mut reg = crate::registry(&config);
+    let mut tools = tool_set(&mut ws, &mut reg, env, &ev.asks, None)?;
+    tools.program_extension = Some(extension);
+    let settings = &env.settings;
+    let cfg = RunnerConfig { pool: pool_name(), kinds: vec![SHEET.into()], every_seconds: 5, lease_seconds: 1800 };
+    let requested = server.queue_job(SHEET, &cfg.pool, &json!({"router": {
+        "nest": nest, "sheet_index": 0,
+        "mount_tool": settings.hole_tool, "inside_tool": settings.hole_tool, "outside_tool": settings.cut_tool,
+    }})).map_err(|e| e.to_string())?;
+    let job = claim(&server, &cfg).map_err(|e| e.to_string())?.ok_or("the router request was not claimed")?;
+    check(job.id == requested.id, "use a pool dedicated to the router test".into())?;
+    let done = run_claimed(&mut tools, &cfg, &job, &|message| eprintln!("{message}")).ok_or("no final router job")?;
+    ev.steps.insert("job".into(), json!({"status": done.status, "error": done.last_error, "result": done.result}));
+    check(done.status == "done", format!("{} {}", done.status, done.last_error))?;
+    let result = done.result.ok_or("no router result")?;
+    check(result["setup_sheet"]["version_id"].is_string(), "no stored setup sheet".into())?;
+    let posted = result["posted"].as_array().ok_or("no router programs were posted")?;
+    check(posted.len() == 3, format!("expected three router programs: {posted:?}"))?;
+
+    let token = std::fs::read_to_string(&env.token_file).map_err(|e| e.to_string())?;
+    let setup_id = result["setup_sheet"]["version_id"].as_str().ok_or("no setup sheet version")?;
+    let setup = ureq::get(&format!("{}/versions/{setup_id}/blob", env.server.trim_end_matches('/')))
+        .set("Authorization", &format!("Bearer {}", token.trim()))
+        .call().map_err(|e| e.to_string())?
+        .into_string().map_err(|e| e.to_string())?;
+    check(setup.contains("mounting holes") && setup.contains("inside cuts") && setup.contains("run program 3"), "the setup sheet is missing the sequence".into())?;
+    let mut shared = None;
+    for (index, row) in posted.iter().enumerate() {
+        let id = row["id"].as_str().ok_or("no NC record id")?;
+        check(row["stage"] == index + 1, format!("router stages are out of order: {posted:?}"))?;
+        let program = server.cam_program(id).map_err(|e| e.to_string())?;
+        let data = server.cam_program_file(id).map_err(|e| e.to_string())?;
+        check(!data.is_empty() && pdm_agent_core::hash::sha256_bytes(&data) == program.sha256, format!("bad NC download {id}"))?;
+        let body = ureq::get(&format!("{}/nc-programs/{id}", env.server.trim_end_matches('/')))
+            .set("Authorization", &format!("Bearer {}", token.trim()))
+            .call().map_err(|e| e.to_string())?
+            .into_string().map_err(|e| e.to_string())?;
+        let response: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let provenance = &response["nc_program"]["router_sheet"];
+        check(provenance["nest_id"] == nest && provenance["stage"] == index + 1 && provenance["sheet_index"] == 0,
+            format!("incorrect nest provenance: {provenance}"))?;
+        let versions = &provenance["source_versions"];
+        check(versions.as_array().is_some_and(|sources| !sources.is_empty()), format!("no source versions: {provenance}"))?;
+        if let Some(expected) = &shared {
+            check(versions == expected, "router programs have different source versions".into())?;
+        } else {
+            shared = Some(versions.clone());
+        }
+    }
+    Ok(())
 }
 
 /// One nest's entry in the evidence: its name, its pull answer, and the sheets done so far.

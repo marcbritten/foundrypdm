@@ -5914,6 +5914,21 @@ pub async fn list_jobs(pool: &PgPool, org_id: Uuid, limit: i32) -> Result<Vec<Jo
     .map_err(PdmError::Db)
 }
 
+/// Router builds for a nest, newest first for each requested sheet.
+pub async fn list_nest_router_jobs(pool: &PgPool, org_id: Uuid, nest_id: Uuid) -> Result<Vec<Job>, PdmError> {
+    sqlx::query_as::<_, Job>(&format!(
+        "SELECT DISTINCT ON (payload->'router'->>'sheet_index') {JOB_COLS}
+         FROM jobs WHERE org_id = $1 AND kind = 'cam.sheet' AND runner = 'agent'
+           AND payload->'router'->>'nest' = $2
+         ORDER BY payload->'router'->>'sheet_index', created_at DESC, id DESC"
+    ))
+    .bind(org_id)
+    .bind(nest_id.to_string())
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
 /// Non-terminal jobs: running first, then the queue in the order they will run.
 pub async fn list_active_jobs(
     pool: &PgPool,
@@ -8240,6 +8255,7 @@ pub fn check_cam_project_event(
         warnings: input.warnings.clone(),
         inputs: input.inputs.clone(),
         checks: Vec::new(),
+        router_sheet: None,
     })
 }
 
@@ -8588,6 +8604,7 @@ pub async fn where_used_assemblies(
 /// used. A route fills it from the request. `Default` is a program with none of these.
 #[derive(Debug, Clone, Default)]
 pub struct NcProgramProvenance {
+    pub router_sheet: Option<RouterSheetInput>,
     /// Made by the client: sending it again returns the stored program. None lets the server
     /// make one.
     pub id: Option<Uuid>,
@@ -8597,6 +8614,13 @@ pub struct NcProgramProvenance {
     pub inputs: Vec<NcProgramInputIn>,
     /// The checks the client ran on the program. Empty when none.
     pub checks: Vec<NcCheckIn>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RouterSheetInput {
+    pub nest_id: Uuid,
+    pub sheet_index: i32,
+    pub stage: u8,
 }
 
 /// One check that the CAM client ran on an NC program, as the client sends it.
@@ -8767,6 +8791,7 @@ pub fn check_nc_provenance(prov: &NcProgramProvenance) -> Result<NcProgramProven
         .collect();
     Ok(NcProgramProvenance {
         id: prov.id,
+        router_sheet: prov.router_sheet.clone(),
         generator,
         generator_version,
         warnings,
@@ -8795,6 +8820,43 @@ fn clean_nc_text(field: &str, value: Option<&str>, max_chars: usize) -> Result<O
 /// The 409 for an NC program id that another item or organization holds.
 fn nc_program_id_taken() -> PdmError {
     PdmError::conflict_because("id_taken", "this NC program id is taken. Make a new one")
+}
+
+async fn router_sheet_provenance(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: Uuid,
+    file_version_id: Option<Uuid>,
+    sheet: &RouterSheetInput,
+) -> Result<serde_json::Value, PdmError> {
+    if !(1..=3).contains(&sheet.stage) {
+        return Err(PdmError::Validation("router program stage must be 1, 2 or 3".into()));
+    }
+    let source_versions = sqlx::query_scalar::<_, serde_json::Value>(
+        r#"SELECT COALESCE(
+               (SELECT jsonb_agg(to_jsonb(src) ORDER BY src.item_id, src.file_version_id)
+                FROM (SELECT DISTINCT pl.item_id, pl.file_version_id
+                      FROM laser_nest_placements pl
+                      WHERE pl.sheet_id = sh.id AND pl.org_id = sh.org_id) src),
+               '[]'::jsonb)
+           FROM laser_nest_sheets sh
+           JOIN laser_nests nest ON nest.id = sh.nest_id AND nest.org_id = sh.org_id
+           JOIN file_versions v ON v.id = $4
+           JOIN file_blobs b ON b.id = v.blob_id AND b.org_id = sh.org_id
+           WHERE sh.org_id = $1 AND sh.nest_id = $2 AND sh.sheet_index = $3
+             AND nest.status = 'completed' AND sh.dxf_sha = b.sha256"#,
+    )
+    .bind(org_id)
+    .bind(sheet.nest_id)
+    .bind(sheet.sheet_index)
+    .bind(file_version_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(PdmError::Db)?
+    .ok_or_else(|| PdmError::Validation("the pinned DXF version does not match the nest sheet".into()))?;
+    Ok(serde_json::json!({
+        "nest_id": sheet.nest_id, "sheet_index": sheet.sheet_index,
+        "stage": sheet.stage, "source_versions": source_versions,
+    }))
 }
 
 /// Record an NC program with its provenance and inputs, in one transaction. The bool is true
@@ -8834,11 +8896,15 @@ pub async fn create_nc_program(
     let checks_json =
         serde_json::to_value(&checks).map_err(|e| PdmError::Internal(e.to_string()))?;
     let failed_checks = checks.iter().filter(|c| !c.passed).count() as i32;
+    let router_sheet = match &prov.router_sheet {
+        Some(sheet) => Some(router_sheet_provenance(&mut tx, org_id, file_version_id, sheet).await?),
+        None => None,
+    };
     let inserted = sqlx::query_as::<_, NcProgram>(
         "INSERT INTO nc_programs (id, org_id, item_id, file_version_id, mfg_setup_id, cam_project_id,
             machine_id, post_processor_id, post_processor_version, gcode_sha256, file_name,
-            generator, generator_version, warnings, created_by, checks, failed_checks)
-         VALUES (COALESCE($1::uuid, gen_random_uuid()), $2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+            generator, generator_version, warnings, created_by, checks, failed_checks, router_sheet)
+         VALUES (COALESCE($1::uuid, gen_random_uuid()), $2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
          ON CONFLICT (id) DO NOTHING RETURNING *",
     )
     .bind(prov.id)
@@ -8858,6 +8924,7 @@ pub async fn create_nc_program(
     .bind(by_user)
     .bind(checks_json)
     .bind(failed_checks)
+    .bind(router_sheet)
     .fetch_optional(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
