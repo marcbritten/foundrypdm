@@ -1157,6 +1157,15 @@ pub struct NestDefaults {
     /// Keep router layers (OUTLINE, THROUGH, DEPTH_<mm>) for this org's flat patterns and nests.
     #[serde(default)]
     pub router_layers: Option<bool>,
+    /// Shop values for the sheet's mounting (hold-down) holes, saved as `mountHoles`: a JSON
+    /// table with camelCase keys (`holeDiameter`, `screwHeadDiameter`, `outsideToolDiameter`,
+    /// `safetyMargin`, `edgeMargin`, `targetSpacing`, `minHoles`, `maxHoles`, mm / counts).
+    /// When set and the nest keeps router layers, each sheet's DXF gets a `MOUNT` layer of holes
+    /// placed clear of every part's outside cut. Absent: no mounting holes are placed. The
+    /// portal's Nesting defaults form has no field for it, so a save that omits it keeps the
+    /// saved value.
+    #[serde(default)]
+    pub mount_holes: Option<serde_json::Value>,
 }
 
 impl DutchmanSettings {

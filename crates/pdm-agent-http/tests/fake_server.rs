@@ -828,6 +828,7 @@ fn a_nest_and_its_sheet_dxf_come_from_the_laser_nest_routes() {
             status: "completed".into(),
             thickness_mm: Some(19.05),
             material: Some("Birch ply".into()),
+            sheet_mounts: vec![None, None],
             sheets: vec![1, 2],
         }
     );

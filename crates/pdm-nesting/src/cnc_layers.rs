@@ -23,6 +23,10 @@ pub const OUTLINE: &str = "OUTLINE";
 pub const THROUGH: &str = "THROUGH";
 /// The prefix of a blind feature's layer; the rest is its depth in mm.
 pub const DEPTH_PREFIX: &str = "DEPTH_";
+/// The layer of the sheet's mounting (hold-down) screw holes, placed by the nest clear of
+/// every part's outside cut. The nest writes it; a flat pattern may not carry it as input,
+/// so [`router_layer`] refuses it.
+pub const MOUNT: &str = "MOUNT";
 
 /// Why a flat pattern cannot be put on router layers.
 #[derive(Debug, Clone, PartialEq)]
@@ -88,7 +92,9 @@ pub fn router_layer(layer: &str) -> Result<Option<String>, RelayerError> {
     if up == "CUT" {
         return Ok(Some(THROUGH.to_string()));
     }
-    if up == THROUGH || is_blind_layer(&up) {
+    // MOUNT is the nest's own layer for sheet hold-down holes: a part's flat pattern may not
+    // already use it, or the nest could not tell its holes apart from the part's.
+    if up == MOUNT || up == THROUGH || is_blind_layer(&up) {
         return Err(RelayerError::Clash {
             layer: layer.to_string(),
         });
@@ -193,6 +199,19 @@ mod tests {
         ));
         assert!(matches!(
             router_layer("DEPTH_3"),
+            Err(RelayerError::Clash { .. })
+        ));
+    }
+
+    #[test]
+    fn the_mount_layer_is_the_nests_own() {
+        // A flat pattern that already names MOUNT would clash with the nest's hold-down holes.
+        assert!(matches!(
+            router_layer("MOUNT"),
+            Err(RelayerError::Clash { .. })
+        ));
+        assert!(matches!(
+            router_layer("mount"),
             Err(RelayerError::Clash { .. })
         ));
     }
