@@ -818,6 +818,187 @@ pub async fn set_host_auto_update(
     set_host_setting_bool(pool, target.key(), enabled).await
 }
 
+// ── Server-wide per-tool install settings (host_settings) ────────────────
+
+/// A bundled tool whose install a host admin configures server-wide from
+/// Settings › System: where its releases come from and which version to track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolKey {
+    CadCli,
+    SolidcraftWeb,
+    Dutchman,
+    Pdfcraft,
+    Cadcraft,
+}
+
+impl ToolKey {
+    /// Every configurable tool, in the order the System panel shows them.
+    pub const ALL: [ToolKey; 5] = [
+        ToolKey::CadCli,
+        ToolKey::SolidcraftWeb,
+        ToolKey::Dutchman,
+        ToolKey::Pdfcraft,
+        ToolKey::Cadcraft,
+    ];
+
+    /// The `host_settings` key of the tool's record.
+    pub fn key(self) -> &'static str {
+        match self {
+            ToolKey::CadCli => "tool.cad_cli",
+            ToolKey::SolidcraftWeb => "tool.solidcraft_web",
+            ToolKey::Dutchman => "tool.dutchman",
+            ToolKey::Pdfcraft => "tool.pdfcraft",
+            ToolKey::Cadcraft => "tool.cadcraft",
+        }
+    }
+
+    /// The name the API routes and the panel use ("cad-cli", "solidcraft-web", …).
+    pub fn api_name(self) -> &'static str {
+        match self {
+            ToolKey::CadCli => "cad-cli",
+            ToolKey::SolidcraftWeb => "solidcraft-web",
+            ToolKey::Dutchman => "dutchman",
+            ToolKey::Pdfcraft => "pdfcraft",
+            ToolKey::Cadcraft => "cadcraft",
+        }
+    }
+
+    /// Parse an API tool name; `None` for anything else.
+    pub fn parse(name: &str) -> Option<ToolKey> {
+        match name {
+            "cad-cli" => Some(ToolKey::CadCli),
+            "solidcraft-web" => Some(ToolKey::SolidcraftWeb),
+            "dutchman" => Some(ToolKey::Dutchman),
+            "pdfcraft" => Some(ToolKey::Pdfcraft),
+            "cadcraft" => Some(ToolKey::Cadcraft),
+            _ => None,
+        }
+    }
+
+    /// The upstream GitHub `owner/repo` that publishes the tool. A record
+    /// without a repo tracks the upstream.
+    pub fn default_repo(self) -> &'static str {
+        match self {
+            ToolKey::CadCli | ToolKey::SolidcraftWeb => "tangency-labs/solidcraft",
+            ToolKey::Dutchman => "dutchman-cad/dutchman",
+            ToolKey::Pdfcraft => "storytold/pdfcraft",
+            ToolKey::Cadcraft => "storytold/cadcraft",
+        }
+    }
+}
+
+/// One bundled tool's server-wide install settings, stored in `host_settings`
+/// under [`ToolKey::key`]. With no record the values are what the server did
+/// before the settings existed: the upstream repo, `latest`, enabled.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolSetting {
+    /// Install on/off. Off means the server never downloads or updates the
+    /// tool; the installed files stay until a host admin removes them.
+    pub enabled: bool,
+    /// The GitHub `owner/repo` its releases come from.
+    pub repo: String,
+    /// `latest`, `nightly` where the repo publishes one, or a pinned release tag.
+    pub version: String,
+}
+
+impl ToolSetting {
+    /// The settings a tool has with no record: upstream repo, `latest`, on.
+    pub fn for_tool(tool: ToolKey) -> Self {
+        Self {
+            enabled: true,
+            repo: tool.default_repo().to_string(),
+            version: "latest".to_string(),
+        }
+    }
+}
+
+/// Whether `s` is a GitHub `owner/repo`: two segments of letters, digits, `.`,
+/// `_` or `-`, each 1–100 characters and none of them `..`. No URL, no `..`,
+/// nothing else (the repo field of a [`ToolSetting`]).
+pub fn valid_tool_repo(s: &str) -> bool {
+    let s = s.trim();
+    let mut parts = s.split('/');
+    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let seg_ok = |seg: &str| {
+        !seg.is_empty()
+            && seg.len() <= 100
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    };
+    seg_ok(owner) && seg_ok(repo)
+}
+
+/// Whether a version spec is acceptable: `latest`, `nightly` or a release tag
+/// — non-empty, no whitespace or control characters, at most 200 characters.
+pub fn valid_tool_version(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty() && s.len() <= 200 && s.bytes().all(|b| !b.is_ascii_whitespace() && !b.is_ascii_control())
+}
+
+/// The server-wide install settings of one tool (defaults when no record
+/// exists yet; a record that does not parse reads as the defaults too).
+pub async fn host_tool_setting(pool: &PgPool, tool: ToolKey) -> Result<ToolSetting, PdmError> {
+    let value: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT value FROM host_settings WHERE key = $1")
+            .bind(tool.key())
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    Ok(match value {
+        Some(value) => {
+            let mut setting: ToolSetting =
+                serde_json::from_value(value).unwrap_or_else(|_| ToolSetting::for_tool(tool));
+            if setting.repo.trim().is_empty() {
+                setting.repo = tool.default_repo().to_string();
+            }
+            setting.repo = setting.repo.trim().to_string();
+            setting.version = setting.version.trim().to_string();
+            if !valid_tool_version(&setting.version) {
+                setting.version = "latest".to_string();
+            }
+            setting
+        }
+        None => ToolSetting::for_tool(tool),
+    })
+}
+
+/// Set the server-wide install settings of one tool (validated; callers check
+/// for a host admin).
+pub async fn set_host_tool_setting(
+    pool: &PgPool,
+    tool: ToolKey,
+    setting: &ToolSetting,
+) -> Result<(), PdmError> {
+    if !valid_tool_repo(&setting.repo) {
+        return Err(PdmError::Validation(format!(
+            "repository {:?} is not an owner/repo",
+            setting.repo
+        )));
+    }
+    if !valid_tool_version(&setting.version) {
+        return Err(PdmError::Validation(format!(
+            "version {:?} is not a release tag, latest or nightly",
+            setting.version
+        )));
+    }
+    let value = serde_json::to_value(setting)
+        .map_err(|e| PdmError::Db(sqlx::Error::Decode(Box::new(e))))?;
+    sqlx::query(
+        "INSERT INTO host_settings (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+    )
+    .bind(tool.key())
+    .bind(value)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
 /// Set a boolean flag in the org's `settings` JSONB. It is stored as a JSON boolean, which
 /// [`org_setting_bool`] reads back as the same value.
 pub async fn set_org_setting_bool(

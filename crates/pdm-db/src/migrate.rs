@@ -63,6 +63,7 @@ const MIGRATION_0057: &str = include_str!("../migrations/0057_agent_jobs.sql");
 const MIGRATION_0058: &str = include_str!("../migrations/0058_release_snapshot.sql");
 const MIGRATION_0059: &str = include_str!("../migrations/0059_preliminary_release.sql");
 const MIGRATION_0060: &str = include_str!("../migrations/0060_model_preview.sql");
+const MIGRATION_0061: &str = include_str!("../migrations/0061_tool_settings.sql");
 
 pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
@@ -148,7 +149,9 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
         (58, MIGRATION_0058),
         (59, MIGRATION_0059),
         (60, MIGRATION_0060),
+        (61, MIGRATION_0061),
     ];
+    let mut pinned_tool_versions = false;
     for (version, sql) in migrations {
         if !applied.contains(version) {
             {
@@ -163,9 +166,180 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
                 .await
                 .map_err(PdmError::Db)?;
             tracing::info!(version, "applied migration");
+            if *version == 61 {
+                pinned_tool_versions = true;
+            }
         }
     }
 
     tx.commit().await.map_err(PdmError::Db)?;
+    // Migration 0061 moved the Dutchman channel into its tool record and left
+    // the auto-update switches where they are. A tool whose switch was off
+    // keeps the build it has: pin its version to the tag the installed build
+    // came from (best effort, after the commit so a slow binary read cannot
+    // hold the migration transaction). Runs once per database, with the
+    // migration that needs it.
+    if pinned_tool_versions {
+        pin_auto_update_off_tools(pool).await;
+    }
     Ok(())
+}
+
+/// Pin the version of every tool whose legacy auto-update switch (`auto_update_*`)
+/// is off to the tag its installed build came from, best effort: the marker
+/// files the updaters write next to their installs, and the CAD CLI's
+/// `--version`. A tool whose installed tag cannot be read keeps `latest`; its
+/// env opt-out (`PDM_CLI_UPDATE` and friends) still applies.
+async fn pin_auto_update_off_tools(pool: &PgPool) {
+    // (legacy switch key, tool record key)
+    let tools: [(&str, &str); 5] = [
+        ("auto_update_cad_cli", "tool.cad_cli"),
+        ("auto_update_solidcraft_web", "tool.solidcraft_web"),
+        ("auto_update_dutchman", "tool.dutchman"),
+        ("auto_update_craft", "tool.pdfcraft"),
+        ("auto_update_craft", "tool.cadcraft"),
+    ];
+    for (switch_key, tool_key) in tools {
+        let off: Option<bool> =
+            sqlx::query_scalar("SELECT value = 'true'::jsonb FROM host_settings WHERE key = $1")
+                .bind(switch_key)
+                .fetch_optional(pool)
+                .await
+                .unwrap_or(None);
+        if !matches!(off, Some(false)) {
+            continue;
+        }
+        // Only an unpinned record (version `latest`) is pinned; a channel or a
+        // tag an admin picked stays.
+        let version: Option<String> =
+            sqlx::query_scalar("SELECT value ->> 'version' FROM host_settings WHERE key = $1")
+                .bind(tool_key)
+                .fetch_optional(pool)
+                .await
+                .unwrap_or(None);
+        if version.as_deref() != Some("latest") {
+            continue;
+        }
+        let Some(tag) = installed_tag_for(tool_key).await else {
+            continue;
+        };
+        let res = sqlx::query(
+            "UPDATE host_settings SET value = jsonb_set(value, '{version}', to_jsonb($2::text)), updated_at = now() WHERE key = $1",
+        )
+        .bind(tool_key)
+        .bind(&tag)
+        .execute(pool)
+        .await;
+        match res {
+            Ok(_) => tracing::info!(tool = tool_key, tag = %tag, "pinned the tool version to the installed build (auto-update was off)"),
+            Err(e) => tracing::debug!(%e, tool_key, "could not pin the tool version"),
+        }
+    }
+}
+
+/// The tag of the installed build of one tool, best effort: the marker files
+/// the updaters write next to their installs, and the CAD CLI's `--version`.
+async fn installed_tag_for(tool_key: &str) -> Option<String> {
+    match tool_key {
+        "tool.cad_cli" => installed_cad_cli_tag().await,
+        "tool.solidcraft_web" => installed_solidcraft_web_tag(),
+        "tool.dutchman" => installed_dutchman_tag(),
+        "tool.pdfcraft" => installed_craft_tag("pdfcraft"),
+        "tool.cadcraft" => installed_craft_tag("cadcraft"),
+        _ => None,
+    }
+}
+
+/// The tag of the installed SolidCraft CAD CLI (`<binary> --version`, 3 s
+/// timeout; the image builds it without a version marker file).
+async fn installed_cad_cli_tag() -> Option<String> {
+    let path = std::env::var("PDM_SOLVECRAFT_CLI")
+        .unwrap_or_else(|_| "/usr/local/bin/solidcraft-cli".to_string());
+    if !std::path::Path::new(&path).exists() {
+        return None;
+    }
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::process::Command::new(&path)
+            .arg("--version")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    version_token(&stdout).or_else(|| version_token(&stderr))
+}
+
+/// The tag of the installed SolidCraft web build (`build.json`, as the image
+/// and the updater leave it).
+fn installed_solidcraft_web_tag() -> Option<String> {
+    let portal = std::env::var("PDM_PORTAL_DIR").ok()?;
+    let bytes = std::fs::read(
+        std::path::Path::new(&portal)
+            .join("editors")
+            .join("solidcraft")
+            .join("build.json"),
+    )
+    .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let full = value.get("version")?.as_str()?.trim();
+    let tag = full.split('-').next()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+/// The tag recorded in a Dutchman install's info file (`<binary>.info`).
+fn installed_dutchman_tag() -> Option<String> {
+    let path = std::env::var("PDM_DUTCHMAN_CLI")
+        .unwrap_or_else(|_| "/usr/local/bin/dutchman".to_string());
+    let bytes = std::fs::read(format!("{path}.info")).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let tag = value.get("tag")?.as_str()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+/// The version recorded in a Craft editor's info file (`editors/<app>/.pdm-craft-info`).
+fn installed_craft_tag(app: &str) -> Option<String> {
+    let portal = std::env::var("PDM_PORTAL_DIR").ok()?;
+    let bytes = std::fs::read(
+        std::path::Path::new(&portal)
+            .join("editors")
+            .join(app)
+            .join(".pdm-craft-info"),
+    )
+    .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let version = value.get("version")?.as_str()?.trim();
+    if version.is_empty() {
+        None
+    } else {
+        Some(version.to_string())
+    }
+}
+
+/// The first version-shaped token of a `--version` output (e.g.
+/// `solidcraft-cli 0.27.1` → `0.27.1`).
+fn version_token(text: &str) -> Option<String> {
+    text.lines().rev().find_map(|line| {
+        line.split_whitespace()
+            .find(|tok| {
+                let t = tok.trim_start_matches('v');
+                !t.is_empty()
+                    && t.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    && t
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == '.' || c == '-')
+            })
+            .map(str::to_string)
+    })
 }
