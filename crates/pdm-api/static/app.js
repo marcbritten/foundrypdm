@@ -39,6 +39,21 @@ function isRole(min){ const r = ME && ME.user ? ME.user.role : "viewer";
 // ── state ────────────────────────────────────────────────────────────────
 let TOKEN = localStorage.getItem("pdm_token") || "";
 let ME = null;
+// Which bundled tools this server offers: the `tools` of GET /capabilities,
+// read once when the workspace opens (each tool's Install switch lives in
+// Settings › System). Null until the first read or on a server that does not
+// answer; toolOn() fails open, so the buttons stay as they are.
+let TOOLS = null;
+function toolOn(name){
+  const t = TOOLS && TOOLS[name];
+  return !t || t.enabled !== false;
+}
+async function loadTools(){
+  try {
+    const d = await api("GET", "/capabilities");
+    TOOLS = d.tools || null;
+  } catch(e){ TOOLS = null; }
+}
 let ROUTE = { name:"dashboard", origin:"dashboard" };
 let PROJECTS = [], PMAP = {}, USERS = [], UMAP = {};
 let ALLITEMS = [], ALLITEMS_AT = 0;
@@ -1378,6 +1393,7 @@ async function enterWorkspace(){
   $("userkebab").hidden = !u;
   document.querySelectorAll(".sb-admin").forEach(a => a.hidden = !(u && u.role === "admin"));
   refreshOrgFont();
+  loadTools();
   try {
     const d = await api("GET", "/version");
     const parts = [d.version ? "v" + d.version : null, d.build, d.commit].filter(Boolean);
@@ -2396,6 +2412,9 @@ const EVENT_LABELS = {
   "org.branding_updated":"changed the branding colors", "org.branding_reset":"reset the branding",
   "org.branding_logo_set":"uploaded a new logo", "org.branding_logo_cleared":"removed the logo",
   "org.reading_font_updated":"changed the organization's default font",
+  // Server-wide settings a host admin changes (System › System).
+  "host.tool_setting_updated":"changed the install settings of a bundled tool",
+  "host.tool_files_removed":"removed the installed files of a bundled tool",
   "project.external_id_set":"set an external ID on project {t}",
   "project.external_id_removed":"removed an external ID from project {t}",
   "production_job.created":"added a production job for {t}",
@@ -2902,9 +2921,9 @@ function itemMenuEntries(it){
     if (it.head_version_seq) entries.push({ label:"Preview", act: () => quickPreview(it.id) });
   }
   if (it.head_version_seq) entries.push({ label:"Download latest", act: () => downloadLatest(it) });
-  const editor = PdmEditors.forFile(it.mime_type, it.filename);
+  const editor = webEditorFor(it.mime_type, it.filename);
   if (it.head_version_seq && editor) entries.push({ label:"Open in " + editor.label + " (web)", act: () => openWebEditor(it.id) });
-  if (it.head_version_seq && ed && convertibleByName(it.filename))
+  if (it.head_version_seq && ed && convertibleByName(it.filename) && toolOn("dutchman"))
     entries.push({ label:"Import to SolidCraft (Dutchman)", act: () => importItemHead(it) });
   if (it.locked_by && it.locked_by === myName()) entries.push({ label:"Undo checkout", act: () => doUndo(it.id, it) });
   else if (ed && !it.locked_by && !it.archived_at) entries.push({ label:"Check out", act: () => doCheckout(it.id, it) });
@@ -4770,7 +4789,7 @@ async function openWebEditor(itemId, versionId){
     if (!version) throw new Error("No version available to open");
     const openedVersionId = version.id;
     const filename = sourceFilename(version, d) || d.item.filename || "";
-    const app = PdmEditors.forFile(version.mime_type || (d.file && d.file.mime_type), filename);
+    const app = webEditorFor(version.mime_type || (d.file && d.file.mime_type), filename);
     if (!app) throw new Error("No web editor is available for this file type");
     const name = filename || (d.item.part_number + "." + app.extension);
     await PdmEditors.open({ app, name, version,
@@ -7462,31 +7481,81 @@ function viewSystem(v){
       const row = (k, val) =>
         "<tr><td class='dim'>" + k + "</td><td class='mono'>" +
         (val == null ? "—" : esc(String(val))) + "</td></tr>";
-      // The GitHub repo a component is downloaded from, linked (System › "… comes from").
-      const repoRow = (k, repo) =>
-        "<tr><td class='dim'>" + k + "</td><td class='mono'>" +
-        (repo
-          ? "<a href='https://github.com/" + esc(String(repo)) + "' target='_blank' rel='noreferrer'>" +
-            esc(String(repo)) + "</a>"
-          : "—") +
-        "</td></tr>";
       // The server's answer decides, so a stale role in this browser shows nothing extra.
       const host = d.host_details === true;
       const hostDis = host ? "" : " disabled";
-      const autoRow = (id, o) =>
-        "<div class='row'><label for='" + id + "'><input type='checkbox' id='" + id + "'" +
-        (o.auto_update_setting !== false ? " checked" : "") + hostDis +
-        "> Keep this up to date automatically</label>" +
-        (o.auto_update_env_off ? "<span class='dim'> forced off for this deployment (env)</span>" : "") +
-        "</div>";
+      // ── Bundled tools: Install switch, repository, version ─────────────
+      // Each tool card gets the same controls (a host admin changes them,
+      // everyone else reads): the Install switch, an editable owner/repo
+      // field with a link to its releases and a reset, the version menu, and
+      // the buttons. An env var that is set locks its field and the Install
+      // switch, and the panel shows the variable's name.
+      const envNote = name => "<span class='dim'> " + esc(name) + " locks this for this deployment</span>";
+      // The installed cell: the version, where the installed build came from,
+      // and the badge when it doesn't match the settings or a newer release exists.
+      // `note` replaces the plain "not installed" (Dutchman explains its on-demand pull).
+      const toolInstalled = (o, note) => {
+        const ver = o.installed
+          ? esc(String(o.installed))
+          : "<span class='dim'>" + esc(note || "not installed") + "</span>";
+        const prov = o.provenance && (o.provenance.tag || o.provenance.repo)
+          ? " · " + [o.provenance.tag, o.provenance.repo].filter(Boolean).map(esc).join(" · ")
+          : "";
+        const badge = o.needs_install
+          ? " · <span style='color:var(--warn)'>Needs install</span>"
+          : o.update_available
+            ? " · <span style='color:var(--ok)'>Update available</span>"
+            : "";
+        return ver + prov + badge;
+      };
+      const toolControls = (key, tool, o, offNote) => {
+        const lock = o.locked_by_env || {};
+        const envOff = !!o.auto_update_env_off;
+        const envVar = o.update_env || "env";
+        const versions = (o.versions || o.channels || []).map(c =>
+          "<option value='" + esc(c.value) + "'" +
+          (c.value === o.version ? " selected" : "") +
+          ">" + esc(c.label || c.value) + "</option>").join("");
+        return "<div class='row'><label for='" + key + "-install'><input type='checkbox' id='" + key +
+          "-install'" + (o.enabled !== false ? " checked" : "") +
+          (hostDis || (envOff ? " disabled" : "")) + "> Install</label>" +
+          (envOff ? "<span class='dim'> " + esc(envVar) +
+            " keeps this deployment from downloading the tool</span>" : "") + "</div>" +
+          "<p class='dim'>" + esc(offNote) + "</p>" +
+          "<div class='row'><label for='" + key + "-repo'>Repository</label>" +
+          "<input id='" + key + "-repo' class='mono' style='width:220px' spellcheck='false' " +
+          "placeholder='owner/repo' data-upstream='" + esc(o.default_repo || "") +
+          "' value='" + esc(o.repo || "") + "'" +
+          (lock.repo ? " disabled title='" + esc(lock.repo) + " locks the repository'>" : hostDis) + "> " +
+          "<a class='dim' href='https://github.com/" + esc(o.repo || "") +
+          "/releases' target='_blank' rel='noreferrer'>releases ↗</a>" +
+          (host && !lock.repo
+            ? " <button id='" + key + "-repo-reset'>Reset to upstream</button> " +
+              "<button id='" + key + "-repo-save' class='primary'>Save repository</button>"
+            : "") +
+          (lock.repo ? envNote(lock.repo) : "") + "</div>" +
+          "<p class='dim' style='color:var(--warn)'>The server downloads and runs binaries " +
+          "from this repository.</p>" +
+          "<div class='row'><label for='" + key + "-version'>Version</label>" +
+          "<select id='" + key + "-version'" +
+          (lock.version ? " disabled title='" + esc(lock.version) + " locks the version'>" : hostDis) +
+          ">" + versions + "</select>" +
+          (lock.version ? envNote(lock.version) : "") + "</div>" +
+          "<div class='row'><button id='" + key + "-install-btn' class='primary'" +
+          (o.enabled === false
+            ? " disabled title='The Install switch is off'"
+            : envOff
+              ? " disabled title='" + esc(envVar) +
+                " keeps this deployment from downloading the tool'"
+              : hostDis) +
+          ">Install now</button> " +
+          "<button id='" + key + "-remove-btn'" + hostDis + ">Remove installed files</button></div>";
+      };
       const pdm = d.pdm || {}, cli = d.solidcraft_cli || {}, pg = d.postgres || {},
             st = d.storage || {}, c = d.counts || {}, gpu = d.gpu || {};
       const survey = gpu.survey || {};
       const chosen = survey.chosen || {};
       const lands = survey.lands_on || survey.renderer || chosen.name || null;
-      const cliLine = cli.present
-        ? (cli.version ? esc(String(cli.version)) : "bundled")
-        : "<span class='dim'>Not bundled, so the worker skips CAD jobs</span>";
       v.innerHTML =
         "<div class='head'><h2>System</h2>" +
         "<span class='dim muted'>PDM server · bundled SolidCraft CLI · infrastructure</span>" +
@@ -7513,44 +7582,30 @@ function viewSystem(v){
           row("Git commit", pdm.commit) + row("Built at", pdm.built_at) +
           (host ? row("Uptime", fmtUptime(d.uptime_seconds)) : "") + "</table></div>" +
         "<div class='card'><h2 class='sec'>SolidCraft CAD CLI</h2><table>" +
-          "<tr><td class='dim'>Version</td><td class='mono'>" + cliLine + "</td></tr>" +
-          repoRow("Repository", cad.repo || "tangency-labs/solidcraft") +
+          "<tr><td class='dim'>Installed</td><td class='mono'>" + toolInstalled(cad) + "</td></tr>" +
           (host ? row("Binary path", cli.path) : "") +
           (host ? row("GitHub latest", cad.latest || "—") : "") +
           "</table>" +
+          (cli.present ? "" : "<p class='dim'>Not bundled, so the worker skips CAD jobs</p>") +
           (cli.error ? "<p class='dim errtext'>" + esc(cli.error) + "</p>" : "") +
-          "<p class='dim'>Re-checks " + (cad.auto_update ? "every 6 h" : "manually") + "</p>" +
-          autoRow("cli-auto", cad) +
-          "<div class='row'><button id='cli-upd' class='primary'" + hostDis + ">" +
-            (cad.update_available ? "Update CLI" : "Check / reinstall CLI") + "</button></div>" + hostOnlyNote(host) +
+          toolControls("cli", "cad-cli", cad,
+            "The engine the worker drives for analysis, previews and CAD restatement. " +
+            "With Install off the server never downloads or updates it, and those jobs stop.") +
+          hostOnlyNote(host) +
           "</div>" +
         "<div class='card'><h2 class='sec'>Dutchman (feature-tree converter)</h2><table>" +
           "<tr><td class='dim'>Installed</td><td class='mono'>" +
-            (dm.installed
-              ? esc(String(dm.installed)) + (dm.info && dm.info.tag ? " · " + esc(String(dm.info.channel)) : "")
-              : "<span class='dim'>" + (dm.settings ? "Not installed. The server gets it when a job needs it." : "—") + "</span>") +
+            toolInstalled(dm, dm.settings ? "Not installed. The server gets it when a job needs it." : null) +
           "</td></tr>" +
-          repoRow("Repository", dm.repo || "dutchman-cad/dutchman") +
           (host ? row("Binary path", dm.path) : "") +
           "</table>" +
           (dm.error ? "<p class='dim errtext'>" + esc(dm.error) + "</p>" : "") +
-          "<p class='dim'>Decodes native CAD (Fusion, Inventor, SolidWorks, FreeCAD, CATIA, Rhino, " +
+          toolControls("dm", "dutchman", dm,
+            "Decodes native CAD (Fusion, Inventor, SolidWorks, FreeCAD, CATIA, Rhino, " +
             "ACIS, STEP, Onshape bundles) into SolidCraft designs with editable feature history. " +
-            (dm.auto_update
-              ? "Follows the selected release channel automatically, at start and every hour. Set PDM_DUTCHMAN_UPDATE=0 to turn this off."
-              : "Auto-update is off (PDM_DUTCHMAN_UPDATE=0).") +
-            "</p>" +
-           autoRow("dm-auto", dm) +
-           "<div class='row'><label for='dm-channel'>Release channel</label>" +
-          "<select id='dm-channel'" + hostDis + ">" +
-            ((dm.channels || []).map(c =>
-              "<option value='" + esc(c.value) + "'" +
-              (dm.settings && dm.settings.channel === c.value ? " selected" : "") + ">" + esc(c.label) + "</option>")
-            .join("")) +
-          "</select></div>" +
-          "<div class='row'><button id='dm-upd' class='primary'" + hostDis + ">" +
-            (dm.update_available ? "Download the referenced release" : "Check / reinstall Dutchman") +
-            "</button></div>" + hostOnlyNote(host) +
+            "With Install off the server never downloads or updates it, and Onshape import " +
+            "and Convert to SolidCraft stop working.") +
+          hostOnlyNote(host) +
           "<h2 class='sec' style='margin-top:12px'>Conversion settings (this organization)</h2>" +
           "<div class='row'><label for='dm-preset'>Preset</label>" +
           "<select id='dm-preset'>" + ["fast","standard","full"].map(p =>
@@ -7571,42 +7626,32 @@ function viewSystem(v){
           "<div class='row'><button id='dm-save'>Save conversion settings</button></div>" +
           "</div>" +
         "<div class='card'><h2 class='sec'>SolidCraft web editor</h2><table>" +
-          "<tr><td class='dim'>Installed</td><td class='mono'>" +
-            (scweb.installed ? esc(String(scweb.installed)) : "<span class='dim'>not bundled</span>") +
-          "</td></tr>" +
-          repoRow("Repository", scweb.repo || "tangency-labs/solidcraft") +
+          "<tr><td class='dim'>Installed</td><td class='mono'>" + toolInstalled(scweb) + "</td></tr>" +
           (host ? row("GitHub latest", scweb.latest) : "") +
           "</table>" +
           (scweb.error ? "<p class='dim errtext'>" + esc(scweb.error) + "</p>" : "") +
-          "<p class='dim'>Serves “Edit in SolidCraft web” from the portal origin. " +
-            (scweb.auto_update
-              ? "Follows the newest release automatically, every 6 h. Set PDM_WEB_UPDATE=0 to turn this off."
-              : "Auto-update is off (PDM_WEB_UPDATE=0).") +
-          " Open editors pick up a new build on the next open.</p>" +
-           autoRow("scweb-auto", scweb) +
-           "<div class='row'><button id='scweb-upd' class='primary'" + hostDis + ">" +
-             (scweb.update_available ? "Update web editor" : "Check / reinstall web editor") + "</button></div>" + hostOnlyNote(host) +
-           "</div>" +
-         "<div class='card'><h2 class='sec'>ArtCraft editors (PdfCraft / CadCraft)</h2><table>" +
-           (ac.editors || []).map(e =>
-             "<tr><td class='dim'>" + esc(String(e.name || e.app)) +
-             // Each editor comes from its own repo under the Craft org.
-             (e.repo ? " <a class='dim' href='https://github.com/" + esc(e.repo) +
-               "' target='_blank' rel='noreferrer'>" + esc(e.repo) + "</a>" : "") +
-             "</td><td class='mono'>" +
-             (e.installed
-               ? esc(String(e.installed)) + (e.update_available ? " · <span style='color:var(--ok)'>update available</span>" : "")
-               : "<span class='dim'>unmarked (image pin)</span>") +
-             (e.latest ? " · newest " + esc(String(e.latest)) : "") + "</td></tr>").join("") +
-           "</table>" +
+          toolControls("scweb", "solidcraft-web", scweb,
+            "Serves “Edit in SolidCraft web” from the portal origin; open editors pick up a " +
+            "new build on the next open. With Install off the server never downloads or updates " +
+            "it, and “Edit in SolidCraft web” stops.") +
+          hostOnlyNote(host) +
+          "</div>" +
+         "<div class='card'><h2 class='sec'>ArtCraft editors (PdfCraft / CadCraft)</h2>" +
            (ac.error ? "<p class='dim errtext'>" + esc(ac.error) + "</p>" : "") +
-           "<p class='dim'>The CAD- and PDF-based editors served to “Edit in …” windows. " +
-             (ac.auto_update
-               ? "Follows the newest PdfCraft and CadCraft releases automatically, every 6 h. Set PDM_CRAFT_UPDATE=0 to turn this off."
-               : "Auto-update is off (PDM_CRAFT_UPDATE=0).") +
-           " Open editors pick up a new build on the next open.</p>" +
-           autoRow("craft-auto", ac) +
-           "<div class='row'><button id='craft-upd' class='primary'" + hostDis + ">Update editors now</button></div>" + hostOnlyNote(host) +
+           // Each editor is its own tool: its own record, repo and version.
+           (ac.editors || []).map(e =>
+             "<h2 class='sec' style='margin-top:12px'>" + esc(String(e.name || e.app)) + "</h2>" +
+             "<table>" +
+             "<tr><td class='dim'>Installed</td><td class='mono'>" +
+               toolInstalled(e, e.installed ? null : "unmarked (image pin)") + "</td></tr>" +
+             (host && e.dir ? row("Directory", e.dir) : "") +
+             "</table>" +
+             toolControls("craft-" + e.app, e.app, e,
+               "The editor served to “Edit in …” windows; open editors pick up a new build on " +
+               "the next open. With Install off the server never downloads or updates it, and " +
+               "the editor button stops.")
+           ).join("") +
+           hostOnlyNote(host) +
            "</div>" +
          "<div class='card'><h2 class='sec'>Preview renderer</h2><table>" +
           row("Policy", gpu.policy) +
@@ -7633,58 +7678,89 @@ function viewSystem(v){
           (host ? "" : hostSeeNote("the server-wide counts")) + "</div>" +
         "</div>";
       $("sys-refresh").onclick = load;
-      const up = $("cli-upd");
-      if (up) up.onclick = async () => {
-        up.disabled = true; up.textContent = "Downloading…";
+      // ── Tool controls wiring ───────────────────────────────────────────
+      // The version menu of a tool, reloaded from its repo after the repo
+      // changes (the menu lists what that repo actually publishes).
+      const refreshVersions = async (key, tool) => {
+        const sel = $(key + "-version");
+        if (!sel) return;
         try {
-          const r = await api("POST", "/settings/cad-cli/update", {});
-          toast("CLI " + (r.installed || "updated"), "ok");
-          load();
-        } catch(e){ toast("CLI update: " + e.message, "err"); up.disabled = false; up.textContent = "Update CLI"; }
+          const r = await api("GET", "/settings/tools/" + tool + "/versions");
+          const cur = sel.value;
+          sel.innerHTML = (r.versions || [])
+            .map(v => "<option value='" + esc(v.value) + "'>" + esc(v.label || v.value) + "</option>")
+            .join("");
+          if (Array.from(sel.options).some(op => op.value === cur)) sel.value = cur;
+        } catch(e){ /* keep the menu that is there */ }
       };
-      const wup = $("scweb-upd");
-      if (wup) wup.onclick = async () => {
-        wup.disabled = true; wup.textContent = "Downloading…";
-        try {
-          const r = await api("POST", "/settings/solidcraft-web/update", {});
-          toast("SolidCraft web " + (r.installed || "updated"), "ok");
-          load();
-        } catch(e){ toast("Web editor update: " + e.message, "err"); wup.disabled = false; wup.textContent = "Update web editor"; }
-      };
-      const dup = $("dm-upd");
-      if (dup) dup.onclick = async () => {
-        dup.disabled = true; dup.textContent = "Downloading…";
-        try {
-          const channel = $("dm-channel") ? $("dm-channel").value : "latest";
-          await api("PUT", "/settings/dutchman", { channel });
-          const r = await api("POST", "/settings/dutchman/update", {});
-          toast("Dutchman " + (r.installed || "updated") + " (" + channel + ")", "ok");
-          load();
-        } catch(e){ toast("Dutchman update: " + e.message, "err"); dup.disabled = false; dup.textContent = "Update Dutchman"; }
-      };
-       const cup = $("craft-upd");
-       if (cup) cup.onclick = async () => {
-         cup.disabled = true; cup.textContent = "Downloading…";
-         try {
-           const r = await api("POST", "/settings/artcraft/update", {});
-           toast("ArtCraft editors " + (r.installed || "updated"), "ok");
-           load();
-         } catch(e){ toast("ArtCraft update: " + e.message, "err"); cup.disabled = false; cup.textContent = "Update editors now"; }
-       };
-      const wireAuto = (id, target, label) => {
-        const el = $(id);
-        if (!el) return;
-        el.onchange = async () => {
+      const wireTool = (key, tool) => {
+        const inst = $(key + "-install");
+        if (inst && !inst.disabled) inst.onchange = async () => {
           try {
-            await api("PUT", "/settings/auto-update", { target, enabled: el.checked });
-            toast(label + " auto-update " + (el.checked ? "on" : "off"), "ok");
-          } catch(e){ toast(label + " auto-update: " + e.message, "err"); el.checked = !el.checked; }
+            await api("PUT", "/settings/tools/" + tool, { enabled: inst.checked });
+            toast(tool + (inst.checked ? " install on" : " install off"), "ok");
+            load();
+          } catch(e){ toast(tool + " install: " + e.message, "err"); inst.checked = !inst.checked; }
+        };
+        const reset = $(key + "-repo-reset");
+        if (reset) reset.onclick = () => {
+          const input = $(key + "-repo");
+          if (input) input.value = input.dataset.upstream || "";
+        };
+        const save = $(key + "-repo-save");
+        if (save) save.onclick = async () => {
+          const input = $(key + "-repo");
+          if (!input) return;
+          save.disabled = true;
+          try {
+            await api("PUT", "/settings/tools/" + tool, { repo: input.value.trim() });
+            toast("Repository saved", "ok");
+            await refreshVersions(key, tool);
+            load();
+          } catch(e){
+            // Keep what was typed: the error names why the repo was refused.
+            toast("Repository: " + e.message, "err");
+            save.disabled = false;
+          }
+        };
+        const version = $(key + "-version");
+        if (version && !version.disabled) version.onchange = async () => {
+          version.disabled = true;
+          try {
+            await api("PUT", "/settings/tools/" + tool, { version: version.value });
+            toast("Version " + version.value + " — the server installs it now", "ok");
+            load();
+          } catch(e){ toast("Version: " + e.message, "err"); version.disabled = false; }
+        };
+        const install = $(key + "-install-btn");
+        if (install && !install.disabled) install.onclick = async () => {
+          install.disabled = true; install.textContent = "Installing…";
+          try {
+            const r = await api("POST", "/settings/tools/" + tool + "/install", {});
+            toast(r.installed ? tool + " " + r.installed : tool + " is current", "ok");
+            load();
+          } catch(e){
+            toast(tool + " install: " + e.message, "err");
+            install.disabled = false; install.textContent = "Install now";
+          }
+        };
+        const remove = $(key + "-remove-btn");
+        if (remove && !remove.disabled) remove.onclick = async () => {
+          if (!confirm("Remove the installed " + tool + " files from this server? " +
+            "The Install switch turns off, so the server will not download the tool again " +
+            "until you turn Install back on.")) return;
+          remove.disabled = true;
+          try {
+            const r = await api("DELETE", "/settings/tools/" + tool + "/files");
+            toast("Removed " + ((r.removed || []).length || "no") + " file(s)", "ok");
+            load();
+          } catch(e){ toast("Remove: " + e.message, "err"); remove.disabled = false; }
         };
       };
-      wireAuto("cli-auto", "cad-cli", "CLI");
-      wireAuto("scweb-auto", "solidcraft-web", "SolidCraft web");
-      wireAuto("dm-auto", "dutchman", "Dutchman");
-      wireAuto("craft-auto", "artcraft", "ArtCraft");
+      wireTool("cli", "cad-cli");
+      wireTool("dm", "dutchman");
+      wireTool("scweb", "solidcraft-web");
+      for (const e of (ac.editors || [])) wireTool("craft-" + e.app, e.app);
        const dsave = $("dm-save");
        if (dsave) dsave.onclick = async () => {
         dsave.disabled = true;
@@ -8890,6 +8966,9 @@ async function projectSettingsTab(box){
     maSection +
     "<div id='ext-ids-section' style='margin-top:var(--sp-3-5);border-top:1px solid var(--line);padding-top:var(--sp-3-5)'></div>" +
     "<div id='onshape-folder-section' style='margin-top:14px;border-top:1px solid var(--line);padding-top:14px'><h2 class='sec'>Onshape folder sync</h2><p class='dim'>Loading…</p></div>" +
+    // The bundle import needs Dutchman; a server that turned it off in
+    // Settings › System does not offer it (the route refuses it too).
+    (toolOn("dutchman") ?
     "<div id='os-import-section' style='margin-top:14px;border-top:1px solid var(--line);padding-top:14px'>" +
     "<h2 class='sec'>Import from Onshape (Dutchman)</h2>" +
     "<p class='dim'>Fetches one Part Studio straight from Onshape with the Dutchman Onshape reader " +
@@ -8908,7 +8987,8 @@ async function projectSettingsTab(box){
     "<div class='modal-field'><label for='os-step-file'>Onshape STEP export</label><input id='os-step-file' type='file' accept='.step,.stp'></div>" +
     "<button id='os-step-go'>Upload STEP</button>" +
     "<p id='os-import-status' role='status' aria-live='polite' style='white-space:pre-wrap'></p>" +
-    "</div>" +
+    "</div>"
+    : "") +
     "<p class='dim' style='font-size:var(--fs-sm);margin-top:12px'>Part-number prefixes and release approval apply to the whole organization. Set them in Settings. Use the project menu (⋮) to archive or delete this project.</p>" +
     "</div>";
   const setBtn = $("ma-set"), chg = $("ma-change"), clr = $("ma-clear");
@@ -9256,7 +9336,15 @@ function convertibleByName(filename){
 function serverPreviewAllowed(vv,d){
   return nativeConversionAllowed(vv,d) || /\.(sc|solidcraft|solvecraft|json)$/i.test(sourceFilename(vv,d));
 }
+// The web editor a file opens in, when the server offers it: a tool turned
+// off in Settings › System is not offered (PdmEditors.forFile knows the file
+// types; the Install switch decides).
+function webEditorFor(mime, name){
+  const app = PdmEditors.forFile(mime, name);
+  return app && toolOn(app.id) ? app : null;
+}
 function nativeAction(vv,d){
+  if (!toolOn("dutchman")) return "";
   if (!vv || !isRole("editor") || (!vv.derived_solidcraft_sha256 && !nativeConversionAllowed(vv,d))) return "";
   return "<button class='small' data-native='" + vv.id +
     "' title='Import this version into SolidCraft with Dutchman (keeping the editable feature tree where it maps) and check the result in as a new version'>" +
@@ -9270,6 +9358,9 @@ function isNativeDesign(vv,d){
 }
 function solidcraftWebOpenable(vv,d){
   if (!vv) return false;
+  // The server turned the SolidCraft web editor off in Settings › System:
+  // there is nothing to open it in.
+  if (!toolOn("solidcraft-web")) return false;
   if (isNativeDesign(vv,d)) return true;
   if (vv.derived_solidcraft_sha256) return true;
   return isRole("editor") && nativeConversionAllowed(vv,d);
@@ -9520,7 +9611,7 @@ async function viewDetail(v){
         "<button id='dscweb' class='small' title='Open the current version in the SolidCraft web CAD app'>Edit in SolidCraft</button>" : "") +
       (head ? "<button id='ddownload' class='small'>Download</button>" : "") +
       (head ? nativeAction(head,d) : "") +
-      (head && PdmEditors.forFile(head.mime_type || (d.file && d.file.mime_type), d.file && d.file.filename) ?
+      (head && webEditorFor(head.mime_type || (d.file && d.file.mime_type), d.file && d.file.filename) ?
         "<button id='dwebeditor' class='small'>Open in web editor</button>" : "") +
       "<button id='dco' class='small'" + (lock && !mine ? " disabled" : "") + ">" +
         (lock ? (mine ? "Undo checkout" : "Checked out") : "Check out") + "</button>" +
@@ -10068,7 +10159,7 @@ async function tabPreview(box){
         "<div id='pvnative'></div>" +
         "<div id='pvdims'></div>" +
         (isRole("editor") ? "<button id='pvregen' style='width:100%' title='Render the preview again with the current Preview renderer style'>Regenerate preview</button>" : "") +
-        (PdmEditors.forFile(head.mime_type || (d.file && d.file.mime_type), d.file && d.file.filename) ?
+        (webEditorFor(head.mime_type || (d.file && d.file.mime_type), d.file && d.file.filename) ?
           "<button id='pvwebeditor' style='width:100%'>Open in web editor</button>" : "") +
       "</div>" +
     "</div>";
@@ -10624,7 +10715,7 @@ async function tabVersions(box){
       "<td style='white-space:nowrap'>" +
         "<button class='small' data-dl='" + vv.id + "' title='Download this version'>⬇</button>" +
         nativeAction(vv,d) +
-        (PdmEditors.forFile(vv.mime_type, d.file && d.file.filename) ?
+        (webEditorFor(vv.mime_type, d.file && d.file.filename) ?
           "<button class='small' data-web='" + vv.id + "'>Open in web editor</button>" : "") +
         (head && head.id !== vv.id ?
           "<button class='small' data-rs='" + vv.id + "' title='Check in this version again as the new current version'>↺ Restore</button>" : "") +

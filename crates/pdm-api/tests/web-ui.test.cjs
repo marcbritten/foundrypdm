@@ -33,6 +33,8 @@ for (const folderState of ["disabled", "enabled", "unavailable"]) {
     const context = loadFunctions(["projectSettingsTab"], {
       ROUTE:{ pid:"project", _items:[], _folders:[], _ptab:"settings" }, PMAP:{},
       $:element, esc:String, fmtDate:() => "", attachThumbs(){},
+      // The bundle import section is offered while Dutchman is on (Settings › System).
+      toolOn: () => true,
       api:async (method, url, body) => {
         calls.push({ method, url, body });
         if (url.endsWith("/onshape-folder")) {
@@ -144,6 +146,7 @@ test("native Onshape failures remain visible with their job ID and offer STEP fa
   const context = loadFunctions(["projectSettingsTab"], {
     ROUTE:{ pid:"project", _items:[], _folders:[] }, PMAP:{}, $:element,
     esc:String, fmtDate:() => "", attachThumbs(){}, toast(){},
+    toolOn: () => true,
     api:async (method, url) => url.endsWith("/onshape-folder") ? { enabled:false } : { item:{ id:"item" }, job:{ id:"failed-job" } },
     waitForVersionJob:async () => { throw new Error("unrecognized subcommand 'onshape'"); },
   });
@@ -188,8 +191,10 @@ test("SolidCraft supports successive saves and rejects a changed vault head", as
 test("web editors use the selected historical version's filename and MIME type", async () => {
   let options;
   const version = { id:"old", seq:1, filename:"old.dxf", mime_type:"application/dxf" };
-  const context = loadFunctions(["sourceFilename", "openWebEditor"], {
+  const context = loadFunctions(["sourceFilename", "openWebEditor", "webEditorFor", "toolOn"], {
     api:async () => ({ versions:[version], file:{ filename:"latest.pdf" }, item:{} }),
+    // TOOLS null = the server has not answered yet: every tool stays offered.
+    TOOLS: null,
     PdmEditors:{
       forFile:(mime, filename) => {
         assert.equal(mime, "application/dxf");

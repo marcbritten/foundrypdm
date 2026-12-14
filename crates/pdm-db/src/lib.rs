@@ -694,7 +694,6 @@ pub async fn set_worker_limits(
 // ── Server-wide settings (host_settings) ────────────────────────────────
 
 const HOST_GPU_POLICY: &str = "gpu_policy";
-const HOST_DUTCHMAN_CHANNEL: &str = "dutchman_channel";
 const HOST_WORKER_MAX_TASKS: &str = "worker_max_tasks";
 const HOST_WORKER_CPU_CORES: &str = "worker_cpu_cores";
 
@@ -721,24 +720,25 @@ async fn set_host_setting_str(pool: &PgPool, key: &str, value: &str) -> Result<(
     Ok(())
 }
 
-/// The server-wide Dutchman release channel (`None` until a host admin picks one). Every
-/// conversion uses the one installed binary, so the channel is not per organization.
+/// The server-wide Dutchman release channel (`None` until a host admin picks
+/// one). Every conversion uses the one installed binary, so the channel is not
+/// per organization. The channel lives in the Dutchman tool's settings record
+/// (`tool.dutchman`); a value that does not validate (only possible through a
+/// manual edit) reads as unset.
 pub async fn host_dutchman_channel(pool: &PgPool) -> Result<Option<String>, PdmError> {
-    // A value that does not validate (only possible through a manual edit) reads as unset.
-    Ok(get_host_setting_str(pool, HOST_DUTCHMAN_CHANNEL)
-        .await?
-        .map(|c| c.trim().to_string())
-        .filter(|c| {
-            pdm_core::DutchmanSettings {
-                channel: c.clone(),
-                ..Default::default()
-            }
-            .validate()
-            .is_ok()
-        }))
+    let setting = host_tool_setting(pool, ToolKey::Dutchman).await?;
+    Ok(Some(setting.version).filter(|c| {
+        pdm_core::DutchmanSettings {
+            channel: c.clone(),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok()
+    }))
 }
 
-/// Set the server-wide Dutchman release channel (validated; callers check for a host admin).
+/// Set the server-wide Dutchman release channel (validated; callers check for
+/// a host admin). It is the `version` of the Dutchman tool's settings record.
 pub async fn set_host_dutchman_channel(pool: &PgPool, channel: &str) -> Result<(), PdmError> {
     let channel = channel.trim();
     pdm_core::DutchmanSettings {
@@ -746,7 +746,9 @@ pub async fn set_host_dutchman_channel(pool: &PgPool, channel: &str) -> Result<(
         ..Default::default()
     }
     .validate()?;
-    set_host_setting_str(pool, HOST_DUTCHMAN_CHANNEL, channel).await
+    let mut setting = host_tool_setting(pool, ToolKey::Dutchman).await?;
+    setting.version = channel.to_string();
+    set_host_tool_setting(pool, ToolKey::Dutchman, &setting).await
 }
 
 // ── Server-wide auto-update switches (host_settings) ────────────────────
@@ -816,6 +818,245 @@ pub async fn set_host_auto_update(
     enabled: bool,
 ) -> Result<(), PdmError> {
     set_host_setting_bool(pool, target.key(), enabled).await
+}
+
+// ── Server-wide per-tool install settings (host_settings) ────────────────
+
+/// A bundled tool whose install a host admin configures server-wide from
+/// Settings › System: where its releases come from and which version to track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolKey {
+    CadCli,
+    SolidcraftWeb,
+    Dutchman,
+    Pdfcraft,
+    Cadcraft,
+}
+
+impl ToolKey {
+    /// Every configurable tool, in the order the System panel shows them.
+    pub const ALL: [ToolKey; 5] = [
+        ToolKey::CadCli,
+        ToolKey::SolidcraftWeb,
+        ToolKey::Dutchman,
+        ToolKey::Pdfcraft,
+        ToolKey::Cadcraft,
+    ];
+
+    /// The `host_settings` key of the tool's record.
+    pub fn key(self) -> &'static str {
+        match self {
+            ToolKey::CadCli => "tool.cad_cli",
+            ToolKey::SolidcraftWeb => "tool.solidcraft_web",
+            ToolKey::Dutchman => "tool.dutchman",
+            ToolKey::Pdfcraft => "tool.pdfcraft",
+            ToolKey::Cadcraft => "tool.cadcraft",
+        }
+    }
+
+    /// The name the API routes and the panel use ("cad-cli", "solidcraft-web", …).
+    pub fn api_name(self) -> &'static str {
+        match self {
+            ToolKey::CadCli => "cad-cli",
+            ToolKey::SolidcraftWeb => "solidcraft-web",
+            ToolKey::Dutchman => "dutchman",
+            ToolKey::Pdfcraft => "pdfcraft",
+            ToolKey::Cadcraft => "cadcraft",
+        }
+    }
+
+    /// Parse an API tool name; `None` for anything else.
+    pub fn parse(name: &str) -> Option<ToolKey> {
+        match name {
+            "cad-cli" => Some(ToolKey::CadCli),
+            "solidcraft-web" => Some(ToolKey::SolidcraftWeb),
+            "dutchman" => Some(ToolKey::Dutchman),
+            "pdfcraft" => Some(ToolKey::Pdfcraft),
+            "cadcraft" => Some(ToolKey::Cadcraft),
+            _ => None,
+        }
+    }
+
+    /// The upstream GitHub `owner/repo` that publishes the tool. A record
+    /// without a repo tracks the upstream.
+    pub fn default_repo(self) -> &'static str {
+        match self {
+            ToolKey::CadCli | ToolKey::SolidcraftWeb => "tangency-labs/solidcraft",
+            ToolKey::Dutchman => "dutchman-cad/dutchman",
+            ToolKey::Pdfcraft => "storytold/pdfcraft",
+            ToolKey::Cadcraft => "storytold/cadcraft",
+        }
+    }
+}
+
+/// One bundled tool's server-wide install settings, stored in `host_settings`
+/// under [`ToolKey::key`]. With no record the values are what the server did
+/// before the settings existed: the upstream repo, `latest`, enabled. A record
+/// that misses fields reads them as the defaults (a hand-edited row cannot
+/// lose the Install switch).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ToolSetting {
+    /// Install on/off. Off means the server never downloads or updates the
+    /// tool; the installed files stay until a host admin removes them.
+    pub enabled: bool,
+    /// The GitHub `owner/repo` its releases come from.
+    pub repo: String,
+    /// `latest`, `nightly` where the repo publishes one, or a pinned release tag.
+    pub version: String,
+}
+
+impl Default for ToolSetting {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            repo: String::new(),
+            version: "latest".to_string(),
+        }
+    }
+}
+
+impl ToolSetting {
+    /// The settings a tool has with no record: upstream repo, `latest`, on.
+    pub fn for_tool(tool: ToolKey) -> Self {
+        Self {
+            enabled: true,
+            repo: tool.default_repo().to_string(),
+            version: "latest".to_string(),
+        }
+    }
+}
+
+/// Whether `s` is a GitHub `owner/repo`: two segments of letters, digits, `.`,
+/// `_` or `-`, each 1–100 characters and none of them `..`. No URL, no `..`,
+/// nothing else (the repo field of a [`ToolSetting`]).
+pub fn valid_tool_repo(s: &str) -> bool {
+    let s = s.trim();
+    let mut parts = s.split('/');
+    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let seg_ok = |seg: &str| {
+        !seg.is_empty()
+            && seg.len() <= 100
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    };
+    seg_ok(owner) && seg_ok(repo)
+}
+
+/// Whether a version spec is acceptable: `latest`, `nightly` or a release tag
+/// — non-empty, no whitespace or control characters, at most 200 characters.
+pub fn valid_tool_version(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty() && s.len() <= 200 && s.bytes().all(|b| !b.is_ascii_whitespace() && !b.is_ascii_control())
+}
+
+/// The server-wide install settings of one tool (defaults when no record
+/// exists yet; a record that does not parse reads as the defaults too).
+pub async fn host_tool_setting(pool: &PgPool, tool: ToolKey) -> Result<ToolSetting, PdmError> {
+    let value: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT value FROM host_settings WHERE key = $1")
+            .bind(tool.key())
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    Ok(match value {
+        Some(value) => {
+            let mut setting: ToolSetting = serde_json::from_value(value).unwrap_or_default();
+            if setting.repo.trim().is_empty() {
+                setting.repo = tool.default_repo().to_string();
+            }
+            setting.repo = setting.repo.trim().to_string();
+            setting.version = setting.version.trim().to_string();
+            if !valid_tool_version(&setting.version) {
+                setting.version = "latest".to_string();
+            }
+            setting
+        }
+        None => ToolSetting::for_tool(tool),
+    })
+}
+
+/// Set the server-wide install settings of one tool (validated; callers check
+/// for a host admin).
+pub async fn set_host_tool_setting(
+    pool: &PgPool,
+    tool: ToolKey,
+    setting: &ToolSetting,
+) -> Result<(), PdmError> {
+    if !valid_tool_repo(&setting.repo) {
+        return Err(PdmError::Validation(format!(
+            "repository {:?} is not an owner/repo",
+            setting.repo
+        )));
+    }
+    if !valid_tool_version(&setting.version) {
+        return Err(PdmError::Validation(format!(
+            "version {:?} is not a release tag, latest or nightly",
+            setting.version
+        )));
+    }
+    let value = serde_json::to_value(setting)
+        .map_err(|e| PdmError::Db(sqlx::Error::Decode(Box::new(e))))?;
+    sqlx::query(
+        "INSERT INTO host_settings (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+    )
+    .bind(tool.key())
+    .bind(value)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// Apply the image's tool exclusions once per database: tools the image was
+/// built without start off. The image records them in `PDM_IMAGE_EXCLUDED_TOOLS`
+/// (a comma-separated list of API names) or in `/etc/pdm/excluded-tools` (one
+/// name per line, written by the install scripts when a `WITH_*` build arg
+/// left the tool out). A host admin can turn one back on later — it then
+/// downloads at runtime — and the flag makes the exclusion apply once, so a
+/// later re-enable survives restarts and image rebuilds.
+pub async fn apply_image_tool_exclusions(pool: &PgPool) -> Result<(), PdmError> {
+    let mut excluded: Vec<String> = std::env::var("PDM_IMAGE_EXCLUDED_TOOLS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Ok(text) = std::fs::read_to_string("/etc/pdm/excluded-tools") {
+        excluded.extend(
+            text.lines()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        );
+    }
+    if excluded.is_empty() {
+        return Ok(());
+    }
+    let applied: Option<bool> =
+        sqlx::query_scalar("SELECT value = 'true'::jsonb FROM host_settings WHERE key = $1")
+            .bind("image_tool_exclusions_applied")
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    if applied == Some(true) {
+        return Ok(());
+    }
+    for name in excluded {
+        if let Some(tool) = ToolKey::parse(&name) {
+            let mut setting = host_tool_setting(pool, tool).await?;
+            setting.enabled = false;
+            set_host_tool_setting(pool, tool, &setting).await?;
+            tracing::info!(tool = tool.api_name(), "the image was built without this tool: it starts off");
+        } else {
+            tracing::debug!(name, "the image excludes an unknown tool");
+        }
+    }
+    set_host_setting_bool(pool, "image_tool_exclusions_applied", true).await
 }
 
 /// Set a boolean flag in the org's `settings` JSONB. It is stored as a JSON boolean, which
@@ -12965,10 +13206,11 @@ mod tests {
                 .await
                 .is_err()
         );
+        // The channel is the Dutchman tool's settings record: put it back.
         match old_channel {
             Some(c) => set_host_dutchman_channel(&pool, &c).await?,
             None => {
-                sqlx::query("DELETE FROM host_settings WHERE key = 'dutchman_channel'")
+                sqlx::query("DELETE FROM host_settings WHERE key = 'tool.dutchman'")
                     .execute(&pool)
                     .await?;
             }
@@ -12979,6 +13221,145 @@ mod tests {
             .bind(vec![a.id, b.id])
             .execute(&pool)
             .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn tool_settings_round_trip_validation_and_migration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+
+        // With no record: what the server did before the settings existed.
+        let setting = host_tool_setting(&pool, ToolKey::Dutchman).await?;
+        assert!(setting.enabled);
+        assert_eq!(setting.repo, "dutchman-cad/dutchman");
+        assert_eq!(setting.version, "latest");
+
+        // Round-trip through the record; the Dutchman channel reads the same one.
+        let want = ToolSetting {
+            enabled: false,
+            repo: "fork/dutchman".into(),
+            version: "nightly".into(),
+        };
+        set_host_tool_setting(&pool, ToolKey::Dutchman, &want).await?;
+        assert_eq!(host_tool_setting(&pool, ToolKey::Dutchman).await?, want);
+        assert_eq!(host_dutchman_channel(&pool).await?.as_deref(), Some("nightly"));
+
+        // A repo that is not an owner/repo, and a version that is not a tag,
+        // are refused — and the record keeps its last valid values.
+        assert!(
+            set_host_tool_setting(
+                &pool,
+                ToolKey::Dutchman,
+                &ToolSetting {
+                    enabled: true,
+                    repo: "https://github.com/fork/dutchman".into(),
+                    version: "latest".into(),
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            set_host_tool_setting(
+                &pool,
+                ToolKey::Dutchman,
+                &ToolSetting {
+                    enabled: true,
+                    repo: "fork/dutchman".into(),
+                    version: "latest has spaces".into(),
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(host_tool_setting(&pool, ToolKey::Dutchman).await?, want);
+
+        // The field validation on its own.
+        for ok in ["owner/repo", "a_b.c/d-e.f", "o/r"] {
+            assert!(valid_tool_repo(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "owner",
+            "owner/repo/extra",
+            "owner/../repo",
+            " https://x/y ",
+            "ow ner/repo",
+        ] {
+            assert!(!valid_tool_repo(bad), "{bad}");
+        }
+        assert!(valid_tool_version("latest"));
+        assert!(valid_tool_version("nightly"));
+        assert!(valid_tool_version("v0.2.9"));
+        for bad in ["", "   ", "has space", "tab\there"] {
+            assert!(!valid_tool_version(bad), "{bad}");
+        }
+
+        // The migration keeps the current Dutchman channel: put a legacy
+        // channel row back, un-apply migration 62, and re-run the migrations.
+        sqlx::query(
+            "INSERT INTO host_settings (key, value) VALUES ('dutchman_channel', to_jsonb('onshape-preview-2'::text))
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("DELETE FROM schema_migrations WHERE version = 62")
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM host_settings WHERE key LIKE 'tool.%'")
+            .execute(&pool)
+            .await?;
+        migrate(&pool).await?;
+        assert_eq!(
+            host_dutchman_channel(&pool).await?.as_deref(),
+            Some("onshape-preview-2"),
+            "the migration moved the channel into the tool record"
+        );
+        // Every tool has its record after the migration.
+        for tool in ToolKey::ALL {
+            let s = host_tool_setting(&pool, tool).await?;
+            assert!(s.enabled, "{}", tool.api_name());
+            assert!(!s.repo.is_empty(), "{}", tool.api_name());
+        }
+
+        // A tool whose legacy auto-update switch was off starts with the
+        // Install switch off (so the upgrade cannot switch downloads back on):
+        // turn the Craft switch off, re-run the migration, and check both the
+        // Craft editors and the tools whose switch stayed on.
+        set_host_auto_update(&pool, AutoUpdateTarget::Craft, false).await?;
+        sqlx::query("DELETE FROM schema_migrations WHERE version = 62")
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM host_settings WHERE key LIKE 'tool.%'")
+            .execute(&pool)
+            .await?;
+        migrate(&pool).await?;
+        for tool in [ToolKey::Pdfcraft, ToolKey::Cadcraft] {
+            let s = host_tool_setting(&pool, tool).await?;
+            assert!(!s.enabled, "{}: off with its switch", tool.api_name());
+        }
+        for tool in [ToolKey::CadCli, ToolKey::SolidcraftWeb, ToolKey::Dutchman] {
+            let s = host_tool_setting(&pool, tool).await?;
+            assert!(s.enabled, "{}: stays on", tool.api_name());
+        }
+
+        // Cleanup: the records and the switch go back to their migrated state.
+        sqlx::query("DELETE FROM host_settings WHERE key = 'dutchman_channel'")
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM host_settings WHERE key = 'auto_update_craft'")
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM host_settings WHERE key LIKE 'tool.%'")
+            .execute(&pool)
+            .await?;
+        migrate(&pool).await?;
         Ok(())
     }
 

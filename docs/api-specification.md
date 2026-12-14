@@ -15,10 +15,10 @@ Base URL in the dev image: `http://<host>:8080`.
 - `GET /healthz`, `GET /readyz` — probes.
 - `GET /version` — public. `{ name, version, build, commit, built_at }`. `build` = test-build tag
   (`PDM_BUILD_TAG`, e.g. `V.01-03`), `commit` baked at build (`PDM_GIT_COMMIT`).
-- `GET /capabilities`: public. `{ api, version, features }`. `api` is the API version, an integer (now `1`).
+- `GET /capabilities`: public. `{ api, version, features, tools }`. `api` is the API version, an integer (now `1`).
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
   that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
-  `events_stream`, `item_paths`, `laser_nests`, `lease_holders`, `nc_programs`, `preliminary_release`, `preview_model`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list.
+  `events_stream`, `item_paths`, `laser_nests`, `lease_holders`, `nc_programs`, `preliminary_release`, `preview_model`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list. `tools` maps each bundled tool's API name (`cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`) to `{ enabled, installed }`: the Install switch from Settings › System and whether its files are on this host.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org, password_min_length }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -78,6 +78,32 @@ Base URL in the dev image: `http://<host>:8080`.
   `host_details` says which. For everyone but host admins, `GET /settings/cad-cli`,
   `/settings/dutchman` and `/settings/solidcraft-web` return `path` / `dir` and `latest` as
   `null`, list only the current Dutchman channel, and make no release lookup on GitHub.
+- Bundled tool install settings (server-wide, host admins only): every `/settings/{tool}` answer
+  (`/settings/cad-cli`, `/settings/dutchman`, `/settings/solidcraft-web`, and per editor in
+  `/settings/artcraft`) carries `tool`, `enabled` (the Install switch), `repo` (the GitHub
+  `owner/repo` its releases come from), `version` (`latest`, `nightly` or a pinned tag),
+  `default_repo`, `update_env` (the deployment-level opt-out variable) and `locked_by_env`
+  (`{ repo, version }`: the env var names that lock those fields, `null` when none).
+  - `PUT /settings/tools/{tool}` `{ enabled?, repo?, version? }` — a host admin changes the
+    record (`tool` ∈ `cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`). The repo
+    must be an `owner/repo` (no URL); it is checked to exist on GitHub with at least one release
+    before saving. A field an env var locks cannot change (`400` naming the variable). Audited as
+    `host.tool_setting_updated`. A change starts the tool's install right away (unless the
+    deployment's `PDM_*_UPDATE=0` opts it out).
+  - `GET /settings/tools/{tool}/versions` — the version menu for the tool's repo: `latest`,
+    `nightly` where the repo publishes one, and recent release tags, each checked to carry the
+    asset the tool needs for this platform/architecture; a repo whose releases carry nothing
+    usable answers `400` with a clear message. The menu always carries the current version, so a
+    pin the recent-tags list does not show stays selectable.
+  - `POST /settings/tools/{tool}/install` — install or update the tool now (a tool turned off,
+    or opted out by its env var, answers `400`). The older `POST /settings/{tool}/update`
+    endpoints refuse a turned-off tool the same way.
+  - `DELETE /settings/tools/{tool}/files` — remove the tool's installed files from this host
+    (host admin; audited as `host.tool_files_removed`). The removal turns the tool's Install
+    switch off, so the hourly loop does not reinstall it; turning Install back on installs it.
+  - With Dutchman turned off, `POST /projects/{id}/onshape-import` answers `400` (the worker's
+    conversion refuses too); with the CAD CLI turned off, the worker skips `design.analyze`,
+    `sheet.flat-pattern`, `preview.render` and `cad.convert` jobs with a message.
 - `GET /me/settings`, `PUT /me/settings` — per-user jsonb payload (`{ payload }`). SolidCraft
   syncs its Prefs here.
 
@@ -382,7 +408,9 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   revokes it for an active admin of any organization (`409` for a non-admin or the last host
   admin); `GET /host-admins` lists them. Both need a host admin, as do
   `POST /settings/cad-cli/update`, `POST /settings/solidcraft-web/update`,
-  `POST /settings/dutchman/update`, `PUT /settings/gpu-policy` and changing `channel` in
+  `POST /settings/dutchman/update`, `PUT /settings/gpu-policy`, `PUT /settings/tools/{tool}`,
+  `POST /settings/tools/{tool}/install`, `DELETE /settings/tools/{tool}/files`,
+  `GET /settings/tools/{tool}/versions` and changing `channel` in
   `PUT /settings/dutchman`. A host admin's password, tokens and account are changed only by a
   host admin.
 - `GET /settings/release-approval` → `{ require_approval_on_release }` (any member; default `false`).

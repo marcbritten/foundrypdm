@@ -5,7 +5,19 @@
 # The image is only a starting point: at runtime the server keeps pulling the
 # newest release on its own (System › Dutchman; PDM_DUTCHMAN_UPDATE=0 opts out),
 # and a conversion job installs it on demand when the binary is missing.
+#
+# WITH_DUTCHMAN=0 leaves Dutchman out of the image: the tool starts off in
+# Settings › System (the server records the exclusion from
+# /etc/pdm/excluded-tools) and a host admin can turn it on later, downloading
+# it at runtime.
 set -eu
+if [ "${WITH_DUTCHMAN:-1}" = "0" ]; then
+  echo "install-dutchman: skipped (WITH_DUTCHMAN=0)"
+  # Record the exclusion for the server (best effort: the file may live in an
+  # image layer this run cannot write).
+  { mkdir -p /etc/pdm && echo dutchman >> /etc/pdm/excluded-tools; } 2>/dev/null || true
+  exit 0
+fi
 arch=${1:-$(uname -m)}
 dest=${2:-/usr/local/bin/dutchman}
 # The release repo: upstream by default; a pinned fork (e.g. a feature branch
