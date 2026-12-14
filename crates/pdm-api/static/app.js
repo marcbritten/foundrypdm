@@ -2547,6 +2547,17 @@ function feed(events, max){
 // ── approvals (shared by dashboard widget, approval center, detail) ─────
 // The approval requests the lists show, by id, so the decision dialog can show what a request releases.
 const APPR_SEEN = {};
+// The note the approval dialog adds when the request stored the documents it pins (issue #83):
+// what approving will pin, and that a change since the request refuses the approval.
+function approvalPinsNote(a){
+  const ds = (a && a.release_documents) || [];
+  if (!ds.length) return "";
+  const list = ds.map(x => "<span class='mono'>" + esc(x.filename || x.part_number) + "</span> v" +
+    (x.seq == null ? "?" : x.seq) + (x.shared ? " (shared)" : "")).join(", ");
+  return "<p class='modal-note'>Approving also pins " + ds.length +
+    (ds.length === 1 ? " document" : " documents") + ": " + list +
+    ". A document added, removed or checked in since the request refuses the approval.</p>";
+}
 async function decideApproval(id, decision){
   const approve = decision === "approve";
   const a = APPR_SEEN[id];
@@ -2560,6 +2571,7 @@ async function decideApproval(id, decision){
       extra = "<p class='modal-note'>This request has no stored values. " +
         "The release keeps the values at approval.</p>";
     }
+    extra = (extra || "") + approvalPinsNote(a);
   }
   if (prelim) extra = "<p class='modal-note'>This request asks for a preliminary release. The item keeps the state that it had before the request.</p>" + (extra || "");
   const title = prelim
@@ -10720,8 +10732,8 @@ async function deleteOwnedDocument(documentId){
   const name = doc ? doc.filename || doc.part_number : documentId;
   const f = await openModal("Delete document", [], { label: "Delete", danger: true },
     "<div class='modal-note' style='margin-bottom:10px'>Delete “" + esc(name) + "” from this part? " +
-    "The document and its versions go with it. Releases that pinned it keep their recorded version " +
-    "and hash, but the document can no longer be opened.</div>");
+    "The document and its versions go with it. If a release pinned one of its versions, the " +
+    "server refuses the delete: the release keeps that version.</div>");
   if (!f) return;
   try {
     await api("DELETE", "/items/" + DETAIL.id + "/documents/" + documentId);

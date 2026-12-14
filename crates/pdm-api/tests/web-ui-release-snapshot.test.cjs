@@ -57,7 +57,7 @@ test("revisionValuesCell says not recorded without a snapshot and shows the valu
 
 function decisionHarness(){
   const modals = [];
-  const c = loadFunctions(["esc", "snapshotTable", "decideApproval"], {
+  const c = loadFunctions(["esc", "snapshotTable", "approvalPinsNote", "decideApproval"], {
     openModal: async (title, fields, opts, extra) => { modals.push({ title, extra }); return null; },
     api: async () => ({}), toast: () => {}, refreshApprovalsBadge: () => {},
     CUR_RELOAD: null, ALLITEMS: [], APPR_SEEN: {},

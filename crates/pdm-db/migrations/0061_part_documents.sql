@@ -82,3 +82,10 @@ CREATE TABLE IF NOT EXISTS release_documents (
 );
 CREATE INDEX IF NOT EXISTS release_documents_revision_idx ON release_documents (revision_id);
 CREATE INDEX IF NOT EXISTS release_documents_version_idx ON release_documents (version_id);
+
+-- 4. What a release request would pin: the part's documents at the head versions the request
+-- saw, captured when the request is made. Approving a request pins exactly what the approver
+-- saw; approving after a document was added, removed or checked in is refused with
+-- release_documents_changed, the way a values change refuses the approve (release_snapshot).
+-- NULL for a request made before this column, or with no release: those pin at approval.
+ALTER TABLE approval_requests ADD COLUMN IF NOT EXISTS release_documents JSONB;

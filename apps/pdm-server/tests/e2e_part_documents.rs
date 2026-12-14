@@ -3,6 +3,11 @@
 //! release pins the exact version of every document; replacing a shared document keeps earlier
 //! releases and their pinned bytes; moving a shared document keeps its links; a document whose
 //! version a release pinned cannot be deleted alone, and a part's owned documents go with it.
+//! A release request pins the documents the approver saw: a document added, removed or checked
+//! in after the request refuses the approve (release_documents_changed). An archived document
+//! is out of the file list and out of the pins, but the part can still delete it. A document
+//! cannot own or link a document; moving a part takes its owned documents with it; and a
+//! checked-out document refuses the part's delete.
 //!
 //! Requires:
 //!   PDM_E2E=1
@@ -224,6 +229,21 @@ async fn documents(c: &Client, item: &str) -> Vec<Value> {
     v["documents"].as_array().cloned().unwrap_or_default()
 }
 
+/// Turn the organization's release approval gate on or off. The gate is organization-wide and
+/// shared with the other e2e files: a file that turns it on turns it off again, even when a
+/// step fails, so a later run on this database does not start gated.
+async fn set_release_gate(c: &Client, on: bool) {
+    let (s, v) = send(
+        c,
+        Method::PUT,
+        "/settings/release-approval",
+        &admin_token(),
+        Some(json!({ "require_approval_on_release": on })),
+    )
+    .await;
+    assert!(s.is_success(), "set release approval to {on}: {s} {v}");
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_part_documents_owned_shared_and_releases_pin_them() {
@@ -247,6 +267,10 @@ async fn e2e_part_documents_owned_shared_and_releases_pin_them() {
         features.iter().any(|f| f == "part_documents"),
         "capabilities lists part_documents: {v}"
     );
+
+    // The earlier sections release directly: the gate must be off. It is organization-wide,
+    // and a crashed earlier run could have left it on.
+    set_release_gate(&c, false).await;
 
     let stamp = uuid::Uuid::new_v4();
     let project = project(&c, &format!("Doc e2e {stamp}")).await;
@@ -669,7 +693,55 @@ async fn e2e_part_documents_owned_shared_and_releases_pin_them() {
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
+    // ── A document cannot own or link a document ─────────────────────────────────────
+    let (s, blob) = upload(&c, &token, b"nested document".to_vec()).await;
+    assert!(s.is_success(), "upload the nested bytes: {s}");
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{owned}/documents"),
+        &token,
+        Some(json!({ "filename": "nested.pdf", "sha256": blob["blob"]["sha256"] })),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a document cannot own a document: {s} {v}"
+    );
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{owned}/document-links"),
+        &token,
+        Some(json!({ "document_id": shared })),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a document cannot link a document: {s} {v}"
+    );
+
+    // ── Moving the part takes its owned documents with it ────────────────────────────
+    let (s, v) = send(
+        &c,
+        Method::PUT,
+        &format!("/items/{part_a}"),
+        &token,
+        Some(json!({ "folder_id": other_folder })),
+    )
+    .await;
+    assert!(s.is_success(), "move part A: {s} {v}");
+    let (_, detail) = send(&c, Method::GET, &format!("/items/{owned}"), &token, None).await;
+    assert_eq!(
+        detail["item"]["folder_id"],
+        json!(other_folder),
+        "the owned document moved with the part"
+    );
+
     // ── A document of another organization is not linkable ───────────────────────────
+    // An id that exists nowhere is a 404.
     let (s, v) = send(
         &c,
         Method::POST,
@@ -681,8 +753,56 @@ async fn e2e_part_documents_owned_shared_and_releases_pin_them() {
     assert_eq!(
         s,
         StatusCode::NOT_FOUND,
-        "a foreign item is not in this organization: {v}"
+        "an id that does not exist: {v}"
     );
+    // A real item of another organization is a 404 too, seen as missing.
+    if let Ok(other) = std::env::var("PDM_E2E_OTHER_ORG_TOKEN") {
+        let (s, v) = send(
+            &c,
+            Method::POST,
+            "/projects",
+            &other,
+            Some(json!({ "name": format!("doc-other-{stamp}") })),
+        )
+        .await;
+        assert!(s.is_success(), "the other organization's project: {s} {v}");
+        let other_project = v["project"]["id"].as_str().expect("project id").to_string();
+        let (s, v) = send(
+            &c,
+            Method::POST,
+            &format!("/projects/{other_project}/items"),
+            &other,
+            Some(json!({ "description": "Another organization's document" })),
+        )
+        .await;
+        assert!(s.is_success(), "the other organization's item: {s} {v}");
+        let other_item = v["item"]["id"].as_str().expect("item id").to_string();
+        let (s, v) = send(
+            &c,
+            Method::POST,
+            &format!("/items/{part_b}/document-links"),
+            &token,
+            Some(json!({ "document_id": other_item })),
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::NOT_FOUND,
+            "another organization's item is not linkable: {v}"
+        );
+        // And the other organization cannot read this part's file list either.
+        let (s, _) = send(
+            &c,
+            Method::GET,
+            &format!("/items/{part_b}/documents"),
+            &other,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "another organization: {s}");
+    } else {
+        eprintln!("PDM_E2E_OTHER_ORG_TOKEN not set; the cross-organization check is skipped");
+    }
 
     // ── Viewers read the file list but do not change it ──────────────────────────────
     let viewer = user_with_role(&c, &stamp.to_string(), "viewer").await;
@@ -709,7 +829,282 @@ async fn e2e_part_documents_owned_shared_and_releases_pin_them() {
         "a viewer does not upload documents: {v}"
     );
 
+    // ── An archived document is out of the file list and out of the pins ─────────────
+    let (part_c, _cv) = item_with_version(&c, &project, None, "Part C").await;
+    let (s, blob) = upload(&c, &token, b"archived datasheet".to_vec()).await;
+    assert!(s.is_success(), "upload the archived document: {s}");
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{part_c}/documents"),
+        &token,
+        Some(json!({ "filename": "old-datasheet.pdf", "sha256": blob["blob"]["sha256"] })),
+    )
+    .await;
+    assert!(s.is_success(), "create the document: {s} {v}");
+    let archived_doc = v["document"]["document_id"]
+        .as_str()
+        .expect("document id")
+        .to_string();
+    let (s, v) = send(
+        &c,
+        Method::PATCH,
+        &format!("/items/{archived_doc}/archive"),
+        &token,
+        None,
+    )
+    .await;
+    assert!(s.is_success(), "archive the document: {s} {v}");
+    let docs = documents(&c, &part_c).await;
+    assert!(
+        docs.is_empty(),
+        "an archived document is hidden from the file list: {docs:?}"
+    );
+    // A release of the part pins nothing: the archived document is not pinned.
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{part_c}/release"),
+        &token,
+        Some(json!({})),
+    )
+    .await;
+    assert!(s.is_success(), "release part C: {s} {v}");
+    let (s, v) = send(
+        &c,
+        Method::GET,
+        &format!("/items/{part_c}/revisions"),
+        &token,
+        None,
+    )
+    .await;
+    assert!(s.is_success());
+    let pinned_c = v["revisions"]
+        .as_array()
+        .and_then(|a| a.last())
+        .and_then(|r| r["documents"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        pinned_c.is_empty(),
+        "the archived document is not pinned: {pinned_c:?}"
+    );
+    // The part can still delete the archived document it owns.
+    let (s, v) = send(
+        &c,
+        Method::DELETE,
+        &format!("/items/{part_c}/documents/{archived_doc}"),
+        &token,
+        None,
+    )
+    .await;
+    assert!(
+        s.is_success(),
+        "an archived owned document is deleted like any other: {s} {v}"
+    );
+    let (s, v) = send(&c, Method::DELETE, &format!("/items/{part_c}"), &token, None).await;
+    assert!(s.is_success(), "delete part C: {s} {v}");
+
+    // ── Approving a release request pins the documents the approver saw ──────────────
+    // The gated steps run in a task: the gate goes back off even if a step fails (a later run
+    // on this database would otherwise start gated). The task's own assertion messages print
+    // above when it fails.
+    set_release_gate(&c, true).await;
+    let task_c = c.clone();
+    let task_part_b = part_b.clone();
+    let task_shared = shared.clone();
+    let task_shared_v2 = shared_v2.clone();
+    let task_token = token.clone();
+    let flow = tokio::spawn(async move {
+        let c = task_c;
+        let part_b = task_part_b;
+        let shared = task_shared;
+        let shared_v2 = task_shared_v2;
+        let token = task_token;
+        // A new version of B: the section above released B's v1, and one version gets one
+        // production release. The gated request asks for the new head.
+        checkin(&c, &part_b, b"part b rev 2", "part-b-v2.step").await;
+        let (s, v) = send(
+            &c,
+            Method::POST,
+            &format!("/items/{part_b}/release"),
+            &token,
+            Some(json!({})),
+        )
+        .await;
+        assert!(s.is_success(), "gated release of B: {s} {v}");
+        assert_eq!(v["status"], json!("pending_approval"), "{v}");
+        let request = v["approval_request"]["id"]
+            .as_str()
+            .expect("request id")
+            .to_string();
+        // The request stores the documents it would pin: B links the shared document at v2.
+        let (s, v) = send(
+            &c,
+            Method::GET,
+            "/approvals?status=pending&limit=100",
+            &token,
+            None,
+        )
+        .await;
+        assert!(s.is_success());
+        let row = v["approvals"]
+            .as_array()
+            .expect("approvals")
+            .iter()
+            .find(|a| a["id"] == json!(request))
+            .cloned()
+            .expect("the pending request");
+        let stored_docs = row["release_documents"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            stored_docs.len(),
+            1,
+            "the request stores what it pins: {row}"
+        );
+        assert_eq!(stored_docs[0]["document_id"], json!(shared));
+        assert_eq!(stored_docs[0]["seq"], 2, "at the version the request saw");
+        // A document checked in after the request refuses the approve.
+        let shared_v3 =
+            checkin(&c, &shared, b"m6 insert datasheet rev C", "m6-datasheet.pdf").await;
+        let (s, v) = send(
+            &c,
+            Method::POST,
+            &format!("/approvals/{request}/decide"),
+            &token,
+            Some(json!({ "decision": "approve" })),
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::CONFLICT,
+            "approve after a document change: {s} {v}"
+        );
+        assert_eq!(
+            v["error"]["reason"],
+            json!("release_documents_changed"),
+            "{v}"
+        );
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&format!("part-{shared}.step")),
+            "the refusal names the document's file: {v}"
+        );
+        let (s, v) = send(
+            &c,
+            Method::GET,
+            "/approvals?status=pending&limit=100",
+            &token,
+            None,
+        )
+        .await;
+        assert!(s.is_success());
+        assert!(
+            v["approvals"]
+                .as_array()
+                .expect("approvals")
+                .iter()
+                .any(|a| a["id"] == json!(request)),
+            "the request is still pending after the refusal"
+        );
+        // Reject it, ask again: the new request approves and pins the new head.
+        let (s, v) = send(
+            &c,
+            Method::POST,
+            &format!("/approvals/{request}/decide"),
+            &token,
+            Some(json!({ "decision": "reject" })),
+        )
+        .await;
+        assert!(s.is_success(), "reject: {s} {v}");
+        let (s, v) = send(
+            &c,
+            Method::POST,
+            &format!("/items/{part_b}/release"),
+            &token,
+            Some(json!({})),
+        )
+        .await;
+        assert!(s.is_success(), "second gated release: {s} {v}");
+        let request2 = v["approval_request"]["id"]
+            .as_str()
+            .expect("request id")
+            .to_string();
+        let (s, v) = send(
+            &c,
+            Method::POST,
+            &format!("/approvals/{request2}/decide"),
+            &token,
+            Some(json!({ "decision": "approve" })),
+        )
+        .await;
+        assert!(s.is_success(), "approve again: {s} {v}");
+        let (s, v) = send(
+            &c,
+            Method::GET,
+            &format!("/items/{part_b}/revisions"),
+            &token,
+            None,
+        )
+        .await;
+        assert!(s.is_success());
+        let pinned_b2 = v["revisions"]
+            .as_array()
+            .and_then(|a| a.last())
+            .and_then(|r| r["documents"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(pinned_b2.len(), 1, "{pinned_b2:?}");
+        assert_eq!(pinned_b2[0]["document_id"], json!(shared));
+        assert_eq!(
+            pinned_b2[0]["seq"], 3,
+            "the approval pins the document's head at approval"
+        );
+        assert_ne!(shared_v3, shared_v2, "sanity: the check-in made a new version");
+    })
+    .await;
+    // The gate goes back off even if the task above panicked: a later run on this database
+    // would otherwise start gated.
+    set_release_gate(&c, false).await;
+    flow.expect("the approval flow failed (its assertion printed above)");
+
     // ── Deleting the part takes its owned documents and its links with it ────────────
+    // But not while one of them is checked out: the cascade would delete the checkout.
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{owned}/checkout"),
+        &token,
+        Some(json!({ "workstation": "e2e" })),
+    )
+    .await;
+    assert!(s.is_success(), "checkout the owned document: {s} {v}");
+    let (s, v) = send(
+        &c,
+        Method::DELETE,
+        &format!("/items/{part_a}"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "a checked-out document refuses the part's delete: {s} {v}"
+    );
+    let (s, v) = send(
+        &c,
+        Method::DELETE,
+        &format!("/items/{owned}/checkout"),
+        &token,
+        None,
+    )
+    .await;
+    assert!(s.is_success(), "end the document's checkout: {s} {v}");
     let (s, v) = send(
         &c,
         Method::DELETE,

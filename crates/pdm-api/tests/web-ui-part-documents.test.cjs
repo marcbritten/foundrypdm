@@ -146,6 +146,49 @@ test("the database hides owned documents from the lists and pins them at release
   assert.match(db, /pub async fn revision_documents\(/);
 });
 
+test("the review fixes: archived documents stay out of the pins and deletable, documents nest nowhere, moves and checkouts are guarded", () => {
+  // pinable_documents leaves archived documents out (both halves of the union).
+  const pin = db.slice(db.indexOf("pub async fn pinable_documents("), db.indexOf("fn document_pin_changes("));
+  assert.ok(pin.includes("d.document_of = $2 AND d.archived_at IS NULL"), "owned half filters archived");
+  assert.ok(pin.includes("l.item_id = $2 AND d.archived_at IS NULL"), "shared half filters archived");
+  // A request stores the documents it would pin; approving after a change refuses.
+  assert.match(db, /release_documents =\s+Some\(serde_json::to_value\(&docs\)/,
+    "create_approval_request captures the documents at request time");
+  assert.match(db, /conflict_because\(\s*"release_documents_changed"/,
+    "decide_approval_request refuses when the documents changed");
+  assert.match(db, /fn document_pin_changes\(/);
+  // A document cannot own or link a document.
+  assert.match(db, /a document cannot own documents/);
+  assert.match(db, /a document cannot link documents/);
+  // The part's owned document record includes archived documents (the delete finds them).
+  assert.match(db, /pub async fn owned_document_record\(/);
+  // A move takes the part's owned documents with it.
+  assert.match(db, /UPDATE items SET folder_id = \$3\s+WHERE document_of = \$1 AND org_id = \$2/);
+  // Deleting a part refuses while one of its documents is checked out.
+  assert.match(db, /a document of this item has an active checkout lock/);
+});
+
+test("the approval dialog shows the documents the request pins, and the delete dialog says the server may refuse", () => {
+  const c = loadFunctions(["approvalPinsNote"], { esc });
+  assert.equal(c.approvalPinsNote(null), "");
+  assert.equal(c.approvalPinsNote({ release_documents: [] }), "");
+  const note = c.approvalPinsNote({ release_documents: [
+    { filename: "bearing.pdf", part_number: "DOC-1", seq: 2, shared: false },
+    { filename: "", part_number: "DOC-2", seq: 1, shared: true },
+  ]});
+  assert.match(note, /Approving also pins 2 documents/);
+  assert.match(note, /<span class='mono'>bearing\.pdf<\/span> v2/);
+  assert.match(note, /<span class='mono'>DOC-2<\/span> v1 \(shared\)/);
+  assert.match(note, /checked in since the request refuses the approval/);
+  const one = c.approvalPinsNote({ release_documents: [{ filename: "a.pdf", seq: 1, shared: false }] });
+  assert.match(one, /pins 1 document:/);
+  // The delete dialog no longer promises what the deferred foreign key refuses.
+  const del = app.slice(app.indexOf("async function deleteOwnedDocument("),
+    app.indexOf("async function unlinkSharedDocument("));
+  assert.match(del, /server refuses the delete/);
+  assert.doesNotMatch(del, /can no longer be opened/);
+});
+
 test("the audit actions have plain-language labels and icons", () => {
   for (const a of ["item.document_added", "item.document_linked", "item.document_unlinked", "item.document_deleted"]) {
     assert.ok(app.includes(`"${a}":`), a + " has a label or an icon");

@@ -5013,8 +5013,8 @@ pub async fn unlink_item_document(
 
 /// DELETE /items/{item_id}/documents/{document_id} — delete a document the part owns (issue
 /// #83). Only the part that owns the document can delete it; a document another part links to
-/// is unlinked, not deleted. A live checkout of the document refuses the delete, as it does
-/// for any item.
+/// is unlinked, not deleted. An archived document the part owns is deleted like any other. A
+/// live checkout of the document refuses the delete, as it does for any item.
 pub async fn delete_item_document(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -5023,16 +5023,14 @@ pub async fn delete_item_document(
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
     require_item_in_org(&state, org, item_id).await?;
-    let documents = pdm_db::list_part_documents(&state.pool, org, item_id).await?;
-    let document = documents
-        .iter()
-        .find(|d| d.document_id == document_id && d.owned)
-        .ok_or_else(|| {
-            AppError(PdmError::NotFound(format!(
-                "document {document_id} of item {item_id}"
-            )))
-        })?;
-    let filename = document.filename.clone();
+    let (part_number, filename) =
+        pdm_db::owned_document_record(&state.pool, org, item_id, document_id)
+            .await?
+            .ok_or_else(|| {
+                AppError(PdmError::NotFound(format!(
+                    "document {document_id} of item {item_id}"
+                )))
+            })?;
     pdm_db::delete_item(&state.pool, org, document_id).await?;
     pdm_db::record_audit(
         &state.pool,
@@ -5044,7 +5042,7 @@ pub async fn delete_item_document(
         Some(item_id),
         Some(serde_json::json!({
             "document_id": document_id,
-            "part_number": document.part_number,
+            "part_number": part_number,
             "filename": filename,
         })),
     )

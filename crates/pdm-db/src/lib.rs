@@ -3964,7 +3964,8 @@ pub async fn unarchive_item(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Ite
 }
 
 /// Hard-delete an item. Child files/versions/locks/etc. cascade via the foreign
-/// keys. Refuses (Conflict) when the item still holds a live checkout lock.
+/// keys. Refuses (Conflict) when the item still holds a live checkout lock, and when one of
+/// the documents it owns does: the cascade would delete that document's checkout with it.
 pub async fn delete_item(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Item, PdmError> {
     let locked: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM file_locks WHERE item_id = $1 AND lease_expires_at > now())",
@@ -3976,6 +3977,22 @@ pub async fn delete_item(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Item, 
     if locked {
         return Err(PdmError::Conflict(
             "item has an active checkout lock".into(),
+        ));
+    }
+    // A document of the part goes with it (issue #83), so a live checkout of one refuses the
+    // delete too, as it refuses deleting the document alone.
+    let doc_locked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM file_locks fl
+                         JOIN items d ON d.document_of = $1
+                        WHERE fl.item_id = d.id AND fl.lease_expires_at > now())",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    if doc_locked {
+        return Err(PdmError::Conflict(
+            "a document of this item has an active checkout lock; end its checkout first".into(),
         ));
     }
     let item = get_item(pool, id, org_id)
@@ -6803,7 +6820,8 @@ fn item_update_sets(
 }
 
 /// Update an item's mutable metadata. `None` fields are left unchanged;
-/// `Some(None)` clears an optional field (folder / owner).
+/// `Some(None)` clears an optional field (folder / owner). A move takes the documents the
+/// part owns with it (issue #83), so they stay stored under the part in its new folder.
 pub async fn update_item(
     pool: &PgPool,
     item_id: Uuid,
@@ -6868,10 +6886,25 @@ pub async fn update_item(
     if let Some(o) = bind_owner {
         q = q.bind(o);
     }
-    let res = q.execute(pool).await.map_err(PdmError::Db)?;
+    // The item and its owned documents move together, or not at all.
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let res = q.execute(&mut *tx).await.map_err(PdmError::Db)?;
     if res.rows_affected() == 0 {
         return Err(PdmError::NotFound(format!("item {item_id}")));
     }
+    if folder_id.is_some() {
+        sqlx::query(
+            "UPDATE items SET folder_id = $3
+              WHERE document_of = $1 AND org_id = $2",
+        )
+        .bind(item_id)
+        .bind(org_id)
+        .bind(bind_folder)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    }
+    tx.commit().await.map_err(PdmError::Db)?;
     get_item_summary(pool, item_id, org_id)
         .await?
         .ok_or_else(|| PdmError::NotFound(format!("item {item_id}")))
@@ -7011,9 +7044,11 @@ pub struct ReleaseAsk<'a> {
 /// Assignees must be active users of the organization (BadRequest otherwise). With `release`,
 /// the request keeps what the release asks for (its kind too) and the item goes into review,
 /// together or not at all. The version must be the item's (NotFound) and the label must be new
-/// for the item (Conflict). The request stores the item's values (see `item_snapshot_sql`).
-/// Approving it releases with those values. With `release`, it also stores the item's state
-/// before the request, so a preliminary decision can give that state back.
+/// for the item (Conflict). The request stores the item's values (see `item_snapshot_sql`) and
+/// the documents the release would pin at the versions seen now (issue #83). Approving it
+/// releases with those values and pins those documents; a change since the request refuses the
+/// approve (409 `release_values_changed` / `release_documents_changed`). With `release`, it also
+/// stores the item's state before the request, so a preliminary decision can give that state back.
 pub async fn create_approval_request(
     pool: &PgPool,
     org_id: Uuid,
@@ -7093,12 +7128,23 @@ pub async fn create_approval_request(
         }
     }
     type CreatedRow = (Uuid, Uuid, Uuid, Option<Uuid>, String, DateTime<Utc>);
+    // The documents the request would pin (issue #83), captured under the item lock above:
+    // approving the request pins exactly what the approver saw, and a document added, removed
+    // or checked in since the request refuses the approve (release_documents_changed) instead
+    // of pinning what no one reviewed. None for a request with no release.
+    let mut release_documents: Option<serde_json::Value> = None;
+    if release.is_some() {
+        let docs = pinable_documents(&mut tx, org_id, item_id).await?;
+        release_documents =
+            Some(serde_json::to_value(&docs).map_err(|e| PdmError::Internal(e.to_string()))?);
+    }
     // The state before the request is read only for a release. When another release request
     // already put the item in review, the state before is the state before that first request.
     let insert_sql = format!(
         "INSERT INTO approval_requests (org_id, item_id, requested_by, status, assignees,
                                         release_version_id, release_label, release_note,
-                                        release_snapshot, release_kind, item_state_before)
+                                        release_snapshot, release_kind, item_state_before,
+                                        release_documents)
              SELECT $1, $2, $3, 'pending', $4::jsonb, $5, $6, $7, {snapshot}, $8,
                     CASE WHEN $5::uuid IS NULL THEN NULL
                          ELSE (SELECT CASE WHEN i.lifecycle_state = 'in_review'
@@ -7111,7 +7157,8 @@ pub async fn create_approval_request(
                                                            ORDER BY ar.created_at LIMIT 1),
                                                          i.lifecycle_state)
                                            ELSE i.lifecycle_state END
-                                 FROM items i WHERE i.id = $2) END
+                                 FROM items i WHERE i.id = $2) END,
+                    $9::jsonb
               WHERE EXISTS (SELECT 1 FROM items WHERE id = $2 AND org_id = $1)
              RETURNING id, org_id, item_id, requested_by, status, created_at",
         snapshot = item_snapshot_sql("$2")
@@ -7125,6 +7172,7 @@ pub async fn create_approval_request(
         .bind(release.and_then(|ask| ask.label))
         .bind(release.and_then(|ask| ask.note))
         .bind(release.map_or(ReleaseKind::Production, |ask| ask.kind).as_str())
+        .bind(release_documents)
         .fetch_optional(&mut *tx)
         .await
         .map_err(PdmError::Db)?;
@@ -7189,7 +7237,8 @@ pub async fn list_approval_requests(
     let data_sql = format!(
         "SELECT ar.id, ar.item_id, i.part_number, u.id,
                 COALESCE(NULLIF(u.display_name, ''), u.email),
-                {OWN_ASSIGNEES}, ar.status, ar.created_at, ar.release_snapshot, ar.release_kind
+                {OWN_ASSIGNEES}, ar.status, ar.created_at, ar.release_snapshot, ar.release_kind,
+                ar.release_documents
              FROM approval_requests ar
              LEFT JOIN items i ON i.id = ar.item_id AND i.org_id = ar.org_id
              LEFT JOIN users u ON u.id = ar.requested_by AND u.org_id = ar.org_id
@@ -7210,6 +7259,7 @@ pub async fn list_approval_requests(
             DateTime<Utc>,
             Option<serde_json::Value>,
             String,
+            Option<serde_json::Value>,
         ),
     >(&data_sql);
     q = q.bind(org_id);
@@ -7253,6 +7303,7 @@ pub async fn list_approval_requests(
                 created_at,
                 release_snapshot,
                 release_kind,
+                release_documents,
             )| {
                 let assignees: Vec<Uuid> =
                     serde_json::from_str(&assignees_json).unwrap_or_default();
@@ -7266,6 +7317,7 @@ pub async fn list_approval_requests(
                     status,
                     created_at,
                     release_snapshot,
+                    release_documents,
                     release_kind,
                 }
             },
@@ -7299,9 +7351,10 @@ pub struct ApprovalOutcome {
 /// preliminary request gives the item the state it had before the request. If the release fails,
 /// nothing is stored: the request stays pending, the item unchanged.
 /// `is_lead` authorizes non-assignees (org admin/editor) when a request has
-/// no assignees. Approving refuses (409 `release_values_changed`) when the item's values differ
-/// from the values the request stored. A request with no stored values (made before snapshots)
-/// releases the values at approval.
+/// no assignees. Approving refuses (409 `release_values_changed` / `release_documents_changed`)
+/// when the item's values or documents differ from what the request stored. A request with no
+/// stored values (made before snapshots) releases the values at approval; one with no stored
+/// documents (made before part documents) pins the documents at approval.
 #[allow(clippy::too_many_arguments)]
 pub async fn decide_approval_request(
     pool: &PgPool,
@@ -7408,6 +7461,7 @@ pub async fn decide_approval_request(
         if decision == "approve" {
             let read_sql = format!(
                 "SELECT release_version_id, release_label, release_note, release_snapshot,
+                        release_documents,
                         {}
                    FROM approval_requests WHERE id = $1",
                 item_snapshot_sql("$2")
@@ -7418,8 +7472,9 @@ pub async fn decide_approval_request(
                 Option<String>,
                 Option<serde_json::Value>,
                 Option<serde_json::Value>,
+                Option<serde_json::Value>,
             );
-            let (asked_version, asked_label, asked_note, stored_snapshot, current_snapshot): AskedRow =
+            let (asked_version, asked_label, asked_note, stored_snapshot, asked_documents, current_snapshot): AskedRow =
                 sqlx::query_as(&read_sql)
                     .bind(request_id)
                     .bind(item_id)
@@ -7444,6 +7499,31 @@ pub async fn decide_approval_request(
                          Reject this request, then ask for the release again."
                     ),
                 ));
+            }
+            // The documents the request pinned (issue #83): approving pins exactly what the
+            // approver saw. A document added, removed or checked in since the request refuses
+            // the approve, the way a values change does. A request made before part documents
+            // stores none: it pins the part's documents at approval, as before.
+            if let Some(asked) = &asked_documents {
+                let asked: Vec<PinableDocument> = serde_json::from_value(asked.clone())
+                    .map_err(|e| PdmError::Internal(format!("the request's stored documents: {e}")))?;
+                let current = pinable_documents(&mut tx, org_id, item_id).await?;
+                if asked != current {
+                    let changed = document_pin_changes(&asked, &current).join(", ");
+                    let part = current_snapshot
+                        .as_ref()
+                        .and_then(|s| s.get("part_number"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    return Err(PdmError::conflict_because(
+                        "release_documents_changed",
+                        format!(
+                            "The documents of {part} changed after the release request: {changed}. \
+                             The request keeps the documents that the approver saw. \
+                             Reject this request, then ask for the release again."
+                        ),
+                    ));
+                }
             }
             let version: Option<(Uuid, i32)> = sqlx::query_as(
                 "SELECT v.id, v.seq FROM file_versions v JOIN files f ON f.id = v.file_id
@@ -8728,7 +8808,8 @@ pub async fn list_part_documents(
 /// version, in one transaction. The document is stored under the part (`document_of`), in the
 /// part's project and folder, with the part number the caller allocated. `blob_id` is the
 /// uploaded bytes; the caller verified they exist before this call. NotFound when the part is
-/// not the organization's.
+/// not the organization's. A document cannot own documents (Validation): documents are stored
+/// under parts, not under other documents.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_owned_document(
     pool: &PgPool,
@@ -8743,8 +8824,8 @@ pub async fn create_owned_document(
     blob_id: Uuid,
 ) -> Result<PartDocument, PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
-    let place: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
-        "SELECT project_id, folder_id FROM items
+    let place: Option<(Uuid, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT project_id, folder_id, document_of FROM items
           WHERE id = $1 AND org_id = $2 AND archived_at IS NULL",
     )
     .bind(part_id)
@@ -8752,8 +8833,15 @@ pub async fn create_owned_document(
     .fetch_optional(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
-    let (project_id, folder_id) =
-        place.ok_or_else(|| PdmError::NotFound(format!("item {part_id}")))?;
+    let Some((project_id, folder_id, document_of)) = place else {
+        return Err(PdmError::NotFound(format!("item {part_id}")));
+    };
+    if document_of.is_some() {
+        return Err(PdmError::Validation(
+            "a document cannot own documents: upload documents to a part, not to another document"
+                .into(),
+        ));
+    }
     let document_id: Uuid = sqlx::query_scalar(
         "INSERT INTO items (org_id, project_id, folder_id, part_number, description,
                             classification, owner_id, document_of)
@@ -8812,7 +8900,9 @@ pub async fn create_owned_document(
 /// Link a shared document to a part (issue #83). The document must be an item of the
 /// organization that no part owns (an owned document belongs to its part; share it by creating
 /// a document item instead). Conflict when the pair is already linked or the document owns
-/// nothing. NotFound when the part or the document is not the organization's.
+/// nothing. NotFound when the part or the document is not the organization's. A document
+/// cannot link documents (Validation): documents are stored under parts, not under other
+/// documents.
 pub async fn link_document(
     pool: &PgPool,
     org_id: Uuid,
@@ -8826,16 +8916,21 @@ pub async fn link_document(
             "an item cannot link to itself as a document".into(),
         ));
     }
-    let part: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM items WHERE id = $1 AND org_id = $2 AND archived_at IS NULL",
+    let part: Option<(Option<Uuid>,)> = sqlx::query_as(
+        "SELECT document_of FROM items WHERE id = $1 AND org_id = $2 AND archived_at IS NULL",
     )
     .bind(item_id)
     .bind(org_id)
     .fetch_optional(pool)
     .await
     .map_err(PdmError::Db)?;
-    if part.is_none() {
+    let Some((part_owner,)) = part else {
         return Err(PdmError::NotFound(format!("item {item_id}")));
+    };
+    if part_owner.is_some() {
+        return Err(PdmError::Validation(
+            "a document cannot link documents: link shared documents to a part, not to another document".into(),
+        ));
     }
     let document: Option<(Option<Uuid>,)> = sqlx::query_as(
         "SELECT document_of FROM items WHERE id = $1 AND org_id = $2 AND archived_at IS NULL",
@@ -8896,11 +8991,40 @@ pub async fn unlink_document(
     Ok(())
 }
 
+/// The owned document `document_id` of part `item_id`, as the delete audit needs it: its part
+/// number and its file's name (empty when it has no file). Archived documents are included: a
+/// part can delete one of them even while the file list hides it. None when the part does not
+/// own the document.
+pub async fn owned_document_record(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+    document_id: Uuid,
+) -> Result<Option<(String, String)>, PdmError> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT d.part_number, f.filename
+           FROM items d
+           LEFT JOIN files f ON f.item_id = d.id
+          WHERE d.org_id = $1 AND d.document_of = $2 AND d.id = $3",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .bind(document_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(row.map(|(part_number, filename)| {
+        (part_number, filename.unwrap_or_default())
+    }))
+}
+
 /// The documents of a part that a release can pin (issue #83): every document it owns or
 /// links, at the head version of its file, with the file's name and the version's SHA-256.
-/// Documents without a version are left out: there is nothing to pin yet. Ordered by part
-/// number. Runs on the pool or inside the release's transaction.
-#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+/// Documents without a version are left out: there is nothing to pin yet. Archived documents
+/// are left out too: they are hidden from the part's file list, so a release must not pin
+/// what no one can see or unlink. Ordered by part number. Runs on the pool or inside the
+/// release's transaction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct PinableDocument {
     pub document_id: Uuid,
     pub part_number: String,
@@ -8929,12 +9053,12 @@ pub async fn pinable_documents(
         "SELECT d.id AS document_id, d.part_number, 'owned' AS role, false AS shared, \
                  {PINNABLE_HEADS} \
            FROM items d {PINNABLE_JOINS} \
-          WHERE d.org_id = $1 AND d.document_of = $2 \
+          WHERE d.org_id = $1 AND d.document_of = $2 AND d.archived_at IS NULL \
         UNION ALL \
         SELECT d.id, d.part_number, l.role, true, {PINNABLE_HEADS} \
            FROM document_links l \
            JOIN items d ON d.id = l.document_id {PINNABLE_JOINS} \
-          WHERE l.org_id = $1 AND l.item_id = $2 \
+          WHERE l.org_id = $1 AND l.item_id = $2 AND d.archived_at IS NULL \
           ORDER BY part_number, document_id",
     );
     sqlx::query_as::<_, PinableDocument>(&sql)
@@ -8943,6 +9067,43 @@ pub async fn pinable_documents(
         .fetch_all(conn)
         .await
         .map_err(PdmError::Db)
+}
+
+/// What differs between the documents a release request pinned and the part's documents now,
+/// in words: each document added, removed, checked in as a new version or given another role
+/// since the request. The request's documents come first, in pin order; new ones follow, in
+/// pin order.
+fn document_pin_changes(asked: &[PinableDocument], current: &[PinableDocument]) -> Vec<String> {
+    let label = |d: &PinableDocument| {
+        if d.filename.is_empty() {
+            d.part_number.clone()
+        } else {
+            d.filename.clone()
+        }
+    };
+    let mut changed = Vec::new();
+    for asked_doc in asked {
+        match current.iter().find(|d| d.document_id == asked_doc.document_id) {
+            None => changed.push(format!("{} removed", label(asked_doc))),
+            Some(now) => {
+                if now.version_id != asked_doc.version_id {
+                    changed.push(format!(
+                        "{} checked in as v{} after the request",
+                        label(asked_doc),
+                        now.seq
+                    ));
+                } else if now.role != asked_doc.role {
+                    changed.push(format!("{} role changed", label(asked_doc)));
+                }
+            }
+        }
+    }
+    for now in current {
+        if !asked.iter().any(|d| d.document_id == now.document_id) {
+            changed.push(format!("{} added", label(now)));
+        }
+    }
+    changed
 }
 
 /// What a release pinned of a part's documents (issue #83): one row per owned or shared
@@ -11983,6 +12144,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn document_pin_changes_names_what_changed_since_the_request() {
+        let pin = |n: u128, seq: i32, role: &str, filename: &str| PinableDocument {
+            document_id: Uuid::from_u128(n),
+            part_number: format!("DOC-{n:06}"),
+            role: role.to_string(),
+            shared: false,
+            filename: filename.to_string(),
+            version_id: Uuid::from_u128(1000 + n),
+            seq,
+            sha256: format!("sha-{n}"),
+        };
+        let asked = vec![pin(1, 1, "datasheet", "ds.pdf"), pin(2, 3, "document", "draw.pdf")];
+        assert!(document_pin_changes(&asked, &asked).is_empty());
+        // A new version of the first document, the second one gone.
+        let current = vec![PinableDocument {
+            version_id: Uuid::from_u128(2001),
+            seq: 2,
+            ..asked[0].clone()
+        }];
+        assert_eq!(
+            document_pin_changes(&asked, &current),
+            vec![
+                "ds.pdf checked in as v2 after the request",
+                "draw.pdf removed"
+            ]
+        );
+        // A changed role, and a document added (named by its part number when it has no file).
+        let current2 = vec![
+            PinableDocument {
+                role: "drawing".to_string(),
+                ..asked[0].clone()
+            },
+            asked[1].clone(),
+            pin(3, 1, "document", ""),
+        ];
+        assert_eq!(
+            document_pin_changes(&asked, &current2),
+            vec!["ds.pdf role changed", "DOC-000003 added"]
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
     async fn release_snapshot_keeps_the_values_of_each_release()
@@ -12152,6 +12355,286 @@ mod tests {
             "a plain request stores its item's values"
         );
         decide_approval_request(&pool, org.id, plain.id, editor.id, true, "reject", "").await?;
+
+        for sql in [
+            "DELETE FROM items WHERE org_id = $1",
+            "DELETE FROM file_blobs WHERE org_id = $1",
+            "DELETE FROM organizations WHERE id = $1",
+        ] {
+            sqlx::query(sql).bind(org.id).execute(&pool).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn release_request_pins_the_documents_the_approver_saw()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("docpin-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "dp@test.invalid", "DP", "editor", None).await?;
+        let project = create_project(&pool, org.id, "DP", "").await?;
+        let part = create_item(&pool, org.id, project.id, None, "DP-1", "Part", "BE", None).await?;
+        // Each version gets its own blob, with a 64-digit hex sha.
+        let sha = |n: u32| format!("{}{:032}", stamp.simple(), n);
+        let blob = |n: u32| {
+            let pool = pool.clone();
+            let sha = sha(n);
+            async move { upload_blob(&pool, org.id, &sha, 1, &sha).await.map(|b| b.id) }
+        };
+
+        // The part's design file at v1, and one document the part owns, at v1.
+        let part_file = ensure_file(&pool, part.id, "part.step", "application/octet-stream").await?;
+        let part_v1 =
+            create_version(&pool, part_file.id, blob(0).await?, editor.id, "", None, "", false)
+                .await?;
+        let doc = create_owned_document(
+            &pool,
+            org.id,
+            part.id,
+            editor.id,
+            "DPD-000001",
+            "Datasheet",
+            "DOC",
+            "ds.pdf",
+            "application/pdf",
+            blob(1).await?,
+        )
+        .await?;
+        let (doc_file,): (Uuid,) =
+            sqlx::query_as("SELECT id FROM files WHERE item_id = $1")
+                .bind(doc.document_id)
+                .fetch_one(&pool)
+                .await?;
+        let (doc_v1,): (Uuid,) = sqlx::query_as(
+            "SELECT id FROM file_versions WHERE file_id = $1 ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(doc_file)
+        .fetch_one(&pool)
+        .await?;
+
+        // The request stores the documents the release would pin, at the versions it saw.
+        let ask = ReleaseAsk {
+            version_id: part_v1.id,
+            label: None,
+            note: None,
+            kind: ReleaseKind::Production,
+        };
+        let req =
+            create_approval_request(&pool, org.id, part.id, Some(editor.id), &[editor.id], Some(&ask))
+                .await?;
+        let stored: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT release_documents FROM approval_requests WHERE id = $1",
+        )
+        .bind(req.id)
+        .fetch_one(&pool)
+        .await?;
+        let stored = stored.ok_or("the request stores the documents")?;
+        assert_eq!(stored.as_array().map(Vec::len), Some(1), "{stored}");
+        assert_eq!(stored[0]["document_id"], json!(doc.document_id.to_string()));
+        assert_eq!(stored[0]["version_id"], json!(doc_v1.to_string()));
+        // The approver's list carries them too.
+        let listed = list_approval_requests(&pool, org.id, Some("pending"), None, 1, 50).await?;
+        let row = listed.items.iter().find(|a| a.id == req.id).ok_or("listed request")?;
+        assert_eq!(
+            row.release_documents.as_ref().map(|d| d.as_array().map(Vec::len)),
+            Some(Some(1)),
+            "the approval list shows what the request pins: {row:?}"
+        );
+
+        // A document checked in after the request refuses the approve.
+        create_version(&pool, doc_file, blob(2).await?, editor.id, "", None, "", true).await?;
+        let refused =
+            decide_approval_request(&pool, org.id, req.id, editor.id, true, "approve", "").await;
+        let err = refused.err().ok_or("approve after a document change must refuse")?;
+        assert!(
+            matches!(
+                err,
+                PdmError::ConflictBecause {
+                    reason: "release_documents_changed",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("ds.pdf"), "{err}");
+        let status: String = sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1")
+            .bind(req.id)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(status, "pending", "the request stays pending after the refusal");
+
+        // Rejecting it and asking again approves: the new request pins the new head.
+        decide_approval_request(&pool, org.id, req.id, editor.id, true, "reject", "").await?;
+        let req2 =
+            create_approval_request(&pool, org.id, part.id, Some(editor.id), &[editor.id], Some(&ask))
+                .await?;
+        let outcome =
+            decide_approval_request(&pool, org.id, req2.id, editor.id, true, "approve", "").await?;
+        let (revision, _) = outcome.released.ok_or("released")?;
+        let pinned = revision_documents(&pool, org.id, part.id).await?;
+        let pin = pinned
+            .iter()
+            .find(|d| d.revision_id == revision.id)
+            .ok_or("the revision pins the document")?;
+        assert_eq!(pin.document_id, doc.document_id);
+        assert_eq!(pin.seq, 2, "the approval pins the document's head at approval");
+
+        // A request made before part documents (no stored documents) pins at approval.
+        let part_v2 =
+            create_version(&pool, part_file.id, blob(3).await?, editor.id, "", None, "", true)
+                .await?;
+        let ask2 = ReleaseAsk {
+            version_id: part_v2.id,
+            label: None,
+            note: None,
+            kind: ReleaseKind::Production,
+        };
+        let req3 =
+            create_approval_request(&pool, org.id, part.id, Some(editor.id), &[editor.id], Some(&ask2))
+                .await?;
+        sqlx::query("UPDATE approval_requests SET release_documents = NULL WHERE id = $1")
+            .bind(req3.id)
+            .execute(&pool)
+            .await?;
+        create_version(&pool, doc_file, blob(4).await?, editor.id, "", None, "", true).await?;
+        let outcome =
+            decide_approval_request(&pool, org.id, req3.id, editor.id, true, "approve", "").await?;
+        let (revision3, _) = outcome.released.ok_or("released")?;
+        let pinned = revision_documents(&pool, org.id, part.id).await?;
+        let pin = pinned
+            .iter()
+            .find(|d| d.revision_id == revision3.id)
+            .ok_or("the legacy request pins too")?;
+        assert_eq!(pin.seq, 3, "a request from before part documents pins at approval");
+
+        for sql in [
+            "DELETE FROM items WHERE org_id = $1",
+            "DELETE FROM file_blobs WHERE org_id = $1",
+            "DELETE FROM organizations WHERE id = $1",
+        ] {
+            sqlx::query(sql).bind(org.id).execute(&pool).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn part_documents_archive_nesting_and_moves()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("docrules-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "dr@test.invalid", "DR", "editor", None).await?;
+        let project = create_project(&pool, org.id, "DR", "").await?;
+        let part = create_item(&pool, org.id, project.id, None, "DR-1", "Part", "BE", None).await?;
+        let elsewhere = create_folder(&pool, org.id, project.id, None, "Elsewhere").await?;
+        let sha = |n: u32| format!("{}{:032}", stamp.simple(), n);
+        let blob_id = |n: u32| {
+            let pool = pool.clone();
+            let sha = sha(n);
+            async move { upload_blob(&pool, org.id, &sha, 1, &sha).await.map(|b| b.id) }
+        };
+        let doc = create_owned_document(
+            &pool,
+            org.id,
+            part.id,
+            editor.id,
+            "DRD-000001",
+            "Datasheet",
+            "DOC",
+            "ds.pdf",
+            "application/pdf",
+            blob_id(1).await?,
+        )
+        .await?;
+
+        // A document cannot own a document, and cannot link one either.
+        let nested = create_owned_document(
+            &pool,
+            org.id,
+            doc.document_id,
+            editor.id,
+            "DRD-000002",
+            "",
+            "DOC",
+            "x.pdf",
+            "application/pdf",
+            blob_id(1).await?,
+        )
+        .await;
+        assert!(
+            matches!(nested, Err(PdmError::Validation(_))),
+            "a document cannot own a document: {nested:?}"
+        );
+        let shared =
+            create_item(&pool, org.id, project.id, None, "DRS-1", "Shared", "BE", None).await?;
+        let linked =
+            link_document(&pool, org.id, doc.document_id, shared.id, "x", editor.id).await;
+        assert!(
+            matches!(linked, Err(PdmError::Validation(_))),
+            "a document cannot link a document: {linked:?}"
+        );
+
+        // A move takes the part's owned documents with it.
+        update_item(&pool, part.id, org.id, None, Some(Some(elsewhere.id)), None).await?;
+        let moved = get_item(&pool, doc.document_id, org.id).await?.ok_or("the document")?;
+        assert_eq!(
+            moved.folder_id,
+            Some(elsewhere.id),
+            "the owned document moved with the part"
+        );
+
+        // An archived document is out of the file list and out of the pins, but the part can
+        // still delete it.
+        archive_item(&pool, org.id, doc.document_id).await?;
+        assert!(
+            list_part_documents(&pool, org.id, part.id).await?.is_empty(),
+            "an archived document is hidden from the file list"
+        );
+        let mut conn = pool.acquire().await?;
+        assert!(
+            pinable_documents(&mut conn, org.id, part.id).await?.is_empty(),
+            "an archived document is not pinned"
+        );
+        let record = owned_document_record(&pool, org.id, part.id, doc.document_id)
+            .await?
+            .ok_or("the archived document is still the part's")?;
+        assert_eq!(record.0, "DRD-000001");
+        assert_eq!(record.1, "ds.pdf");
+
+        // A release of the part pins nothing while its only document is archived.
+        let part_file = ensure_file(&pool, part.id, "part.step", "application/octet-stream").await?;
+        let part_v1 =
+            create_version(&pool, part_file.id, blob_id(2).await?, editor.id, "", None, "", false)
+                .await?;
+        release_revision(
+            &pool,
+            org.id,
+            part.id,
+            None,
+            part_v1.id,
+            Some(editor.id),
+            "",
+            "alpha",
+            ReleaseKind::Production,
+        )
+        .await?;
+        assert!(
+            revision_documents(&pool, org.id, part.id).await?.is_empty(),
+            "the archived document is not pinned by the release"
+        );
+        delete_item(&pool, org.id, doc.document_id).await?;
 
         for sql in [
             "DELETE FROM items WHERE org_id = $1",
@@ -13240,9 +13723,10 @@ mod tests {
         assert_eq!(request_status(&pool, req.id).await?, "pending");
 
         // The version was released after the request was made: approving changes nothing, says
-        // to reject, and the request can be rejected.
+        // to reject, and the request can be rejected. Each item needs its own file name: the
+        // path key is unique per project and folder (migration 0051).
         let item = create_item(&pool, org.id, project.id, None, "D-3", "", "BE", None).await?;
-        let file = ensure_file(&pool, item.id, "d.step", mime).await?;
+        let file = ensure_file(&pool, item.id, "d3.step", mime).await?;
         let v = create_version(&pool, file.id, blob.id, editor.id, "", None, "", false).await?;
         let ask = ReleaseAsk {
             version_id: v.id,
@@ -13282,7 +13766,7 @@ mod tests {
         // An approval with no label takes the next label, skipping one that a pending request
         // asks for.
         let item = create_item(&pool, org.id, project.id, None, "D-4", "", "BE", None).await?;
-        let file = ensure_file(&pool, item.id, "d.step", mime).await?;
+        let file = ensure_file(&pool, item.id, "d4.step", mime).await?;
         let w1 = create_version(&pool, file.id, blob.id, editor.id, "", None, "", false).await?;
         let w2 = create_version(
             &pool,

@@ -212,7 +212,7 @@ test("promoting says nothing about a newer version when the preliminary version 
 
 function decisionHarness(){
   const modals = [], toasts = [];
-  const c = loadFunctions(["esc", "snapshotTable", "decideApproval"], {
+  const c = loadFunctions(["esc", "snapshotTable", "approvalPinsNote", "decideApproval"], {
     openModal: async (title, fields, opts, extra) => { modals.push({ title, extra }); return { note: "" }; },
     api: async () => ({}), toast: (m, k) => toasts.push([m, k]), refreshApprovalsBadge: () => {},
     CUR_RELOAD: null, ALLITEMS: [], APPR_SEEN: {},

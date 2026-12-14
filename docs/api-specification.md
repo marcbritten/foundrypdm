@@ -214,7 +214,11 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
   with an item stores the item's values when it is made (`release_snapshot` in `GET /approvals`), also a request
   made by `POST /approvals`, and the release keeps those values. If the values change before the decision, an
   approve answers `409` with reason `release_values_changed` and changes nothing. Reject the request, then ask
-  again. A request made before snapshots releases the values at approval.
+  again. A request made before snapshots releases the values at approval. A request with a release also stores
+  the documents the release would pin (`release_documents` in `GET /approvals`, issue #83), at the head versions
+  the request saw, and approving pins exactly those. If a document was added, removed or checked in since the
+  request, an approve answers `409` with reason `release_documents_changed` and changes nothing, the same way. A
+  request made before part documents pins the part's documents at approval.
 - `require_approval_on_release` applies to both kinds. `GET /approvals` gives `release_kind` for each request. A preliminary request puts the item in review, as a production request does. For a preliminary request, approve and reject give the item the state that it had before the request. If another release request for the item is still pending, the item stays in review.
 - The `item.released` outbox row and the `item.release` audit event carry `kind`. So do the `approval.requested`
   outbox row and the `item.release_requested` audit event of a release that needs approval.
@@ -368,19 +372,25 @@ the part (owned and shared) in the same transaction as the revision.
   `{ document: PartDocument }`: a document the part owns. Upload the bytes first (`PUT /blobs`); the
   blob must exist and verify, as a check-in requires. The document becomes an item stored under the
   part, in the part's project and folder, with its own part number in the DOC category and its first
-  version. The audit row `item.document_added` names the part.
+  version. The audit row `item.document_added` names the part. A document cannot own documents
+  (`422`): documents are stored under parts, not under other documents.
 - `POST /items/{id}/document-links` (editor) `{ document_id, role? }` → `{ linked: true, role }`:
   link a shared document to the part. The document must be an item of the organization that no part
   owns; an owned document, a foreign item (404) and a second link of the same pair (409) are refused,
-  and so is an item linking to itself (422). `role` is trimmed, `document` when empty, at most 64
-  characters. The audit row `item.document_linked` names the part.
+  and so is an item linking to itself (422). A document cannot link documents either (422). `role` is
+  trimmed, `document` when empty, at most 64 characters. The audit row `item.document_linked` names
+  the part.
 - `DELETE /items/{id}/document-links/{document_id}` (editor) → `{ unlinked: true }`: unlink a shared
   document. The document stays where it is; the other parts' links are untouched. 404 when the link
   does not exist. The audit row `item.document_unlinked` names the part.
 - `DELETE /items/{id}/documents/{document_id}` (editor) → `{ deleted: true }`: delete a document the
-  part owns. Only the part that owns the document can delete it; a live checkout of the document
-  refuses the delete, as it does for any item, and a document whose version a release pinned gives 409
+  part owns. Only the part that owns the document can delete it, archived documents included (they are
+  hidden from the file list but still stored under the part). A live checkout of the document refuses
+  the delete, as it does for any item, and a document whose version a release pinned gives 409
   `version_in_use` ("pinned by a release"). The audit row `item.document_deleted` names the part.
+- Moving a part (`PUT /items/{id}` with `folder_id`) takes the documents it owns with it, so they stay
+  stored under the part in its new folder. Deleting a part refuses (409) while one of its documents
+  holds a live checkout, as deleting the document alone does.
 - A document is an item like any other: its versions come from `POST /items/{document_id}/checkin`
   (with its checkout), its bytes from `GET /versions/{version_id}/blob`, and its preview from the
   same routes and renderer as any item's. `GET /items/{id}/where-used` gains `document_parts`: the

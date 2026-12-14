@@ -6,7 +6,8 @@ Foundry PDM server. Dates are UTC.
 
 ### Added
 - **Part documents: owned files and shared documents, pinned at release** (issue #83; migration 0061
-  adds `items.document_of`, `document_links` and `release_documents`). A part's documents come in two
+  adds `items.document_of`, `document_links`, `release_documents` and
+  `approval_requests.release_documents`). A part's documents come in two
   kinds. An **owned** document is stored under the part: `POST /items/{id}/documents` (after
   `PUT /blobs`) makes it an item of its own — its part number in the DOC category, its versions
   through the usual check-in, its preview, its own page — that the part's new **Files** tab lists,
@@ -17,10 +18,16 @@ Foundry PDM server. Dates are UTC.
   item as a document. A release now pins the exact version of every document of the part, owned and
   shared, in the same transaction as the revision: `GET /items/{id}/revisions` lists what each
   release pinned (`version_id`, `seq`, `sha256` per document), the release dialog says what it will
-  pin, and the Revisions tab shows it per release. Replacing a document with a new version never
-  changes an earlier release or its pinned bytes; an item whose version a release pinned cannot be
-  hard-deleted alone (409 `version_in_use`), and deleting a part takes its releases, pins and owned
-  documents with it. The folder-tree export writes each part's shared-document links as `[[links]]`
+  pin, and the Revisions tab shows it per release. A release request stores the documents it would
+  pin (`release_documents` in `GET /approvals`), and approving pins exactly what the approver saw: a
+  document added, removed or checked in since the request refuses the approve (409
+  `release_documents_changed`), the way a values change refuses it. Replacing a document with a new
+  version never changes an earlier release or its pinned bytes; an item whose version a release
+  pinned cannot be hard-deleted alone (409 `version_in_use`), and deleting a part takes its
+  releases, pins and owned documents with it — but not while one of them is checked out. A move
+  takes the part's owned documents with it. An archived document is out of the file list and out of
+  the pins, but the part can still delete it. A document cannot own or link a document. The
+  folder-tree export writes each part's shared-document links as `[[links]]`
   in `item.toml` and reports the documents it owns (their `files/` layout is not decided yet). The
   capability `part_documents` is listed.
 - **Vault folder tree: design and pilot** (issue #84). The folder-backed vault makes the mounted

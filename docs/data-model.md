@@ -13,8 +13,9 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
 - `0038_outside_accounts.sql`: `users.kind` and the `project_members` table (outside accounts).
 - `0039_password_links.sql`: `password_links`, the one-time password links. Only the token's hash is stored.
 - `0061_part_documents.sql`: `items.document_of`, `document_links` and `release_documents` (part
-  documents and what a release pins); the file-name trigger leaves documents of a part out of the
-  folder-tree name namespace.
+  documents and what a release pins), and `approval_requests.release_documents` (the documents a
+  release request would pin, captured when the request is made); the file-name trigger leaves
+  documents of a part out of the folder-tree name namespace.
 
 ## Tenancy & identity
 - **organizations** — top-level tenant. `settings` (JSONB) holds org-wide settings, one top-level
@@ -86,6 +87,12 @@ A part's documents come in two kinds, and a release pins their exact versions.
   id is a deferred foreign key, so an item whose version a release pinned cannot be hard-deleted
   alone (409 `version_in_use`, like `version_references`); a later version of a document never
   touches an earlier release. Rows live exactly as long as their revision.
+- **approval_requests.release_documents** (`0061_part_documents.sql`) — the documents a release
+  request would pin, captured when the request is made (the same shape a pin row carries).
+  Approving the request pins exactly what the approver saw; a document added, removed or checked in
+  since the request refuses the approve (409 `release_documents_changed`), the way a values change
+  refuses it with `release_values_changed`. NULL for a request with no release, or made before part
+  documents: those pin the part's documents at approval.
 
 The folder-backed vault (`docs/vault-folder-tree.md`, pilot in `crates/pdm-vault`) makes the mounted
 directory tree authoritative — an item is a folder with an `item.toml`, versions in `.history/`,

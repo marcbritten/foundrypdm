@@ -1973,6 +1973,10 @@ pub struct ApprovalRequestSummary {
     /// The values that approving the request releases. None for a request made before
     /// snapshots.
     pub release_snapshot: Option<serde_json::Value>,
+    /// The documents that approving the request pins, captured when the request was made
+    /// (issue #83): one entry per document of the part at the head version the request saw.
+    /// None for a request made before part documents, or with no release.
+    pub release_documents: Option<serde_json::Value>,
     /// The kind of release that approving the request makes: "production" or "preliminary".
     pub release_kind: String,
 }
