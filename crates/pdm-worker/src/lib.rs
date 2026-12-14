@@ -2195,6 +2195,13 @@ async fn export_model(
         debug!(version = %version_id, "preview.model skipped: solvecraft-cli not configured");
         return Ok(None);
     };
+    if !cad_cli_tool_enabled(pool).await {
+        debug!(
+            version = %version_id,
+            "preview.model skipped: SolidCraft CLI is turned off in Settings › System"
+        );
+        return Ok(None);
+    }
 
     let version = pdm_db::get_version(pool, version_id)
         .await?
@@ -2525,6 +2532,11 @@ async fn convert_to_solidcraft(
                 .solve_cli
                 .as_deref()
                 .ok_or_else(|| PdmError::BadRequest("SolidCraft CLI is not configured".into()))?;
+            if !cad_cli_tool_enabled(pool).await {
+                return Err(PdmError::BadRequest(
+                    "SolidCraft CLI is turned off in Settings › System".into(),
+                ));
+            }
             run_solidcraft_cli(cli, &input, &output, cfg.cpu_cores, cancel).await?;
         }
     }
