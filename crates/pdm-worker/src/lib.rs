@@ -2583,7 +2583,8 @@ exit 4
         let Some(cli) = script.to_str() else {
             return;
         };
-        let mut cancel = cancel_unrequested();
+        // The sender must outlive the run: a gone sender reads as an end request.
+        let (_keep, mut cancel) = cancel_idle();
         let Ok(png) = cli_snapshot(
             cli,
             &dir.path().join("model.step"),
@@ -2692,6 +2693,22 @@ exit 4
             rx,
             flag: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// A job with no pending end request, with the sender kept alive by the
+    /// caller. `cancel_unrequested` drops its sender at once, and a watch
+    /// receiver whose sender is gone resolves `changed()` immediately — which
+    /// `run_process`' race then reads as an end request. Tests that run a
+    /// process must hold the sender for the job's duration, as `run_job` does.
+    fn cancel_idle() -> (watch::Sender<bool>, Cancel) {
+        let (tx, rx) = watch::channel(false);
+        (
+            tx,
+            Cancel {
+                rx,
+                flag: Arc::new(AtomicBool::new(false)),
+            },
+        )
     }
 
     fn cfg_with_cli(cli: Option<&str>) -> WorkerConfig {
@@ -3120,15 +3137,37 @@ printf '{"ok":true,"mode":"history","history":{"rebuilt":3,"needing":3}}\n'
 
         let mut cfg = cfg_with_cli(None);
         cfg.dutchman_cli = Some(dutchman_str.to_string());
-        let job = job_with(
+        // A real job row in the version's org: the worker resolves the source
+        // scoped to the job's org (`version_source` filters on it), and it
+        // writes the artifact only while the version points at this job.
+        // Production creates the row and the link in
+        // `queue_solidcraft_conversion`; mirror both here.
+        let job = match pdm_db::enqueue_job(
+            &pool,
+            org.id,
             "cad.solidcraft",
-            serde_json::json!({
+            &serde_json::json!({
                 "version_id": version.id,
                 "item_id": item.id,
                 "filename": "bracket.f3d"
             }),
-        );
-        let outcome = run_job_kind(&pool, &store, &cfg, &job, &mut cancel_unrequested()).await;
+        )
+        .await
+        {
+            Ok(j) => j,
+            Err(_) => return,
+        };
+        let linked = sqlx::query(
+            "UPDATE file_versions SET derived_solidcraft_job_id = $2 WHERE id = $1",
+        )
+        .bind(version.id)
+        .bind(job.id)
+        .execute(&pool)
+        .await;
+        assert!(linked.is_ok(), "linking the version to the job: {linked:?}");
+        // The sender must outlive the run: a gone sender reads as an end request.
+        let (_keep, mut cancel) = cancel_idle();
+        let outcome = run_job_kind(&pool, &store, &cfg, &job, &mut cancel).await;
         assert!(
             matches!(&outcome, Ok(Outcome::Done)),
             "cad.solidcraft through Dutchman should store the design: {outcome:?}"
