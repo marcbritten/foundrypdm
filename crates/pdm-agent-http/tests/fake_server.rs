@@ -4,10 +4,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use pdm_agent_core::paths::ProjectPath;
-use pdm_agent_core::server::{CamEvent, CamFileRef, CamPieceRef, CamRecord, EditLine, Holder, ItemFields, Link, Server, ServerError};
+use pdm_agent_core::server::{CamEvent, CamFileRef, CamPieceRef, CamRecord, EditLine, Holder, ItemFields, Link, LinkKind, Server, ServerError, Unresolved, Uses};
 use pdm_agent_core::workspace::Workspace;
 use pdm_agent_solidcraft::split::flow::{SplitCli, split_design};
+use pdm_agent_solidcraft::links::SolidCraftLinks;
 use pdm_agent_http::HttpServer;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -101,6 +103,16 @@ fn upstream_fake() -> Fake {
 /// PART_B_V, one row on each page of `GET /versions/{V2}/references`. `GET /versions/{id}` knows V1
 /// and V2. The second value keeps each check-in body.
 fn reference_fake(features: Option<&'static [&'static str]>) -> (Fake, Arc<Mutex<Vec<serde_json::Value>>>) {
+    reference_fake_with(features, None, "model")
+}
+
+/// As [`reference_fake`], with a check-in answer of `refusal` (status and body) when given, and
+/// PART_B's reference rows of kind `part_b_kind`.
+fn reference_fake_with(
+    features: Option<&'static [&'static str]>,
+    refusal: Option<(u16, serde_json::Value)>,
+    part_b_kind: &'static str,
+) -> (Fake, Arc<Mutex<Vec<serde_json::Value>>>) {
     let bodies = Arc::new(Mutex::new(Vec::new()));
     let kept = Arc::clone(&bodies);
     let v1 = { let mut d = detail(V1, 1, b"one"); d["reference_items"] = serde_json::json!(0); d };
@@ -110,7 +122,7 @@ fn reference_fake(features: Option<&'static [&'static str]>) -> (Fake, Arc<Mutex
     item["head_version"] = v2.clone();
     let versions = serde_json::json!({ "versions": [v2.clone(), v1.clone()] });
     let paths = serde_json::json!({ "items": [ { "item_id": ITEM, "path": "Job/part.sc", "head": v2.clone(), "lock": null } ], "total": 1 });
-    let row = |item: &str, version: &str| serde_json::json!({ "item_id": item, "item_number": "P", "version_id": version, "version": 1, "kind": "model", "occurrences": 1 });
+    let row = |item: &str, version: &str, kind: &str| serde_json::json!({ "item_id": item, "item_number": "P", "version_id": version, "version": 1, "kind": kind, "occurrences": 1 });
     let fake = serve(Arc::new(move |method, p, body| match (method, p) {
         (_, "/me") => me(),
         ("GET", "/capabilities") => match features {
@@ -121,8 +133,8 @@ fn reference_fake(features: Option<&'static [&'static str]>) -> (Fake, Arc<Mutex
         ("GET", p) if p.starts_with("/items/by-path?path=Job/part.sc") => json(200, item.clone()),
         ("GET", p) if p == format!("/items/{ITEM}/versions") => json(200, versions.clone()),
         ("GET", p) if p.starts_with("/items/paths") => json(200, paths.clone()),
-        ("GET", p) if p == format!("/versions/{V2}/references?offset=0&limit=1000") => json(200, serde_json::json!({ "references": [row(PART_A, PART_A_V)], "total": 2 })),
-        ("GET", p) if p == format!("/versions/{V2}/references?offset=1&limit=1000") => json(200, serde_json::json!({ "references": [row(PART_B, PART_B_V)], "total": 2 })),
+        ("GET", p) if p == format!("/versions/{V2}/references?offset=0&limit=1000") => json(200, serde_json::json!({ "references": [row(PART_A, PART_A_V, "model")], "total": 2 })),
+        ("GET", p) if p == format!("/versions/{V2}/references?offset=1&limit=1000") => json(200, serde_json::json!({ "references": [row(PART_B, PART_B_V, part_b_kind)], "total": 2 })),
         ("POST", "/items/by-path") => json(200, serde_json::json!({ "item": { "id": ITEM } })),
         ("POST", p) if p == format!("/items/{ITEM}/checkout") => json(200, serde_json::json!({ "lock": { "acquired_at": "2026-12-08T10:00:00Z" } })),
         ("GET", p) if p == format!("/versions/{V1}") => json(200, serde_json::json!({ "version": v1.clone() })),
@@ -131,7 +143,10 @@ fn reference_fake(features: Option<&'static [&'static str]>) -> (Fake, Arc<Mutex
         ("PUT", "/blobs") => json(200, serde_json::json!({ "blob": { "sha256": sha(b"new") } })),
         ("POST", p) if p == format!("/items/{ITEM}/checkin") => {
             kept.lock().unwrap().push(serde_json::from_slice(body).unwrap());
-            json(200, serde_json::json!({ "version": { "id": V3, "file_id": FILE_ID, "seq": 3, "committed_at": "2026-12-08T11:00:00Z" } }))
+            match &refusal {
+                Some((status, answer)) => json(*status, answer.clone()),
+                None => json(200, serde_json::json!({ "version": { "id": V3, "file_id": FILE_ID, "seq": 3, "committed_at": "2026-12-08T11:00:00Z" } })),
+            }
         }
         _ => no_route(),
     }));
@@ -140,7 +155,7 @@ fn reference_fake(features: Option<&'static [&'static str]>) -> (Fake, Arc<Mutex
 
 /// A link to `version` of `item`.
 fn link(item: &str, version: &str) -> Link {
-    Link { item: item.into(), version: version.into() }
+    Link { item: item.into(), version: version.into(), kind: LinkKind::Model }
 }
 
 #[test]
@@ -157,7 +172,7 @@ fn with_version_references_a_check_in_sends_references_and_reads_links_back() {
     let body = bodies.lock().unwrap()[0].clone();
     assert_eq!(
         body["references"],
-        serde_json::json!([{ "version_id": PART_A_V, "occurrences": 2 }, { "version_id": PART_B_V, "occurrences": 1 }])
+        serde_json::json!([{ "version_id": PART_A_V, "occurrences": 2, "kind": "model" }, { "version_id": PART_B_V, "occurrences": 1, "kind": "model" }])
     );
     assert!(body.get("links").is_none(), "{body}");
 
@@ -204,9 +219,90 @@ fn added_part_body(features: Option<&'static [&'static str]>) -> serde_json::Val
 #[test]
 fn an_added_item_sends_its_links_as_references() {
     let with = added_part_body(Some(&["version_references"]));
-    assert_eq!(with["references"], serde_json::json!([{ "version_id": PART_A_V, "occurrences": 1 }]), "{with}");
+    assert_eq!(with["references"], serde_json::json!([{ "version_id": PART_A_V, "occurrences": 1, "kind": "model" }]), "{with}");
     let without = added_part_body(None);
     assert!(without.get("references").is_none(), "{without}");
+}
+
+/// Uses with a Drawing and a Model of PART_A, a Drawing of PART_B, and two unresolved names (`x`
+/// twice): the kinds and counts the check-in must send.
+fn mixed_uses() -> Uses {
+    Uses {
+        links: vec![
+            Link { item: PART_A.into(), version: PART_A_V.into(), kind: LinkKind::Drawing },
+            Link { item: PART_B.into(), version: PART_B_V.into(), kind: LinkKind::Drawing },
+            Link { item: PART_A.into(), version: PART_A_V.into(), kind: LinkKind::Model },
+        ],
+        unresolved: vec![
+            Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Model },
+            Unresolved { name: "Drawing/y.dxf".into(), kind: LinkKind::Drawing },
+            Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Model },
+        ],
+    }
+}
+
+#[test]
+fn a_check_in_sends_collapsed_references_and_unresolved_names_with_kinds() {
+    let (fake, bodies) = reference_fake(Some(&["version_references", "unresolved_references"]));
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    server.check_in_using(ITEM, V2, b"new", &holder, &mixed_uses(), false, None).unwrap();
+    let body = bodies.lock().unwrap()[0].clone();
+    assert_eq!(
+        body["references"],
+        serde_json::json!([{ "version_id": PART_A_V, "occurrences": 2, "kind": "model" }, { "version_id": PART_B_V, "occurrences": 1, "kind": "drawing" }]),
+        "{body}"
+    );
+    assert_eq!(
+        body["unresolved_references"],
+        serde_json::json!([{ "name": "Drawing/x.dxf", "occurrences": 2, "kind": "model" }, { "name": "Drawing/y.dxf", "occurrences": 1, "kind": "drawing" }]),
+        "{body}"
+    );
+}
+
+#[test]
+fn unresolved_names_are_sent_only_with_their_feature() {
+    let (fake, bodies) = reference_fake(Some(&["version_references"]));
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    server.check_in_using(ITEM, V2, b"new", &holder, &mixed_uses(), false, None).unwrap();
+    let body = bodies.lock().unwrap()[0].clone();
+    assert!(body.get("references").is_some(), "{body}");
+    assert!(body.get("unresolved_references").is_none(), "{body}");
+
+    let (fake, bodies) = reference_fake(None);
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    server.check_in_using(ITEM, V2, b"new", &holder, &mixed_uses(), false, None).unwrap();
+    let body = bodies.lock().unwrap()[0].clone();
+    assert!(body.get("references").is_none(), "{body}");
+    assert!(body.get("unresolved_references").is_none(), "{body}");
+}
+
+#[test]
+fn a_422_on_a_check_in_with_references_is_refused_with_the_servers_message() {
+    let refused = serde_json::json!({ "error": { "reason": "validation", "message": "version is not in this project" } });
+    let (fake, _) = reference_fake_with(Some(&["version_references"]), Some((422, refused)), "model");
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    let e = server.check_in_using(ITEM, V2, b"new", &holder, &Uses::links(&[link(PART_A, PART_A_V)]), false, None).unwrap_err();
+    assert_eq!(e, ServerError::ReferencesRefused("version is not in this project".into()));
+
+    let silent = serde_json::json!({ "error": { "reason": "validation" } });
+    let (fake, _) = reference_fake_with(Some(&["version_references"]), Some((422, silent)), "model");
+    let server = connect(&fake);
+    let e = server.check_in_using(ITEM, V2, b"new", &holder, &Uses::links(&[link(PART_A, PART_A_V)]), false, None).unwrap_err();
+    assert_eq!(e, ServerError::ReferencesRefused("the PDM server answered 422".into()));
+}
+
+#[test]
+fn a_read_reference_takes_its_kind_and_an_unknown_kind_is_a_model() {
+    for (text, want) in [("drawing", LinkKind::Drawing), ("weird", LinkKind::Model)] {
+        let (fake, _) = reference_fake_with(Some(&["version_references"]), None, text);
+        let server = connect(&fake);
+        let v2 = server.version_of(ITEM, V2).unwrap();
+        assert_eq!(v2.links[1], Link { item: PART_B.into(), version: PART_B_V.into(), kind: want }, "kind {text}");
+    }
 }
 
 /// A fake whose property routes answer like upstream: `ITEM` has two properties, and any other
@@ -1635,7 +1731,7 @@ fn a_split_adds_the_part_with_its_properties_and_a_reference_to_the_design() {
 
     let log = log.lock().unwrap();
     assert_eq!(log.checkins.len(), 1);
-    assert_eq!(log.checkins[0]["references"], serde_json::json!([{ "version_id": V2, "occurrences": 1 }]), "{}", log.checkins[0]);
+    assert_eq!(log.checkins[0]["references"], serde_json::json!([{ "version_id": V2, "occurrences": 1, "kind": "model" }]), "{}", log.checkins[0]);
 
     let prefix = format!("/items/{SPLIT_PART}/properties/");
     let mut keys: Vec<&str> = log.puts.iter().filter_map(|(path, _)| path.strip_prefix(prefix.as_str())).collect();
@@ -1752,7 +1848,7 @@ fn an_add_sends_its_part_number_and_description() {
     let fields = ItemFields { part_number: Some("ACME-7".into()), description: Some("Bracket".into()) };
     let mut firsts = Vec::new();
     let item = server
-        .add_numbered(&ProjectPath::new("Job/part.sc").unwrap(), &holder, &[], &fields, &mut |number| {
+        .add_numbered(&ProjectPath::new("Job/part.sc").unwrap(), &holder, &Uses::default(), &fields, &mut |number| {
             firsts.push(number.to_string());
             Ok(b"new".to_vec())
         })
@@ -1781,7 +1877,7 @@ fn the_server_number_goes_to_first() {
     let holder = server.holder("PC-A");
     let mut firsts = Vec::new();
     server
-        .add_numbered(&ProjectPath::new("Job/part.sc").unwrap(), &holder, &[], &ItemFields::default(), &mut |number| {
+        .add_numbered(&ProjectPath::new("Job/part.sc").unwrap(), &holder, &Uses::default(), &ItemFields::default(), &mut |number| {
             firsts.push(number.to_string());
             Ok(b"new".to_vec())
         })
@@ -1799,7 +1895,7 @@ fn a_resumed_add_reads_the_number_from_the_item() {
     let holder = server.holder("PC-A");
     let mut firsts = Vec::new();
     let item = server
-        .add_numbered(&ProjectPath::new("Job/part.sc").unwrap(), &holder, &[], &ItemFields::default(), &mut |number| {
+        .add_numbered(&ProjectPath::new("Job/part.sc").unwrap(), &holder, &Uses::default(), &ItemFields::default(), &mut |number| {
             firsts.push(number.to_string());
             Ok(b"new".to_vec())
         })
@@ -1815,7 +1911,7 @@ fn a_failed_first_sends_nothing_more() {
     let server = connect(&fake);
     let holder = server.holder("PC-A");
     let err = server
-        .add_numbered(&ProjectPath::new("Job/part.sc").unwrap(), &holder, &[], &ItemFields::default(), &mut |_| Err("the write failed".into()))
+        .add_numbered(&ProjectPath::new("Job/part.sc").unwrap(), &holder, &Uses::default(), &ItemFields::default(), &mut |_| Err("the write failed".into()))
         .err()
         .unwrap();
     assert_eq!(err, ServerError::Other("the write failed".into()));
@@ -1879,4 +1975,153 @@ fn a_part_number_is_compared_exactly_over_every_page() {
     let fake = taken_fake("ACME-11");
     let server = connect(&fake);
     assert!(!server.part_number_taken("ACME-1").unwrap());
+}
+
+/// The item and version ids of a fake store: the prefixes of new ids, and the part `Job/bolt.sc`.
+const ITEM_PREFIX: &str = "10000000-0000-4000-8000";
+const VERSION_PREFIX: &str = "20000000-0000-4000-8000";
+const BOLT_ITEM: &str = "10000000-0000-4000-8000-000000000001";
+const BOLT_V: &str = "20000000-0000-4000-8000-000000000001";
+
+/// The versions of an item, oldest first: (version id, bytes).
+type StoredVersions = Vec<(String, Vec<u8>)>;
+
+/// A server that keeps items, versions and blobs for a whole flow, and each check-in body with
+/// its item id.
+struct Store {
+    /// Item id -> (project path, versions).
+    items: BTreeMap<String, (String, StoredVersions)>,
+    blobs: HashMap<String, Vec<u8>>,
+    next: u64,
+    kept: Vec<(String, serde_json::Value)>,
+}
+
+impl Store {
+    /// The store with `Job/bolt.sc` in the PDM: one item, one version with the bytes `bolt`.
+    fn with_bolt() -> Store {
+        let mut items = BTreeMap::new();
+        items.insert(BOLT_ITEM.to_string(), ("Job/bolt.sc".to_string(), vec![(BOLT_V.to_string(), b"bolt".to_vec())]));
+        Store { items, blobs: HashMap::new(), next: 1, kept: Vec::new() }
+    }
+
+    /// A new id with `prefix`: the next number, in the UUID's last group.
+    fn new_id(&mut self, prefix: &str) -> String {
+        self.next += 1;
+        format!("{prefix}-{:012}", self.next)
+    }
+
+    /// The version as upstream's version list shows it (no references: `reference_items` is 0).
+    fn version_json(id: &str, seq: u64, bytes: &[u8]) -> serde_json::Value {
+        let mut v = detail(id, seq, bytes);
+        v["reference_items"] = serde_json::json!(0);
+        v
+    }
+
+    /// The item as `GET /items/{id}` shows it, newest version first.
+    fn item_json(id: &str, path: &str, versions: &[(String, Vec<u8>)]) -> serde_json::Value {
+        let list: Vec<serde_json::Value> = versions.iter().enumerate().rev().map(|(i, (vid, bytes))| Store::version_json(vid, i as u64 + 1, bytes)).collect();
+        let head = list.first().cloned().unwrap_or(serde_json::Value::Null);
+        serde_json::json!({
+            "item": { "id": id, "owner_id": ME, "name": "part.sc" },
+            "file": { "id": FILE_ID, "item_id": id, "filename": "part.sc", "mime_type": "application/octet-stream", "created_at": "2026-12-08T09:00:00Z" },
+            "lock": null,
+            "versions": list,
+            "head_version": head,
+            "path": path,
+            "lease": null
+        })
+    }
+}
+
+/// The answer of the store for one request.
+fn store_answer(store: &Mutex<Store>, method: &str, path: &str, body: &[u8]) -> Answer {
+    let mut s = store.lock().unwrap();
+    if method == "GET" && path.starts_with("/items/by-path?path=") {
+        let want = &path["/items/by-path?path=".len()..];
+        return match s.items.iter().find(|(_, (p, _))| p.as_str() == want) {
+            Some((id, (p, versions))) => json(200, Store::item_json(id, p, versions)),
+            None => json(404, serde_json::json!({ "error": { "reason": "no_item", "message": "no such item" } })),
+        };
+    }
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match (method, parts.as_slice()) {
+        (_, ["me"]) => me(),
+        ("GET", ["capabilities"]) => json(200, serde_json::json!({ "api": 1, "version": "0.1.0", "features": ["item_paths", "version_references", "unresolved_references"] })),
+        ("POST", ["items", "by-path"]) => {
+            let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let want = v["path"].as_str().unwrap().to_string();
+            if s.items.values().any(|(p, _)| *p == want) {
+                return json(409, serde_json::json!({ "error": { "reason": "path_taken", "message": "taken" } }));
+            }
+            let id = s.new_id(ITEM_PREFIX);
+            s.items.insert(id.clone(), (want, Vec::new()));
+            json(200, serde_json::json!({ "item": { "id": id, "part_number": "PN-000002" } }))
+        }
+        ("GET", ["items", id]) => match s.items.get(*id) {
+            Some((p, versions)) => json(200, Store::item_json(id, p, versions)),
+            None => no_route(),
+        },
+        ("GET", ["items", id, "versions"]) => match s.items.get(*id) {
+            Some((_, versions)) => {
+                let list: Vec<serde_json::Value> = versions.iter().enumerate().rev().map(|(i, (vid, bytes))| Store::version_json(vid, i as u64 + 1, bytes)).collect();
+                json(200, serde_json::json!({ "versions": list }))
+            }
+            None => no_route(),
+        },
+        ("POST", ["items", _, "checkout"]) => json(200, serde_json::json!({ "lock": { "acquired_at": "2026-12-08T10:00:00Z" } })),
+        ("PUT", ["blobs"]) => {
+            let digest = sha(body);
+            s.blobs.insert(digest.clone(), body.to_vec());
+            json(200, serde_json::json!({ "blob": { "sha256": digest } }))
+        }
+        ("POST", ["items", id, "checkin"]) => {
+            let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+            s.kept.push((id.to_string(), v.clone()));
+            let digest = v["sha256"].as_str().unwrap().to_string();
+            let bytes = s.blobs.get(&digest).cloned().unwrap_or_default();
+            let vid = s.new_id(VERSION_PREFIX);
+            let (_, versions) = s.items.get_mut(*id).unwrap();
+            versions.push((vid.clone(), bytes));
+            let seq = versions.len() as u64;
+            json(200, serde_json::json!({ "version": { "id": vid, "seq": seq, "committed_at": "2026-12-09T10:00:00Z" } }))
+        }
+        ("GET", ["versions", id, "blob"]) => {
+            let bytes = s.items.values().flat_map(|(_, v)| v.iter()).find(|(vid, _)| vid.as_str() == *id).map(|(_, b)| b.clone());
+            match bytes {
+                Some(bytes) => (200, vec![("content-digest".into(), format!("sha-256={}", sha(&bytes)))], bytes),
+                None => no_route(),
+            }
+        }
+        _ => no_route(),
+    }
+}
+
+#[test]
+fn a_design_that_places_a_part_two_times_sends_two_occurrences() {
+    let store = Arc::new(Mutex::new(Store::with_bolt()));
+    let routes = Arc::clone(&store);
+    let fake = serve(Arc::new(move |method, path, body| store_answer(&routes, method, path, body)));
+    let server = connect(&fake);
+    let root = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::open(root.path(), &server, server.holder("PC-A")).unwrap();
+    ws.set_design_links(vec![Arc::new(SolidCraftLinks::new(vec!["sc".into()]))]);
+
+    // The part comes to this root first, so the workspace records it.
+    ws.check_out(&ProjectPath::new("Job/bolt.sc").unwrap()).unwrap();
+    // An assembly that places the part two times with reuse, and a drawing of the part.
+    let asm = serde_json::json!({
+        "format": "solidcraft/81",
+        "links": {"1": {"path": "bolt.sc"}},
+        "occurrences": [{"id": 2, "component": 1, "parent": 0}, {"id": 3, "component": 1, "parent": 0}]
+    });
+    let dwg = serde_json::json!({"format": "solidcraft-drawing/1", "sources": [{"path": "bolt.sc"}]});
+    std::fs::write(root.path().join("Job/asm.sc"), asm.to_string()).unwrap();
+    std::fs::write(root.path().join("Job/bolt.scdwg"), dwg.to_string()).unwrap();
+    ws.add_noting(&ProjectPath::new("Job/asm.sc").unwrap()).unwrap();
+    ws.add_noting(&ProjectPath::new("Job/bolt.scdwg").unwrap()).unwrap();
+
+    let kept = store.lock().unwrap().kept.clone();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert_eq!(kept[0].1["references"], serde_json::json!([{ "version_id": BOLT_V, "occurrences": 2, "kind": "model" }]), "{}", kept[0].1);
+    assert_eq!(kept[1].1["references"], serde_json::json!([{ "version_id": BOLT_V, "occurrences": 1, "kind": "drawing" }]), "{}", kept[1].1);
 }

@@ -18,12 +18,13 @@
 use crate::connector::{OpenDocument, Operation};
 use crate::export::{SidecarRead, SidecarSpec, property_key, property_text, property_value};
 use crate::fsutil::{replace_file, replace_file_keeping_old, set_read_only};
+use crate::links::DesignLinks;
 use crate::hash::{sha256_bytes, sha256_file};
 use crate::lock::{LockConvention, LockState, now_secs};
 use crate::paths::{ProjectPath, same_file};
 use crate::props::{Conflict, DESCRIPTION, DesignProperties, PART_NUMBER, Side};
 use crate::registry::Registry;
-use crate::server::{Holder, Item, ItemFields, Link, Server, ServerError, Version};
+use crate::server::{Holder, Item, ItemFields, Link, Server, ServerError, Uses, Version};
 use crate::stamp::{DesignStamp, StampRead};
 use crate::store::{DesignRecord, LocalFile, State};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,7 +32,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod design_links;
 mod design_props;
+pub use design_links::{LinkPlan, ReferenceNote};
 pub use design_props::{KeyView, PropertiesView, PropertyNote};
 
 /// The folder under `.pdm-agent/` that keeps the changed files a discard moved aside.
@@ -51,6 +54,12 @@ pub enum WorkspaceError {
     ChangedWithoutCheckOut(ProjectPath),
     /// A file the agent has no record of is at the item's place, with other content.
     Untracked(ProjectPath),
+    /// A file links files that are not ready: changed here or on the server, or open in a program.
+    /// Nothing was added or checked in.
+    LinkedNotReady { path: ProjectPath, changed: Vec<ProjectPath>, open: Vec<ProjectPath> },
+    /// The agent added these files to the PDM first, because `path` links them, and then the step
+    /// failed.
+    AfterAdding { path: ProjectPath, added: Vec<ProjectPath>, error: Box<WorkspaceError> },
     /// Another agent process is using this local root.
     Busy(PathBuf),
     /// The local root's check-outs belong to another account than the one signed in.
@@ -109,6 +118,27 @@ impl fmt::Display for WorkspaceError {
                 f,
                 "a file the agent has no record of is already at {p}, with other content; move it elsewhere, then try again"
             ),
+            LinkedNotReady { path, changed, open } => {
+                let list = |paths: &[ProjectPath]| paths.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+                let mut text = format!("{path} links files that are not ready.");
+                if !changed.is_empty() {
+                    text.push_str(&format!(" Check in or get the latest of these first: {}.", list(changed)));
+                }
+                if !open.is_empty() {
+                    text.push_str(&format!(" Close these in their program first: {}.", list(open)));
+                }
+                write!(f, "{text}")
+            }
+            AfterAdding { path, added, error } => {
+                let list: Vec<String> = added.iter().map(ToString::to_string).collect();
+                let text = error.to_string();
+                let stop = if text.ends_with('.') { "" } else { "." };
+                write!(
+                    f,
+                    "{text}{stop} The agent had added {} to the PDM first, because {path} links them. They stay in the PDM.",
+                    list.join(", ")
+                )
+            }
             OpenInProgram { path, by } => write!(f, "{path} is open ({by}); close it there first"),
             OtherDesign { path, why } => write!(
                 f,
@@ -181,11 +211,21 @@ pub enum CheckIn {
 /// conflicts, and answers the side to keep for each key (`None` stops the check-in).
 pub type Chooser<'a> = dyn FnMut(&ProjectPath, &[Conflict]) -> Option<BTreeMap<String, Side>> + 'a;
 
-/// What a check-in did, with its design property step.
+/// What a check-in did, with its design property step and its reference step.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CheckedIn {
     pub result: CheckIn,
     pub properties: PropertyNote,
+    /// The references of the new version (the default when no new version was made).
+    pub references: ReferenceNote,
+}
+
+/// What [`Workspace::add_noting`] did.
+#[derive(Debug, Clone)]
+pub struct Added {
+    pub item: Item,
+    pub properties: PropertyNote,
+    pub references: ReferenceNote,
 }
 
 /// What [`Workspace::put_generated`] did.
@@ -375,6 +415,8 @@ pub struct Workspace<'s> {
     warnings: Vec<String>,
     /// The design property readers and writers ([`design_props`]). Empty when the step is off.
     design_props: Vec<Arc<dyn DesignProperties>>,
+    /// The design link readers ([`design_links`]). Empty when the step is off.
+    design_links: Vec<Arc<dyn DesignLinks>>,
 }
 
 /// How often a long-running agent (the MCP server) renews its leases. The server's leases last
@@ -449,6 +491,7 @@ impl<'s> Workspace<'s> {
             sidecars: Vec::new(),
             warnings: Vec::new(),
             design_props: Vec::new(),
+            design_links: Vec::new(),
         })
     }
 
@@ -935,6 +978,18 @@ impl<'s> Workspace<'s> {
 
     /// [`Workspace::add`], with what the design property step did.
     pub fn add_with_note(&mut self, path: &ProjectPath) -> Result<(Item, PropertyNote)> {
+        self.add_noting(path).map(|added| (added.item, added.properties))
+    }
+
+    /// [`Workspace::add`], with what the design property and reference steps did. The files the
+    /// design links are added first, and the new version links them.
+    pub fn add_noting(&mut self, path: &ProjectPath) -> Result<Added> {
+        self.add_inner(path, &mut BTreeSet::new())
+    }
+
+    /// The add of [`Workspace::add_noting`]. `adding` holds the files that the add of a file
+    /// further up is adding (a link cycle is cut there). Nothing of this file stays in `adding`.
+    pub(super) fn add_inner(&mut self, path: &ProjectPath, adding: &mut BTreeSet<String>) -> Result<Added> {
         if self.state.get(path).is_some() || self.server.find(path)?.is_some() {
             return Err(WorkspaceError::AlreadyInPdm(path.clone()));
         }
@@ -942,11 +997,34 @@ impl<'s> Workspace<'s> {
         if !local.is_file() {
             return Err(WorkspaceError::Missing(path.clone()));
         }
+        let bytes = std::fs::read(&local)?;
+        let link_plan = self.plan_ready(path, &bytes, adding)?;
+        if self.stamper(path).is_some() || self.props_for(path).is_some() {
+            self.ensure_not_open(path)?;
+        }
+        adding.insert(path.key());
+        let mut references = ReferenceNote::default();
+        let uses = self.add_linked(link_plan, adding, &mut references);
+        let outcome = self.add_upload(path, &uses);
+        adding.remove(&path.key());
+        match outcome {
+            Ok((item, properties)) => {
+                references.sent = item.current.links.len();
+                Ok(Added { item, properties, references })
+            }
+            Err(e) => Err(after_adding(path, &references, e)),
+        }
+    }
+
+    /// The upload of an add, after its linked files are in the PDM: the design property path, or
+    /// the plain one. A design is stamped first, so version 1 carries the stamp.
+    fn add_upload(&mut self, path: &ProjectPath, uses: &Uses) -> Result<(Item, PropertyNote)> {
         let mut note = PropertyNote::default();
         if let Some(p) = self.props_for(path) {
             // A design whose properties don't read is added as before, without them.
-            match p.read(&std::fs::read(&local)?) {
-                Ok(_) => return self.add_copying(path, p),
+            let bytes = std::fs::read(self.local_path(path))?;
+            match p.read(&bytes) {
+                Ok(_) => return self.add_copying(path, p, uses),
                 Err(why) => note.notes.push(format!("The design properties don't read ({why}). The design was added without them.")),
             }
         }
@@ -955,8 +1033,9 @@ impl<'s> Workspace<'s> {
         if let Some((key, stamp)) = self.stamper(path) {
             self.stamp_local(path, &key, &stamp, &crate::stamp::new_design_id())?;
         }
+        let local = self.local_path(path);
         let bytes = std::fs::read(&local)?;
-        let item = self.server.add(path, &bytes, &self.holder, &[])?;
+        let item = self.server.add_numbered(path, &self.holder, uses, &ItemFields::default(), &mut |_: &str| Ok::<Vec<u8>, String>(bytes.clone()))?;
         self.record(path, &item.current, false);
         self.write_export_properties(path, &item.id, item.current.number, &bytes);
         set_read_only(&local, true)?;
@@ -996,12 +1075,12 @@ impl<'s> Workspace<'s> {
                     fields.part_number = Some(number.to_string());
                 }
             }
-            let mut added = self.server.add_numbered(path, &self.holder, links, &fields, &mut |_: &str| Ok::<Vec<u8>, String>(bytes.to_vec()));
+            let mut added = self.server.add_numbered(path, &self.holder, &Uses::links(links), &fields, &mut |_: &str| Ok::<Vec<u8>, String>(bytes.to_vec()));
             if let Some(number) = fields.part_number.clone() {
                 let exists = matches!(&added, Err(ServerError::Exists(_)));
                 if added.is_err() && !exists && matches!(self.server.part_number_taken(&number), Ok(true)) {
                     fields.part_number = None;
-                    added = self.server.add_numbered(path, &self.holder, links, &fields, &mut |_: &str| Ok::<Vec<u8>, String>(bytes.to_vec()));
+                    added = self.server.add_numbered(path, &self.holder, &Uses::links(links), &fields, &mut |_: &str| Ok::<Vec<u8>, String>(bytes.to_vec()));
                 }
             }
             return match added {
@@ -1206,9 +1285,12 @@ impl<'s> Workspace<'s> {
         }
         let mut bytes = std::fs::read(&local)?;
         // Another design copied over the file is refused before the agent asks about its
-        // properties or writes into it.
+        // properties or writes into it. A changed file's links are read and checked here too,
+        // before any question or write.
+        let mut link_plan: Option<LinkPlan> = None;
         if sha256_bytes(&bytes) != lf.sha256 {
             self.check_design(path, &lf, &bytes)?;
+            link_plan = Some(self.plan_ready(path, &bytes, &BTreeSet::new())?);
         }
         let plan = self.plan_check_in(path, &bytes, false, choose)?;
         if let Some(written) = &plan.bytes {
@@ -1225,21 +1307,47 @@ impl<'s> Workspace<'s> {
             self.state.put(LocalFile { checked_out: keep, ..lf });
             let properties = self.finish_check_in(path, plan, number);
             self.save_state()?;
-            return Ok(CheckedIn { result: CheckIn::Unchanged, properties });
+            return Ok(CheckedIn { result: CheckIn::Unchanged, properties, references: ReferenceNote::default() });
         }
         self.check_design(path, &lf, &bytes)?;
-        let version = match self.export_note(path, &bytes) {
-            Some(note) => self.server.check_in_noted(&lf.item, &lf.version, &bytes, &self.holder, &[], keep, &note)?,
-            None => self.server.check_in(&lf.item, &lf.version, &bytes, &self.holder, &[], keep)?,
+        // The property step alone changed the file: its links are read now, from the final bytes.
+        let link_plan = match link_plan {
+            Some(found) => found,
+            None => self.plan_ready(path, &bytes, &BTreeSet::new())?,
         };
+        let mut references = ReferenceNote::default();
+        let mut adding = BTreeSet::from([path.key()]);
+        let uses = self.add_linked(link_plan, &mut adding, &mut references);
+        match self.upload_check_in(path, &lf, &bytes, &uses, keep, plan, &mut references) {
+            Ok((version, properties)) => Ok(CheckedIn { result: CheckIn::NewVersion(version), properties, references }),
+            Err(e) => Err(after_adding(path, &references, e)),
+        }
+    }
+
+    /// The upload of a check-in and its record, after the linked files are in the PDM. A server
+    /// that refuses the references makes no version, and the error is returned.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_check_in(
+        &mut self,
+        path: &ProjectPath,
+        lf: &LocalFile,
+        bytes: &[u8],
+        uses: &Uses,
+        keep: bool,
+        plan: design_props::CheckInPlan,
+        references: &mut ReferenceNote,
+    ) -> Result<(Version, PropertyNote)> {
+        let note = self.export_note(path, bytes);
+        let version = self.server.check_in_using(&lf.item, &lf.version, bytes, &self.holder, uses, keep, note.as_deref())?;
+        references.sent = version.links.len();
         self.record(path, &version, keep);
-        self.write_export_properties(path, &lf.item, version.number, &bytes);
+        self.write_export_properties(path, &lf.item, version.number, bytes);
         if !keep {
-            set_read_only(&local, true)?;
+            set_read_only(&self.local_path(path), true)?;
         }
         let properties = self.finish_check_in(path, plan, version.number);
         self.save_state()?;
-        Ok(CheckedIn { result: CheckIn::NewVersion(version), properties })
+        Ok((version, properties))
     }
 
     /// Give the lease back. Local changes are an error unless `discard`, which puts the version
@@ -1372,6 +1480,15 @@ impl<'s> Workspace<'s> {
         }
         Ok(())
     }
+}
+
+/// The error of a step that failed after some files were added: `error` as it is when none were
+/// added, else the same error with the files named.
+fn after_adding(path: &ProjectPath, references: &ReferenceNote, error: WorkspaceError) -> WorkspaceError {
+    if references.added.is_empty() {
+        return error;
+    }
+    WorkspaceError::AfterAdding { path: path.clone(), added: references.added.clone(), error: Box::new(error) }
 }
 
 /// The same account on the same computer. Names are compared without case, as Windows does.

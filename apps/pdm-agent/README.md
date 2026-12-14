@@ -73,6 +73,10 @@ pdm-agent [--config FILE] [--root DIR] [--dev-server DIR] add <file> | checkout 
 # undo-checkout --discard moves the changed file to .pdm-agent/recovered/<UTC time>/ before it puts the checked-out version back.
 # With design_stamp_key set, add writes a design id into each SolidCraft design, and checkin refuses
 # a file that is another design (checkin --other-design takes it on purpose).
+# design_properties (on by default) copies the design properties between each design and its item
+# on the server. design_properties = false in agent.example.toml turns it off.
+# design_references (on by default) sends the files each design links as the references of its new
+# version. design_references = false in agent.example.toml turns it off.
 # With shop_dir set (agent.example.toml), cam-push and cam-post use only checked-in, current shop
 # files (template; every post the job reads), and each program posted is recorded with them.
 # cam-push gives the CAM program the pinned .sc. If CamCraft refuses it at "import model", the agent
