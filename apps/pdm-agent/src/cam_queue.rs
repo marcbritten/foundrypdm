@@ -81,9 +81,21 @@ pub struct BuildPayload {
 /// A checked `cam.sheet` payload.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SheetPayload {
+    pub router: Option<RouterRequest>,
     pub plan: Value,
     pub post: bool,
     pub out: Option<String>,
+}
+
+/// A web request names a nest sheet and the shop tools. The runner obtains the contour IDs.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouterRequest {
+    pub nest: String,
+    pub sheet_index: u32,
+    pub mount_tool: String,
+    pub inside_tool: String,
+    pub outside_tool: String,
 }
 
 fn text_field(v: &Value, key: &str) -> Result<String, String> {
@@ -166,6 +178,13 @@ pub fn sheet_payload(v: &Value) -> Result<SheetPayload, String> {
     if !v.is_object() {
         return Err("the payload is not an object".into());
     }
+    if let Some(router) = v.get("router") {
+        let router: RouterRequest = serde_json::from_value(router.clone()).map_err(|e| format!("router: {e}"))?;
+        if router.nest.len() != 36 || !router.nest.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') || [&router.mount_tool, &router.inside_tool, &router.outside_tool].iter().any(|name| name.trim().is_empty()) {
+            return Err("a router request needs a nest id and a tool for each of the three programs".into());
+        }
+        return Ok(SheetPayload { router: Some(router), out: None, post: true, plan: Value::Null });
+    }
     let plan = match v.get("plan") {
         Some(p) if p.is_object() => p.clone(),
         None | Some(Value::Null) => return Err("`plan` is missing".into()),
@@ -177,7 +196,7 @@ pub fn sheet_payload(v: &Value) -> Result<SheetPayload, String> {
         return Err("plan: `operations` must be a list".into());
     }
     let post = flag_field(v, "post")?;
-    Ok(SheetPayload { out: out_field(v, post)?, post, plan })
+    Ok(SheetPayload { router: None, out: out_field(v, post)?, post, plan })
 }
 
 /// Refuses a server with no agent jobs, in the words the user needs.
@@ -390,6 +409,12 @@ impl From<String> for Stop {
     }
 }
 
+impl From<&str> for Stop {
+    fn from(why: &str) -> Self {
+        Self::Failed(why.into())
+    }
+}
+
 /// Take one job for this runner. `None`: nothing waits in the pool for these kinds.
 pub fn claim(server: &dyn Server, cfg: &RunnerConfig) -> Result<Option<AgentJob>, ServerError> {
     server.claim_job(&cfg.pool, &cfg.kinds, cfg.lease_seconds)
@@ -496,7 +521,7 @@ fn post(tools: &mut PdmTools<'_, '_>, job: &str, out: &str) -> Result<Vec<Value>
     let file = text_of(&answer, "file")?;
     let path = PathBuf::from(&file);
     let name = path.file_name().map_or_else(|| file.clone(), |n| n.to_string_lossy().into_owned());
-    let mut entry = json!({"name": name});
+    let mut entry = json!({"name": name, "id": answer["record_id"]});
     if let Ok((sha, _)) = sha256_file(&path) {
         entry["sha256"] = json!(sha);
     }
@@ -563,33 +588,169 @@ fn build(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, job: &AgentJob, p: &B
 }
 
 fn sheet(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, job: &AgentJob, p: &SheetPayload, skipped: &[String], say: &dyn Fn(&str)) -> Result<Value, Stop> {
-    // The sheet DXF and its nest file must be in the PDM. They are brought to their current
-    // versions here, so a sheet checked in again is read as it is now.
-    let dxf = text_of(&p.plan, "dxf")?;
-    let dxf_path = tools.workspace.resolve(Path::new(&dxf)).map_err(|e| e.to_string())?;
-    if tools.workspace.server().find(&dxf_path).map_err(|e| e.to_string())?.is_none() {
+    let (plan, out) = if let Some(router) = &p.router {
+        let out = router_out(tools, None)?;
+        (router_plan(tools, job, router)?, Some(out))
+    } else {
+        let dxf = text_of(&p.plan, "dxf")?;
+        let path = tools.workspace.resolve(Path::new(&dxf)).map_err(|e| e.to_string())?;
+        sync_sheet(tools, &path)?;
+        let out = p.out.as_deref().filter(|_| p.post);
+        if p.post && p.plan["mode"] == "router_3_stage" {
+            router_out(tools, out)?;
+        }
+        (p.plan.clone(), out.map(str::to_owned))
+    };
+    let built = tool(tools, "pdm_cam_sheet_job", json!({"plan": plan}))?;
+    progress(tools, cfg, &job.id, 50, "Built", say)?;
+    if let Some(programs) = built["programs"].as_array() {
+        let mut posted = Vec::new();
+        let mut jobs = Vec::new();
+        if let Some(out) = &out {
+            // The programs posted so far, by program name: a failure partway keeps their NC
+            // records and the built jobs, so the error says how to finish instead of letting a
+            // retry post a program twice.
+            let mut done = Vec::new();
+            for stage in programs {
+                let path = text_of(stage, "job")?;
+                let mut entries = match post(tools, &path, out) {
+                    Ok(entries) => entries,
+                    Err(Stop::Failed(why)) => {
+                        let kept = if done.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" Program {} was posted already and its NC record stays with the PDM.", done.join(","))
+                        };
+                        return Err(Stop::Failed(format!(
+                            "{why}{kept} The built jobs stay: post the missing programs one by one with pdm_cam_post (queueing them again is refused, since a job is never built over)."
+                        )));
+                    }
+                    Err(stop) => return Err(stop),
+                };
+                for entry in &mut entries {
+                    let id = text_of(entry, "id")?;
+                    tools.workspace.server().cam_program(&id).map_err(|e| format!("program {path} posted locally, but the PDM could not confirm NC record {id}: {e}"))?;
+                    entry["stage"] = stage["stage"].clone();
+                }
+                done.push(entries.first().and_then(|e| e["name"].as_str()).map(str::to_string).unwrap_or_else(|| path.clone()));
+                posted.extend(entries);
+                jobs.push(path);
+                let number = u8::try_from(stage["stage"].as_u64().unwrap_or_default()).map_err(|e| e.to_string())?;
+                progress(tools, cfg, &job.id, 50 + 13 * number, &format!("Posted program {number}"), say)?;
+            }
+        } else {
+            jobs = programs.iter().map(|stage| text_of(stage, "job")).collect::<Result<_, _>>()?;
+        }
+        let mut answer = result(tools, json!(jobs), built["connector"].clone(), built["sheet_version"].clone(), false, posted, skipped);
+        answer["setup_sheet"] = built["setup_sheet_file"].clone();
+        return Ok(answer);
+    }
+    let job_path = job_project_path(tools, &text_of(&built, "job")?)?;
+    let mut posted = Vec::new();
+    if let Some(out) = out.as_deref() {
+        posted = post(tools, &job_path, out)?;
+        progress(tools, cfg, &job.id, 90, "Posted", say)?;
+    }
+    Ok(result(tools, json!(job_path), built["connector"].clone(), built["sheet_version"].clone(), false, posted, skipped))
+}
+
+fn sync_sheet(tools: &mut PdmTools<'_, '_>, dxf_path: &ProjectPath) -> Result<(), Stop> {
+    if tools.workspace.server().find(dxf_path).map_err(|e| e.to_string())?.is_none() {
         return Err(Stop::Failed(format!("the sheet {dxf_path} isn't in the PDM; check it in, then queue the job again")));
     }
     tool(tools, "pdm_get_latest", json!({"path": dxf_path.as_str()}))?;
-    let dxf_file = Path::new(dxf_path.as_str());
-    let stem = dxf_file.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+    let stem = dxf_path.stem();
     let folder = dxf_path.as_str().rsplit_once('/').map_or("", |(folder, _)| folder);
-    for name in pdm_agent_core::cam::nest_sidecar_names(&stem) {
+    for name in pdm_agent_core::cam::nest_sidecar_names(stem) {
         let text = if folder.is_empty() { name } else { format!("{folder}/{name}") };
         let sidecar = ProjectPath::new(&text)?;
         if tools.workspace.server().find(&sidecar).map_err(|e| e.to_string())?.is_some() {
             tool(tools, "pdm_get_latest", json!({"path": sidecar.as_str()}))?;
         }
     }
-    let built = tool(tools, "pdm_cam_sheet_job", json!({"plan": p.plan}))?;
-    let job_path = job_project_path(tools, &text_of(&built, "job")?)?;
-    progress(tools, cfg, &job.id, 50, "Built", say)?;
-    let mut posted = Vec::new();
-    if let Some(out) = p.out.as_deref().filter(|_| p.post) {
-        posted = post(tools, &job_path, out)?;
-        progress(tools, cfg, &job.id, 90, "Posted", say)?;
+    Ok(())
+}
+
+fn router_out(tools: &PdmTools<'_, '_>, given: Option<&str>) -> Result<String, Stop> {
+    let name = match given {
+        Some(out) => out.to_owned(),
+        None => {
+            let ext = tools.program_extension.as_deref().ok_or("set cam.program_extension on this CAM runner")?;
+            format!("program.{}", ext.trim_start_matches('.'))
+        }
+    };
+    pdm_agent_core::cam::plain_program_name(&name).map_err(|e| e.to_string())?;
+    if let Some(why) = refused_program_extension(&name, tools.program_extension.as_deref()) {
+        return Err(why.into());
     }
-    Ok(result(tools, json!(job_path), built["connector"].clone(), built["sheet_version"].clone(), false, posted, skipped))
+    Ok(name)
+}
+
+fn router_plan(tools: &mut PdmTools<'_, '_>, job: &AgentJob, router: &RouterRequest) -> Result<Value, Stop> {
+    let cfg = tools.cam_jobs_dir.clone().ok_or("no cam_jobs_dir in the agent's configuration")?;
+    let nest = tools.workspace.server().nest(&router.nest).map_err(|e| e.to_string())?;
+    let index = nest.sheets.iter().position(|i| *i == router.sheet_index).ok_or("the nest does not have that sheet")?;
+    if nest.status != "completed" || !nest.sheet_mounts.get(index).and_then(Option::as_ref).is_some_and(|mount| mount.enough_room && !mount.holes.is_empty()) {
+        return Err("the nest sheet needs a completed mounting-hole layout".into());
+    }
+    let number = router.sheet_index + 1;
+    let folder = format!("{cfg}/Nests/{}", crate::mcp_server::plain_folder_name(&nest.name, &nest.id));
+    let dxf = ProjectPath::new(&format!("{folder}/Sheet {number}.dxf"))?;
+    if tools.workspace.server().find(&dxf).map_err(|e| e.to_string())?.is_none() {
+        tools.change_tool("pdm_nest_sheet_pull", &json!({"nest": nest.id, "sheet": number}), Caller::User)
+            .ok_or("the runner cannot pull the nest")??;
+    }
+    sync_sheet(tools, &dxf)?;
+    let local = tools.workspace.local_path(&dxf);
+    let side = pdm_agent_camcraft::sheet::nest_sidecar(&local).ok_or("the sheet's nest sidecar could not be read")?;
+    if side.nest != nest.id || side.sheet != number {
+        return Err(format!("{dxf} belongs to a different nest; give this nest a distinct name before pulling it").into());
+    }
+    let original = tools.workspace.server().nest_sheet_dxf(&nest.id, router.sheet_index).map_err(|e| e.to_string())?;
+    if std::fs::read(&local).map_err(|e| e.to_string())? != original {
+        return Err(format!("{dxf} has changed since the nest was generated").into());
+    }
+    let features = tools.read_tool("pdm_cam_sheet_features", &json!({"dxf": dxf.as_str()}))
+        .ok_or("the runner cannot read the sheet's features")??;
+    let operations = router_operations(&features, router)?;
+    let base = format!("{folder}/Sheet {number} {}.camproj", job.id);
+    Ok(json!({
+        "dxf": dxf.as_str(), "job": base, "mode": "router_3_stage", "operations": operations,
+    }))
+}
+
+fn router_operations(features: &Value, router: &RouterRequest) -> Result<Vec<Value>, String> {
+    let chains = features["chains"].as_array().ok_or("the feature read has no contours")?;
+    let diameter = features["tools"].as_array().into_iter().flatten()
+        .find(|tool| tool["name"].as_str() == Some(router.inside_tool.as_str()))
+        .and_then(|tool| tool["diameter"].as_f64());
+    let mut groups: std::collections::BTreeMap<(&str, &str, String), Vec<String>> = Default::default();
+    for chain in chains {
+        let layer = chain["layer"].as_str().ok_or("a contour has no layer")?.to_ascii_uppercase();
+        let id = chain["id"].as_str().ok_or("a contour has no id")?.to_string();
+        let (kind, tool) = match layer.as_str() {
+            "MOUNT" => ("mount_holes", router.mount_tool.as_str()),
+            "OUTLINE" => ("cut_out", router.outside_tool.as_str()),
+            "THROUGH" if diameter.zip(chain["circle_diameter"].as_f64()).is_some_and(|(t, d)| d <= 2.0 * t) => ("holes", router.inside_tool.as_str()),
+            "THROUGH" => ("inside_cut_out", router.inside_tool.as_str()),
+            label if label.starts_with("DEPTH_") => ("pocket", router.inside_tool.as_str()),
+            _ => return Err(format!("contour {id} on {layer} has no router program")),
+        };
+        groups.entry((kind, tool, layer)).or_default().push(id);
+    }
+    Ok(groups
+        .into_iter()
+        .map(|((kind, tool, _), chains)| {
+            let mut op = json!({"kind": kind, "tool": tool, "chains": chains});
+            if kind == "inside_cut_out" {
+                // The web flow has no shop hold settings of its own to fall back on, and the
+                // runner can't read the connector's: the vacuum table alone holds the slugs,
+                // which needs no configuration (sheet.rs: "tabs or onion skin or vacuum").
+                op["hold"] = json!("vacuum");
+            }
+            op
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -1109,5 +1270,33 @@ mod tests {
             assert_eq!(done.status, "failed");
             assert!(done.last_error.contains("isn't in the PDM"), "{}", done.last_error);
         });
+    }
+
+    #[test]
+    fn router_operations_group_the_contours_and_hold_inside_cut_outs_by_vacuum() {
+        let features = json!({
+            "chains": [
+                {"id": "m1", "layer": "MOUNT"},
+                {"id": "o1", "layer": "OUTLINE"},
+                {"id": "h1", "layer": "THROUGH", "circle_diameter": 8.0},
+                {"id": "s1", "layer": "THROUGH"},
+                {"id": "d1", "layer": "DEPTH_6.35"},
+            ],
+            "tools": [{"name": "inside", "diameter": 6.0}],
+        });
+        let router = RouterRequest { nest: "n".into(), sheet_index: 0, mount_tool: "mount".into(), inside_tool: "inside".into(), outside_tool: "outside".into() };
+        let ops = router_operations(&features, &router).unwrap();
+        let by_kind = |kind| ops.iter().find(|op| op["kind"] == kind).cloned().unwrap_or_else(|| panic!("no {kind} operation in {ops:?}"));
+        // The 8 mm THROUGH circle is wider than twice the 6 mm tool, so it is a hole, not a cut-out.
+        assert_eq!(by_kind("holes")["chains"], json!(["h1"]));
+        assert!(by_kind("holes").get("hold").is_none(), "only a cut-out takes a hold");
+        // The web flow has no shop hold settings to fall back on: inside cut-outs go by vacuum.
+        assert_eq!(by_kind("inside_cut_out")["chains"], json!(["s1"]));
+        assert_eq!(by_kind("inside_cut_out")["hold"], json!("vacuum"));
+        assert_eq!(by_kind("mount_holes")["chains"], json!(["m1"]));
+        assert_eq!(by_kind("cut_out")["chains"], json!(["o1"]));
+        assert_eq!(by_kind("pocket")["chains"], json!(["d1"]));
+        let bad = json!({"chains": [{"id": "x", "layer": "FOO"}], "tools": []});
+        assert!(router_operations(&bad, &router).unwrap_err().contains("has no router program"));
     }
 }

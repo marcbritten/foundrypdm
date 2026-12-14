@@ -18,6 +18,7 @@ pdm-agent-mcp-lite = { path = "../../crates/pdm-agent-mcp-lite" }
 pdm-agent-mcp-connector = { path = "../../crates/pdm-agent-mcp-connector" }
 pdm-agent-menu-rule = { path = "../../crates/pdm-agent-menu-rule" }
 pdm-agent-http = { path = "../../crates/pdm-agent-http" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 

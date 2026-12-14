@@ -121,6 +121,8 @@ function previewHarness(answer, extra){
     PdmEditors: { forFile: () => null, preview: o => { disposed.push(o); return () => disposed.push("dispose"); } },
     isRole: () => false,
     window: {},
+    // The tool gating (Settings › System Install switches) is off: every tool offered.
+    toolOn: () => true, webEditorFor: () => null,
     setTimeout: () => 0, clearTimeout: () => {},
   }, extra);
   const ctx = loadFunctions(["quickPreview", "renderVersionPreview", "setupPanzoom", "kindInfo", "kindSvg",
@@ -139,6 +141,7 @@ test("the Preview menu entry opens the quick preview of the item", () => {
   const ctx = loadFunctions(["itemMenuEntries", "canHardDelete"], {
     isRole: () => true, ME:{}, ROUTE:{ name:"items" }, DETAIL:{}, PMAP:{}, myName: () => "Me",
     PdmEditors:{ forFile: () => null }, convertibleByName: () => false,
+    toolOn: () => true, webEditorFor: () => null,
     quickPreview: id => seen.push(id),
   });
   const entries = ctx.itemMenuEntries({ id:"i1", part_number:"BE-1", project_id:"p1",
@@ -151,6 +154,7 @@ test("the Preview menu entry opens the quick preview of the item", () => {
   const onPage = loadFunctions(["itemMenuEntries", "canHardDelete"], {
     isRole: () => true, ME:{}, ROUTE:{ name:"detail" }, DETAIL:{ id:"i1" }, PMAP:{}, myName: () => "Me",
     PdmEditors:{ forFile: () => null }, convertibleByName: () => false,
+    toolOn: () => true, webEditorFor: () => null,
     quickPreview: () => assert.fail("no Preview entry on the item page"),
   }).itemMenuEntries({ id:"i1", part_number:"BE-1", project_id:"p1", head_version_seq:2,
     lifecycle_state:"wip", archived_at:null, locked_by:null });
@@ -174,6 +178,7 @@ function renderHarness(vv, d){
       PdmEditors: { preview: () => () => calls.push("disposes") },
       isRole: () => false,
       window: {},
+      toolOn: () => true,
       setTimeout: () => 0,
     }, ["CAD_EXTS", "GCODE_EXTS", "MODEL_EXPORT_EXTS"]);
   const run = () => ctx.renderVersionPreview({ canvas, port, hint, ctlGroup, urls }, vv, d || { item:{ part_number:"BE-1" } });

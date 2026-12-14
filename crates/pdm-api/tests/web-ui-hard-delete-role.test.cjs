@@ -28,6 +28,8 @@ function menuFor(role, server){
   const ctx = loadFunctions(["isRole", "canHardDelete", "itemMenuEntries"], {
     ME: me, ROUTE: { name: "list", pid: "proj-1" }, DETAIL: {}, PMAP: {},
     PdmEditors: { forFile: () => null }, convertibleByName: () => false, myName: () => "someone",
+    // The tool gating (Settings › System Install switches) is off: every tool offered.
+    toolOn: () => true, webEditorFor: () => null,
   });
   return ctx;
 }

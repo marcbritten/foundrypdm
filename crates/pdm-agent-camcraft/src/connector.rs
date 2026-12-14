@@ -18,7 +18,7 @@
 
 use crate::cli::{CamCraftPrograms, Version};
 use crate::script::{BuildResult, BuildSpec, ShopFolder, build_script, files_script, job_files, post_script, post_verdict, refresh_model_script, repoint_steps, report_script, with_repoints};
-use crate::sheet::{Features, Sheet, SheetPlan, SheetSettings, features_script, nest_part_gap, plan_steps, resolve_sheet};
+use crate::sheet::{Features, Sheet, SheetMode, SheetPlan, SheetSettings, features_script, nest_part_gap, plan_steps, resolve_sheet, router_programs};
 use crate::window::{WindowRecord, Windows, free_port};
 use pdm_agent_core::config::ConnectorConfig;
 use pdm_agent_core::connector::{Connector, ConnectorError, ConnectorInfo, ConnectorStatus, OpenDocument, Operation, Result, unsupported};
@@ -261,7 +261,7 @@ impl CamCraftConnector {
     }
 
     /// Read a sheet as a build would place it: its contours and the template's tools.
-    fn read_sheet(&mut self, dxf: &Path, sheet: &Sheet) -> Result<(PathBuf, Features)> {
+    fn read_sheet(&mut self, dxf: &Path, sheet: &Sheet, router: bool) -> Result<(PathBuf, Features)> {
         self.ready().map_err(ConnectorError::Off)?;
         sheet.check().map_err(failed)?;
         let template = self
@@ -281,6 +281,11 @@ impl CamCraftConnector {
             Some(a) if run.code == Some(0) => a,
             _ => return Err(failed(format!("CamCraft couldn't read the sheet (exit {:?}): {}", run.code, run.stderr_tail()))),
         };
+        if router && (!answer["operations"].as_array().is_some_and(Vec::is_empty)
+            || !answer["setups"].as_array().is_some_and(|setups| setups.len() <= 1))
+        {
+            return Err(failed("router programs require a sheet template with one setup and no operations"));
+        }
         let mut features = Features::from_answer(&answer, sheet).map_err(failed)?;
         // The gap a PDM nest proved between its parts, from the comment it writes at the top of
         // the sheet DXF (2026-11-27). CamCraft's reader skips comments, so this reads the file.
@@ -299,7 +304,7 @@ impl CamCraftConnector {
             ),
         };
         let (sheet, note) = resolve_sheet(&dxf, given.as_ref()).map_err(failed)?;
-        let (template, features) = self.read_sheet(&dxf, &sheet)?;
+        let (template, features) = self.read_sheet(&dxf, &sheet, false)?;
         let mut out = features.to_json();
         out["template"] = json!(template.display().to_string());
         out["missing_settings"] = json!(self.settings.sheet.missing());
@@ -310,21 +315,125 @@ impl CamCraftConnector {
     fn build_sheet_job(&mut self, args: &Value) -> Result<Value> {
         let mut plan: SheetPlan = serde_json::from_value(args.get("plan").cloned().unwrap_or(Value::Null)).map_err(|e| failed(format!("the plan can't be read: {e}")))?;
         let job = PathBuf::from(&plan.job);
-        if job.exists() {
+        let router = plan.mode == SheetMode::Router3Stage;
+        if !router && job.exists() {
             return Err(failed(format!("{} already exists; a job is never built over", job.display())));
         }
         let v = self.ready().map_err(ConnectorError::Off)?;
         let (sheet, note) = resolve_sheet(Path::new(&plan.dxf), plan.sheet.as_ref()).map_err(failed)?;
         plan.sheet = Some(sheet);
-        let (template, features) = self.read_sheet(Path::new(&plan.dxf), &sheet)?;
+        let fingerprints = |dxf: &Path, template: &Path| {
+            [dxf, template].map(|path| sha256_file(path).map(|(sha, _)| sha).map_err(|e| failed(format!("{}: {e}", path.display()))))
+        };
+        let dxf = Path::new(&plan.dxf);
+        let original = if router {
+            let template = self.sheet_template().ok_or_else(|| failed("no sheet template"))?;
+            let [sheet, template] = fingerprints(dxf, &template);
+            Some([sheet?, template?])
+        } else {
+            None
+        };
+        let (template, features) = self.read_sheet(dxf, &sheet, router)?;
         let route = self.settings.sheet.pockets.resolve(v);
-        let (ops, steps) = plan_steps(&plan, &features, &self.settings.sheet, route).map_err(|p| failed(format!("the plan was refused:\n- {}", p.join("\n- "))))?;
-        let (repoint, notes) = self.repoints(&template, args)?;
-        let steps = with_repoints(repoint, &steps);
-        if let Some(dir) = job.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| failed(format!("{}: {e}", dir.display())))?;
+        let nest = if router { crate::sheet::nest_sidecar(Path::new(&plan.dxf)) } else { None };
+        if let Some(nest) = &nest {
+            if nest.mount.as_ref().is_some_and(|mount| !mount.enough_room) {
+                return Err(failed("the nest did not have room for its mounting holes"));
+            }
+            if let Some(limit) = nest.mount.as_ref().and_then(|mount| mount.outside_tool_diameter_mm) {
+                for op in plan.operations.iter().filter(|op| op.kind == crate::sheet::OpKind::CutOut) {
+                    if features.tools.get(&op.tool).is_some_and(|diameter| *diameter > limit + 1e-9) {
+                        return Err(failed(format!("outside tool {} exceeds the {limit} mm cutter used to place the nest's mounting holes", op.tool)));
+                    }
+                }
+            }
+            if plan.material.is_none() {
+                plan.material = nest.material.as_deref().map(|m| m.trim().to_ascii_lowercase())
+                    .filter(|m| crate::sheet::CAMCRAFT_MATERIALS.contains(&m.as_str()));
+            }
         }
-        let js = build_script(&BuildSpec { template: &template, model: None, job: &job, steps: &steps, expect: None });
+        let refused = |p: Vec<String>| failed(format!("the plan was refused:\n- {}", p.join("\n- ")));
+        let (paths, programs) = if router {
+            let paths = pdm_agent_core::cam::router_job_paths(&job).ok_or_else(|| failed("the router job needs a file name"))?;
+            (paths.into_iter().collect::<Vec<_>>(), router_programs(&plan, &features, &self.settings.sheet, route).map_err(refused)?)
+        } else {
+            let (operations, steps) = plan_steps(&plan, &features, &self.settings.sheet, route).map_err(refused)?;
+            (vec![job.clone()], vec![crate::sheet::RouterProgram { stage: 0, operations, steps }])
+        };
+        let (repoint, notes) = self.repoints(&template, args)?;
+        let dir = job.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(dir).map_err(|e| failed(format!("{}: {e}", dir.display())))?;
+        let mut reserved = Vec::new();
+        // The job files keep their stage names (a skipped stage leaves no file); the answer and the
+        // setup sheet number the programs by their place in the run.
+        let mut sheet_paths: Vec<(usize, PathBuf)> = Vec::new();
+        let built = (|| {
+            let mut answers = Vec::new();
+            for program in &programs {
+                let path = paths
+                    .get(program.stage)
+                    .ok_or_else(|| failed(format!("the router program for stage {} has no job path", program.stage)))?;
+                std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+                    .map_err(|e| failed(format!("{}: {e}", path.display())))?;
+                reserved.push(path.clone());
+                let steps = with_repoints(repoint.clone(), &program.steps);
+                let result = self.save_sheet_job(&template, path, &steps)?;
+                let mut answer = json!({
+                    "job": path.display().to_string(),
+                    "template": template.display().to_string(),
+                    "template_sha256": sha256_file(&template).map(|(s, _)| s).unwrap_or_default(),
+                    "sheet_dxf": plan.dxf,
+                    "sheet_dxf_sha256": sha256_file(Path::new(&plan.dxf)).map(|(s, _)| s).unwrap_or_default(),
+                    "camcraft": v.to_string(),
+                    "pockets": route.as_str(),
+                    "machine": result.machine,
+                    "operations": program.operations.iter().map(|o| o.json()).collect::<Vec<_>>(),
+                    "part_gap": features.part_gap_json(),
+                    "sheet": note,
+                    "repointed": notes,
+                    "steps": result.steps.len(),
+                });
+                if router {
+                    answer["stage"] = json!(answers.len() + 1);
+                    sheet_paths.push((program.stage, path.clone()));
+                    if let Some(nest) = &nest {
+                        let sheet_index = nest.sheet.checked_sub(1).ok_or_else(|| failed("the nest sidecar has an invalid sheet number"))?;
+                        answer["router_sheet"] = json!({"nest_id": nest.nest, "sheet_index": sheet_index, "stage": answers.len() + 1});
+                    }
+                    answer["job_sha256"] = json!(sha256_file(path).map_err(|e| failed(e.to_string()))?.0);
+                }
+                answers.push(answer);
+            }
+            if let Some(original) = original {
+                let [sheet, template] = fingerprints(dxf, &template);
+                if original != [sheet?, template?] {
+                    return Err(failed("the nest DXF or sheet template changed during the router build"));
+                }
+            }
+            Ok(answers)
+        })();
+        let answers = match built {
+            Ok(answers) => answers,
+            Err(error) => {
+                for path in reserved {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(error);
+            }
+        };
+        if router {
+            Ok(json!({
+                "job": job.display().to_string(),
+                "programs": answers,
+                "setup_sheet": crate::sheet::router_setup_sheet(&features, &sheet_paths),
+            }))
+        } else {
+            answers.into_iter().next().ok_or_else(|| failed("the sheet build returned no job"))
+        }
+    }
+
+    fn save_sheet_job(&self, template: &Path, job: &Path, steps: &[Value]) -> Result<BuildResult> {
+        let js = build_script(&BuildSpec { template, model: None, job, steps, expect: None });
         let out = self.programs.script(&js, &self.scratch(), self.settings.build).map_err(failed)?;
         if out.timed_out {
             return Err(failed(format!("the build was stopped after {} s", self.settings.build.as_secs())));
@@ -335,21 +444,7 @@ impl CamCraftConnector {
         if !result.ok {
             return Err(failed(format!("the build stopped at {}", result.failure().unwrap_or_else(|| "a step".into()))));
         }
-        Ok(json!({
-            "job": job.display().to_string(),
-            "template": template.display().to_string(),
-            "template_sha256": sha256_file(&template).map(|(s, _)| s).unwrap_or_default(),
-            "sheet_dxf": plan.dxf,
-            "sheet_dxf_sha256": sha256_file(Path::new(&plan.dxf)).map(|(s, _)| s).unwrap_or_default(),
-            "camcraft": v.to_string(),
-            "pockets": route.as_str(),
-            "machine": result.machine,
-            "operations": ops.iter().map(|o| o.json()).collect::<Vec<_>>(),
-            "part_gap": features.part_gap_json(),
-            "sheet": note,
-            "repointed": notes,
-            "steps": result.steps.len(),
-        }))
+        Ok(result)
     }
 
     fn job_status(&mut self, args: &Value) -> Result<Value> {

@@ -11,3 +11,6 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
 sqlx = { workspace = true }
+
+[dev-dependencies]
+pdm-agent-core = { path = "../pdm-agent-core" }

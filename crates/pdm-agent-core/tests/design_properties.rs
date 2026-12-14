@@ -10,7 +10,7 @@ use pdm_agent_core::lock::{LockConvention, LockInfo, LockState, now_secs};
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::props::{Conflict, DesignProperties, DesignValues, SYNCED, Side, Step};
 use pdm_agent_core::registry::Registry;
-use pdm_agent_core::server::{Holder, ItemFields, MemoryServer, Server};
+use pdm_agent_core::server::{Holder, ItemFields, MemoryServer, Server, Uses};
 use pdm_agent_core::stamp::{DesignStamp, StampRead};
 use pdm_agent_core::workspace::{CheckIn, Chooser, Generated, LocalState, PropertyNote, Renewal, Workspace, WorkspaceError};
 use serde_json::{Value, json};
@@ -460,7 +460,7 @@ fn other_item(lab: &Lab, path: &str, number: Option<&str>) {
     let other = Holder { user: "designer".into(), host: "PC2".into() };
     let fields = ItemFields { part_number: number.map(str::to_string), description: None };
     let mut first = |_: &str| Ok::<Vec<u8>, String>(design(json!({}), "other"));
-    lab.server.add_numbered(&p(path), &other, &[], &fields, &mut first).unwrap();
+    lab.server.add_numbered(&p(path), &other, &Uses::default(), &fields, &mut first).unwrap();
 }
 
 /// The check-in of a workspace with no connectors: nothing is open, and the user confirms the file is saved.

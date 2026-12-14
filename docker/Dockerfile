@@ -17,11 +17,30 @@
 
 ARG BUILDPLATFORM
 
+# Tool build args: 0 leaves the bundled tool out of the image. A tool left out
+# starts off in Settings › System (the server records the exclusion from
+# /etc/pdm/excluded-tools); a host admin can turn it on later, and the server
+# then downloads it at runtime. WITH_WEB_EDITORS=0 skips all three web editors;
+# WITH_PDFCRAFT / WITH_CADCRAFT / WITH_SOLIDCRAFT_WEB skip one each.
+ARG WITH_DUTCHMAN=1
+ARG WITH_WEB_EDITORS=1
+ARG WITH_PDFCRAFT=1
+ARG WITH_CADCRAFT=1
+ARG WITH_SOLIDCRAFT_WEB=1
+
 FROM --platform=$BUILDPLATFORM debian:trixie-slim AS web-editors
+ARG WITH_WEB_EDITORS
+ARG WITH_PDFCRAFT
+ARG WITH_CADCRAFT
+ARG WITH_SOLIDCRAFT_WEB
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
     && rm -rf /var/lib/apt/lists/*
 COPY solidcraft-pdm/docker/install-web-editors.sh /install-web-editors.sh
-RUN sh /install-web-editors.sh /portal
+RUN WITH_WEB_EDITORS=$WITH_WEB_EDITORS \
+    WITH_PDFCRAFT=$WITH_PDFCRAFT \
+    WITH_CADCRAFT=$WITH_CADCRAFT \
+    WITH_SOLIDCRAFT_WEB=$WITH_SOLIDCRAFT_WEB \
+    sh /install-web-editors.sh /portal
 
 FROM --platform=$BUILDPLATFORM rust:1.99-slim AS builder
 ARG TARGETARCH
@@ -113,16 +132,23 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # at least that glibc, so bookworm (glibc 2.36) is too old.
 FROM debian:trixie-slim
 ARG TARGETARCH
+ARG WITH_DUTCHMAN
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
+# The tools the build args left out (the web editors stage records them): the
+# server turns them off on first boot (once per database), so a server that
+# does not use them never downloads them. Copied before the Dutchman step so
+# the Dutchman exclusion appends to it.
+COPY --from=web-editors /etc/pdm/excluded-tools /etc/pdm/excluded-tools
 # Dutchman Convert (native CAD → SolidCraft with feature history): the newest
 # release at build time. The server keeps it current at runtime (boot check +
 # interval, and on-demand per conversion job); PDM_DUTCHMAN_UPDATE=0 opts out.
 # Best effort: a build without GitHub reachability still works — the first
-# conversion pulls the binary itself.
+# conversion pulls the binary itself. WITH_DUTCHMAN=0 leaves it out entirely:
+# the tool starts off in Settings › System and can be turned on later.
 COPY solidcraft-pdm/docker/install-dutchman.sh /install-dutchman.sh
-RUN sh /install-dutchman.sh "$TARGETARCH" \
+RUN WITH_DUTCHMAN=$WITH_DUTCHMAN sh /install-dutchman.sh "$TARGETARCH" \
     || { echo "WARNING: dutchman not installed at build time; the server pulls it on demand"; rm -f /usr/local/bin/dutchman; }
 COPY --from=builder /dist-solvecraft-cli /usr/local/bin/solvecraft-cli
 COPY --from=builder /dist-solidcraft-cli /usr/local/bin/solidcraft-cli

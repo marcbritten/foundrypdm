@@ -1,3 +1,8 @@
+//! Router plans build three jobs from one sheet and template. CamCraft can split a
+//! post by setup or operation. Its script posts the whole document.
+//! Separate jobs keep the agent's existing one-job, one-verified-file post and
+//! provenance flow and give the operator a stop for each change in workholding.
+//!
 //! Sheet jobs: a nested sheet DXF made into a CamCraft job of holes, pockets and cut-outs.
 //!
 //! - **Depth comes from the model, by layer** [decided 2026-11-25: depths from the SolidCraft model].
@@ -51,6 +56,8 @@ pub enum HoldKind {
     Vacuum,
     Tabs,
     OnionSkin,
+    #[serde(skip)]
+    ScrewedThroughInsideCuts,
 }
 
 impl HoldKind {
@@ -59,6 +66,7 @@ impl HoldKind {
             HoldKind::Vacuum => "vacuum",
             HoldKind::Tabs => "tabs",
             HoldKind::OnionSkin => "onion_skin",
+            HoldKind::ScrewedThroughInsideCuts => "screwed_through_inside_cuts",
         }
     }
 }
@@ -656,7 +664,7 @@ const STEPS = {steps};
 for (const s of STEPS) cam.call(s.tool, s.args);
 const job = cam.call("get_job", {{ summary: true }});
 const feats = cam.call("list_features", {{ model: {profile}, kinds: ["chains"], limit: 5000 }});
-({{ tools: job.tools, profile: (job.profiles || []).find(p => p.profile === {profile}) || null, chains: feats.chains, truncated: feats.truncated }})
+({{ tools: job.tools, operations: job.operations, setups: job.setups, profile: (job.profiles || []).find(p => p.profile === {profile}) || null, chains: feats.chains, truncated: feats.truncated }})
 "#,
         template = path_js(template),
         steps = js(Value::Array(placing_steps(dxf, sheet))),
@@ -944,7 +952,7 @@ impl Features {
                 let (role, depth) = match layer_role(&c.layer) {
                     Role::Outline => ("outline", Depth::Through.json()),
                     Role::Feature(d) => ("feature", d.json()),
-                    Role::Mount => ("mount", Value::Null),
+                    Role::Mount => ("mount", Depth::Through.json()),
                     _ => ("unknown", Value::Null),
                 };
                 let [w, h] = c.size();
@@ -976,18 +984,34 @@ impl Features {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum OpKind {
+    MountHoles,
     /// Round holes, cut on the inside of each circle.
     Holes,
     /// Areas cleared to a depth.
     Pocket,
+    InsideCutOut,
     /// Parts cut out round their outline, always last.
     CutOut,
 }
 
 impl OpKind {
+    fn cuts_out(self) -> bool {
+        matches!(self, Self::InsideCutOut | Self::CutOut)
+    }
+
+    fn stage(self) -> usize {
+        match self {
+            Self::MountHoles => 0,
+            Self::Holes | Self::Pocket | Self::InsideCutOut => 1,
+            Self::CutOut => 2,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
+            OpKind::MountHoles => "Mount holes",
             OpKind::Holes => "Holes",
+            OpKind::InsideCutOut => "Inside cut-outs",
             OpKind::Pocket => "Pocket",
             OpKind::CutOut => "Cut out",
         }
@@ -1022,6 +1046,15 @@ pub struct PlanOp {
     pub through_allowance_mm: Option<f64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum SheetMode {
+    #[default]
+    Single,
+    #[serde(rename = "router_3_stage")]
+    Router3Stage,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SheetPlan {
@@ -1034,6 +1067,8 @@ pub struct SheetPlan {
     #[serde(default)]
     pub sheet: Option<Sheet>,
     pub operations: Vec<PlanOp>,
+    #[serde(default)]
+    pub mode: SheetMode,
     /// The sheet's material, one of [`CAMCRAFT_MATERIALS`]: each op's feed and stepdown (and a
     /// pocket's stepover) come from its tool's `cutting_data` row for it, else the tool's default
     /// row (`unknown`), and it picks the cut-out ramp rule; it's also set as the job's work and
@@ -1133,7 +1168,7 @@ fn resolve_depth(op: &PlanOp, chains: &[&Chain]) -> Result<(Depth, &'static str)
     let mut unknown = false;
     for c in chains {
         let d = match layer_role(&c.layer) {
-            Role::Outline => Depth::Through,
+            Role::Outline | Role::Mount => Depth::Through,
             Role::Feature(d) => d,
             _ => {
                 unknown = true;
@@ -1175,6 +1210,118 @@ fn depth_text(d: Depth) -> String {
 /// Every problem is named, all at once. `route` is the pocket route, already resolved for the
 /// CamCraft build; `Auto` is treated as `Circular`.
 pub fn plan_steps(plan: &SheetPlan, features: &Features, settings: &SheetSettings, route: PocketRoute) -> Result<(Vec<BuiltOp>, Vec<Value>), Vec<String>> {
+    plan_stage(plan, features, settings, route, None)
+}
+
+/// One router program: the operations and steps of one stage. `stage` is the stage it cuts
+/// (0 = mount holes, 1 = inside, 2 = outside), which picks its job file; a build runs the
+/// programs in order and numbers them by their place in the run, so a skipped stage leaves no
+/// program and no step.
+#[derive(Debug)]
+pub struct RouterProgram {
+    pub stage: usize,
+    pub operations: Vec<BuiltOp>,
+    pub steps: Vec<Value>,
+}
+
+pub fn router_programs(plan: &SheetPlan, features: &Features, settings: &SheetSettings, route: PocketRoute) -> Result<Vec<RouterProgram>, Vec<String>> {
+    let mut programs = Vec::new();
+    let mut problems = Vec::new();
+    let mut listed = BTreeSet::new();
+    for id in plan.operations.iter().flat_map(|op| &op.chains) {
+        if !listed.insert(id) {
+            problems.push(format!("contour {id} is in more than one operation"));
+        }
+    }
+    let assigned: BTreeSet<_> = plan.operations.iter().flat_map(|op| &op.chains).collect();
+    // A pocket takes the islands inside it that the plan leaves out (`plan_stage` adds them and
+    // reports them as `islands_added`), so one is not "missing from the plan".
+    let by_id: BTreeMap<&str, &Chain> = features.chains.iter().map(|c| (c.id.as_str(), c)).collect();
+    let auto_islands: BTreeSet<&str> = plan
+        .operations
+        .iter()
+        .filter(|op| op.kind == OpKind::Pocket)
+        .flat_map(|op| op.chains.iter().filter_map(|id| by_id.get(id.as_str()).copied()))
+        .filter(|c| c.closed && matches!(layer_role(&c.layer), Role::Feature(Depth::Blind(_))))
+        .flat_map(|p| islands_inside(p, &features.chains))
+        .filter(|q| !assigned.contains(&q.id))
+        .map(|q| q.id.as_str())
+        .collect();
+    for chain in &features.chains {
+        if layer_role(&chain.layer) != Role::Stock && !assigned.contains(&chain.id) && !auto_islands.contains(chain.id.as_str()) {
+            problems.push(format!("contour {} on {} is missing from the plan", chain.id, chain.layer));
+        }
+    }
+    if plan.operations.is_empty() {
+        problems.push("the plan has no operations".into());
+    }
+    for stage in 0..3 {
+        let mut stage_plan = plan.clone();
+        stage_plan.operations.retain(|op| op.kind.stage() == stage);
+        if stage_plan.operations.is_empty() {
+            // A stage the plan gives no operations for is skipped, not refused: a nest of plain
+            // parts has no inside program, and a nest with no mounting holes has no first one.
+            continue;
+        }
+        match plan_stage(&stage_plan, features, settings, route, Some(stage)) {
+            Ok((operations, steps)) => programs.push(RouterProgram { stage, operations, steps }),
+            Err(errors) => problems.extend(errors.into_iter().map(|error| format!("program {}: {error}", stage + 1))),
+        }
+    }
+    if problems.is_empty() { Ok(programs) } else { Err(problems) }
+}
+
+/// The setup instructions use the same contour IDs and sheet coordinates as the feature read.
+/// `programs` are the built programs in run order, each with its stage and its job file. The steps
+/// are numbered in run order, so a skipped stage leaves no step and the programs renumber.
+pub fn router_setup_sheet(features: &Features, programs: &[(usize, std::path::PathBuf)]) -> String {
+    let name = |stage: usize| {
+        programs
+            .iter()
+            .find(|(s, _)| *s == stage)
+            .map(|(_, p)| p.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned())
+            .unwrap_or_default()
+    };
+    let number = |stage: usize| programs.iter().position(|(s, _)| *s == stage).map_or(0, |i| i + 1);
+    let has = |stage: usize| programs.iter().any(|(s, _)| *s == stage);
+    let mounts = features.chains.iter().filter(|c| layer_role(&c.layer) == Role::Mount).count();
+    let mut text = String::from("# Router programs\n\n");
+    let mut step = 0usize;
+    let mut say = |line: String| {
+        step += 1;
+        format!("{step}. {line}\n")
+    };
+    if has(0) {
+        text.push_str(&say(format!("Run program {} — {}.", number(0), name(0))));
+        text.push_str(&say(format!("Screw the sheet down through the {mounts} mounting holes.")));
+    }
+    if has(1) {
+        text.push_str(&say(format!("Run program {} — {}.", number(1), name(1))));
+        text.push_str(&say("Clear any retained inside slugs and screw each part down through its inside cuts. Verify each screw and clamp clears the outside toolpath.".to_string()));
+        let outlines: Vec<_> = features.chains.iter().filter(|c| layer_role(&c.layer) == Role::Outline).collect();
+        let contains = |outer: &Chain, inner: &Chain| (0..2).all(|axis| {
+            outer.min[axis] < inner.min[axis] && inner.max[axis] < outer.max[axis]
+        });
+        for outline in &outlines {
+            let candidates = features.chains.iter().filter(|c| {
+                layer_role(&c.layer) == Role::Feature(Depth::Through)
+                    && contains(outline, c)
+                    && outlines.iter().filter(|other| contains(other, c)).count() == 1
+            }).map(|c| c.id.as_str()).collect::<Vec<_>>();
+            let cuts = if candidates.is_empty() { "confirm hold-down on this part".to_string() } else { candidates.join(", ") };
+            text.push_str(&format!("   - Outline {} — {cuts}\n", outline.id));
+        }
+    }
+    if has(2) {
+        let run = if has(1) { format!("After every part is secure, run program {} — {}.", number(2), name(2)) } else { format!("Run program {} — {}.", number(2), name(2)) };
+        text.push_str(&say(run));
+    }
+    text
+}
+
+fn plan_stage(
+    plan: &SheetPlan, features: &Features, settings: &SheetSettings, route: PocketRoute, stage: Option<usize>,
+) -> Result<(Vec<BuiltOp>, Vec<Value>), Vec<String>> {
     let pocket_route = route == PocketRoute::Pocket;
     let Some(sheet) = plan.sheet else {
         return Err(vec!["the plan has no sheet. Resolve the sheet before the plan is checked.".into()]);
@@ -1224,8 +1371,25 @@ pub fn plan_steps(plan: &SheetPlan, features: &Features, settings: &SheetSetting
             match by_id.get(id.as_str()) {
                 None => bad(format!("there is no contour {id} on the sheet")),
                 Some(c) if layer_role(&c.layer) == Role::Stock => bad("the sheet border (STOCK) is never machined".into()),
+                Some(c) if !c.closed && stage.is_some() => bad(format!("contour {id} on {} is open", c.layer)),
                 Some(c) if !used.insert(c.id.as_str()) => bad(format!("contour {id} is in more than one operation")),
                 Some(c) => chains.push(c),
+            }
+        }
+        for c in &chains {
+            let role = layer_role(&c.layer);
+            let allowed = match (stage, op.kind) {
+                (Some(0), OpKind::MountHoles) => role == Role::Mount,
+                (Some(1), OpKind::Holes) => matches!(role, Role::Feature(_)),
+                (Some(1), OpKind::Pocket) => matches!(role, Role::Feature(Depth::Blind(_))),
+                (Some(1), OpKind::InsideCutOut) => role == Role::Feature(Depth::Through),
+                (Some(2), OpKind::CutOut) => role == Role::Outline,
+                (None, OpKind::MountHoles | OpKind::InsideCutOut) => false,
+                (None, _) => role != Role::Mount,
+                _ => false,
+            };
+            if !allowed {
+                bad(format!("contour {} on {} is not allowed in {}", c.id, c.layer, op.kind.label()));
             }
         }
         // The island rule (a pocket's boss is a second contour inside it, on its layer). An island
@@ -1262,11 +1426,23 @@ pub fn plan_steps(plan: &SheetPlan, features: &Features, settings: &SheetSetting
         }
         for c in &chains {
             match op.kind {
+                OpKind::MountHoles => match (c.circle(), tool_d) {
+                    (None, _) => bad(format!("mount hole {} isn't a circle", c.id)),
+                    (Some(d), Some(t)) if d <= t + TOL => bad(format!("mount hole {} is {d:.3} mm; select a smaller end mill for helical milling", c.id)),
+                    _ => {}
+                },
                 OpKind::Holes => match (c.circle(), tool_d) {
                     (None, _) => bad(format!("contour {} isn't a circle", c.id)),
                     (Some(d), Some(t)) if d <= t + TOL => bad(format!("hole {} is {d:.3} mm, no wider than the {t:.3} mm tool; it needs a drill or a smaller tool", c.id)),
+                    (Some(d), Some(t)) if stage == Some(1) && layer_role(&c.layer) == Role::Feature(Depth::Through) && d > 2.0 * t =>
+                        bad(format!("hole {} leaves a slug; use inside_cut_out and specify how it is held", c.id)),
                     _ => {}
                 },
+                OpKind::InsideCutOut => {
+                    if tool_d.is_some_and(|t| shorter_side(c) <= t + TOL) {
+                        bad(format!("inside cut-out {} is no wider than the tool", c.id));
+                    }
+                }
                 OpKind::CutOut => match layer_role(&c.layer) {
                     Role::Feature(Depth::Blind(_)) => bad(format!("contour {} is a blind feature (layer {}); pocket it", c.id, c.layer)),
                     Role::Unknown => bad(format!(
@@ -1334,18 +1510,24 @@ pub fn plan_steps(plan: &SheetPlan, features: &Features, settings: &SheetSetting
         }
         // A cut-out's hold: the plan's for all its parts; else tabs by size when the shop has size
         // bands; else the shop default.
-        let rule = match (op.kind, op.hold) {
-            (OpKind::CutOut, Some(h)) => Some(CutHold::One(h)),
-            (OpKind::CutOut, None) if !settings.hold.by_size.is_empty() => Some(CutHold::BySize),
-            (OpKind::CutOut, None) => settings.hold.default.map(CutHold::One),
-            (_, Some(_)) => {
+        let rule = if op.kind.cuts_out() {
+            op.hold.map(CutHold::One).or_else(|| {
+                if stage == Some(2) {
+                    Some(CutHold::One(HoldKind::ScrewedThroughInsideCuts))
+                } else if !settings.hold.by_size.is_empty() {
+                    Some(CutHold::BySize)
+                } else {
+                    settings.hold.default.map(CutHold::One)
+                }
+            })
+        } else {
+            if op.hold.is_some() {
                 bad("only a cut-out takes `hold`".into());
-                None
             }
-            _ => None,
+            None
         };
         match (op.kind, rule) {
-            (OpKind::CutOut, None) => {
+            (kind, None) if kind.cuts_out() => {
                 bad("say how the parts are held: `hold` = \"vacuum\", \"tabs\" or \"onion_skin\" (no sheet.hold.default or by_size is set)".into())
             }
             (_, Some(CutHold::One(HoldKind::Tabs))) if settings.hold.tab_size.is_none() || settings.hold.tab_count.is_none() => {
@@ -1367,7 +1549,7 @@ pub fn plan_steps(plan: &SheetPlan, features: &Features, settings: &SheetSetting
             }
         };
         match (op.kind, depth) {
-            (OpKind::CutOut, Depth::Blind(_)) => bad("a cut-out goes through; its depth must be through".into()),
+            (kind, Depth::Blind(_)) if kind.cuts_out() => bad("a cut-out goes through; its depth must be through".into()),
             (OpKind::Pocket, Depth::Through) => bad("a pocket has a floor; a through area is a cut-out of a feature (use holes, or THROUGH contours in a cut-out)".into()),
             (_, Depth::Blind(d)) if d >= sheet.thickness - TOL => bad(format!("{d} mm is not less than the {} mm sheet", sheet.thickness)),
             _ => {}
@@ -1389,7 +1571,7 @@ pub fn plan_steps(plan: &SheetPlan, features: &Features, settings: &SheetSetting
         };
         // A cut-out ramps in along the cut, with no lead [decided 2026-11-27]; the angle is the shop's.
         let ramp = match op.kind {
-            OpKind::CutOut => {
+            kind if kind.cuts_out() => {
                 let r = settings.cut_out.ramp_for(plan.material.as_deref(), &op.tool);
                 if r.is_none() {
                     bad(format!(
@@ -1436,7 +1618,7 @@ pub fn plan_steps(plan: &SheetPlan, features: &Features, settings: &SheetSetting
             plunge: plunge.clone(),
             islands: Vec::new(),
         };
-        let Some(rule) = rule.filter(|_| op.kind == OpKind::CutOut) else {
+        let Some(rule) = rule.filter(|_| op.kind.cuts_out()) else {
             let n = count.entry(op.kind).or_insert(0);
             *n += 1;
             let mut made = built(format!("{} {}", op.kind.label(), n), &chains, None, None);
@@ -1446,7 +1628,7 @@ pub fn plan_steps(plan: &SheetPlan, features: &Features, settings: &SheetSetting
         };
         // Inside cut-outs (THROUGH) first, all before any part is cut free; they are scrap, cut
         // fully through. Then the parts, smallest first [decided 2026-11-26], one operation per hold.
-        let (inside, mut outlines): (Vec<&Chain>, Vec<&Chain>) = chains.iter().copied().partition(|c| layer_role(&c.layer) != Role::Outline);
+        let (inside, mut outlines): (Vec<&Chain>, Vec<&Chain>) = chains.iter().copied().partition(|c| stage.is_none() && layer_role(&c.layer) != Role::Outline);
         outlines.sort_by(|a, b| longest_side(a).total_cmp(&longest_side(b)));
         if !inside.is_empty() {
             inside_count += 1;
@@ -1528,15 +1710,34 @@ pub fn plan_steps(plan: &SheetPlan, features: &Features, settings: &SheetSetting
         }
         let below = op.through.map(|t| t.0).unwrap_or(0.0);
         let through_bottom = json!({"reference": "bottom_of_stock", "offset": -below});
+        if op.kind == OpKind::MountHoles {
+            let tool = features.tools[&op.tool];
+            for (index, id) in op.chains.iter().enumerate() {
+                let c = by_id[id.as_str()];
+                let radius = c.size()[0] / 2.0;
+                let center = [(c.min[0] + c.max[0]) / 2.0, (c.min[1] + c.max[1]) / 2.0];
+                let name = format!("{} #{}", op.name, index + 1);
+                let mut params = json!({
+                    "center": center, "radius": radius, "top_z": top, "bottom_z": through_bottom,
+                    "entry": "helix", "helix_radius": (radius - tool / 2.0) / 2.0,
+                });
+                set_feeds(&mut params, op, true);
+                steps.push(json!({"tool": "add_operation", "args": {"kind": "circular", "name": name, "source": "stock", "tool": op.tool, "params": params}}));
+                steps.push(json!({"tool": "set_operation_coolant", "args": {"name": name, "coolant": coolant}}));
+            }
+            continue;
+        }
         let (kind, side, mut params) = match (op.kind, op.depth) {
             (OpKind::Pocket, Depth::Blind(_)) => continue,
             (OpKind::Holes, Depth::Blind(d)) => ("contour", Some("inside"), json!({"side": "inside", "top_z": top, "bottom_z": {"reference": "top_of_stock", "offset": -d}})),
             (OpKind::Holes, Depth::Through) => ("contour", Some("inside"), json!({"side": "inside", "top_z": top, "bottom_z": through_bottom})),
             // A cut-out goes round the outline, through; its THROUGH features (inside cut-outs) on the inside.
-            (OpKind::CutOut, _) => ("contour", None, json!({"side": "auto", "top_z": top, "bottom_z": through_bottom})),
+            (OpKind::CutOut, _) => ("contour", None, json!({"side": if stage == Some(2) { "outside" } else { "auto" }, "top_z": top, "bottom_z": through_bottom})),
+            (OpKind::InsideCutOut, _) => ("contour", Some("inside"), json!({"side": "inside", "top_z": top, "bottom_z": through_bottom})),
+            (OpKind::MountHoles, _) => unreachable!(),
             (OpKind::Pocket, Depth::Through) => return Err(vec![format!("{}: a pocket can't be through", op.name)]),
         };
-        if op.kind == OpKind::CutOut {
+        if op.kind.cuts_out() {
             // In along the cut on a ramp, no lead: the bit never leaves its own path, so the gap
             // the nest left between parts is all it needs (see `CutOutSettings`).
             let Some(ramp) = &op.ramp else { return Err(vec![format!("{}: no ramp", op.name)]) };
@@ -1549,7 +1750,7 @@ pub fn plan_steps(plan: &SheetPlan, features: &Features, settings: &SheetSetting
             params["links"] = json!({"approach": approach});
             match (op.hold, op.tabs, settings.hold.tab_size, settings.hold.onion_skin) {
                 // The vacuum table alone: fully through, as a hole is.
-                (Some(HoldKind::Vacuum), _, _, _) => {}
+                (Some(HoldKind::Vacuum | HoldKind::ScrewedThroughInsideCuts), _, _, _) => {}
                 (Some(HoldKind::Tabs), Some(count), Some((width, height)), _) => {
                     params["tab_count"] = json!(count);
                     params["tab_width"] = json!(width);
@@ -1609,6 +1810,9 @@ pub struct NestSidecar {
 /// The sheet's mounting holes from its `Sheet N.nest` sidecar, in stock coordinates (mm).
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct SheetMount {
+    /// The outside cutter diameter allowed by the mounting-hole placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_tool_diameter_mm: Option<f64>,
     pub holes: Vec<SheetMountHole>,
     /// The least distance (mm) of a hole centre to any part `OUTLINE`; `None` when no hole was
     /// placed.
@@ -1811,7 +2015,133 @@ mod tests {
     }
 
     fn plan(ops: Vec<PlanOp>) -> SheetPlan {
-        SheetPlan { dxf: "C:/N/sheet1.dxf".into(), job: "C:/J/sheet1.camproj".into(), sheet: Some(SHEET), operations: ops, material: None }
+        SheetPlan { dxf: "C:/N/sheet1.dxf".into(), job: "C:/J/sheet1.camproj".into(), sheet: Some(SHEET), operations: ops, material: None, mode: SheetMode::Single }
+    }
+
+    fn router_fixture() -> (SheetPlan, Features) {
+        let mut f = features();
+        let keep = ["sketch_chain:stock", "sketch_chain:outA", "sketch_chain:h35", "sketch_chain:pk"];
+        f.chains.retain(|c| keep.contains(&c.id.as_str()));
+        f.chains.push(Chain::from_json(&circle("mount1", "MOUNT", 0.0, 10.0, 10.0)).unwrap());
+        let tool = "1/4 Compression";
+        let mut p = plan(vec![
+            op(OpKind::CutOut, tool, &["sketch_chain:outA"], None),
+            op(OpKind::Pocket, tool, &["sketch_chain:pk"], None),
+            op(OpKind::InsideCutOut, tool, &["sketch_chain:h35"], None),
+            op(OpKind::MountHoles, tool, &["mount1"], None),
+        ]);
+        p.mode = SheetMode::Router3Stage;
+        p.material = Some("mdf".into());
+        (p, f)
+    }
+
+    #[test]
+    fn router_job_steps_share_stock_zero_and_material_and_keep_the_cut_sides() {
+        let (p, f) = router_fixture();
+        let programs = router_programs(&p, &f, &settings(tabs()), PocketRoute::Pocket).unwrap();
+        let [mount, inside, outside]: &[RouterProgram; 3] = programs.as_slice().try_into().unwrap();
+        assert_eq!(mount.stage, 0);
+        assert_eq!(inside.stage, 1);
+        assert_eq!(outside.stage, 2);
+        assert_eq!(mount.operations[0].kind, OpKind::MountHoles);
+        assert_eq!(inside.operations[0].kind, OpKind::Pocket);
+        assert_eq!(inside.operations[1].hold, Some(HoldKind::Tabs));
+        assert_eq!(outside.operations[0].hold, Some(HoldKind::ScrewedThroughInsideCuts));
+        let args = |program: &RouterProgram, tool: &str| {
+            program.steps.iter().filter(|step| step["tool"] == tool).map(|step| step["args"].clone()).collect::<Vec<_>>()
+        };
+        for tool in ["set_stock", "set_wcs", "set_work_material", "set_stock_material"] {
+            assert_eq!(args(mount, tool).len(), 1);
+            assert_eq!(args(mount, tool), args(inside, tool));
+            assert_eq!(args(mount, tool), args(outside, tool));
+        }
+        assert_eq!(args(mount, "add_operation")[0]["params"]["entry"], "helix");
+        assert_eq!(args(mount, "add_operation")[0]["params"]["radius"], 5.0);
+        assert_eq!(args(inside, "set_operation_geometry")[1]["picks"][0]["side"], "inside");
+        assert_eq!(args(outside, "set_operation_geometry")[0]["picks"][0]["side"], "outside");
+        assert_eq!(args(outside, "add_operation")[0]["params"]["bottom_z"]["reference"], "bottom_of_stock");
+    }
+
+    #[test]
+    fn router_refuses_missing_duplicate_misplaced_and_unheld_contours_by_name() {
+        let (mut p, f) = router_fixture();
+        p.operations.remove(1);
+        p.operations[1].chains.push("sketch_chain:outA".into());
+        let err = router_programs(&p, &f, &settings(HoldSettings::default()), PocketRoute::Pocket).err().unwrap().join("\n");
+        assert!(err.contains("contour sketch_chain:pk on DEPTH_6.35 is missing"), "{err}");
+        assert!(err.contains("contour sketch_chain:outA is in more than one operation"), "{err}");
+        assert!(err.contains("contour sketch_chain:outA on OUTLINE is not allowed in Inside cut-outs"), "{err}");
+        assert!(err.contains("say how the parts are held"), "{err}");
+
+        let (mut p, f) = router_fixture();
+        p.operations[2].kind = OpKind::Holes;
+        let err = router_programs(&p, &f, &settings(tabs()), PocketRoute::Pocket).err().unwrap().join("\n");
+        assert!(err.contains("hole sketch_chain:h35 leaves a slug"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_stage_is_skipped_and_the_programs_renumber() {
+        // A nest of plain parts: no THROUGH and no DEPTH contour, so the inside stage is empty.
+        let mut f = features();
+        f.chains.retain(|c| ["sketch_chain:stock", "sketch_chain:outA"].contains(&c.id.as_str()));
+        f.chains.push(Chain::from_json(&circle("mount1", "MOUNT", 0.0, 10.0, 10.0)).unwrap());
+        let mut p = plan(vec![
+            op(OpKind::CutOut, "1/4 Compression", &["sketch_chain:outA"], None),
+            op(OpKind::MountHoles, "1/4 Compression", &["mount1"], None),
+        ]);
+        p.mode = SheetMode::Router3Stage;
+        let programs = router_programs(&p, &f, &settings(tabs()), PocketRoute::Pocket).unwrap();
+        let stages: Vec<usize> = programs.iter().map(|pr| pr.stage).collect();
+        assert_eq!(stages, vec![0, 2], "the empty inside stage is skipped, not refused");
+        // The job files keep their stage names; the run numbers renumber.
+        let all = [
+            std::path::PathBuf::from("Sheet 1-1-mount.camproj"),
+            std::path::PathBuf::from("Sheet 1-2-inside.camproj"),
+            std::path::PathBuf::from("Sheet 1-3-outside.camproj"),
+        ];
+        let built: Vec<(usize, std::path::PathBuf)> = programs.iter().map(|pr| (pr.stage, all[pr.stage].clone())).collect();
+        let sheet = router_setup_sheet(&f, &built);
+        assert!(sheet.contains("Run program 1 — Sheet 1-1-mount."), "{sheet}");
+        assert!(sheet.contains("Run program 2 — Sheet 1-3-outside."), "{sheet}");
+        assert!(!sheet.contains("program 3"), "the skipped stage leaves no step: {sheet}");
+        assert!(sheet.contains("mounting holes"), "{sheet}");
+        // A full nest keeps its three steps.
+        let (p3, f3) = router_fixture();
+        let programs3 = router_programs(&p3, &f3, &settings(tabs()), PocketRoute::Pocket).unwrap();
+        let built3: Vec<(usize, std::path::PathBuf)> = programs3.iter().map(|pr| (pr.stage, all[pr.stage].clone())).collect();
+        let sheet3 = router_setup_sheet(&f3, &built3);
+        assert!(sheet3.contains("Run program 1 — ") && sheet3.contains("Run program 2 — ") && sheet3.contains("run program 3 — "), "{sheet3}");
+    }
+
+    #[test]
+    fn a_router_plan_with_no_operations_is_refused() {
+        let (mut p, f) = router_fixture();
+        p.operations.clear();
+        let err = router_programs(&p, &f, &settings(tabs()), PocketRoute::Pocket).err().unwrap().join("\n");
+        assert!(err.contains("the plan has no operations"), "{err}");
+    }
+
+    #[test]
+    fn a_pocket_takes_the_island_the_plan_leaves_out() {
+        // pkisle lies inside pkrect on its own layer: the plan lists only the pocket, and the
+        // island is added to it, not refused as missing from the plan.
+        let mut f = features();
+        f.chains.retain(|c| ["sketch_chain:stock", "sketch_chain:outA", "sketch_chain:pkrect", "sketch_chain:pkisle"].contains(&c.id.as_str()));
+        f.chains.push(Chain::from_json(&circle("mount1", "MOUNT", 0.0, 10.0, 10.0)).unwrap());
+        let mut p = plan(vec![
+            op(OpKind::Pocket, "1/4 Compression", &["sketch_chain:pkrect"], None),
+            op(OpKind::CutOut, "1/4 Compression", &["sketch_chain:outA"], None),
+            op(OpKind::MountHoles, "1/4 Compression", &["mount1"], None),
+        ]);
+        p.mode = SheetMode::Router3Stage;
+        let programs = router_programs(&p, &f, &settings(tabs()), PocketRoute::Pocket).unwrap();
+        let inside = programs.iter().find(|pr| pr.stage == 1).unwrap();
+        assert_eq!(inside.operations[0].islands, vec!["sketch_chain:pkisle".to_string()]);
+        // An island another operation holds is still refused by name.
+        let mut p2 = p.clone();
+        p2.operations.push(op(OpKind::Holes, "1/4 Compression", &["sketch_chain:pkisle"], None));
+        let err = router_programs(&p2, &f, &settings(tabs()), PocketRoute::Pocket).err().unwrap().join("\n");
+        assert!(err.contains("lies inside pocket contour sketch_chain:pkrect"), "{err}");
     }
 
     #[test]
@@ -2630,6 +2960,7 @@ mod tests {
         assert_eq!(
             nest_sidecar(&dxf).unwrap().mount,
             Some(SheetMount {
+                outside_tool_diameter_mm: None,
                 holes: vec![
                     SheetMountHole { x: 20.0, y: 20.0, diameter_mm: 8.0 },
                     SheetMountHole { x: 2418.4, y: 1199.2, diameter_mm: 8.0 },

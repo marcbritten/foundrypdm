@@ -39,6 +39,21 @@ function isRole(min){ const r = ME && ME.user ? ME.user.role : "viewer";
 // ── state ────────────────────────────────────────────────────────────────
 let TOKEN = localStorage.getItem("pdm_token") || "";
 let ME = null;
+// Which bundled tools this server offers: the `tools` of GET /capabilities,
+// read once when the workspace opens (each tool's Install switch lives in
+// Settings › System). Null until the first read or on a server that does not
+// answer; toolOn() fails open, so the buttons stay as they are.
+let TOOLS = null;
+function toolOn(name){
+  const t = TOOLS && TOOLS[name];
+  return !t || t.enabled !== false;
+}
+async function loadTools(){
+  try {
+    const d = await api("GET", "/capabilities");
+    TOOLS = d.tools || null;
+  } catch(e){ TOOLS = null; }
+}
 let ROUTE = { name:"dashboard", origin:"dashboard" };
 let PROJECTS = [], PMAP = {}, USERS = [], UMAP = {};
 let ALLITEMS = [], ALLITEMS_AT = 0;
@@ -1378,6 +1393,7 @@ async function enterWorkspace(){
   $("userkebab").hidden = !u;
   document.querySelectorAll(".sb-admin").forEach(a => a.hidden = !(u && u.role === "admin"));
   refreshOrgFont();
+  loadTools();
   try {
     const d = await api("GET", "/version");
     const parts = [d.version ? "v" + d.version : null, d.build, d.commit].filter(Boolean);
@@ -2136,7 +2152,7 @@ function pickIcon(name, current, host){
 }
 const NAV_MENU = { items: null, close_others: false, loaded: false, iconIndex: null };
 const DETAIL = { id:null, tab:"overview", data:null, revs:[], comments:[], props:[], cmp:new Set(),
-  pvSeq:null, folderCache:null };
+  pvSeq:null, folderCache:null, docs:[] };
 const TOOL = { id:null, tab:"general", data:null, cutting:[], docs:[] };
 
 async function render(skeleton){
@@ -2340,6 +2356,8 @@ function feedIcon(action){
     "item.created":"ic-plus", "item.updated":"ic-plus", "item.archived":"ic-warning",
     "item.unarchived":"ic-warning", "item.deleted":"ic-warning",
     "item.property_set":"ic-plus", "item.property_deleted":"ic-warning",
+    "item.document_added":"ic-plus", "item.document_linked":"ic-plus",
+    "item.document_deleted":"ic-warning", "item.document_unlinked":"ic-warning",
   };
   return m[action] || "ic-activity";
 }
@@ -2358,6 +2376,8 @@ const EVENT_LABELS = {
   "item.comment":"commented on {t}",
   "item.archived":"archived {t}", "item.unarchived":"unarchived {t}", "item.deleted":"deleted {t}",
   "item.property_set":"changed a property of {t}", "item.property_deleted":"deleted a property of {t}",
+  "item.document_added":"added a document to {t}", "item.document_deleted":"deleted a document of {t}",
+  "item.document_linked":"linked a document to {t}", "item.document_unlinked":"unlinked a document from {t}",
   "item.sheet_metal":"changed the sheet-metal settings of {t}",
   "item.flat_pattern":"attached a flat pattern to {t}",
   "item.flat_pattern_generate":"requested a flat pattern for {t}",
@@ -2396,6 +2416,9 @@ const EVENT_LABELS = {
   "org.branding_updated":"changed the branding colors", "org.branding_reset":"reset the branding",
   "org.branding_logo_set":"uploaded a new logo", "org.branding_logo_cleared":"removed the logo",
   "org.reading_font_updated":"changed the organization's default font",
+  // Server-wide settings a host admin changes (System › System).
+  "host.tool_setting_updated":"changed the install settings of a bundled tool",
+  "host.tool_files_removed":"removed the installed files of a bundled tool",
   "project.external_id_set":"set an external ID on project {t}",
   "project.external_id_removed":"removed an external ID from project {t}",
   "production_job.created":"added a production job for {t}",
@@ -2543,6 +2566,17 @@ function feed(events, max){
 // ── approvals (shared by dashboard widget, approval center, detail) ─────
 // The approval requests the lists show, by id, so the decision dialog can show what a request releases.
 const APPR_SEEN = {};
+// The note the approval dialog adds when the request stored the documents it pins (issue #83):
+// what approving will pin, and that a change since the request refuses the approval.
+function approvalPinsNote(a){
+  const ds = (a && a.release_documents) || [];
+  if (!ds.length) return "";
+  const list = ds.map(x => "<span class='mono'>" + esc(x.filename || x.part_number) + "</span> v" +
+    (x.seq == null ? "?" : x.seq) + (x.shared ? " (shared)" : "")).join(", ");
+  return "<p class='modal-note'>Approving also pins " + ds.length +
+    (ds.length === 1 ? " document" : " documents") + ": " + list +
+    ". A document added, removed or checked in since the request refuses the approval.</p>";
+}
 async function decideApproval(id, decision){
   const approve = decision === "approve";
   const a = APPR_SEEN[id];
@@ -2556,6 +2590,7 @@ async function decideApproval(id, decision){
       extra = "<p class='modal-note'>This request has no stored values. " +
         "The release keeps the values at approval.</p>";
     }
+    extra = (extra || "") + approvalPinsNote(a);
   }
   if (prelim) extra = "<p class='modal-note'>This request asks for a preliminary release. The item keeps the state that it had before the request.</p>" + (extra || "");
   const title = prelim
@@ -2902,9 +2937,9 @@ function itemMenuEntries(it){
     if (it.head_version_seq) entries.push({ label:"Preview", act: () => quickPreview(it.id) });
   }
   if (it.head_version_seq) entries.push({ label:"Download latest", act: () => downloadLatest(it) });
-  const editor = PdmEditors.forFile(it.mime_type, it.filename);
+  const editor = webEditorFor(it.mime_type, it.filename);
   if (it.head_version_seq && editor) entries.push({ label:"Open in " + editor.label + " (web)", act: () => openWebEditor(it.id) });
-  if (it.head_version_seq && ed && convertibleByName(it.filename))
+  if (it.head_version_seq && ed && convertibleByName(it.filename) && toolOn("dutchman"))
     entries.push({ label:"Import to SolidCraft (Dutchman)", act: () => importItemHead(it) });
   if (it.locked_by && it.locked_by === myName()) entries.push({ label:"Undo checkout", act: () => doUndo(it.id, it) });
   else if (ed && !it.locked_by && !it.archived_at) entries.push({ label:"Check out", act: () => doCheckout(it.id, it) });
@@ -4464,6 +4499,13 @@ async function toggleNestDetail(row, force){
     act("cancel", () => cancelNest(n.id));
     box.querySelectorAll("[data-dl]").forEach(b =>
       b.onclick = e => { e.stopPropagation(); downloadNestSheet(n.id, b.dataset.dl, n.name); });
+    if (n.status === "completed" && box.querySelector("[data-router]")){
+      for (const sheet of sheets){
+        const area = box.querySelector("[data-router='" + sheet.sheet_index + "']");
+        if (area) area.querySelector("button").onclick = () => queueRouterPrograms(n, sheet, box);
+      }
+      refreshRouterPrograms(n.id, box);
+    }
     // Previews (authenticated SVG).
     for (const s of sheets){
       if (!s.preview_sha) continue;
@@ -4498,7 +4540,74 @@ function sheetCard(nestId, s, size){
     (s.utilization ? " · " + Math.round(s.utilization*100) + "% fill" : "") +
     "</div>" +
     (s.dxf_sha ? "<button class='small' data-dl='" + s.sheet_index + "'>DXF</button>" : "") +
+    (s.dxf_sha && s.mounts && isRole("editor") ?
+      "<div data-router='" + s.sheet_index + "'><button class='small'" +
+      (!s.mounts.enough_room || !s.mounts.holes?.length ? " disabled title='This sheet needs a complete mounting-hole layout'" : "") +
+      ">Build router programs</button><div data-router-result aria-live='polite'></div></div>" : "") +
     "</div>";
+}
+async function queueRouterPrograms(nest, sheet, box){
+  const fields = [
+    {id:"pool", label:"CAM runner pool", required:true},
+    {id:"mount_tool", label:"Program 1 mounting-hole end mill", required:true},
+    {id:"inside_tool", label:"Program 2 inside-cut tool", required:true},
+    {id:"outside_tool", label:"Program 3 outside-cut tool", required:true},
+  ];
+  const queued = await openModal("Build router programs", fields, {
+    label:"Queue build and post",
+    busyLabel:"Queuing…",
+    onSubmit: async values => {
+      const {pool, ...tools} = Object.fromEntries(Object.entries(values).map(([key,val]) => [key,val.trim()]));
+      if (![pool, ...Object.values(tools)].every(Boolean)) throw new Error("Enter the CAM pool and all three template tool names.");
+      return api("POST", "/jobs", {kind:"cam.sheet", pool, max_attempts:1, payload:{
+        router:{nest:nest.id, sheet_index:sheet.sheet_index, ...tools},
+      }});
+    },
+  }, "<p>Use the tool names from the CamCraft sheet template. The CAM runner verifies and posts each job in order.</p>");
+  if (queued) refreshRouterPrograms(nest.id, box);
+}
+
+async function refreshRouterPrograms(nestId, box){
+  clearTimeout(box.routerRefresh);
+  const request = Symbol();
+  box.routerRequest = request;
+  try {
+    const {jobs} = await api("GET", "/jobs?router_nest=" + encodeURIComponent(nestId));
+    if (!box.isConnected || box.routerRequest !== request) return;
+    let active = false;
+    for (const area of box.querySelectorAll("[data-router]")){
+      const job = jobs.find(j => String(j.payload?.router?.sheet_index) === area.dataset.router);
+      if (!job) continue;
+      const result = area.querySelector("[data-router-result]");
+      const building = ["queued", "running"].includes(job.status);
+      const button = area.querySelector("button");
+      if (!button.title) button.disabled = building;
+      active ||= building;
+      if (building) {
+        result.textContent = job.progress_note || (job.status === "queued" ? "Queued for CAM runner" : "Building router programs…");
+      } else if (job.status === "done" && job.result?.posted?.length > 0) {
+        const programs = job.result.posted.slice().sort((a,b) => a.stage - b.stage);
+        const setup = job.result.setup_sheet;
+        result.innerHTML = "<ol>" + programs.map(program =>
+          "<li><button class='small' data-nc='" + esc(program.id) + "'>" + esc(program.name) + "</button></li>").join("") +
+          "</ol>" + (setup ? "<button class='small' data-setup>Download setup sheet</button>" : "");
+        for (const item of result.querySelectorAll("[data-nc]")){
+          item.onclick = () => downloadDesign("/nc-programs/" + encodeURIComponent(item.dataset.nc) + "/file", item.textContent);
+        }
+        if (setup) result.querySelector("[data-setup]").onclick = () =>
+          downloadDesign("/versions/" + encodeURIComponent(setup.version_id) + "/blob", setup.name);
+      } else {
+        result.textContent = job.last_error || job.status;
+      }
+    }
+    if (active) box.routerRefresh = setTimeout(() => {
+      if (box.isConnected) refreshRouterPrograms(nestId, box);
+    }, 2500);
+  } catch(e) {
+    if (box.isConnected && box.routerRequest === request){
+      for (const status of box.querySelectorAll("[data-router-result]")) status.textContent = e.message;
+    }
+  }
 }
 // Download names carry the nest's name, so repeated downloads do not pile up
 // as "nest-package (1).zip"; characters a file system refuses become "-".
@@ -4770,7 +4879,7 @@ async function openWebEditor(itemId, versionId){
     if (!version) throw new Error("No version available to open");
     const openedVersionId = version.id;
     const filename = sourceFilename(version, d) || d.item.filename || "";
-    const app = PdmEditors.forFile(version.mime_type || (d.file && d.file.mime_type), filename);
+    const app = webEditorFor(version.mime_type || (d.file && d.file.mime_type), filename);
     if (!app) throw new Error("No web editor is available for this file type");
     const name = filename || (d.item.part_number + "." + app.extension);
     await PdmEditors.open({ app, name, version,
@@ -7462,31 +7571,81 @@ function viewSystem(v){
       const row = (k, val) =>
         "<tr><td class='dim'>" + k + "</td><td class='mono'>" +
         (val == null ? "—" : esc(String(val))) + "</td></tr>";
-      // The GitHub repo a component is downloaded from, linked (System › "… comes from").
-      const repoRow = (k, repo) =>
-        "<tr><td class='dim'>" + k + "</td><td class='mono'>" +
-        (repo
-          ? "<a href='https://github.com/" + esc(String(repo)) + "' target='_blank' rel='noreferrer'>" +
-            esc(String(repo)) + "</a>"
-          : "—") +
-        "</td></tr>";
       // The server's answer decides, so a stale role in this browser shows nothing extra.
       const host = d.host_details === true;
       const hostDis = host ? "" : " disabled";
-      const autoRow = (id, o) =>
-        "<div class='row'><label for='" + id + "'><input type='checkbox' id='" + id + "'" +
-        (o.auto_update_setting !== false ? " checked" : "") + hostDis +
-        "> Keep this up to date automatically</label>" +
-        (o.auto_update_env_off ? "<span class='dim'> forced off for this deployment (env)</span>" : "") +
-        "</div>";
+      // ── Bundled tools: Install switch, repository, version ─────────────
+      // Each tool card gets the same controls (a host admin changes them,
+      // everyone else reads): the Install switch, an editable owner/repo
+      // field with a link to its releases and a reset, the version menu, and
+      // the buttons. An env var that is set locks its field and the Install
+      // switch, and the panel shows the variable's name.
+      const envNote = name => "<span class='dim'> " + esc(name) + " locks this for this deployment</span>";
+      // The installed cell: the version, where the installed build came from,
+      // and the badge when it doesn't match the settings or a newer release exists.
+      // `note` replaces the plain "not installed" (Dutchman explains its on-demand pull).
+      const toolInstalled = (o, note) => {
+        const ver = o.installed
+          ? esc(String(o.installed))
+          : "<span class='dim'>" + esc(note || "not installed") + "</span>";
+        const prov = o.provenance && (o.provenance.tag || o.provenance.repo)
+          ? " · " + [o.provenance.tag, o.provenance.repo].filter(Boolean).map(esc).join(" · ")
+          : "";
+        const badge = o.needs_install
+          ? " · <span style='color:var(--warn)'>Needs install</span>"
+          : o.update_available
+            ? " · <span style='color:var(--ok)'>Update available</span>"
+            : "";
+        return ver + prov + badge;
+      };
+      const toolControls = (key, tool, o, offNote) => {
+        const lock = o.locked_by_env || {};
+        const envOff = !!o.auto_update_env_off;
+        const envVar = o.update_env || "env";
+        const versions = (o.versions || o.channels || []).map(c =>
+          "<option value='" + esc(c.value) + "'" +
+          (c.value === o.version ? " selected" : "") +
+          ">" + esc(c.label || c.value) + "</option>").join("");
+        return "<div class='row'><label for='" + key + "-install'><input type='checkbox' id='" + key +
+          "-install'" + (o.enabled !== false ? " checked" : "") +
+          (hostDis || (envOff ? " disabled" : "")) + "> Install</label>" +
+          (envOff ? "<span class='dim'> " + esc(envVar) +
+            " keeps this deployment from downloading the tool</span>" : "") + "</div>" +
+          "<p class='dim'>" + esc(offNote) + "</p>" +
+          "<div class='row'><label for='" + key + "-repo'>Repository</label>" +
+          "<input id='" + key + "-repo' class='mono' style='width:220px' spellcheck='false' " +
+          "placeholder='owner/repo' data-upstream='" + esc(o.default_repo || "") +
+          "' value='" + esc(o.repo || "") + "'" +
+          (lock.repo ? " disabled title='" + esc(lock.repo) + " locks the repository'>" : hostDis) + "> " +
+          "<a class='dim' href='https://github.com/" + esc(o.repo || "") +
+          "/releases' target='_blank' rel='noreferrer'>releases ↗</a>" +
+          (host && !lock.repo
+            ? " <button id='" + key + "-repo-reset'>Reset to upstream</button> " +
+              "<button id='" + key + "-repo-save' class='primary'>Save repository</button>"
+            : "") +
+          (lock.repo ? envNote(lock.repo) : "") + "</div>" +
+          "<p class='dim' style='color:var(--warn)'>The server downloads and runs binaries " +
+          "from this repository.</p>" +
+          "<div class='row'><label for='" + key + "-version'>Version</label>" +
+          "<select id='" + key + "-version'" +
+          (lock.version ? " disabled title='" + esc(lock.version) + " locks the version'>" : hostDis) +
+          ">" + versions + "</select>" +
+          (lock.version ? envNote(lock.version) : "") + "</div>" +
+          "<div class='row'><button id='" + key + "-install-btn' class='primary'" +
+          (o.enabled === false
+            ? " disabled title='The Install switch is off'"
+            : envOff
+              ? " disabled title='" + esc(envVar) +
+                " keeps this deployment from downloading the tool'"
+              : hostDis) +
+          ">Install now</button> " +
+          "<button id='" + key + "-remove-btn'" + hostDis + ">Remove installed files</button></div>";
+      };
       const pdm = d.pdm || {}, cli = d.solidcraft_cli || {}, pg = d.postgres || {},
             st = d.storage || {}, c = d.counts || {}, gpu = d.gpu || {};
       const survey = gpu.survey || {};
       const chosen = survey.chosen || {};
       const lands = survey.lands_on || survey.renderer || chosen.name || null;
-      const cliLine = cli.present
-        ? (cli.version ? esc(String(cli.version)) : "bundled")
-        : "<span class='dim'>Not bundled, so the worker skips CAD jobs</span>";
       v.innerHTML =
         "<div class='head'><h2>System</h2>" +
         "<span class='dim muted'>PDM server · bundled SolidCraft CLI · infrastructure</span>" +
@@ -7513,44 +7672,30 @@ function viewSystem(v){
           row("Git commit", pdm.commit) + row("Built at", pdm.built_at) +
           (host ? row("Uptime", fmtUptime(d.uptime_seconds)) : "") + "</table></div>" +
         "<div class='card'><h2 class='sec'>SolidCraft CAD CLI</h2><table>" +
-          "<tr><td class='dim'>Version</td><td class='mono'>" + cliLine + "</td></tr>" +
-          repoRow("Repository", cad.repo || "tangency-labs/solidcraft") +
+          "<tr><td class='dim'>Installed</td><td class='mono'>" + toolInstalled(cad) + "</td></tr>" +
           (host ? row("Binary path", cli.path) : "") +
           (host ? row("GitHub latest", cad.latest || "—") : "") +
           "</table>" +
+          (cli.present ? "" : "<p class='dim'>Not bundled, so the worker skips CAD jobs</p>") +
           (cli.error ? "<p class='dim errtext'>" + esc(cli.error) + "</p>" : "") +
-          "<p class='dim'>Re-checks " + (cad.auto_update ? "every 6 h" : "manually") + "</p>" +
-          autoRow("cli-auto", cad) +
-          "<div class='row'><button id='cli-upd' class='primary'" + hostDis + ">" +
-            (cad.update_available ? "Update CLI" : "Check / reinstall CLI") + "</button></div>" + hostOnlyNote(host) +
+          toolControls("cli", "cad-cli", cad,
+            "The engine the worker drives for analysis, previews and CAD restatement. " +
+            "With Install off the server never downloads or updates it, and those jobs stop.") +
+          hostOnlyNote(host) +
           "</div>" +
         "<div class='card'><h2 class='sec'>Dutchman (feature-tree converter)</h2><table>" +
           "<tr><td class='dim'>Installed</td><td class='mono'>" +
-            (dm.installed
-              ? esc(String(dm.installed)) + (dm.info && dm.info.tag ? " · " + esc(String(dm.info.channel)) : "")
-              : "<span class='dim'>" + (dm.settings ? "Not installed. The server gets it when a job needs it." : "—") + "</span>") +
+            toolInstalled(dm, dm.settings ? "Not installed. The server gets it when a job needs it." : null) +
           "</td></tr>" +
-          repoRow("Repository", dm.repo || "dutchman-cad/dutchman") +
           (host ? row("Binary path", dm.path) : "") +
           "</table>" +
           (dm.error ? "<p class='dim errtext'>" + esc(dm.error) + "</p>" : "") +
-          "<p class='dim'>Decodes native CAD (Fusion, Inventor, SolidWorks, FreeCAD, CATIA, Rhino, " +
+          toolControls("dm", "dutchman", dm,
+            "Decodes native CAD (Fusion, Inventor, SolidWorks, FreeCAD, CATIA, Rhino, " +
             "ACIS, STEP, Onshape bundles) into SolidCraft designs with editable feature history. " +
-            (dm.auto_update
-              ? "Follows the selected release channel automatically, at start and every hour. Set PDM_DUTCHMAN_UPDATE=0 to turn this off."
-              : "Auto-update is off (PDM_DUTCHMAN_UPDATE=0).") +
-            "</p>" +
-           autoRow("dm-auto", dm) +
-           "<div class='row'><label for='dm-channel'>Release channel</label>" +
-          "<select id='dm-channel'" + hostDis + ">" +
-            ((dm.channels || []).map(c =>
-              "<option value='" + esc(c.value) + "'" +
-              (dm.settings && dm.settings.channel === c.value ? " selected" : "") + ">" + esc(c.label) + "</option>")
-            .join("")) +
-          "</select></div>" +
-          "<div class='row'><button id='dm-upd' class='primary'" + hostDis + ">" +
-            (dm.update_available ? "Download the referenced release" : "Check / reinstall Dutchman") +
-            "</button></div>" + hostOnlyNote(host) +
+            "With Install off the server never downloads or updates it, and Onshape import " +
+            "and Convert to SolidCraft stop working.") +
+          hostOnlyNote(host) +
           "<h2 class='sec' style='margin-top:12px'>Conversion settings (this organization)</h2>" +
           "<div class='row'><label for='dm-preset'>Preset</label>" +
           "<select id='dm-preset'>" + ["fast","standard","full"].map(p =>
@@ -7571,42 +7716,32 @@ function viewSystem(v){
           "<div class='row'><button id='dm-save'>Save conversion settings</button></div>" +
           "</div>" +
         "<div class='card'><h2 class='sec'>SolidCraft web editor</h2><table>" +
-          "<tr><td class='dim'>Installed</td><td class='mono'>" +
-            (scweb.installed ? esc(String(scweb.installed)) : "<span class='dim'>not bundled</span>") +
-          "</td></tr>" +
-          repoRow("Repository", scweb.repo || "tangency-labs/solidcraft") +
+          "<tr><td class='dim'>Installed</td><td class='mono'>" + toolInstalled(scweb) + "</td></tr>" +
           (host ? row("GitHub latest", scweb.latest) : "") +
           "</table>" +
           (scweb.error ? "<p class='dim errtext'>" + esc(scweb.error) + "</p>" : "") +
-          "<p class='dim'>Serves “Edit in SolidCraft web” from the portal origin. " +
-            (scweb.auto_update
-              ? "Follows the newest release automatically, every 6 h. Set PDM_WEB_UPDATE=0 to turn this off."
-              : "Auto-update is off (PDM_WEB_UPDATE=0).") +
-          " Open editors pick up a new build on the next open.</p>" +
-           autoRow("scweb-auto", scweb) +
-           "<div class='row'><button id='scweb-upd' class='primary'" + hostDis + ">" +
-             (scweb.update_available ? "Update web editor" : "Check / reinstall web editor") + "</button></div>" + hostOnlyNote(host) +
-           "</div>" +
-         "<div class='card'><h2 class='sec'>ArtCraft editors (PdfCraft / CadCraft)</h2><table>" +
-           (ac.editors || []).map(e =>
-             "<tr><td class='dim'>" + esc(String(e.name || e.app)) +
-             // Each editor comes from its own repo under the Craft org.
-             (e.repo ? " <a class='dim' href='https://github.com/" + esc(e.repo) +
-               "' target='_blank' rel='noreferrer'>" + esc(e.repo) + "</a>" : "") +
-             "</td><td class='mono'>" +
-             (e.installed
-               ? esc(String(e.installed)) + (e.update_available ? " · <span style='color:var(--ok)'>update available</span>" : "")
-               : "<span class='dim'>unmarked (image pin)</span>") +
-             (e.latest ? " · newest " + esc(String(e.latest)) : "") + "</td></tr>").join("") +
-           "</table>" +
+          toolControls("scweb", "solidcraft-web", scweb,
+            "Serves “Edit in SolidCraft web” from the portal origin; open editors pick up a " +
+            "new build on the next open. With Install off the server never downloads or updates " +
+            "it, and “Edit in SolidCraft web” stops.") +
+          hostOnlyNote(host) +
+          "</div>" +
+         "<div class='card'><h2 class='sec'>ArtCraft editors (PdfCraft / CadCraft)</h2>" +
            (ac.error ? "<p class='dim errtext'>" + esc(ac.error) + "</p>" : "") +
-           "<p class='dim'>The CAD- and PDF-based editors served to “Edit in …” windows. " +
-             (ac.auto_update
-               ? "Follows the newest PdfCraft and CadCraft releases automatically, every 6 h. Set PDM_CRAFT_UPDATE=0 to turn this off."
-               : "Auto-update is off (PDM_CRAFT_UPDATE=0).") +
-           " Open editors pick up a new build on the next open.</p>" +
-           autoRow("craft-auto", ac) +
-           "<div class='row'><button id='craft-upd' class='primary'" + hostDis + ">Update editors now</button></div>" + hostOnlyNote(host) +
+           // Each editor is its own tool: its own record, repo and version.
+           (ac.editors || []).map(e =>
+             "<h2 class='sec' style='margin-top:12px'>" + esc(String(e.name || e.app)) + "</h2>" +
+             "<table>" +
+             "<tr><td class='dim'>Installed</td><td class='mono'>" +
+               toolInstalled(e, e.installed ? null : "unmarked (image pin)") + "</td></tr>" +
+             (host && e.dir ? row("Directory", e.dir) : "") +
+             "</table>" +
+             toolControls("craft-" + e.app, e.app, e,
+               "The editor served to “Edit in …” windows; open editors pick up a new build on " +
+               "the next open. With Install off the server never downloads or updates it, and " +
+               "the editor button stops.")
+           ).join("") +
+           hostOnlyNote(host) +
            "</div>" +
          "<div class='card'><h2 class='sec'>Preview renderer</h2><table>" +
           row("Policy", gpu.policy) +
@@ -7633,58 +7768,89 @@ function viewSystem(v){
           (host ? "" : hostSeeNote("the server-wide counts")) + "</div>" +
         "</div>";
       $("sys-refresh").onclick = load;
-      const up = $("cli-upd");
-      if (up) up.onclick = async () => {
-        up.disabled = true; up.textContent = "Downloading…";
+      // ── Tool controls wiring ───────────────────────────────────────────
+      // The version menu of a tool, reloaded from its repo after the repo
+      // changes (the menu lists what that repo actually publishes).
+      const refreshVersions = async (key, tool) => {
+        const sel = $(key + "-version");
+        if (!sel) return;
         try {
-          const r = await api("POST", "/settings/cad-cli/update", {});
-          toast("CLI " + (r.installed || "updated"), "ok");
-          load();
-        } catch(e){ toast("CLI update: " + e.message, "err"); up.disabled = false; up.textContent = "Update CLI"; }
+          const r = await api("GET", "/settings/tools/" + tool + "/versions");
+          const cur = sel.value;
+          sel.innerHTML = (r.versions || [])
+            .map(v => "<option value='" + esc(v.value) + "'>" + esc(v.label || v.value) + "</option>")
+            .join("");
+          if (Array.from(sel.options).some(op => op.value === cur)) sel.value = cur;
+        } catch(e){ /* keep the menu that is there */ }
       };
-      const wup = $("scweb-upd");
-      if (wup) wup.onclick = async () => {
-        wup.disabled = true; wup.textContent = "Downloading…";
-        try {
-          const r = await api("POST", "/settings/solidcraft-web/update", {});
-          toast("SolidCraft web " + (r.installed || "updated"), "ok");
-          load();
-        } catch(e){ toast("Web editor update: " + e.message, "err"); wup.disabled = false; wup.textContent = "Update web editor"; }
-      };
-      const dup = $("dm-upd");
-      if (dup) dup.onclick = async () => {
-        dup.disabled = true; dup.textContent = "Downloading…";
-        try {
-          const channel = $("dm-channel") ? $("dm-channel").value : "latest";
-          await api("PUT", "/settings/dutchman", { channel });
-          const r = await api("POST", "/settings/dutchman/update", {});
-          toast("Dutchman " + (r.installed || "updated") + " (" + channel + ")", "ok");
-          load();
-        } catch(e){ toast("Dutchman update: " + e.message, "err"); dup.disabled = false; dup.textContent = "Update Dutchman"; }
-      };
-       const cup = $("craft-upd");
-       if (cup) cup.onclick = async () => {
-         cup.disabled = true; cup.textContent = "Downloading…";
-         try {
-           const r = await api("POST", "/settings/artcraft/update", {});
-           toast("ArtCraft editors " + (r.installed || "updated"), "ok");
-           load();
-         } catch(e){ toast("ArtCraft update: " + e.message, "err"); cup.disabled = false; cup.textContent = "Update editors now"; }
-       };
-      const wireAuto = (id, target, label) => {
-        const el = $(id);
-        if (!el) return;
-        el.onchange = async () => {
+      const wireTool = (key, tool) => {
+        const inst = $(key + "-install");
+        if (inst && !inst.disabled) inst.onchange = async () => {
           try {
-            await api("PUT", "/settings/auto-update", { target, enabled: el.checked });
-            toast(label + " auto-update " + (el.checked ? "on" : "off"), "ok");
-          } catch(e){ toast(label + " auto-update: " + e.message, "err"); el.checked = !el.checked; }
+            await api("PUT", "/settings/tools/" + tool, { enabled: inst.checked });
+            toast(tool + (inst.checked ? " install on" : " install off"), "ok");
+            load();
+          } catch(e){ toast(tool + " install: " + e.message, "err"); inst.checked = !inst.checked; }
+        };
+        const reset = $(key + "-repo-reset");
+        if (reset) reset.onclick = () => {
+          const input = $(key + "-repo");
+          if (input) input.value = input.dataset.upstream || "";
+        };
+        const save = $(key + "-repo-save");
+        if (save) save.onclick = async () => {
+          const input = $(key + "-repo");
+          if (!input) return;
+          save.disabled = true;
+          try {
+            await api("PUT", "/settings/tools/" + tool, { repo: input.value.trim() });
+            toast("Repository saved", "ok");
+            await refreshVersions(key, tool);
+            load();
+          } catch(e){
+            // Keep what was typed: the error names why the repo was refused.
+            toast("Repository: " + e.message, "err");
+            save.disabled = false;
+          }
+        };
+        const version = $(key + "-version");
+        if (version && !version.disabled) version.onchange = async () => {
+          version.disabled = true;
+          try {
+            await api("PUT", "/settings/tools/" + tool, { version: version.value });
+            toast("Version " + version.value + " — the server installs it now", "ok");
+            load();
+          } catch(e){ toast("Version: " + e.message, "err"); version.disabled = false; }
+        };
+        const install = $(key + "-install-btn");
+        if (install && !install.disabled) install.onclick = async () => {
+          install.disabled = true; install.textContent = "Installing…";
+          try {
+            const r = await api("POST", "/settings/tools/" + tool + "/install", {});
+            toast(r.installed ? tool + " " + r.installed : tool + " is current", "ok");
+            load();
+          } catch(e){
+            toast(tool + " install: " + e.message, "err");
+            install.disabled = false; install.textContent = "Install now";
+          }
+        };
+        const remove = $(key + "-remove-btn");
+        if (remove && !remove.disabled) remove.onclick = async () => {
+          if (!confirm("Remove the installed " + tool + " files from this server? " +
+            "The Install switch turns off, so the server will not download the tool again " +
+            "until you turn Install back on.")) return;
+          remove.disabled = true;
+          try {
+            const r = await api("DELETE", "/settings/tools/" + tool + "/files");
+            toast("Removed " + ((r.removed || []).length || "no") + " file(s)", "ok");
+            load();
+          } catch(e){ toast("Remove: " + e.message, "err"); remove.disabled = false; }
         };
       };
-      wireAuto("cli-auto", "cad-cli", "CLI");
-      wireAuto("scweb-auto", "solidcraft-web", "SolidCraft web");
-      wireAuto("dm-auto", "dutchman", "Dutchman");
-      wireAuto("craft-auto", "artcraft", "ArtCraft");
+      wireTool("cli", "cad-cli");
+      wireTool("dm", "dutchman");
+      wireTool("scweb", "solidcraft-web");
+      for (const e of (ac.editors || [])) wireTool("craft-" + e.app, e.app);
        const dsave = $("dm-save");
        if (dsave) dsave.onclick = async () => {
         dsave.disabled = true;
@@ -8890,6 +9056,9 @@ async function projectSettingsTab(box){
     maSection +
     "<div id='ext-ids-section' style='margin-top:var(--sp-3-5);border-top:1px solid var(--line);padding-top:var(--sp-3-5)'></div>" +
     "<div id='onshape-folder-section' style='margin-top:14px;border-top:1px solid var(--line);padding-top:14px'><h2 class='sec'>Onshape folder sync</h2><p class='dim'>Loading…</p></div>" +
+    // The bundle import needs Dutchman; a server that turned it off in
+    // Settings › System does not offer it (the route refuses it too).
+    (toolOn("dutchman") ?
     "<div id='os-import-section' style='margin-top:14px;border-top:1px solid var(--line);padding-top:14px'>" +
     "<h2 class='sec'>Import from Onshape (Dutchman)</h2>" +
     "<p class='dim'>Fetches one Part Studio straight from Onshape with the Dutchman Onshape reader " +
@@ -8908,7 +9077,8 @@ async function projectSettingsTab(box){
     "<div class='modal-field'><label for='os-step-file'>Onshape STEP export</label><input id='os-step-file' type='file' accept='.step,.stp'></div>" +
     "<button id='os-step-go'>Upload STEP</button>" +
     "<p id='os-import-status' role='status' aria-live='polite' style='white-space:pre-wrap'></p>" +
-    "</div>" +
+    "</div>"
+    : "") +
     "<p class='dim' style='font-size:var(--fs-sm);margin-top:12px'>Part-number prefixes and release approval apply to the whole organization. Set them in Settings. Use the project menu (⋮) to archive or delete this project.</p>" +
     "</div>";
   const setBtn = $("ma-set"), chg = $("ma-change"), clr = $("ma-clear");
@@ -9213,6 +9383,7 @@ function detailTabs(){
     ["overview", "Overview"],
     ["preview", "Preview"],
     ["versions", "Versions", vs || null],
+    ["files", "Files", (DETAIL.docs || []).length || null],
     ["revisions", "Revisions", (DETAIL.revs || []).length || null],
     ["mfg", "Sheet metal"],
     ["whereused", "Where used", DETAIL.whereUsedCount || null],
@@ -9256,7 +9427,15 @@ function convertibleByName(filename){
 function serverPreviewAllowed(vv,d){
   return nativeConversionAllowed(vv,d) || /\.(sc|solidcraft|solvecraft|json)$/i.test(sourceFilename(vv,d));
 }
+// The web editor a file opens in, when the server offers it: a tool turned
+// off in Settings › System is not offered (PdmEditors.forFile knows the file
+// types; the Install switch decides).
+function webEditorFor(mime, name){
+  const app = PdmEditors.forFile(mime, name);
+  return app && toolOn(app.id) ? app : null;
+}
 function nativeAction(vv,d){
+  if (!toolOn("dutchman")) return "";
   if (!vv || !isRole("editor") || (!vv.derived_solidcraft_sha256 && !nativeConversionAllowed(vv,d))) return "";
   return "<button class='small' data-native='" + vv.id +
     "' title='Import this version into SolidCraft with Dutchman (keeping the editable feature tree where it maps) and check the result in as a new version'>" +
@@ -9270,6 +9449,9 @@ function isNativeDesign(vv,d){
 }
 function solidcraftWebOpenable(vv,d){
   if (!vv) return false;
+  // The server turned the SolidCraft web editor off in Settings › System:
+  // there is nothing to open it in.
+  if (!toolOn("solidcraft-web")) return false;
   if (isNativeDesign(vv,d)) return true;
   if (vv.derived_solidcraft_sha256) return true;
   return isRole("editor") && nativeConversionAllowed(vv,d);
@@ -9481,11 +9663,12 @@ async function regenerateVersionPreview(vid,button){
 async function viewDetail(v){
   const id = ROUTE.id;
   if (!PROJECTS.length || !USERS.length) await loadCommon();
-  const [d, revs, coms, used] = await Promise.all([
+  const [d, revs, coms, used, docs] = await Promise.all([
     api("GET", "/items/" + id),
     api("GET", "/items/" + id + "/revisions").catch(() => ({ revisions: [] })),
     api("GET", "/items/" + id + "/comments").catch(() => ({ comments: [] })),
-    api("GET", "/items/" + id + "/where-used").catch(e => ({ error: e.message }))
+    api("GET", "/items/" + id + "/where-used").catch(e => ({ error: e.message })),
+    api("GET", "/items/" + id + "/documents").catch(() => ({ documents: [] }))
   ]);
   DETAIL.id = id;
   DETAIL.data = d;
@@ -9493,6 +9676,7 @@ async function viewDetail(v){
   DETAIL.comments = coms.comments || [];
   DETAIL.whereUsed = used;
   DETAIL.whereUsedCount = whereUsedCount(used);
+  DETAIL.docs = docs.documents || [];
   DETAIL.folderCache = null;
   if (ROUTE._tab){ DETAIL.tab = ROUTE._tab; delete ROUTE._tab; }
   const it = d.item, head = d.head_version, lock = d.lock;
@@ -9520,7 +9704,7 @@ async function viewDetail(v){
         "<button id='dscweb' class='small' title='Open the current version in the SolidCraft web CAD app'>Edit in SolidCraft</button>" : "") +
       (head ? "<button id='ddownload' class='small'>Download</button>" : "") +
       (head ? nativeAction(head,d) : "") +
-      (head && PdmEditors.forFile(head.mime_type || (d.file && d.file.mime_type), d.file && d.file.filename) ?
+      (head && webEditorFor(head.mime_type || (d.file && d.file.mime_type), d.file && d.file.filename) ?
         "<button id='dwebeditor' class='small'>Open in web editor</button>" : "") +
       "<button id='dco' class='small'" + (lock && !mine ? " disabled" : "") + ">" +
         (lock ? (mine ? "Undo checkout" : "Checked out") : "Check out") + "</button>" +
@@ -9618,6 +9802,7 @@ async function renderDetailTab(){
   if (t === "overview" || !detailTabs().some(x => x[0] === t)) await tabOverview(box);
   else if (t === "preview") await tabPreview(box);
   else if (t === "versions") await tabVersions(box);
+  else if (t === "files") tabFiles(box);
   else if (t === "revisions") tabRevisions(box);
   else if (t === "comments") tabComments(box);
   else if (t === "activity") await tabActivity(box);
@@ -9630,7 +9815,8 @@ async function renderDetailTab(){
 function whereUsedCount(used){
   const w = used && used.where_used;
   if (!w) return null;
-  const lists = [w.nc_programs || [], w.nests || [], w.production_jobs || [], w.assemblies || []];
+  const lists = [w.nc_programs || [], w.nests || [], w.production_jobs || [],
+    w.assemblies || [], w.document_parts || []];
   const n = lists.reduce((sum, l) => sum + l.length, 0);
   if (!n) return null;
   return lists.some(l => l.length >= used.limit) ? n + "+" : n;
@@ -9665,7 +9851,8 @@ function tabWhereUsed(box){
   const head = DETAIL.data.head_version, w = used.where_used;
   const rows = whereUsedRows(w, head ? head.seq : null);
   const asm = w.assemblies || [];
-  if (!rows.length && !asm.length){
+  const docParts = w.document_parts || [];
+  if (!rows.length && !asm.length && !docParts.length){
     box.innerHTML = "<div class='empty'>No NC program, nest or production job uses this item yet. " +
       "Make NC programs and production jobs on the Manufacturing page, and nests on the Nesting page.</div>";
     return;
@@ -9692,6 +9879,18 @@ function tabWhereUsed(box){
         "<td>v" + esc(a.version) + "</td></tr>").join("") +
       "</tbody></table>" +
       (asm.length >= used.limit ? "<div class='dim' style='margin-top:8px'>The list shows its first " + used.limit + " assemblies.</div>" : "");
+  }
+  if (docParts.length){
+    // The parts that use this item as a document: the part it belongs to, and the parts that
+    // link to it as a shared document (issue #83).
+    html += "<h3 class='sec'>Documents</h3>" +
+      "<table><thead><tr><th>Part</th><th>Relation</th></tr></thead><tbody>" +
+      docParts.map(p => "<tr><td><a href='#/items/" + esc(p.item_id) + "'>" + esc(p.part_number || "Open the part") + "</a>" +
+        (p.description ? " <span class='dim'>" + esc(p.description) + "</span>" : "") + "</td>" +
+        "<td>" + (p.owned ? "Owns this document" : "Links to this document" +
+          (p.role && p.role !== "document" ? " · " + esc(p.role) : "")) + "</td></tr>").join("") +
+      "</tbody></table>" +
+      (docParts.length >= used.limit ? "<div class='dim' style='margin-top:8px'>The list shows its first " + used.limit + " parts.</div>" : "");
   }
   box.innerHTML = html;
 }
@@ -10068,7 +10267,7 @@ async function tabPreview(box){
         "<div id='pvnative'></div>" +
         "<div id='pvdims'></div>" +
         (isRole("editor") ? "<button id='pvregen' style='width:100%' title='Render the preview again with the current Preview renderer style'>Regenerate preview</button>" : "") +
-        (PdmEditors.forFile(head.mime_type || (d.file && d.file.mime_type), d.file && d.file.filename) ?
+        (webEditorFor(head.mime_type || (d.file && d.file.mime_type), d.file && d.file.filename) ?
           "<button id='pvwebeditor' style='width:100%'>Open in web editor</button>" : "") +
       "</div>" +
     "</div>";
@@ -10586,6 +10785,210 @@ async function quickPreview(itemId){
   if (sel) sel.focus(); else x.focus();
 }
 
+// ── files tab (issue #83): the documents a part owns and the shared documents linked to it ──
+// An owned document is stored under the part: it is an item of its own (its versions, its
+// preview, its own page) that this list shows, and it goes with the part when the part is
+// deleted. A shared document is kept in one managed place and linked by its id, so moving the
+// document keeps the link working, and its where-used lists every part that links to it. A
+// release of the part pins the exact version of every document of this list.
+function filesRowsHtml(docs, canEdit){
+  return docs.map(doc => {
+    const name = doc.filename || "(no file)";
+    const verTxt = doc.head_version_id
+      ? "v" + doc.head_seq + " · " + doc.versions + (doc.versions === 1 ? " version" : " versions")
+      : "<span class='dim'>no version yet</span>";
+    const source = doc.owned
+      ? "<span class='badge'>Owned</span>"
+      : "<span class='dim'>Shared" +
+        (doc.role && doc.role !== "document" ? " · " + esc(doc.role) : "") + "</span>";
+    const acts = [];
+    if (doc.head_version_id) acts.push("<button class='small' data-fpreview='" + doc.document_id + "'>Preview</button>");
+    if (canEdit) acts.push("<button class='small' data-fnew='" + doc.document_id + "'>New version</button>");
+    if (canEdit && doc.owned) acts.push("<button class='small' data-fdel='" + doc.document_id + "'>Delete</button>");
+    if (canEdit && !doc.owned) acts.push("<button class='small' data-funlink='" + doc.document_id + "'>Unlink</button>");
+    return "<tr>" +
+      "<td><a href='#/items/" + doc.document_id + "'>" + esc(name) + "</a>" +
+        "<div class='dim mono' style='font-size:var(--fs-sm)'>" + esc(doc.part_number) + "</div></td>" +
+      "<td>" + kindBadge(doc.mime_type, name) + "</td>" +
+      "<td>" + source + "</td>" +
+      "<td>" + verTxt + "</td>" +
+      "<td class='muted'>" + (doc.head_committed_at ? fmtTime(doc.head_committed_at) : "—") + "</td>" +
+      "<td style='white-space:nowrap'>" + acts.join(" ") + "</td></tr>";
+  }).join("");
+}
+function tabFiles(box){
+  const docs = DETAIL.docs || [];
+  const canEdit = isRole("editor");
+  box.innerHTML =
+    (canEdit ?
+      "<div class='row' style='margin-bottom:10px'>" +
+        "<button class='small primary' id='fup'>⬆ Upload document</button>" +
+        "<button class='small' id='flink'>Link shared document…</button>" +
+        "<input type='file' id='ffile' class='hidden'>" +
+      "</div>" : "") +
+    (docs.length ?
+      "<table><thead><tr><th>Document</th><th>Type</th><th>Source</th><th>Versions</th>" +
+      "<th>Updated</th><th></th></tr></thead><tbody>" + filesRowsHtml(docs, canEdit) + "</tbody></table>" +
+      "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>A document the part owns is stored under the part and goes with it. " +
+      "A shared document is kept in one place and linked by its id: moving it keeps every link working. " +
+      "Releasing the part pins the exact version of every document of this list.</div>" :
+      "<div class='empty'>No documents yet. " +
+      (canEdit ? "Upload a document the part owns (a datasheet, a drawing, a certificate), or link a shared document kept elsewhere."
+               : "This part has no documents yet.") + "</div>");
+  if (!canEdit) return;
+  $("fup").onclick = () => $("ffile").click();
+  $("ffile").onchange = async e => {
+    const file = e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    const row = uploadPanel().add(DETAIL.data.item.part_number + ": " + file.name);
+    try {
+      const up = await uploadBlob(file, (a, b) => row.progress(a, b));
+      await api("POST", "/items/" + DETAIL.id + "/documents", {
+        filename: file.name, sha256: up.blob.sha256, mime_type: file.type || null,
+      });
+      row.done("Document uploaded");
+      ALLITEMS = []; ALLITEMS_AT = 0;
+      CUR_RELOAD && CUR_RELOAD();
+    } catch(err){ row.fail("Not uploaded: " + err.message); }
+  };
+  $("flink").onclick = async () => {
+    const pick = await linkDocumentDialog();
+    if (!pick) return;
+    try {
+      await api("POST", "/items/" + DETAIL.id + "/document-links",
+        { document_id: pick.document_id, role: pick.role });
+      toast("Document linked", "ok");
+      CUR_RELOAD && CUR_RELOAD();
+    } catch(e){ toast("Could not link the document: " + e.message, "err"); }
+  };
+  box.querySelectorAll("[data-fpreview]").forEach(b =>
+    b.addEventListener("click", () => quickPreview(b.dataset.fpreview)));
+  box.querySelectorAll("[data-fnew]").forEach(b =>
+    b.addEventListener("click", () => newDocumentVersion(b.dataset.fnew)));
+  box.querySelectorAll("[data-fdel]").forEach(b =>
+    b.addEventListener("click", () => deleteOwnedDocument(b.dataset.fdel)));
+  box.querySelectorAll("[data-funlink]").forEach(b =>
+    b.addEventListener("click", () => unlinkSharedDocument(b.dataset.funlink)));
+}
+// A new version of a document: upload, then check in on top of the version this list shows.
+// The document is an item like any other, so the same check-in flow serves it.
+async function newDocumentVersion(documentId){
+  const doc = (DETAIL.docs || []).find(x => x.document_id === documentId);
+  if (!doc) return;
+  const inp = document.createElement("input");
+  inp.type = "file";
+  inp.onchange = async () => {
+    const file = inp.files[0];
+    if (!file) return;
+    const row = uploadPanel().add(doc.part_number + ": " + file.name);
+    try {
+      const base = doc.head_version_id ? doc.head_seq : null;
+      const r = await commitVersion(documentId, base, await uploadBlob(file, (a, b) => row.progress(a, b)),
+        { commit_message: "" });
+      row.done("Checked in as v" + r.version.seq);
+      CUR_RELOAD && CUR_RELOAD();
+    } catch(err){ row.fail("Not checked in: " + err.message); }
+  };
+  inp.click();
+}
+async function deleteOwnedDocument(documentId){
+  const doc = (DETAIL.docs || []).find(x => x.document_id === documentId);
+  const name = doc ? doc.filename || doc.part_number : documentId;
+  const f = await openModal("Delete document", [], { label: "Delete", danger: true },
+    "<div class='modal-note' style='margin-bottom:10px'>Delete “" + esc(name) + "” from this part? " +
+    "The document and its versions go with it. If a release pinned one of its versions, the " +
+    "server refuses the delete: the release keeps that version.</div>");
+  if (!f) return;
+  try {
+    await api("DELETE", "/items/" + DETAIL.id + "/documents/" + documentId);
+    toast("Document deleted", "ok");
+    CUR_RELOAD && CUR_RELOAD();
+  } catch(e){ toast("Could not delete the document: " + e.message, "err"); }
+}
+async function unlinkSharedDocument(documentId){
+  const doc = (DETAIL.docs || []).find(x => x.document_id === documentId);
+  const name = doc ? doc.filename || doc.part_number : documentId;
+  const f = await openModal("Unlink document", [], { label: "Unlink", danger: true },
+    "<div class='modal-note' style='margin-bottom:10px'>Unlink “" + esc(name) + "” from this part? " +
+    "The document stays where it is; the other parts that link to it are untouched.</div>");
+  if (!f) return;
+  try {
+    await api("DELETE", "/items/" + DETAIL.id + "/document-links/" + documentId);
+    toast("Document unlinked", "ok");
+    CUR_RELOAD && CUR_RELOAD();
+  } catch(e){ toast("Could not unlink the document: " + e.message, "err"); }
+}
+// The "Link shared document" dialog: search items by part number or description, pick one,
+// and say what it is to the part. The link names the document by its id, so a later move of
+// the document keeps the link working. Resolves to { document_id, role } or null.
+function linkDocumentDialog(){
+  return new Promise(resolve => {
+    const opener = document.activeElement;
+    let picked = null;
+    const wrap = document.createElement("dialog");
+    wrap.className = "modal-backdrop";
+    const win = document.createElement("div");
+    win.className = "modal";
+    win.innerHTML =
+      "<div class='modal-head'><h3>Link shared document</h3>" +
+      "<button type='button' class='modal-x' aria-label='Close'>✕</button></div>" +
+      "<div class='modal-body'>" +
+      "<div class='modal-note' style='margin-bottom:10px'>A shared document is kept in one place and linked from parts by its id. " +
+      "Search for the document item (a part number or a description), then link it.</div>" +
+      "<div class='row'><input id='ldq' style='flex:1' placeholder='part number or description…'>" +
+      "<button type='button' class='small' id='ldsearch'>Search</button></div>" +
+      "<div id='ldres' style='max-height:240px;overflow:auto;margin:10px 0'></div>" +
+      "<div class='row'><label class='dim' for='ldrole'>Role</label>" +
+      "<input id='ldrole' style='flex:1' value='document' placeholder='datasheet, drawing, certificate…'></div>" +
+      "</div>" +
+      "<div class='modal-foot'><button type='button' class='small' id='ldcancel'>Cancel</button>" +
+      "<button type='button' class='small primary' id='ldok' disabled>Link</button></div>";
+    wrap.appendChild(win);
+    document.body.appendChild(wrap);
+    const shut = v => {
+      if (wrap.open && wrap.close) wrap.close();
+      wrap.remove();
+      if (opener && opener.isConnected && opener.focus) opener.focus();
+      resolve(v);
+    };
+    win.querySelector(".modal-x").onclick = () => shut(null);
+    $("ldcancel").onclick = () => shut(null);
+    wrap.addEventListener("cancel", e => { e.preventDefault(); shut(null); });
+    const run = async () => {
+      const t = $("ldq").value.trim();
+      if (!t) return;
+      $("ldres").innerHTML = "<div class='skel'><span class='spinner'></span> searching…</div>";
+      try {
+        const d = await api("GET", "/search?q=" + encodeURIComponent(t) + "&limit=20");
+        const items = d.results || [];
+        picked = null;
+        $("ldok").disabled = true;
+        $("ldres").innerHTML = items.length ?
+          items.map(it =>
+            "<label class='row' style='gap:8px;padding:4px 0;border-bottom:1px solid var(--line)'>" +
+            "<input type='radio' name='ldpick' value='" + it.id + "'>" +
+            "<span><b>" + esc(it.part_number) + "</b> " + esc(it.description || "") +
+            " <span class='dim'>" + esc(it.classification || "") + "</span></span></label>").join("") :
+          "<div class='dim'>Nothing matches “" + esc(t) + "”. Documents a part owns are not listed here: " +
+          "link a document item that no part owns.</div>";
+        $("ldres").querySelectorAll("input[name=ldpick]").forEach(r =>
+          r.addEventListener("change", () => { picked = r.value; $("ldok").disabled = false; }));
+      } catch(e){ $("ldres").innerHTML = "<div class='errbox'>" + esc(e.message) + "</div>"; }
+    };
+    $("ldsearch").onclick = run;
+    $("ldq").addEventListener("keydown", e => { if (e.key === "Enter") run(); });
+    $("ldok").onclick = () => {
+      if (!picked) return;
+      const role = $("ldrole").value.trim() || "document";
+      shut({ document_id: picked, role });
+    };
+    if (typeof wrap.showModal === "function") wrap.showModal();
+    else wrap.setAttribute("open", "");
+    $("ldq").focus();
+  });
+}
+
 // ── versions tab ──
 async function tabVersions(box){
   const d = DETAIL.data, vs = d.versions || [], head = d.head_version;
@@ -10624,7 +11027,7 @@ async function tabVersions(box){
       "<td style='white-space:nowrap'>" +
         "<button class='small' data-dl='" + vv.id + "' title='Download this version'>⬇</button>" +
         nativeAction(vv,d) +
-        (PdmEditors.forFile(vv.mime_type, d.file && d.file.filename) ?
+        (webEditorFor(vv.mime_type, d.file && d.file.filename) ?
           "<button class='small' data-web='" + vv.id + "'>Open in web editor</button>" : "") +
         (head && head.id !== vv.id ?
           "<button class='small' data-rs='" + vv.id + "' title='Check in this version again as the new current version'>↺ Restore</button>" : "") +
@@ -10753,11 +11156,21 @@ async function releaseItemNow(){
   // Say exactly which version is released; the server releases the head at that moment.
   const lock = DETAIL.data.lock;
   const unresolved = await unresolvedWarningHTML(head);
+  // The documents the release also pins (issue #83): every document of the part at its head
+  // version now. The server pins them in the same transaction as the revision.
+  const docs = DETAIL.docs || [];
+  const docsNote = docs.length ?
+    "<div class='modal-note' style='margin-bottom:10px'>The release also pins " +
+    docs.length + (docs.length === 1 ? " document" : " documents") + ": " +
+    docs.map(x => "<span class='mono'>" + esc(x.filename || x.part_number) + "</span> v" +
+      (x.head_seq == null ? "?" : x.head_seq) + (x.owned ? "" : " (shared)") +
+      (x.head_version_id ? "" : " — no version yet, not pinned")).join(", ") +
+    ". Later versions and moves never change this release.</div>" : "";
   const prelim = (DETAIL.revs || []).find(r => r.version_id === head.id && releaseKindOf(r) === "preliminary");
   const kindNote = (prelim ? "<br>v" + esc(head.seq) + " has preliminary release " + esc(prelim.label) +
     ". A production release of v" + esc(head.seq) + " is possible." : "") +
     "<br>A preliminary release sends v" + esc(head.seq) + " out for approval. It gets the next P label and does not mark the item released.";
-  const note = unresolved + "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
+  const note = unresolved + docsNote + "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
     esc(head.author_name || "someone") + " at " + clockTime(head.committed_at) + "." +
     (lock ? "<br><span style='color:var(--warn)'>This item is " + esc(lockSummary(lock)) +
       ". If a newer version is checked in first, this release stops so you can look at it.</span>" : "") +
@@ -10825,6 +11238,18 @@ function revisionValuesCell(r){
   if (!r || r.snapshot == null) return "<span class='dim'>not recorded</span>";
   return "<details><summary>Show values</summary>" + snapshotTable(r.snapshot) + "</details>";
 }
+// The Documents cell of a revision: the documents the release pinned (issue #83) — every
+// document of the part at its exact version. Releases made before part documents pin none.
+function revisionDocumentsCell(r){
+  const ds = (r && r.documents) || [];
+  if (!ds.length) return "<span class='dim'>—</span>";
+  return "<details><summary>" + ds.length + " pinned</summary><table class='snapshot'><tbody>" +
+    ds.map(x => "<tr><td class='muted'>" + esc(x.role || "document") + "</td>" +
+      "<td><span class='mono'>" + esc(x.part_number) + "</span>" +
+      (x.shared ? " <span class='dim'>shared</span>" : "") + "</td>" +
+      "<td>" + esc(x.filename || "") + " <span class='dim'>v" + esc(x.seq) + "</span></td></tr>").join("") +
+    "</tbody></table></details>";
+}
 
 // The Release kind cell: Production, or Preliminary for a release that was sent out for approval.
 function revisionKindCell(r){
@@ -10883,7 +11308,7 @@ function tabRevisions(box){
   const revs = DETAIL.revs, vs = DETAIL.data.versions || [];
   const byId = {}; vs.forEach(v => byId[v.id] = v);
   box.innerHTML = revs.length ?
-    "<table><thead><tr><th>Revision</th><th>Release kind</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>Values</th><th>File</th></tr></thead><tbody>" +
+    "<table><thead><tr><th>Revision</th><th>Release kind</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>Values</th><th>Documents</th><th>File</th></tr></thead><tbody>" +
     revs.map(r => {
       const vv = byId[r.version_id];
       return "<tr>" +
@@ -10896,12 +11321,14 @@ function tabRevisions(box){
       "<td class='muted' title='" + fmtDate(r.released_at) + "'>" + fmtTime(r.released_at) + "</td>" +
       "<td class='muted'>" + esc(r.release_note || "") + "</td>" +
       "<td>" + revisionValuesCell(r) + "</td>" +
+      "<td>" + revisionDocumentsCell(r) + "</td>" +
       "<td>" + (canPromote(r, revs) ? "<button class='small' data-revision-promote='" + esc(r.id) + "'>Release as production</button> " : "") +
       (vv ? "<button class='small' data-revision-download='" + esc(r.id) + "'>Download</button>" : "") + "</td></tr>";
     }).join("") +
     "</tbody></table>" +
     "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>A revision is a label that a release puts on one version. " +
-    "It never changes, and a release never overwrites a version. Each release keeps the part number, description and properties that it released. " +
+    "It never changes, and a release never overwrites a version. Each release keeps the part number, description and properties that it released, " +
+    "and pins the exact version of every document of the part. " +
     "A preliminary release (P1, P2 and so on) sends a version out for approval. It does not mark the item released.</div>" :
     "<div class='empty'>No revisions yet. Use “Release revision” in the header to release the current version " +
     "(production labels go A, B, C, preliminary labels go P1, P2, P3).</div>";

@@ -45,6 +45,22 @@
 # --other-design` takes a file that is a different design on purpose.
 design_stamp_key = "org.example.pdm"
 
+# Copy the design properties between each design and its item on the server. For SolidCraft these
+# are project, revision, author, organization, description, material, finish and license.
+# The agent sends a new design's part number when it adds the design.
+# Default: true. When false, the agent does not read or write them.
+# design_properties = true
+
+# Send the files each design links as the references of its new version, at add and check-in.
+# The linked files are the design's components and the files its drawings draw.
+# A linked file that is not in the PDM yet is added first. A linked file with changes that are not
+# checked in, or that is open in a program, stops the add or check-in. A linked file outside the
+# PDM folder, or missing, is sent as an unresolved name if the server keeps those.
+# A name that the server does not take (empty, longer than 1024 characters, or with a control
+# character) is left out, with a note.
+# Default: true. When false, the agent sends no references.
+# design_references = true
+
 # The PDM server (FoundryPDM). Without this, the PDM commands need --dev-server DIR.
 # - url: https://..., or http:// on this computer only (a scratch server).
 # - Sign in with `pdm-agent sign-in`: it shows a code, opens the portal, and once the code is

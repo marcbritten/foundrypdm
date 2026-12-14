@@ -48,4 +48,12 @@ async fn e2e_capabilities_is_public_and_lists_features() {
         .collect();
     assert!(features.contains(&"events_stream"), "features: {features:?}");
     assert!(features.contains(&"nc_programs"), "features: {features:?}");
+    // Each bundled tool's state (the Settings › System Install switches), so
+    // clients can tell what the server offers without admin rights.
+    let tools = v["tools"].as_object().expect("tools is an object");
+    for name in ["cad-cli", "solidcraft-web", "dutchman", "pdfcraft", "cadcraft"] {
+        let t = tools.get(name).unwrap_or_else(|| panic!("tools has {name}: {v}"));
+        assert!(t["enabled"].is_boolean(), "{name} enabled: {t}");
+        assert!(t["installed"].is_boolean(), "{name} installed: {t}");
+    }
 }

@@ -812,6 +812,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
         ws.set_design_stamp(opts.config.design_stamp_key.clone(), registry.design_stamps());
         ws.set_sidecars(registry.sidecars());
         ws.set_design_properties(if opts.config.design_properties { registry.design_properties() } else { Vec::new() });
+        ws.set_design_links(if opts.config.design_references { registry.design_links() } else { Vec::new() });
         log_renewals(&ws.renew_leases(), status, log);
         with(status, |s| s.last_check = Some(utc_now()));
         states.set(status, log, "ready".into(), Some(user.clone()));
@@ -1996,7 +1997,7 @@ mod tests {
             let bytes = b"G0 X0\nMS,2.0\n";
             let record = CamRecord {
                 id: id.clone(),
-                event: CamEvent::Posted { program: "CAM/A/Cube/Cube.sbp".into(), sha256: pdm_agent_core::hash::sha256_bytes(bytes), size: bytes.len() as u64 },
+                event: CamEvent::Posted { program: "CAM/A/Cube/Cube.sbp".into(), sha256: pdm_agent_core::hash::sha256_bytes(bytes), size: bytes.len() as u64, router_sheet: None },
                 job: ProjectPath::new("CAM/A/Cube/Cube.camproj").unwrap(),
                 piece: None,
                 posts: Vec::new(),
@@ -2051,7 +2052,7 @@ mod tests {
             let id = CamRecord::new_id();
             let record = CamRecord {
                 id: id.clone(),
-                event: CamEvent::Posted { program: "CAM/A/Cube/Cube.sbp".into(), sha256: pdm_agent_core::hash::sha256_bytes(bytes), size: 5 },
+                event: CamEvent::Posted { program: "CAM/A/Cube/Cube.sbp".into(), sha256: pdm_agent_core::hash::sha256_bytes(bytes), size: 5, router_sheet: None },
                 job: ProjectPath::new("CAM/A/Cube/Cube.camproj").unwrap(),
                 piece: None,
                 posts: Vec::new(),
@@ -2112,7 +2113,7 @@ mod tests {
         let piece = pe_server.item(&item).unwrap();
         let record = pdm_agent_core::server::CamRecord {
             id: id.clone(),
-            event: pdm_agent_core::server::CamEvent::Posted { program: "CAM/Live/Withdraw/Job.sbp".into(), sha256: sha.clone(), size: bytes.len() as u64 },
+            event: pdm_agent_core::server::CamEvent::Posted { program: "CAM/Live/Withdraw/Job.sbp".into(), sha256: sha.clone(), size: bytes.len() as u64, router_sheet: None },
             job: pdm_agent_core::paths::ProjectPath::new("CAM/Live/Withdraw/Job.camproj").unwrap(),
             piece: Some(pdm_agent_core::server::CamPieceRef { item: piece.id.clone(), version: piece.current.id.clone(), sha256: piece.current.sha256.clone() }),
             posts: Vec::new(),
@@ -2192,7 +2193,7 @@ mod tests {
         let piece = pe_server.item(&item).unwrap();
         let record = pdm_agent_core::server::CamRecord {
             id: id.clone(),
-            event: pdm_agent_core::server::CamEvent::Posted { program: "CAM/Live/Edit/Job.sbp".into(), sha256: sha.clone(), size: program.len() as u64 },
+            event: pdm_agent_core::server::CamEvent::Posted { program: "CAM/Live/Edit/Job.sbp".into(), sha256: sha.clone(), size: program.len() as u64, router_sheet: None },
             job: pdm_agent_core::paths::ProjectPath::new("CAM/Live/Edit/Job.camproj").unwrap(),
             piece: Some(pdm_agent_core::server::CamPieceRef { item: piece.id.clone(), version: piece.current.id.clone(), sha256: piece.current.sha256.clone() }),
             posts: Vec::new(),

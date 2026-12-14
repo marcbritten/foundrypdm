@@ -217,6 +217,15 @@ async fn e2e_nc_provenance() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "version of another item: {body}");
     assert!(message(&body).contains("input 1"), "the message names the input: {body}");
 
+    for (stage, problem) in [(4, "router program stage"), (1, "does not match the nest sheet")] {
+        let mut invalid = request.clone();
+        invalid["id"] = json!(other_id);
+        invalid["router_sheet"] = json!({"nest_id": UNKNOWN_ID, "sheet_index": 0, "stage": stage});
+        let (status, body) = send(&client, reqwest::Method::POST, "/nc-programs", Some(invalid)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "invalid nest reference: {body}");
+        assert!(message(&body).contains(problem), "{body}");
+    }
+
     // 6. The inputs list shows the post input, not outdated.
     let (status, body) = send(&client, reqwest::Method::GET, &inputs_path, None).await;
     assert_eq!(status, StatusCode::OK, "inputs: {body}");

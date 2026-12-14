@@ -217,7 +217,11 @@ upstream `0.29.x` releases it syncs from — compare behaviour, not the number.
 The CAD CLI, Dutchman (the native-CAD → SolidCraft feature-tree converter) and
 the SolidCraft web editor ("Edit in SolidCraft web") all auto-update at
 runtime from their public GitHub repos, in the background, on boot and on an
-interval — no reboot, no image rebuild:
+interval — no reboot, no image rebuild. Which repo and which version each
+tool follows is a server-wide setting (Settings › System: the **Install**
+switch, the **repository** and the **version**; host admins only — see
+[docs/docker-server.md](docs/docker-server.md)); the env vars below stay the
+deployment-level override:
 
 - **CAD CLI** — `PDM_CLI_UPDATE=0` opts out; `PDM_CLI_UPDATE_HOURS` (default 6).
 - **Dutchman** — the PDM converts native CAD (Fusion, Inventor, SolidWorks,

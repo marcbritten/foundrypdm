@@ -10,6 +10,10 @@
 # Environment:
 #   TAG  image tag (default: solvecraft-pdm:latest)
 #   CTX  build context dir (default: parent of solidcraft-pdm)
+#   WITH_DUTCHMAN / WITH_WEB_EDITORS / WITH_PDFCRAFT / WITH_CADCRAFT /
+#   WITH_SOLIDCRAFT_WEB   0 leaves the bundled tool out of the image; it
+#   starts off in Settings › System and can be turned on later (downloaded
+#   at runtime). Default: every tool in.
 
 set -euo pipefail
 
@@ -75,6 +79,15 @@ if [ -f "$SCRIPT_DIR/.dockerignore" ] && [ -d "$CTX" ]; then
   cp "$SCRIPT_DIR/.dockerignore" "$CTX/.dockerignore"
 fi
 
+# --- tool build args -------------------------------------------------------
+# WITH_* env vars become --build-args (the Dockerfile defaults them to 1).
+BUILD_ARGS=()
+for v in WITH_DUTCHMAN WITH_WEB_EDITORS WITH_PDFCRAFT WITH_CADCRAFT WITH_SOLIDCRAFT_WEB; do
+  if [ -n "${!v:-}" ]; then
+    BUILD_ARGS+=(--build-arg "$v=${!v}")
+  fi
+done
+
 # --- build -----------------------------------------------------------------
 build_single() {
   local plat="$1" dest="$2"
@@ -82,6 +95,7 @@ build_single() {
   docker buildx build --builder "$BUILDER" \
     --platform "$plat" \
     -f "$DOCKERFILE" \
+    "${BUILD_ARGS[@]}" \
     -t "$dest" \
     --load \
     "$CTX"
@@ -101,6 +115,7 @@ case "${1:-}" in
     if docker buildx build --builder "$BUILDER" \
          --platform "$PLATFORMS" \
          -f "$DOCKERFILE" \
+         "${BUILD_ARGS[@]}" \
          -t "$TAG" \
          --load \
          "$CTX"; then

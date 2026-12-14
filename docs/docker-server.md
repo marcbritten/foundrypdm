@@ -87,6 +87,8 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_WEB_UPDATE_HOURS` | `6` | Hours between SolidCraft web release checks |
 | `PDM_CRAFT_UPDATE` | `1` | Auto-update the bundled ArtCraft editors (PdfCraft / CadCraft, boot + every 6 h); `0` opts out |
 | `PDM_CRAFT_UPDATE_HOURS` | `6` | Hours between ArtCraft editor release checks |
+| `PDM_DUTCHMAN_REPO` | — | Host-level repo override for Dutchman (`owner/repo`); the server's System › Dutchman repository otherwise wins |
+| `PDM_IMAGE_EXCLUDED_TOOLS` | — | Comma-separated tool API names (`dutchman`, `solidcraft-web`, `pdfcraft`, `cadcraft`) the image was built without; they start off in Settings › System, once per database. The image's own `/etc/pdm/excluded-tools` file (written by the `WITH_*` build args) works the same. See [Image build](#image-build) |
 | `PDM_WORKER` | `0` on API, `1` on worker | Whether this process claims jobs |
 | `PDM_WORKER_CONCURRENCY` | `4` | Parallel jobs on the worker |
 | `PDM_LOCK_LEASE_HOURS` | `24` | Check-out lease |
@@ -304,10 +306,20 @@ The `cad.solidcraft` job:
  - System › **ArtCraft editors (PdfCraft, CadCraft)** shows the bundled
    getartcraft.com web apps, installed vs latest for each, with an update
    button (`GET /settings/artcraft`, `POST /settings/artcraft/update`).
- - Every auto-updating product (SolidCraft CLI, SolidCraft web, Dutchman,
-   ArtCraft editors) has an **Auto-update** switch in the System panel
-   (`PUT /settings/auto-update`, host admin). It applies without a restart;
-   the env vars above stay the deployment-level override.
+ - Every bundled tool (SolidCraft CLI, SolidCraft web, Dutchman, ArtCraft
+   editors) has an **Install** switch, a **Repository** field and a **Version**
+   menu in the System panel (host admin; `PUT /settings/tools/{tool}`,
+   `GET /settings/tools/{tool}/versions`). Install off means the server never
+   downloads or updates the tool and its features stop working; the repository
+   is any GitHub `owner/repo` (checked to exist with releases before saving);
+   the version is `latest`, `nightly` where the repo publishes one, or a
+   pinned tag. A change installs the tool right away, and the env vars above
+   stay the deployment-level override (a set variable locks its field).
+   **Remove installed files** turns the tool's Install switch off with the
+   removal, so the hourly loop does not reinstall it. The older
+   **Auto-update** switch (`PUT /settings/auto-update`) still works: off
+   turns the covered tools' Install switches off, on turns them back on; the
+   repo and the version are never touched.
 
 The source version is never modified: the conversion is stored as a derived
 artifact and can be checked in as a new version.
@@ -319,6 +331,29 @@ artifact and can be checked in as a new version.
 bash solidcraft-pdm/docker/build.sh          # arm64 + amd64
 PDM_BUILD_TAG=V.01-37 docker compose -f solidcraft-pdm/docker/pdm-dev.yml up -d
 ```
+
+### Leaving bundled tools out of the image
+
+A server that does not use a bundled tool can leave it out of the image with a
+build arg (all default to `1`, every tool in):
+
+| Build arg | Leaves out |
+|-----------|------------|
+| `WITH_DUTCHMAN=0` | Dutchman (native CAD → SolidCraft conversion, Onshape bundle import) |
+| `WITH_WEB_EDITORS=0` | all three web editors below |
+| `WITH_PDFCRAFT=0` | PdfCraft |
+| `WITH_CADCRAFT=0` | CadCraft |
+| `WITH_SOLIDCRAFT_WEB=0` | the SolidCraft web editor |
+
+```sh
+WITH_DUTCHMAN=0 WITH_CADCRAFT=0 bash solidcraft-pdm/docker/build.sh
+```
+
+A tool left out starts **off** in Settings › System (the image records the
+exclusion; the server applies it once per database), so it is never downloaded
+or updated. A host admin can turn it on later — the server then downloads it
+at runtime like any other tool. `docker buildx build --build-arg WITH_DUTCHMAN=0 …`
+works the same without `build.sh`.
 
 `docker/Dockerfile.dev` is the compose build. Runtime image needs `ca-certificates`, `curl`, and (for GPU) `mesa-vulkan-drivers` `libvulkan1`.
 

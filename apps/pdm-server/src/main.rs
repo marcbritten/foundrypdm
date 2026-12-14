@@ -178,6 +178,13 @@ async fn main() -> Result<(), MainError> {
     pdm_db::migrate(&pool).await?;
     info!("migrations applied");
 
+    // Tools the image was built without (WITH_DUTCHMAN=0 and friends set
+    // PDM_IMAGE_EXCLUDED_TOOLS) start off; a host admin can turn one back on
+    // later, and it then downloads at runtime. Applies once per database.
+    if let Err(e) = pdm_db::apply_image_tool_exclusions(&pool).await {
+        warn!(%e, "could not apply the image's tool exclusions");
+    }
+
     // Seals the plain mail secrets (key ready) and counts the stored ones. Logs counts only.
     let secrets = pdm_api::settle_mail_secrets(&pool, &settings_key)
         .await
@@ -290,9 +297,13 @@ async fn main() -> Result<(), MainError> {
     }
     // The runtime auto-update loops. The env vars (PDM_CLI_UPDATE,
     // PDM_WEB_UPDATE, PDM_DUTCHMAN_UPDATE, PDM_CRAFT_UPDATE) stay the
-    // deployment-level override, read once at boot; the System panel's
-    // host-admin switches (host_settings) are read on every iteration, so a
-    // toggle applies without a restart.
+    // deployment-level override, read once at boot: where one forces the
+    // update off, the loop never starts. The System panel's per-tool settings
+    // (host_settings: the Install switch, the repo and the version) are read
+    // on every iteration, so a change applies without a restart; a tool the
+    // settings turn off idles (no check, no download) until it is turned back
+    // on. PDM_DUTCHMAN_REPO and PDM_DUTCHMAN_CHANNEL override the saved
+    // repo and channel for this deployment.
     if !pdm_update::cad_cli_update_disabled() {
         let dest = std::env::var("PDM_SOLVECRAFT_CLI")
             .unwrap_or_else(|_| pdm_update::CAD_CLI_DEFAULT_PATH.to_string());
@@ -300,78 +311,85 @@ async fn main() -> Result<(), MainError> {
         let pool = pool.clone();
         tokio::spawn(async move {
             loop {
-                let enabled = pdm_db::host_auto_update_enabled(&pool, pdm_db::AutoUpdateTarget::CadCli)
-                    .await
-                    .unwrap_or(true);
-                if enabled {
-                    let current = tokio::process::Command::new(&dest)
-                        .arg("--version")
-                        .output()
-                        .await
-                        .ok()
-                        .and_then(|o| String::from_utf8(o.stdout).ok())
-                        .unwrap_or_default();
-                    pdm_update::boot_cad_cli_update(&current, &dest).await;
+                let setting =
+                    pdm_db::host_tool_setting(&pool, pdm_db::ToolKey::CadCli).await.unwrap_or(
+                        pdm_db::ToolSetting::for_tool(pdm_db::ToolKey::CadCli),
+                    );
+                if pdm_update::tool_loop(false, setting.enabled) == pdm_update::ToolLoop::Run {
+                    let repo =
+                        pdm_update::repo_in_effect(None, &setting.repo, pdm_db::ToolKey::CadCli.default_repo());
+                    let version =
+                        pdm_update::version_in_effect(None, &setting.version);
+                    pdm_update::boot_cad_cli_update_for(&dest, &repo, &version).await;
                 }
                 tokio::time::sleep(pdm_update::cad_cli_interval()).await;
             }
         });
     }
-    // Keep Dutchman (native CAD → SolidCraft with a feature tree) on the release
-    // channel a host admin picked: check at boot, then on an interval
+    // Keep Dutchman (native CAD → SolidCraft with a feature tree) on the
+    // release the server's settings name: check at boot, then on an interval
     // (PDM_DUTCHMAN_UPDATE=0 opts out; PDM_DUTCHMAN_CLI names the binary,
-    // default /usr/local/bin/dutchman; PDM_DUTCHMAN_CHANNEL overrides the
-    // server's choice for this host). Conversion and Onshape-import jobs also
-    // pull the referenced release on demand.
+    // default /usr/local/bin/dutchman; PDM_DUTCHMAN_REPO and
+    // PDM_DUTCHMAN_CHANNEL override the saved repo and channel for this
+    // host). Conversion and Onshape-import jobs also pull the referenced
+    // release on demand.
     if !pdm_update::dutchman_update_disabled() {
         let dest = std::path::PathBuf::from(pdm_update::dutchman_cli_path());
         let pool = pool.clone();
-        let env_channel = std::env::var("PDM_DUTCHMAN_CHANNEL")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+        let env_repo = std::env::var(pdm_update::DUTCHMAN_REPO_ENV).ok();
+        let env_channel = std::env::var(pdm_update::DUTCHMAN_CHANNEL_ENV).ok();
         tokio::spawn(async move {
             loop {
-                let enabled =
-                    pdm_db::host_auto_update_enabled(&pool, pdm_db::AutoUpdateTarget::Dutchman)
-                        .await
-                        .unwrap_or(true);
-                if enabled {
-                    let channel = env_channel
-                        .clone()
-                        .or(pdm_db::host_dutchman_channel(&pool).await.ok().flatten());
-                    let channel = match channel {
-                        Some(c) if !c.trim().is_empty() => c,
-                        _ => "latest".to_string(),
-                    };
-                    pdm_update::boot_dutchman_update(&dest, &channel).await;
+                let setting =
+                    pdm_db::host_tool_setting(&pool, pdm_db::ToolKey::Dutchman).await.unwrap_or(
+                        pdm_db::ToolSetting::for_tool(pdm_db::ToolKey::Dutchman),
+                    );
+                if pdm_update::tool_loop(false, setting.enabled) == pdm_update::ToolLoop::Run {
+                    let repo = pdm_update::repo_in_effect(
+                        env_repo.as_deref(),
+                        &setting.repo,
+                        pdm_update::DUTCHMAN_GITHUB,
+                    );
+                    let channel =
+                        pdm_update::version_in_effect(env_channel.as_deref(), &setting.version);
+                    pdm_update::boot_dutchman_update_for(&dest, &repo, &channel).await;
                 }
                 tokio::time::sleep(pdm_update::dutchman_interval()).await;
             }
         });
     }
     // Keep the bundled SolidCraft web build ("Edit in SolidCraft web") on the
-    // newest GitHub release, the way the CLI is kept current. Only where the
-    // portal actually ships it (the image's PDM_PORTAL_DIR); PDM_WEB_UPDATE=0
-    // opts out.
+    // release its settings name, the way the CLI is kept current. Only where
+    // the portal actually ships it (the image's PDM_PORTAL_DIR);
+    // PDM_WEB_UPDATE=0 opts out.
     if !pdm_update::sc_web_update_disabled()
         && let Some(dest) = pdm_update::solidcraft_web_dir()
     {
         let pool = pool.clone();
         tokio::spawn(async move {
             loop {
-                let enabled = pdm_db::host_auto_update_enabled(&pool, pdm_db::AutoUpdateTarget::SolidcraftWeb)
+                let setting = pdm_db::host_tool_setting(&pool, pdm_db::ToolKey::SolidcraftWeb)
                     .await
-                    .unwrap_or(true);
-                if enabled {
-                    pdm_update::boot_solidcraft_web_update(&dest).await;
+                    .unwrap_or(pdm_db::ToolSetting::for_tool(
+                        pdm_db::ToolKey::SolidcraftWeb,
+                    ));
+                if pdm_update::tool_loop(false, setting.enabled) == pdm_update::ToolLoop::Run {
+                    let repo = pdm_update::repo_in_effect(
+                        None,
+                        &setting.repo,
+                        pdm_db::ToolKey::SolidcraftWeb.default_repo(),
+                    );
+                    let version = pdm_update::version_in_effect(None, &setting.version);
+                    pdm_update::boot_solidcraft_web_update_for(&dest, &repo, &version).await;
                 }
                 tokio::time::sleep(pdm_update::sc_web_interval()).await;
             }
         });
     }
-    // Keep the bundled ArtCraft editors (PdfCraft / CadCraft) on the newest
-    // GitHub releases, the way the SolidCraft web build is kept current. Only
-    // where the portal actually ships them (the image's PDM_PORTAL_DIR);
+    // Keep the bundled ArtCraft editors (PdfCraft / CadCraft) on the releases
+    // their settings name, the way the SolidCraft web build is kept current.
+    // Each editor has its own record (repo and version); the loop covers both.
+    // Only where the portal actually ships them (the image's PDM_PORTAL_DIR);
     // PDM_CRAFT_UPDATE=0 opts out.
     if !pdm_update::craft_update_disabled()
         && let Some(dirs) = pdm_update::craft_editor_dirs()
@@ -379,13 +397,25 @@ async fn main() -> Result<(), MainError> {
         let pool = pool.clone();
         tokio::spawn(async move {
             loop {
-                let enabled = pdm_db::host_auto_update_enabled(&pool, pdm_db::AutoUpdateTarget::Craft)
-                    .await
-                    .unwrap_or(true);
-                if enabled {
-                    for (app, dir) in &dirs {
-                        pdm_update::boot_craft_update(app, dir).await;
+                for (app, dir) in &dirs {
+                    let Some(tool) = pdm_db::ToolKey::parse(app) else {
+                        continue;
+                    };
+                    let setting = pdm_db::host_tool_setting(&pool, tool)
+                        .await
+                        .unwrap_or(pdm_db::ToolSetting::for_tool(tool));
+                    if pdm_update::tool_loop(false, setting.enabled)
+                        != pdm_update::ToolLoop::Run
+                    {
+                        continue;
                     }
+                    let repo = pdm_update::repo_in_effect(
+                        None,
+                        &setting.repo,
+                        tool.default_repo(),
+                    );
+                    let version = pdm_update::version_in_effect(None, &setting.version);
+                    pdm_update::boot_craft_update_for(app, dir, &repo, &version).await;
                 }
                 tokio::time::sleep(pdm_update::craft_interval()).await;
             }

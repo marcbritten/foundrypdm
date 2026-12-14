@@ -73,6 +73,10 @@ pdm-agent [--config FILE] [--root DIR] [--dev-server DIR] add <file> | checkout 
 # undo-checkout --discard moves the changed file to .pdm-agent/recovered/<UTC time>/ before it puts the checked-out version back.
 # With design_stamp_key set, add writes a design id into each SolidCraft design, and checkin refuses
 # a file that is another design (checkin --other-design takes it on purpose).
+# design_properties (on by default) copies the design properties between each design and its item
+# on the server. design_properties = false in agent.example.toml turns it off.
+# design_references (on by default) sends the files each design links as the references of its new
+# version. design_references = false in agent.example.toml turns it off.
 # With shop_dir set (agent.example.toml), cam-push and cam-post use only checked-in, current shop
 # files (template; every post the job reads), and each program posted is recorded with them.
 # cam-push gives the CAM program the pinned .sc. If CamCraft refuses it at "import model", the agent
@@ -176,6 +180,25 @@ The live tests read their sample files from environment variables. A test whose 
 | `PDM_TEST_SPLIT_BODIES_3` | The third split sample. |
 | `PDM_TEST_SPLIT_BODIES_4` | The fourth split sample. |
 | `PDM_TEST_SC_STAMP_DESIGN` | A small SolidCraft design with no PDM stamp. |
+
+### Router programs from a nest
+
+On a completed nest sheet with mounting holes, **Build router programs** queues a
+`cam.sheet` job. Give the CAM runner pool and the names of the mounting, inside
+and outside tools in its sheet template. The runner posts with its configured
+`program_extension`. The nest page lists the NC downloads in run order
+alongside the Markdown setup sheet. A stage the sheet has no contours for is
+skipped and the programs renumber: a nest of plain parts gets a mounting
+program and an outside program, and inside cut-outs are held by the vacuum
+table (the web flow has no shop hold settings to fall back on).
+
+For a contour-by-contour plan, use `pdm_cam_sheet_features` and set
+`mode: "router_3_stage"` in `pdm_cam_sheet_job` or `pdm_cam_queue_sheet`.
+Use `mount_holes` for the MOUNT circles with a smaller end mill, `holes`,
+`pocket` or `inside_cut_out` for inside features, and `cut_out` for OUTLINE.
+Include every machining contour once. The default for outside cuts is screws
+through the inside cuts. Confirm the hold-down for each outline in the setup
+sheet before running the outside program.
 
 ## License
 

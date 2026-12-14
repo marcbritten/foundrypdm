@@ -15,10 +15,10 @@ Base URL in the dev image: `http://<host>:8080`.
 - `GET /healthz`, `GET /readyz` — probes.
 - `GET /version` — public. `{ name, version, build, commit, built_at }`. `build` = test-build tag
   (`PDM_BUILD_TAG`, e.g. `V.01-03`), `commit` baked at build (`PDM_GIT_COMMIT`).
-- `GET /capabilities`: public. `{ api, version, features }`. `api` is the API version, an integer (now `1`).
+- `GET /capabilities`: public. `{ api, version, features, tools }`. `api` is the API version, an integer (now `1`).
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
   that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
-  `events_stream`, `item_paths`, `laser_nests`, `lease_holders`, `nc_programs`, `preliminary_release`, `preview_model`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list.
+  `events_stream`, `item_paths`, `laser_nests`, `lease_holders`, `nc_programs`, `preliminary_release`, `preview_model`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list. `tools` maps each bundled tool's API name (`cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`) to `{ enabled, installed }`: the Install switch from Settings › System and whether its files are on this host.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org, password_min_length }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -78,6 +78,32 @@ Base URL in the dev image: `http://<host>:8080`.
   `host_details` says which. For everyone but host admins, `GET /settings/cad-cli`,
   `/settings/dutchman` and `/settings/solidcraft-web` return `path` / `dir` and `latest` as
   `null`, list only the current Dutchman channel, and make no release lookup on GitHub.
+- Bundled tool install settings (server-wide, host admins only): every `/settings/{tool}` answer
+  (`/settings/cad-cli`, `/settings/dutchman`, `/settings/solidcraft-web`, and per editor in
+  `/settings/artcraft`) carries `tool`, `enabled` (the Install switch), `repo` (the GitHub
+  `owner/repo` its releases come from), `version` (`latest`, `nightly` or a pinned tag),
+  `default_repo`, `update_env` (the deployment-level opt-out variable) and `locked_by_env`
+  (`{ repo, version }`: the env var names that lock those fields, `null` when none).
+  - `PUT /settings/tools/{tool}` `{ enabled?, repo?, version? }` — a host admin changes the
+    record (`tool` ∈ `cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`). The repo
+    must be an `owner/repo` (no URL); it is checked to exist on GitHub with at least one release
+    before saving. A field an env var locks cannot change (`400` naming the variable). Audited as
+    `host.tool_setting_updated`. A change starts the tool's install right away (unless the
+    deployment's `PDM_*_UPDATE=0` opts it out).
+  - `GET /settings/tools/{tool}/versions` — the version menu for the tool's repo: `latest`,
+    `nightly` where the repo publishes one, and recent release tags, each checked to carry the
+    asset the tool needs for this platform/architecture; a repo whose releases carry nothing
+    usable answers `400` with a clear message. The menu always carries the current version, so a
+    pin the recent-tags list does not show stays selectable.
+  - `POST /settings/tools/{tool}/install` — install or update the tool now (a tool turned off,
+    or opted out by its env var, answers `400`). The older `POST /settings/{tool}/update`
+    endpoints refuse a turned-off tool the same way.
+  - `DELETE /settings/tools/{tool}/files` — remove the tool's installed files from this host
+    (host admin; audited as `host.tool_files_removed`). The removal turns the tool's Install
+    switch off, so the hourly loop does not reinstall it; turning Install back on installs it.
+  - With Dutchman turned off, `POST /projects/{id}/onshape-import` answers `400` (the worker's
+    conversion refuses too); with the CAD CLI turned off, the worker skips `design.analyze`,
+    `sheet.flat-pattern`, `preview.render` and `cad.convert` jobs with a message.
 - `GET /me/settings`, `PUT /me/settings` — per-user jsonb payload (`{ payload }`). SolidCraft
   syncs its Prefs here.
 
@@ -214,7 +240,11 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
   with an item stores the item's values when it is made (`release_snapshot` in `GET /approvals`), also a request
   made by `POST /approvals`, and the release keeps those values. If the values change before the decision, an
   approve answers `409` with reason `release_values_changed` and changes nothing. Reject the request, then ask
-  again. A request made before snapshots releases the values at approval.
+  again. A request made before snapshots releases the values at approval. A request with a release also stores
+  the documents the release would pin (`release_documents` in `GET /approvals`, issue #83), at the head versions
+  the request saw, and approving pins exactly those. If a document was added, removed or checked in since the
+  request, an approve answers `409` with reason `release_documents_changed` and changes nothing, the same way. A
+  request made before part documents pins the part's documents at approval.
 - `require_approval_on_release` applies to both kinds. `GET /approvals` gives `release_kind` for each request. A preliminary request puts the item in review, as a production request does. For a preliminary request, approve and reject give the item the state that it had before the request. If another release request for the item is still pending, the item stays in review.
 - The `item.released` outbox row and the `item.release` audit event carry `kind`. So do the `approval.requested`
   outbox row and the `item.release_requested` audit event of a release that needs approval.
@@ -348,6 +378,57 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   → `{ job: Job }` queues the export again; the version carries `model_sha256`, `model_size_bytes`,
   `model_format` and `model_error` in its version rows.
 
+### Part documents (issue #83)
+
+A part's documents come in two kinds. An **owned** document is stored under the part: it is an item
+of its own (its versions, its preview, its own page) that the part's file list shows, it stays out of
+the item lists, search and counts, and it goes with the part when the part is deleted. A **shared**
+document is a regular item kept in one managed place; parts link to it by its id, so moving the
+document keeps every link working. A release of the part pins the exact version of every document of
+the part (owned and shared) in the same transaction as the revision.
+
+- `GET /items/{id}/documents` → `{ documents: [PartDocument] }`: the documents the part owns and the
+  shared documents linked to it, owned first, then by part number. A `PartDocument` has `document_id`,
+  `part_number`, `description`, `classification`, `owned` (true when the part owns it), `role` (the
+  link's role for a shared document, `owned` for an owned one), `filename`, `mime_type`,
+  `head_version_id`, `head_seq`, `head_committed_at`, `head_sha256` and `versions` (how many versions
+  the document has). `head_version_id` is null while the document has no version. Any member who can
+  open the item can read it.
+- `POST /items/{id}/documents` (editor) `{ filename, sha256, mime_type?, description? }` →
+  `{ document: PartDocument }`: a document the part owns. Upload the bytes first (`PUT /blobs`); the
+  blob must exist and verify, as a check-in requires. The document becomes an item stored under the
+  part, in the part's project and folder, with its own part number in the DOC category and its first
+  version. The audit row `item.document_added` names the part. A document cannot own documents
+  (`422`): documents are stored under parts, not under other documents.
+- `POST /items/{id}/document-links` (editor) `{ document_id, role? }` → `{ linked: true, role }`:
+  link a shared document to the part. The document must be an item of the organization that no part
+  owns; an owned document, a foreign item (404) and a second link of the same pair (409) are refused,
+  and so is an item linking to itself (422). A document cannot link documents either (422). `role` is
+  trimmed, `document` when empty, at most 64 characters. The audit row `item.document_linked` names
+  the part.
+- `DELETE /items/{id}/document-links/{document_id}` (editor) → `{ unlinked: true }`: unlink a shared
+  document. The document stays where it is; the other parts' links are untouched. 404 when the link
+  does not exist. The audit row `item.document_unlinked` names the part.
+- `DELETE /items/{id}/documents/{document_id}` (editor) → `{ deleted: true }`: delete a document the
+  part owns. Only the part that owns the document can delete it, archived documents included (they are
+  hidden from the file list but still stored under the part). A live checkout of the document refuses
+  the delete, as it does for any item, and a document whose version a release pinned gives 409
+  `version_in_use` ("pinned by a release"). The audit row `item.document_deleted` names the part.
+- Moving a part (`PUT /items/{id}` with `folder_id`) takes the documents it owns with it, so they stay
+  stored under the part in its new folder. Deleting a part refuses (409) while one of its documents
+  holds a live checkout, as deleting the document alone does.
+- A document is an item like any other: its versions come from `POST /items/{document_id}/checkin`
+  (with its checkout), its bytes from `GET /versions/{version_id}/blob`, and its preview from the
+  same routes and renderer as any item's. `GET /items/{id}/where-used` gains `document_parts`: the
+  parts that own or link the item as a document, each with `item_id`, `part_number`, `description`,
+  `owned` and `role`.
+- `GET /items/{id}/revisions` gives each revision a `documents` list: what the release pinned —
+  `document_id`, `part_number`, `role`, `shared`, `filename`, `version_id`, `seq` and `sha256` for
+  every document of the part at its head version at release time. Releases made before part documents
+  keep an empty list. A document whose version a release pinned cannot be hard-deleted alone (409
+  `version_in_use`); deleting the released part takes its releases, pins and owned documents with it.
+- The capability `part_documents` is listed by `GET /capabilities`.
+
 ### Search / audit
 - `GET /search?q=&project?` → `{ results: [ItemSummary] }`.
 - `GET /audit?item?` → `{ events: [ {id, action, object_type, actor_id, at, ...} ] }` (newest first; background-job
@@ -382,7 +463,9 @@ To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and
   revokes it for an active admin of any organization (`409` for a non-admin or the last host
   admin); `GET /host-admins` lists them. Both need a host admin, as do
   `POST /settings/cad-cli/update`, `POST /settings/solidcraft-web/update`,
-  `POST /settings/dutchman/update`, `PUT /settings/gpu-policy` and changing `channel` in
+  `POST /settings/dutchman/update`, `PUT /settings/gpu-policy`, `PUT /settings/tools/{tool}`,
+  `POST /settings/tools/{tool}/install`, `DELETE /settings/tools/{tool}/files`,
+  `GET /settings/tools/{tool}/versions` and changing `channel` in
   `PUT /settings/dutchman`. A host admin's password, tokens and account are changed only by a
   host admin.
 - `GET /settings/release-approval` → `{ require_approval_on_release }` (any member; default `false`).

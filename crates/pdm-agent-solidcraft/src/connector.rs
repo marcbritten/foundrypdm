@@ -253,6 +253,10 @@ impl Connector for SolidCraftConnector {
         Some(Arc::new(crate::measure::CliBodyBoxes { cli: self.cli.clone(), limit: EXPORT_LIMIT }))
     }
 
+    fn design_links(&self) -> Option<Arc<dyn pdm_agent_core::links::DesignLinks>> {
+        Some(Arc::new(crate::links::SolidCraftLinks::new(self.info.extensions.clone())))
+    }
+
     fn lock_convention(&self) -> Option<Arc<dyn LockConvention>> {
         Some(Arc::new(SolidCraftLocks))
     }

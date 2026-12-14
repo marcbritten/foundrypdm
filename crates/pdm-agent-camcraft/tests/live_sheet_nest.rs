@@ -106,3 +106,50 @@ fn the_sheet_size_and_thickness_come_from_the_nest_when_the_plan_leaves_them_out
     eprintln!("refused: {e}");
     assert!(e.contains("19.000") && e.contains("25.000"), "{e}");
 }
+
+#[test]
+fn a_router_nest_builds_and_posts_three_verified_programs() {
+    if std::env::var_os("PDM_LIVE_CAMCRAFT").is_none() {
+        return;
+    }
+    let (Some(template), Some(source)) = (file("PDM_TEST_SHEET_TEMPLATE"), file("PDM_TEST_ROUTER_DXF")) else {
+        eprintln!("skipped: PDM_TEST_SHEET_TEMPLATE and PDM_TEST_ROUTER_DXF must name files");
+        return;
+    };
+    let mount_tool = std::env::var("PDM_TEST_ROUTER_MOUNT_TOOL").expect("mount end mill in the sheet template");
+    let cut_tool = std::env::var("PDM_TEST_ROUTER_CUT_TOOL").expect("cut-out tool in the sheet template");
+    let extension = std::env::var("PDM_TEST_ROUTER_EXTENSION").unwrap_or_else(|_| "nc".into());
+    let dir = tempfile::tempdir().unwrap();
+    let dxf = nest_in(dir.path(), &source, THICKNESS);
+    let config = AgentConfig::from_toml(&format!(
+        "[[connector]]\nid = \"camcraft\"\nkind = \"camcraft\"\n{cli}[connector.settings]\nstate_dir = \"{state}\"\n[connector.settings.sheet]\ntemplate = \"{template}\"\nzero = {{ x = \"min\", y = \"min\", z = \"min\" }}\nthrough_allowance_mm = 0.5\ncoolant = \"off\"\nhold = {{ default = \"vacuum\" }}\ncut_out = {{ ramp_angle = 3 }}\n",
+        cli = common::cli_line(),
+        state = toml(&dir.path().join("state")),
+        template = toml(&template),
+    )).unwrap();
+    let mut connector = CamCraftConnector::from_config(&config.connectors[0]);
+    let features = connector.call(Operation::CamSheetFeatures, &json!({"dxf": toml(&dxf)})).unwrap();
+    let chains = features["chains"].as_array().unwrap();
+    let on = |layer| chains.iter().filter(|c| c["layer"] == layer).map(|c| c["id"].clone()).collect::<Vec<_>>();
+    let job = dir.path().join("Router.camproj");
+    let built = connector.call(Operation::CamBuildSheetJob, &json!({"plan": {
+        "mode": "router_3_stage", "dxf": toml(&dxf), "job": toml(&job),
+        "operations": [
+            {"kind": "cut_out", "tool": cut_tool, "chains": on("OUTLINE")},
+            {"kind": "inside_cut_out", "tool": cut_tool, "chains": on("THROUGH")},
+            {"kind": "mount_holes", "tool": mount_tool, "chains": on("MOUNT")},
+        ],
+    }})).unwrap();
+    let programs = built["programs"].as_array().unwrap();
+    assert_eq!(programs.len(), 3);
+    assert!(built["setup_sheet"].as_str().unwrap().contains("mounting holes"));
+    for (n, (stage, suffix)) in programs.iter().zip(pdm_agent_core::cam::ROUTER_STAGES).enumerate() {
+        assert_eq!(stage["stage"], n + 1);
+        assert_eq!(stage["job"], toml(&dir.path().join(format!("Router-{suffix}.camproj"))));
+        assert_eq!(stage["sheet"], features["sheet"]);
+        let out = dir.path().join(format!("Router-{suffix}.{extension}"));
+        let receipt = connector.call(Operation::CamPost, &json!({"job": stage["job"], "out": toml(&out)})).unwrap();
+        assert_eq!(receipt["answer"]["verify"]["ok"], true, "{receipt}");
+        assert!(!std::fs::read(&out).unwrap().is_empty());
+    }
+}

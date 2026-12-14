@@ -586,24 +586,7 @@ pub fn cad_cli_update_disabled() -> bool {
 
 /// Latest SolidCraft release on GitHub (public; no token).
 pub async fn fetch_cad_cli_latest() -> Result<Release, Error> {
-    let url = format!("https://api.github.com/repos/{CAD_CLI_GITHUB}/releases/latest");
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(&url)
-        .header("User-Agent", "foundry-pdm")
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| Error::Network(e.to_string()))?;
-    let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(Error::NoReleases);
-    }
-    if !status.is_success() {
-        return Err(Error::Network(format!("HTTP {status} from {url}")));
-    }
-    let body = read_capped(resp, MAX_RELEASE_BYTES).await?;
-    parse_release(&body)
+    fetch_release(CAD_CLI_GITHUB, "latest").await
 }
 
 /// Standalone CLI tarball for this CPU.
@@ -691,28 +674,32 @@ fn install_file(from: &Path, to: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Download the latest GitHub SolidCraft CLI and install it at `dest` (and a
-/// `solvecraft-cli` alias beside it). Returns the release tag.
-pub async fn apply_cad_cli(dest: &Path) -> Result<String, Error> {
-    let rel = fetch_cad_cli_latest().await?;
+/// Download the SolidCraft CLI release `version` names from `repo` (upstream
+/// or a fork) and install it at `dest` (and a `solvecraft-cli` alias beside
+/// it), recording where it came from. Returns the release tag.
+pub async fn apply_cad_cli_for(dest: &Path, repo: &str, version: &str) -> Result<String, Error> {
+    static CLI_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = CLI_LOCK.lock().await;
+    let rel = fetch_release(repo, version).await?;
     let asset = cad_cli_linux_tarball(&rel).ok_or_else(|| {
-        Error::Parse(
-            "no standalone Linux CLI tar.gz for this architecture in the SolidCraft release".into(),
-        )
+        Error::Parse(format!(
+            "no standalone Linux CLI tar.gz for this architecture in the {repo} release"
+        ))
     })?;
     let url = asset
         .download_url()
         .ok_or_else(|| Error::Parse("release asset has no download URL".into()))?;
-    if !url.starts_with("https://github.com/tangency-labs/solidcraft/releases/download/") {
-        return Err(Error::Parse(
-            "refusing download URL outside GitHub SolidCraft releases".into(),
-        ));
+    let prefix = format!("https://github.com/{repo}/releases/download/");
+    if !url.starts_with(&prefix) {
+        return Err(Error::Parse(format!(
+            "refusing download URL outside GitHub {repo} releases"
+        )));
     }
     let bytes = download(url, CAD_CLI_MAX_DOWNLOAD_BYTES).await?;
     let dir = tempfile::tempdir()
         .map_err(|e| Error::Parse(format!("create CLI staging directory: {e}")))?;
     let extracted = extract_cad_cli(&bytes, dir.path())?;
-    let version = tokio::time::timeout(
+    let version_out = tokio::time::timeout(
         REQUEST_TIMEOUT,
         tokio::process::Command::new(&extracted)
             .arg("--version")
@@ -722,10 +709,10 @@ pub async fn apply_cad_cli(dest: &Path) -> Result<String, Error> {
     .await
     .map_err(|_| Error::Parse("staged SolidCraft CLI version check timed out".into()))?
     .map_err(|e| Error::Parse(format!("run staged SolidCraft CLI: {e}")))?;
-    if !version.status.success() {
+    if !version_out.status.success() {
         return Err(Error::Parse(format!(
             "staged SolidCraft CLI failed its version check: {}",
-            String::from_utf8_lossy(&version.stderr).trim()
+            String::from_utf8_lossy(&version_out.stderr).trim()
         )));
     }
     install_file(&extracted, dest)?;
@@ -734,34 +721,107 @@ pub async fn apply_cad_cli(dest: &Path) -> Result<String, Error> {
     if alias != dest && alias_src.is_file() {
         let _ = install_file(&alias_src, &alias);
     }
+    write_tool_info(
+        dest,
+        &ToolInfo {
+            channel: version.to_string(),
+            tag: rel.tag_name.clone(),
+            marker: tool_marker(version, &rel),
+            repo: repo.to_string(),
+        },
+    );
     Ok(rel.tag_name)
 }
 
-/// If GitHub has a newer SolidCraft CLI than `current` (e.g. `solidcraft-cli 0.27.1`), install it.
-pub async fn boot_cad_cli_update(current: &str, dest: &Path) {
-    if cad_cli_update_disabled() {
-        return;
+/// Download the latest GitHub SolidCraft CLI and install it at `dest`.
+pub async fn apply_cad_cli(dest: &Path) -> Result<String, Error> {
+    apply_cad_cli_for(dest, CAD_CLI_GITHUB, "latest").await
+}
+
+/// The version token of an installed binary (`<dest> --version`), `None`
+/// when the binary is missing or reports no recognizable version.
+pub async fn binary_version_of(dest: &Path) -> Option<String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new(dest).arg("--version").output(),
+    )
+    .await
+    .ok()
+    .and_then(|out| out.ok())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines().rev().find_map(|line| {
+        line.split_whitespace()
+            .find(|tok| parse_version(tok).is_some())
+            .map(str::to_string)
+    })
+}
+
+/// Make sure the CLI at `dest` satisfies `repo` + `version`, pulling the
+/// referenced release when it does not. An installed build with no info file
+/// (an image-baked one) is adopted as-is when it already is the referenced
+/// release, so a boot does not re-download what is there. Returns the release
+/// tag when it downloaded, `None` when satisfied.
+pub async fn ensure_cad_cli_for(
+    dest: &Path,
+    repo: &str,
+    version: &str,
+) -> Result<Option<String>, Error> {
+    if !dest.exists() {
+        return apply_cad_cli_for(dest, repo, version).await.map(Some);
     }
-    match fetch_cad_cli_latest().await {
-        Ok(rel) => {
-            let tag = rel.tag_name.trim_start_matches('v');
-            let local = current
-                .rsplit_once(' ')
-                .map(|(_, v)| v)
-                .unwrap_or(current)
-                .trim()
-                .trim_start_matches('v');
-            if !is_newer(tag, local) {
-                tracing::info!("SolidCraft CLI is current ({local})");
-                return;
-            }
-            tracing::info!("SolidCraft CLI {local} → {tag}; downloading from GitHub");
-            match apply_cad_cli(dest).await {
-                Ok(installed) => tracing::info!("SolidCraft CLI updated to {installed}"),
-                Err(e) => tracing::warn!("SolidCraft CLI update failed: {e}"),
-            }
+    let info = read_tool_info(dest);
+    if let Some(info) = &info
+        && info.repo == repo
+        && info.channel == version
+    {
+        let rel = fetch_release(repo, version).await?;
+        if info.marker == tool_marker(version, &rel) {
+            return Ok(None);
         }
-        Err(e) => tracing::debug!(%e, "SolidCraft CLI release check failed (boot continues)"),
+        return apply_cad_cli_for(dest, repo, version).await.map(Some);
+    }
+    let rel = fetch_release(repo, version).await?;
+    let tag = rel.tag_name.trim_start_matches('v').to_string();
+    // Adopting records the installed build as this repo's release: only when
+    // the build can really be that repo's (see [`may_adopt_installed`]) — a
+    // build recorded from another repo (a fork switch) is replaced, not
+    // adopted, and an image-baked one only when `repo` is the one the image
+    // bakes from.
+    let may_adopt = may_adopt_installed(info.as_ref().map(|i| i.repo.as_str()), repo, CAD_CLI_GITHUB);
+    let local = if may_adopt {
+        binary_version_of(dest).await
+    } else {
+        None
+    };
+    let adopt = may_adopt && match &local {
+        // At or above the newest release: keep it, record it.
+        Some(l) if version == "latest" => !is_newer(&tag, l),
+        // A pinned spec: only the very release it names.
+        Some(l) => cmp_versions(&tag, l) == Some(std::cmp::Ordering::Equal),
+        None => false,
+    };
+    if adopt {
+        write_tool_info(
+            dest,
+            &ToolInfo {
+                channel: version.to_string(),
+                tag: rel.tag_name.clone(),
+                marker: tool_marker(version, &rel),
+                repo: repo.to_string(),
+            },
+        );
+        return Ok(None);
+    }
+    apply_cad_cli_for(dest, repo, version).await.map(Some)
+}
+
+/// Keep the SolidCraft CLI at `dest` on `repo`'s release `version` names (the
+/// boot/interval check). Silent when satisfied; logs what it did otherwise.
+pub async fn boot_cad_cli_update_for(dest: &Path, repo: &str, version: &str) {
+    match ensure_cad_cli_for(dest, repo, version).await {
+        Ok(Some(tag)) => tracing::info!("SolidCraft CLI updated to {tag}"),
+        Ok(None) => tracing::debug!("SolidCraft CLI is current for {repo} {version}"),
+        Err(e) => tracing::warn!("SolidCraft CLI update failed: {e}"),
     }
 }
 
@@ -786,6 +846,10 @@ pub const DUTCHMAN_GITHUB: &str = "dutchman-cad/dutchman";
 /// upstream): `PDM_DUTCHMAN_REPO=owner/repo`. The image build (install-dutchman.sh)
 /// and the runtime updater read the same variable.
 pub const DUTCHMAN_REPO_ENV: &str = "PDM_DUTCHMAN_REPO";
+/// Overrides the release channel a host admin picked in the System panel for
+/// this deployment: `PDM_DUTCHMAN_CHANNEL=nightly` (or a tag). Read at boot;
+/// the saved setting applies where the variable is unset.
+pub const DUTCHMAN_CHANNEL_ENV: &str = "PDM_DUTCHMAN_CHANNEL";
 
 /// The release repo in effect: `PDM_DUTCHMAN_REPO` or the upstream default.
 pub fn dutchman_repo() -> String {
@@ -835,32 +899,7 @@ pub async fn fetch_dutchman_latest() -> Result<Release, Error> {
 /// A Dutchman release by tag: `latest` (newest stable) or an exact tag name
 /// (`nightly`, `v0.2.9`, `onshape-preview-2`, …).
 pub async fn fetch_dutchman_release(tag: &str) -> Result<Release, Error> {
-    let repo = dutchman_repo();
-    let url = if tag == "latest" {
-        format!("https://api.github.com/repos/{repo}/releases/latest")
-    } else {
-        format!(
-            "https://api.github.com/repos/{repo}/releases/tags/{}",
-            urlencoding(tag)
-        )
-    };
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(&url)
-        .header("User-Agent", "foundry-pdm")
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| Error::Network(e.to_string()))?;
-    let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(Error::NoReleases);
-    }
-    if !status.is_success() {
-        return Err(Error::Network(format!("HTTP {status} from {url}")));
-    }
-    let body = read_capped(resp, MAX_RELEASE_BYTES).await?;
-    parse_release(&body)
+    fetch_release(&dutchman_repo(), tag).await
 }
 
 /// Minimal percent-encoding for release tags (no query parsing involved).
@@ -907,19 +946,7 @@ pub fn dutchman_linux_tarball(rel: &Release) -> Option<&Asset> {
 /// The version token of the installed dutchman (`dutchman --version`), `None`
 /// when the binary is missing or reports no recognizable version.
 pub async fn dutchman_version_of(dest: &Path) -> Option<String> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::process::Command::new(dest).arg("--version").output(),
-    )
-    .await
-    .ok()
-    .and_then(|out| out.ok())?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines().rev().find_map(|line| {
-        line.split_whitespace()
-            .find(|tok| parse_version(tok).is_some())
-            .map(str::to_string)
-    })
+    binary_version_of(dest).await
 }
 
 /// The expected SHA-256 of a release tarball from its `.sha256` sidecar: the
@@ -966,12 +993,13 @@ pub fn extract_dutchman(bytes: &[u8], dest: &Path) -> Result<std::path::PathBuf,
     found.ok_or_else(|| Error::Parse("the .tar.gz contains no dutchman binary".into()))
 }
 
-/// What an installed Dutchman binary came from, recorded in the info file
-/// beside it. `marker` distinguishes builds of a channel: the tag for stable
+/// What an installed build came from, recorded in the info file beside it.
+/// `marker` distinguishes builds of a channel: the tag for stable
 /// and pinned releases, the release's `updated_at` for `nightly` (the tag never
-/// changes, the build does).
+/// changes, the build does). Every bundled tool's updater records one.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct DutchmanInfo {
+pub struct ToolInfo {
+    /// The version spec the install satisfies: `latest`, `nightly` or a tag.
     pub channel: String,
     pub tag: String,
     pub marker: String,
@@ -979,6 +1007,9 @@ pub struct DutchmanInfo {
     #[serde(default)]
     pub repo: String,
 }
+
+/// The Dutchman install record; every tool's updater writes the same shape.
+pub type DutchmanInfo = ToolInfo;
 
 /// The info file recording which release the binary at `dest` came from.
 pub fn dutchman_info_path(dest: &Path) -> std::path::PathBuf {
@@ -990,15 +1021,35 @@ pub fn dutchman_info_path(dest: &Path) -> std::path::PathBuf {
     dest.with_file_name(format!("{name}.info"))
 }
 
+/// The info file of a tool install, beside the binary (`<dest>.info`).
+pub fn tool_info_path(dest: &Path) -> std::path::PathBuf {
+    dutchman_info_path(dest)
+}
+
 pub fn read_dutchman_info(dest: &Path) -> Option<DutchmanInfo> {
     let bytes = std::fs::read(dutchman_info_path(dest)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
+/// The record of what the install at `dest` came from (repo, spec, marker).
+pub fn read_tool_info(dest: &Path) -> Option<ToolInfo> {
+    read_dutchman_info(dest)
+}
+
+/// Record what an install came from.
+pub fn write_tool_info(dest: &Path, info: &ToolInfo) {
+    if let Err(e) = std::fs::write(
+        dutchman_info_path(dest),
+        serde_json::to_vec(info).unwrap_or_else(|_| b"{}".to_vec()),
+    ) {
+        tracing::debug!(%e, "could not write the tool info file");
+    }
+}
+
 /// The marker that identifies the current build of a release for a channel:
 /// the tag for `latest`/pinned channels, the release's `updated_at` for
 /// `nightly` (whose tag is constant while its contents change daily).
-fn dutchman_marker(channel: &str, rel: &Release) -> String {
+fn tool_marker(channel: &str, rel: &Release) -> String {
     if channel == "nightly" {
         rel.updated_at
             .clone()
@@ -1008,13 +1059,283 @@ fn dutchman_marker(channel: &str, rel: &Release) -> String {
     }
 }
 
+// ── repo + version settings, shared by every tool updater ────────────────
+
+/// A release by repo and version spec: `latest` (newest stable) or an exact
+/// tag (`nightly`, `v0.2.9`, …), from any GitHub `owner/repo` (public; no
+/// token). The general form of every tool's release fetch. A tag is matched
+/// as the repo publishes it: a version stored without the repo's leading `v`
+/// (or with one the repo does not use) still finds its release — upstream
+/// tags are `v0.64.0` while a `--version` output reads `0.64.0`, so a pin
+/// written by an older server or by hand keeps working.
+pub async fn fetch_release(repo: &str, version: &str) -> Result<Release, Error> {
+    if version == "latest" {
+        return fetch_release_at(repo, "latest").await;
+    }
+    // The exact tag first, then the same tag with its leading `v` flipped.
+    let alt = match version.strip_prefix('v') {
+        Some(stripped) => stripped.to_string(),
+        None => format!("v{version}"),
+    };
+    for tag in [version, alt.as_str()].into_iter().filter(|t| !t.is_empty()) {
+        match fetch_release_at(repo, tag).await {
+            Ok(rel) => return Ok(rel),
+            Err(Error::NoReleases) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::NoReleases)
+}
+
+async fn fetch_release_at(repo: &str, version: &str) -> Result<Release, Error> {
+    let url = if version == "latest" {
+        format!("https://api.github.com/repos/{repo}/releases/latest")
+    } else {
+        format!(
+            "https://api.github.com/repos/{repo}/releases/tags/{}",
+            urlencoding(version)
+        )
+    };
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(&url)
+        .header("User-Agent", "foundry-pdm")
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| Error::Network(e.to_string()))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err(Error::NoReleases);
+    }
+    if !status.is_success() {
+        return Err(Error::Network(format!("HTTP {status} from {url}")));
+    }
+    let body = read_capped(resp, MAX_RELEASE_BYTES).await?;
+    parse_release(&body)
+}
+
+/// The repo in effect for a tool: the deployment env var when it is set (it
+/// wins over the saved setting), else the saved setting, else the upstream
+/// default. Pure, so the env override is testable without touching the
+/// process environment.
+pub fn repo_in_effect(env_value: Option<&str>, setting: &str, default: &str) -> String {
+    let chosen = env_value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(setting)
+        .trim();
+    if chosen.is_empty() {
+        default.to_string()
+    } else {
+        chosen.to_string()
+    }
+}
+
+/// The version spec in effect for a tool: the deployment env var when it is
+/// set (it wins over the saved setting), else the saved version.
+pub fn version_in_effect(env_value: Option<&str>, setting: &str) -> String {
+    let chosen = env_value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(setting)
+        .trim();
+    if chosen.is_empty() {
+        "latest".to_string()
+    } else {
+        chosen.to_string()
+    }
+}
+
+/// Whether a tool's update loop should do anything for this deployment: the
+/// env opt-out (`PDM_CLI_UPDATE` and friends) skips it entirely, a tool the
+/// settings turn off idles (the loop keeps polling, so turning it back on
+/// needs no restart), and only a running loop downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolLoop {
+    /// The env opt-out is set: no check, no download, ever.
+    Skip,
+    /// The settings turn the tool off: the loop runs but does nothing until
+    /// a host admin turns it back on.
+    Idle,
+    /// Check and update.
+    Run,
+}
+
+pub fn tool_loop(env_disabled: bool, setting_enabled: bool) -> ToolLoop {
+    if env_disabled {
+        ToolLoop::Skip
+    } else if setting_enabled {
+        ToolLoop::Run
+    } else {
+        ToolLoop::Idle
+    }
+}
+
+/// Whether an installed build may be adopted into `repo`'s record without
+/// downloading: a build whose record names another repo is not that repo's
+/// build — a fork publishing the same tag must not keep the other repo's
+/// binary — and an unrecorded build (one the image baked) only where `repo`
+/// is the repo the image bakes from (`baked_repo`).
+pub fn may_adopt_installed(recorded_repo: Option<&str>, repo: &str, baked_repo: &str) -> bool {
+    match recorded_repo {
+        Some(recorded) => recorded == repo,
+        None => repo == baked_repo,
+    }
+}
+
+/// Whether a release carries the asset the tool needs for this server's
+/// platform and architecture — the check that refuses a fork without a
+/// Linux tarball with a clear message instead of installing the wrong asset.
+pub fn release_has_tool_asset(tool: &str, rel: &Release) -> bool {
+    match tool {
+        "cad-cli" => cad_cli_linux_tarball(rel).is_some(),
+        "solidcraft-web" => sc_web_zip_asset(rel).is_some(),
+        "dutchman" => dutchman_linux_tarball(rel).is_some(),
+        "pdfcraft" | "cadcraft" => craft_web_asset(tool, rel).is_some(),
+        _ => false,
+    }
+}
+
+/// The version menu for a tool's repo, like the Dutchman channel menu for any
+/// repo: `latest`, `nightly` when the repo publishes one, and the recent
+/// release tags — each only when that release carries the asset the tool
+/// needs for this platform/architecture. A repo whose releases carry nothing
+/// usable is an error with a clear message (see [`release_has_tool_asset`]).
+pub async fn tool_versions(tool: &str, repo: &str) -> Result<Vec<(String, String)>, Error> {
+    let client = reqwest::Client::new();
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
+    let resp = client
+        .get(&url)
+        .header("User-Agent", "foundry-pdm")
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| Error::Network(e.to_string()))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err(Error::Parse(format!("repository {repo} not found on GitHub")));
+    }
+    if !status.is_success() {
+        return Err(Error::Network(format!("HTTP {status} from {url}")));
+    }
+    let body = read_capped(resp, MAX_RELEASE_BYTES).await?;
+    let releases: Vec<Release> =
+        serde_json::from_slice(&body).map_err(|e| Error::Parse(format!("release list: {e}")))?;
+    let mut options: Vec<(String, String)> = Vec::new();
+    let mut stable: Vec<&Release> = Vec::new();
+    for rel in &releases {
+        let usable = release_has_tool_asset(tool, rel);
+        if rel.prerelease && rel.tag_name == "nightly" && usable {
+            let date = rel
+                .name
+                .as_deref()
+                .and_then(|n| n.rsplit(' ').next())
+                .unwrap_or("");
+            options.push((
+                "nightly".into(),
+                format!("Nightly {date} (includes unreleased work)"),
+            ));
+        } else if rel.prerelease && rel.tag_name.starts_with("onshape-preview") && usable {
+            options.push((
+                rel.tag_name.clone(),
+                rel.name.clone().unwrap_or_else(|| rel.tag_name.clone()),
+            ));
+        } else if !rel.prerelease {
+            stable.push(rel);
+        }
+    }
+    if let Some(latest) = stable
+        .iter()
+        .find(|rel| release_has_tool_asset(tool, rel))
+    {
+        options.insert(
+            0,
+            (
+                "latest".into(),
+                format!(
+                    "Latest stable ({})",
+                    latest.tag_name.trim_start_matches('v')
+                ),
+            ),
+        );
+    }
+    // Recent stable tags for pinning (newest first), after the channels above.
+    for rel in stable.iter().take(10).filter(|rel| release_has_tool_asset(tool, rel)).skip(1).take(5) {
+        options.push((
+            rel.tag_name.clone(),
+            format!("Pinned {}", rel.tag_name.trim_start_matches('v')),
+        ));
+    }
+    if options.is_empty() {
+        return Err(Error::Parse(format!(
+            "no release of {repo} carries the asset {tool} needs for this platform/architecture"
+        )));
+    }
+    Ok(options)
+}
+
+/// Check a repo before saving it as a tool's repository: it must exist on
+/// GitHub and have published at least one release.
+pub async fn check_tool_repo(repo: &str) -> Result<(), Error> {
+    let client = reqwest::Client::new();
+    let url = format!("https://api.github.com/repos/{repo}");
+    let resp = client
+        .get(&url)
+        .header("User-Agent", "foundry-pdm")
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| Error::Network(e.to_string()))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(Error::Parse(format!("repository {repo} not found on GitHub")));
+    }
+    if !resp.status().is_success() {
+        return Err(Error::Network(format!("HTTP {} from {url}", resp.status())));
+    }
+    let rels_url = format!("https://api.github.com/repos/{repo}/releases?per_page=1");
+    let resp = client
+        .get(&rels_url)
+        .header("User-Agent", "foundry-pdm")
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| Error::Network(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(Error::Network(format!("HTTP {} from {rels_url}", resp.status())));
+    }
+    let body = read_capped(resp, MAX_RELEASE_BYTES).await?;
+    let releases: Vec<Release> =
+        serde_json::from_slice(&body).map_err(|e| Error::Parse(format!("release list: {e}")))?;
+    if releases.is_empty() {
+        return Err(Error::Parse(format!(
+            "repository {repo} has no releases yet"
+        )));
+    }
+    Ok(())
+}
+
 /// Download a Dutchman release (verified against its `.sha256` sidecar) and
 /// install its `dutchman` binary at `dest`, recording where it came from.
 /// `tag` is the release to install; `channel` the settings channel it satisfies.
 pub async fn apply_dutchman_tag(dest: &Path, tag: &str, channel: &str) -> Result<Release, Error> {
+    apply_dutchman_tag_for(dest, &dutchman_repo(), tag, channel).await
+}
+
+/// Download the release `tag` of `repo` (verified against its `.sha256`
+/// sidecar) and install its `dutchman` binary at `dest`, recording where it
+/// came from. `channel` the settings channel it satisfies. The installed
+/// build is only replaced once the new one has downloaded and checked out —
+/// a failed download leaves the old build in place.
+pub async fn apply_dutchman_tag_for(
+    dest: &Path,
+    repo: &str,
+    tag: &str,
+    channel: &str,
+) -> Result<Release, Error> {
     static DUTCHMAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = DUTCHMAN_LOCK.lock().await;
-    let rel = fetch_dutchman_release(tag).await?;
+    let rel = fetch_release(repo, tag).await?;
     let asset = dutchman_linux_tarball(&rel).ok_or_else(|| {
         Error::Parse("no linux tar.gz for this architecture in the Dutchman release".into())
     })?;
@@ -1022,11 +1343,11 @@ pub async fn apply_dutchman_tag(dest: &Path, tag: &str, channel: &str) -> Result
         .download_url()
         .ok_or_else(|| Error::Parse("release asset has no download URL".into()))?
         .to_string();
-    let prefix = format!("https://github.com/{}/releases/download/", dutchman_repo());
+    let prefix = format!("https://github.com/{repo}/releases/download/");
     if !url.starts_with(&prefix) {
-        return Err(Error::Parse(
-            "refusing download URL outside GitHub Dutchman releases".into(),
-        ));
+        return Err(Error::Parse(format!(
+            "refusing download URL outside GitHub {repo} releases"
+        )));
     }
     let sidecar = download(&format!("{url}.sha256"), 16 * 1024).await?;
     let want = dutchman_sidecar_sha(&sidecar)
@@ -1042,18 +1363,15 @@ pub async fn apply_dutchman_tag(dest: &Path, tag: &str, channel: &str) -> Result
     let extracted = extract_dutchman(&bytes, &dir)?;
     install_file(&extracted, dest)?;
     let _ = std::fs::remove_dir_all(&dir);
-    let info = DutchmanInfo {
-        channel: channel.to_string(),
-        tag: rel.tag_name.clone(),
-        marker: dutchman_marker(channel, &rel),
-        repo: dutchman_repo(),
-    };
-    if let Err(e) = std::fs::write(
-        dutchman_info_path(dest),
-        serde_json::to_vec(&info).unwrap_or_else(|_| b"{}".to_vec()),
-    ) {
-        tracing::debug!(%e, "could not write the Dutchman info file");
-    }
+    write_tool_info(
+        dest,
+        &ToolInfo {
+            channel: channel.to_string(),
+            tag: rel.tag_name.clone(),
+            marker: tool_marker(channel, &rel),
+            repo: repo.to_string(),
+        },
+    );
     Ok(rel)
 }
 
@@ -1063,33 +1381,37 @@ pub async fn apply_dutchman(dest: &Path) -> Result<String, Error> {
     Ok(rel.tag_name)
 }
 
-/// Whether the installed binary satisfies `channel`: the info file's channel and
-/// marker match the newest release of that channel.
-async fn dutchman_satisfied(dest: &Path, channel: &str) -> Result<bool, Error> {
+/// Whether the installed binary satisfies `repo` + `channel`: the info file's
+/// repo and channel match, and its marker matches the newest release of that
+/// channel.
+async fn dutchman_satisfied_for(dest: &Path, repo: &str, channel: &str) -> Result<bool, Error> {
     let info = match read_dutchman_info(dest) {
         Some(i) => i,
         None => return Ok(false),
     };
-    if info.channel != channel {
+    if info.repo != repo || info.channel != channel {
         return Ok(false);
     }
-    let rel = if channel == "latest" {
-        fetch_dutchman_latest().await?
-    } else {
-        fetch_dutchman_release(channel).await?
-    };
-    Ok(info.marker == dutchman_marker(channel, &rel))
+    let rel = fetch_release(repo, channel).await?;
+    Ok(info.marker == tool_marker(channel, &rel))
 }
 
 /// Make sure the dutchman binary at `dest` satisfies `channel`, pulling the
-/// referenced release when it does not (the worker's on-demand install). Returns
-/// the release tag when it downloaded, `None` when satisfied or updates are
-/// disabled.
+/// referenced release when it does not (the worker's on-demand install).
+/// Returns the release tag when it downloaded, `None` when satisfied.
 pub async fn ensure_dutchman_for(dest: &Path, channel: &str) -> Result<Option<String>, Error> {
-    if dutchman_update_disabled() {
-        return Ok(None);
-    }
-    if dest.exists() && dutchman_satisfied(dest, channel).await.unwrap_or(false) {
+    ensure_dutchman_for_repo(dest, &dutchman_repo(), channel).await
+}
+
+/// Make sure the dutchman binary at `dest` satisfies `repo` + `channel`,
+/// pulling the referenced release when it does not. Returns the release tag
+/// when it downloaded, `None` when satisfied.
+pub async fn ensure_dutchman_for_repo(
+    dest: &Path,
+    repo: &str,
+    channel: &str,
+) -> Result<Option<String>, Error> {
+    if dest.exists() && dutchman_satisfied_for(dest, repo, channel).await.unwrap_or(false) {
         return Ok(None);
     }
     let tag = if channel == "latest" {
@@ -1097,7 +1419,7 @@ pub async fn ensure_dutchman_for(dest: &Path, channel: &str) -> Result<Option<St
     } else {
         channel.to_string()
     };
-    let rel = apply_dutchman_tag(dest, &tag, channel).await?;
+    let rel = apply_dutchman_tag_for(dest, repo, &tag, channel).await?;
     tracing::info!(channel, tag = %rel.tag_name, "installed the referenced Dutchman release");
     Ok(Some(rel.tag_name))
 }
@@ -1106,9 +1428,6 @@ pub async fn ensure_dutchman_for(dest: &Path, channel: &str) -> Result<Option<St
 /// boot/interval check). Silent when satisfied; a missing binary installs the
 /// referenced release.
 pub async fn boot_dutchman_update(dest: &Path, channel: &str) {
-    if dutchman_update_disabled() {
-        return;
-    }
     match ensure_dutchman_for(dest, channel).await {
         Ok(Some(tag)) => tracing::info!(channel, "Dutchman updated to {tag}"),
         Ok(None) => tracing::debug!(channel, "Dutchman is current for the channel"),
@@ -1116,70 +1435,19 @@ pub async fn boot_dutchman_update(dest: &Path, channel: &str) {
     }
 }
 
-/// The System-panel channel menu: `latest`, `nightly`, the onshape-preview
-/// builds, and the recent stable tags.
-pub async fn dutchman_channels() -> Result<Vec<(String, String)>, Error> {
-    let client = reqwest::Client::new();
-    let url = format!(
-        "https://api.github.com/repos/{}/releases?per_page=20",
-        dutchman_repo()
-    );
-    let resp = client
-        .get(&url)
-        .header("User-Agent", "foundry-pdm")
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| Error::Network(e.to_string()))?;
-    if !resp.status().is_success() {
-        return Err(Error::Network(format!("HTTP {} from {url}", resp.status())));
+/// Install or update the Dutchman binary at `dest` to satisfy `repo` +
+/// `channel` (the boot/interval check). Silent when satisfied; a missing
+/// binary installs the referenced release.
+pub async fn boot_dutchman_update_for(dest: &Path, repo: &str, channel: &str) {
+    match ensure_dutchman_for_repo(dest, repo, channel).await {
+        Ok(Some(tag)) => tracing::info!(channel, "Dutchman updated to {tag}"),
+        Ok(None) => tracing::debug!(channel, "Dutchman is current for the channel"),
+        Err(e) => tracing::warn!(channel, "Dutchman update failed: {e}"),
     }
-    let body = read_capped(resp, MAX_RELEASE_BYTES).await?;
-    let releases: Vec<Release> =
-        serde_json::from_slice(&body).map_err(|e| Error::Parse(format!("release list: {e}")))?;
-    let mut options: Vec<(String, String)> = Vec::new();
-    let mut stable: Vec<&Release> = Vec::new();
-    for rel in &releases {
-        if rel.prerelease && rel.tag_name == "nightly" {
-            let date = rel
-                .name
-                .as_deref()
-                .and_then(|n| n.rsplit(' ').next())
-                .unwrap_or("");
-            options.push((
-                "nightly".into(),
-                format!("Nightly {date} (includes unreleased work)"),
-            ));
-        } else if rel.prerelease && rel.tag_name.starts_with("onshape-preview") {
-            options.push((
-                rel.tag_name.clone(),
-                rel.name.clone().unwrap_or_else(|| rel.tag_name.clone()),
-            ));
-        } else if !rel.prerelease {
-            stable.push(rel);
-        }
-    }
-    if let Some(latest) = stable.first() {
-        options.insert(
-            0,
-            (
-                "latest".into(),
-                format!(
-                    "Latest stable ({})",
-                    latest.tag_name.trim_start_matches('v')
-                ),
-            ),
-        );
-    }
-    // Recent stable tags for pinning (newest first), after the channels above.
-    for rel in stable.iter().skip(1).take(5) {
-        options.push((
-            rel.tag_name.clone(),
-            format!("Pinned {}", rel.tag_name.trim_start_matches('v')),
-        ));
-    }
-    Ok(options)
 }
+
+// The System-panel version menu for any repo is `tool_versions` (see above);
+// the Dutchman-specific `dutchman_channels` it replaces is gone.
 
 // ── SolidCraft web build (the "Edit in SolidCraft web" app bundled in the
 //    portal image, installed under <portal>/editors/solidcraft/) ────────────
@@ -1410,13 +1678,43 @@ fn install_web_build(
     Ok(())
 }
 
-/// Download the latest GitHub SolidCraft release's web build (verified against
-/// the release's `SHA256SUMS.txt`) and install it at `dest` in place. Returns
-/// the installed tag.
-pub async fn apply_solidcraft_web(dest: &Path) -> Result<String, Error> {
+/// The info file of a SolidCraft web build install, inside the build
+/// directory (the release zip carries no record of where it came from).
+pub fn scweb_info_path(dir: &Path) -> std::path::PathBuf {
+    dir.join(".pdm-web-info")
+}
+
+pub fn read_scweb_info(dir: &Path) -> Option<ToolInfo> {
+    let bytes = std::fs::read(scweb_info_path(dir)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_scweb_info(dir: &Path, repo: &str, channel: &str, rel: &Release) {
+    let info = ToolInfo {
+        channel: channel.to_string(),
+        tag: rel.tag_name.clone(),
+        marker: tool_marker(channel, rel),
+        repo: repo.to_string(),
+    };
+    if let Err(e) = std::fs::write(
+        scweb_info_path(dir),
+        serde_json::to_vec(&info).unwrap_or_else(|_| b"{}".to_vec()),
+    ) {
+        tracing::debug!(%e, "could not write the SolidCraft web info file");
+    }
+}
+
+/// Download the SolidCraft release `version` names from `repo`'s web build
+/// (verified against the release's `SHA256SUMS.txt`) and install it at `dest`
+/// in place. Returns the installed tag.
+pub async fn apply_solidcraft_web_for(
+    dest: &Path,
+    repo: &str,
+    version: &str,
+) -> Result<String, Error> {
     static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = UPDATE_LOCK.lock().await;
-    let rel = fetch_cad_cli_latest().await?;
+    let rel = fetch_release(repo, version).await?;
     let tag = rel.tag_name.trim_start_matches('v').to_string();
     if parse_version(&tag).is_none() {
         return Err(Error::Parse(format!("release tag {tag} is not a version")));
@@ -1433,10 +1731,11 @@ pub async fn apply_solidcraft_web(dest: &Path) -> Result<String, Error> {
     let url = asset
         .download_url()
         .ok_or_else(|| Error::Parse("release asset has no download URL".into()))?;
-    if !url.starts_with("https://github.com/tangency-labs/solidcraft/releases/download/") {
-        return Err(Error::Parse(
-            "refusing download URL outside GitHub SolidCraft releases".into(),
-        ));
+    let prefix = format!("https://github.com/{repo}/releases/download/");
+    if !url.starts_with(&prefix) {
+        return Err(Error::Parse(format!(
+            "refusing download URL outside GitHub {repo} releases"
+        )));
     }
     let Some(base) = url.rfind('/') else {
         return Err(Error::Parse("cannot derive the SHA256SUMS.txt URL".into()));
@@ -1470,33 +1769,72 @@ pub async fn apply_solidcraft_web(dest: &Path) -> Result<String, Error> {
         }
         return Err(e);
     }
+    write_scweb_info(dest, repo, version, &rel);
     Ok(tag)
+}
+
+/// Download the latest GitHub SolidCraft release's web build and install it
+/// at `dest` in place. Returns the installed tag.
+pub async fn apply_solidcraft_web(dest: &Path) -> Result<String, Error> {
+    apply_solidcraft_web_for(dest, CAD_CLI_GITHUB, "latest").await
+}
+
+/// Make sure the web build at `dest` satisfies `repo` + `version`, pulling
+/// the referenced release when it does not. An installed build with no info
+/// file (an image-baked one) is adopted as-is when its `build.json` already
+/// is the referenced release. Returns the release tag when it downloaded,
+/// `None` when satisfied.
+pub async fn ensure_solidcraft_web_for(
+    dest: &Path,
+    repo: &str,
+    version: &str,
+) -> Result<Option<String>, Error> {
+    if !dest.is_dir() {
+        return apply_solidcraft_web_for(dest, repo, version).await.map(Some);
+    }
+    let rel = fetch_release(repo, version).await?;
+    let tag = rel.tag_name.trim_start_matches('v').to_string();
+    let info = read_scweb_info(dest);
+    if let Some(info) = &info
+        && info.repo == repo
+        && info.channel == version
+        && installed_solidcraft_web_version(dest).as_deref() == Some(tag.as_str())
+    {
+        return Ok(None);
+    }
+    // No record, or another repo/spec: adopt the build already there when it
+    // can really be this repo's build (see [`may_adopt_installed`]) — a build
+    // recorded from another repo (a fork switch) is replaced, not adopted —
+    // so a boot does not re-download the image-baked one.
+    let may_adopt =
+        may_adopt_installed(info.as_ref().map(|i| i.repo.as_str()), repo, CAD_CLI_GITHUB);
+    let adopt = may_adopt && match installed_solidcraft_web_version(dest).as_deref() {
+        // At or above the newest release: keep it, record it.
+        Some(cur) if version == "latest" => !is_newer(&tag, cur),
+        // A pinned spec: only the very release it names.
+        Some(cur) => cmp_versions(&tag, cur) == Some(std::cmp::Ordering::Equal),
+        None => false,
+    };
+    if adopt {
+        write_scweb_info(dest, repo, version, &rel);
+        return Ok(None);
+    }
+    apply_solidcraft_web_for(dest, repo, version).await.map(Some)
 }
 
 /// If GitHub has a newer SolidCraft web build than the installed one, install
 /// it (the mirror of the CAD CLI boot update).
 pub async fn boot_solidcraft_web_update(dest: &Path) {
-    if sc_web_update_disabled() {
-        return;
-    }
-    let Some(current) = installed_solidcraft_web_version(dest) else {
-        tracing::debug!("SolidCraft web check skipped: no installed build at {dest:?}");
-        return;
-    };
-    match fetch_cad_cli_latest().await {
-        Ok(rel) => {
-            let tag = rel.tag_name.trim_start_matches('v').to_string();
-            if !is_newer(&tag, &current) {
-                tracing::info!("SolidCraft web build is current ({current})");
-                return;
-            }
-            tracing::info!("SolidCraft web build {current} → {tag}; downloading from GitHub");
-            match apply_solidcraft_web(dest).await {
-                Ok(installed) => tracing::info!("SolidCraft web build updated to {installed}"),
-                Err(e) => tracing::warn!("SolidCraft web build update failed: {e}"),
-            }
-        }
-        Err(e) => tracing::debug!(%e, "SolidCraft web release check failed (boot continues)"),
+    boot_solidcraft_web_update_for(dest, CAD_CLI_GITHUB, "latest").await
+}
+
+/// Keep the web build at `dest` on `repo`'s release `version` names (the
+/// boot/interval check). Silent when satisfied; logs what it did otherwise.
+pub async fn boot_solidcraft_web_update_for(dest: &Path, repo: &str, version: &str) {
+    match ensure_solidcraft_web_for(dest, repo, version).await {
+        Ok(Some(tag)) => tracing::info!("SolidCraft web build updated to {tag}"),
+        Ok(None) => tracing::debug!("SolidCraft web build is current for {repo} {version}"),
+        Err(e) => tracing::warn!("SolidCraft web build update failed: {e}"),
     }
 }
 
@@ -1562,6 +1900,13 @@ pub struct CraftInfo {
     pub version: String,
     pub tag: String,
     pub sha256: String,
+    /// The release repo and version spec the build came from; empty in records
+    /// written before the per-tool settings existed (they read as upstream +
+    /// `latest`, so the first check moves them onto the settings).
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub channel: String,
 }
 
 pub fn craft_info_path(dir: &Path) -> std::path::PathBuf {
@@ -1582,24 +1927,7 @@ pub fn installed_craft_version(dir: &Path) -> Option<String> {
 
 /// Latest Craft editor release on GitHub (public; no token).
 pub async fn fetch_craft_latest(app: &str) -> Result<Release, Error> {
-    let url = format!("https://api.github.com/repos/{CRAFT_GITHUB}/{app}/releases/latest");
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(&url)
-        .header("User-Agent", "foundry-pdm")
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| Error::Network(e.to_string()))?;
-    let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(Error::NoReleases);
-    }
-    if !status.is_success() {
-        return Err(Error::Network(format!("HTTP {status} from {url}")));
-    }
-    let body = read_capped(resp, MAX_RELEASE_BYTES).await?;
-    parse_release(&body)
+    fetch_release(&craft_repo(app), "latest").await
 }
 
 /// The release asset that carries the editor's web build:
@@ -1637,13 +1965,18 @@ pub fn extract_craft_zip(bytes: &[u8], app: &str, tag: &str, work: &Path) -> Res
     extract_web_zip_root(bytes, &format!("{app}-web-{tag}"), work, false)
 }
 
-/// Download the newest Craft editor release's web build (verified against the
-/// release's `SHA256SUMS.txt`) and install it at `dest` in place. Returns the
-/// installed version.
-pub async fn apply_craft_editor(app: &str, dest: &Path) -> Result<String, Error> {
+/// Download the Craft editor release `version` names from `repo`'s web build
+/// (verified against the release's `SHA256SUMS.txt`) and install it at `dest`
+/// in place. Returns the installed version.
+pub async fn apply_craft_editor_for(
+    app: &str,
+    dest: &Path,
+    repo: &str,
+    version: &str,
+) -> Result<String, Error> {
     static CRAFT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = CRAFT_LOCK.lock().await;
-    let rel = fetch_craft_latest(app).await?;
+    let rel = fetch_release(repo, version).await?;
     let tag = rel.tag_name.trim_start_matches('v').to_string();
     if parse_version(&tag).is_none() {
         return Err(Error::Parse(format!("release tag {tag} is not a version")));
@@ -1660,12 +1993,11 @@ pub async fn apply_craft_editor(app: &str, dest: &Path) -> Result<String, Error>
     let url = asset
         .download_url()
         .ok_or_else(|| Error::Parse("release asset has no download URL".into()))?;
-    if !url.starts_with(&format!(
-        "https://github.com/{CRAFT_GITHUB}/{app}/releases/download/"
-    )) {
-        return Err(Error::Parse(
-            "refusing download URL outside the Craft editor's GitHub releases".into(),
-        ));
+    let prefix = format!("https://github.com/{repo}/releases/download/");
+    if !url.starts_with(&prefix) {
+        return Err(Error::Parse(format!(
+            "refusing download URL outside the {app} editor's GitHub releases"
+        )));
     }
     let Some(base) = url.rfind('/') else {
         return Err(Error::Parse("cannot derive the SHA256SUMS.txt URL".into()));
@@ -1703,6 +2035,8 @@ pub async fn apply_craft_editor(app: &str, dest: &Path) -> Result<String, Error>
         version: tag.clone(),
         tag: rel.tag_name.clone(),
         sha256: got,
+        repo: repo.to_string(),
+        channel: version.to_string(),
     };
     if let Err(e) = std::fs::write(
         craft_info_path(dest),
@@ -1713,35 +2047,51 @@ pub async fn apply_craft_editor(app: &str, dest: &Path) -> Result<String, Error>
     Ok(tag)
 }
 
+/// Download the newest Craft editor release's web build and install it at
+/// `dest` in place. Returns the installed version.
+pub async fn apply_craft_editor(app: &str, dest: &Path) -> Result<String, Error> {
+    apply_craft_editor_for(app, dest, &craft_repo(app), "latest").await
+}
+
+/// Make sure the Craft editor at `dest` satisfies `repo` + `version`, pulling
+/// the referenced release when it does not. An install with no info file (an
+/// image-baked build) is treated as stale and replaced by the referenced
+/// release, as before. Returns the release tag when it downloaded, `None`
+/// when satisfied.
+pub async fn ensure_craft_for(
+    app: &str,
+    dest: &Path,
+    repo: &str,
+    version: &str,
+) -> Result<Option<String>, Error> {
+    if let Some(info) = read_craft_info(dest)
+        && info.repo == repo
+        && info.channel == version
+    {
+        let rel = fetch_release(repo, version).await?;
+        let tag = rel.tag_name.trim_start_matches('v').to_string();
+        if info.version == tag {
+            return Ok(None);
+        }
+    }
+    let tag = apply_craft_editor_for(app, dest, repo, version).await?;
+    Ok(Some(tag))
+}
+
 /// If GitHub has a newer Craft editor build than the installed one, install
 /// it. An image-baked build without an info file is treated as stale and is
 /// replaced by the newest release on the first check.
 pub async fn boot_craft_update(app: &str, dest: &Path) {
-    if craft_update_disabled() {
-        return;
-    }
-    let Some(current) = installed_craft_version(dest) else {
-        tracing::info!("{app} has no version marker; installing the newest release");
-        match apply_craft_editor(app, dest).await {
-            Ok(installed) => tracing::info!("{app} updated to {installed}"),
-            Err(e) => tracing::warn!("{app} update failed: {e}"),
-        }
-        return;
-    };
-    match fetch_craft_latest(app).await {
-        Ok(rel) => {
-            let tag = rel.tag_name.trim_start_matches('v').to_string();
-            if !is_newer(&tag, &current) {
-                tracing::info!("{app} is current ({current})");
-                return;
-            }
-            tracing::info!("{app} {current} → {tag}; downloading from GitHub");
-            match apply_craft_editor(app, dest).await {
-                Ok(installed) => tracing::info!("{app} updated to {installed}"),
-                Err(e) => tracing::warn!("{app} update failed: {e}"),
-            }
-        }
-        Err(e) => tracing::debug!(%e, "{app} release check failed (boot continues)"),
+    boot_craft_update_for(app, dest, &craft_repo(app), "latest").await
+}
+
+/// Keep the Craft editor at `dest` on `repo`'s release `version` names (the
+/// boot/interval check). Silent when satisfied; logs what it did otherwise.
+pub async fn boot_craft_update_for(app: &str, dest: &Path, repo: &str, version: &str) {
+    match ensure_craft_for(app, dest, repo, version).await {
+        Ok(Some(tag)) => tracing::info!("{app} updated to {tag}"),
+        Ok(None) => tracing::debug!("{app} is current for {repo} {version}"),
+        Err(e) => tracing::warn!("{app} update failed: {e}"),
     }
 }
 
@@ -2341,10 +2691,18 @@ mod tests {
             version: "0.22.0".into(),
             tag: "v0.22.0".into(),
             sha256: "a".repeat(64),
+            repo: "storytold/pdfcraft".into(),
+            channel: "latest".into(),
         };
         std::fs::write(craft_info_path(dir.path()), serde_json::to_vec(&info).unwrap()).unwrap();
         assert_eq!(read_craft_info(dir.path()), Some(info.clone()));
         assert_eq!(installed_craft_version(dir.path()), Some("0.22.0".to_string()));
+        // A record from before the per-tool settings reads as upstream + latest.
+        let old: CraftInfo = serde_json::from_str(
+            r#"{"version":"0.15.0","tag":"v0.15.0","sha256":"b"}"#,
+        ).unwrap();
+        assert_eq!(old.repo, "");
+        assert_eq!(old.channel, "");
         // A directory without the marker (an image-baked build) reads as unknown.
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(installed_craft_version(empty.path()), None);
@@ -2481,19 +2839,19 @@ mod tests {
     }
 
     #[test]
-    fn dutchman_marker_tracks_the_channel_build() {
+    fn tool_marker_tracks_the_channel_build() {
         let mut rel = Release {
             tag_name: "v0.2.9".into(),
             ..Default::default()
         };
-        assert_eq!(dutchman_marker("latest", &rel), "v0.2.9");
-        assert_eq!(dutchman_marker("onshape-preview-2", &rel), "v0.2.9");
+        assert_eq!(tool_marker("latest", &rel), "v0.2.9");
+        assert_eq!(tool_marker("onshape-preview-2", &rel), "v0.2.9");
         // A rolling tag is identified by its last update, not its constant tag.
         rel.tag_name = "nightly".into();
         rel.updated_at = Some("2026-11-15T14:39:31Z".into());
-        assert_eq!(dutchman_marker("nightly", &rel), "2026-11-15T14:39:31Z");
+        assert_eq!(tool_marker("nightly", &rel), "2026-11-15T14:39:31Z");
         rel.updated_at = Some("2026-11-16T08:00:00Z".into());
-        assert_ne!(dutchman_marker("nightly", &rel), "2026-11-15T14:39:31Z");
+        assert_ne!(tool_marker("nightly", &rel), "2026-11-15T14:39:31Z");
     }
 
     #[test]
@@ -2564,6 +2922,120 @@ mod tests {
         }
         let bytes = gz.finish().unwrap();
         assert!(extract_dutchman(&bytes, dir.path()).is_err());
+    }
+
+    // ── per-tool settings: repo, version, loop gate ─────────────────────
+
+    #[test]
+    fn env_repo_wins_over_the_setting_and_the_default() {
+        // The deployment env var wins, even over a saved setting.
+        assert_eq!(
+            repo_in_effect(Some("fork/pdm"), "saved/repo", "upstream/repo"),
+            "fork/pdm"
+        );
+        // Blank env values do not count as set.
+        assert_eq!(
+            repo_in_effect(Some("  "), "saved/repo", "upstream/repo"),
+            "saved/repo"
+        );
+        assert_eq!(repo_in_effect(None, "saved/repo", "upstream/repo"), "saved/repo");
+        // No setting either: the upstream default.
+        assert_eq!(repo_in_effect(None, "", "upstream/repo"), "upstream/repo");
+        assert_eq!(repo_in_effect(None, "  ", "upstream/repo"), "upstream/repo");
+    }
+
+    #[test]
+    fn env_version_wins_over_the_setting() {
+        assert_eq!(version_in_effect(Some("nightly"), "v0.2.9"), "nightly");
+        assert_eq!(version_in_effect(Some(" v1.2.3 "), "latest"), "v1.2.3");
+        assert_eq!(version_in_effect(Some(""), "v0.2.9"), "v0.2.9");
+        assert_eq!(version_in_effect(None, "v0.2.9"), "v0.2.9");
+        assert_eq!(version_in_effect(None, ""), "latest");
+    }
+
+    #[test]
+    fn an_install_is_adopted_only_from_a_repo_that_can_have_built_it() {
+        // A recorded build is adopted only into the repo its record names:
+        // switching to a fork that publishes the same tag must not keep the
+        // other repo's binary and record it as the fork's.
+        assert!(may_adopt_installed(
+            Some("upstream/tool"),
+            "upstream/tool",
+            "upstream/tool"
+        ));
+        assert!(!may_adopt_installed(
+            Some("fork/tool"),
+            "upstream/tool",
+            "upstream/tool"
+        ));
+        assert!(!may_adopt_installed(
+            Some("upstream/tool"),
+            "fork/tool",
+            "upstream/tool"
+        ));
+        // An unrecorded build (the image baked it) is adopted only where the
+        // referenced repo is the one the image bakes from.
+        assert!(may_adopt_installed(None, "upstream/tool", "upstream/tool"));
+        assert!(!may_adopt_installed(None, "fork/tool", "upstream/tool"));
+    }
+
+    #[test]
+    fn the_update_loop_only_runs_for_an_enabled_tool() {
+        // The env opt-out stops the loop entirely.
+        assert_eq!(tool_loop(true, true), ToolLoop::Skip);
+        assert_eq!(tool_loop(true, false), ToolLoop::Skip);
+        // A tool the settings turn off idles: no check, no download, but the
+        // loop keeps polling so turning it back on needs no restart.
+        assert_eq!(tool_loop(false, false), ToolLoop::Idle);
+        assert_eq!(tool_loop(false, true), ToolLoop::Run);
+    }
+
+    fn asset_release(names: &[&str]) -> Release {
+        Release {
+            tag_name: "v1.0.0".into(),
+            assets: names
+                .iter()
+                .map(|n| Asset {
+                    name: (*n).into(),
+                    browser_download_url: Some(format!("https://x/{n}")),
+                    url: None,
+                    size: None,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[test]
+    fn every_tool_checks_its_own_asset_for_this_platform() {
+        let arch = std::env::consts::ARCH;
+        let cli = format!("solidcraft-cli-1.0.0-linux-{arch}.tar.gz");
+        // Each tool's release shape is usable for its own tool …
+        assert!(release_has_tool_asset("cad-cli", &asset_release(&[&cli])));
+        assert!(release_has_tool_asset(
+            "solidcraft-web",
+            &asset_release(&["solidcraft-web-1.0.0.zip"])
+        ));
+        assert!(release_has_tool_asset(
+            "dutchman",
+            &asset_release(&[&format!("dutchman-1.0.0-{arch}-unknown-linux-gnu.tar.gz")])
+        ));
+        assert!(release_has_tool_asset(
+            "pdfcraft",
+            &asset_release(&["pdfcraft-web-1.0.0.zip"])
+        ));
+        assert!(release_has_tool_asset(
+            "cadcraft",
+            &asset_release(&["cadcraft-web-1.0.0.zip"])
+        ));
+        // … and refused for the others, so a fork without the right asset is
+        // refused with a clear message instead of installing the wrong thing.
+        assert!(!release_has_tool_asset("cad-cli", &asset_release(&["solidcraft-web-1.0.0.zip"])));
+        assert!(!release_has_tool_asset("dutchman", &asset_release(&[&cli])));
+        assert!(!release_has_tool_asset("pdfcraft", &asset_release(&["cadcraft-web-1.0.0.zip"])));
+        assert!(!release_has_tool_asset("dutchman", &asset_release(&["dutchman-1.0.0-macos-universal.tar.gz"])));
+        assert!(!release_has_tool_asset("unknown-tool", &asset_release(&[&cli])));
     }
 
     #[cfg(unix)]

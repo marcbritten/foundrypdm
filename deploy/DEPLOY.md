@@ -43,6 +43,12 @@ HTTPS through nginx, a sign-in, an upload, backup.sh, and restore.sh into a fres
 The build uses `docker/Dockerfile.standalone` from the repository. It needs no other checkout.
 The build reads the last commit only. Commit your changes first.
 
+This image bundles no tools (no Dutchman, no web editors): the server
+downloads them at runtime when a job needs them, and a host admin chooses
+install, repository and version for each in Settings › System. See
+[docs/docker-server.md](../docs/docker-server.md) for the image that bundles
+them and the `WITH_*` build args that leave tools out.
+
 ### 2. Copy the files and load the image
 
 1. Make a folder on the server:

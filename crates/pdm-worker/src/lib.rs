@@ -717,6 +717,21 @@ struct CommittedFile {
     ext: String,
 }
 
+/// Whether the SolidCraft CAD CLI may run jobs on this server: the tool must
+/// be turned on in Settings › System (a host admin's Install switch). Off,
+/// the CLI jobs skip with a message, as they do when the CLI is not
+/// configured. A database hiccup reads as on: the configured-CLI check still
+/// applies, and one unreadable setting must not stop the jobs.
+async fn cad_cli_tool_enabled(pool: &PgPool) -> bool {
+    match pdm_db::host_tool_setting(pool, pdm_db::ToolKey::CadCli).await {
+        Ok(setting) => setting.enabled,
+        Err(e) => {
+            debug!(%e, "could not read the CAD CLI settings; running as if it is on");
+            true
+        }
+    }
+}
+
 async fn committed_file(pool: &PgPool, job: &Job) -> Result<CommittedFile, PdmError> {
     let Some(item_id) = item_id_from_job(job) else {
         // Jobs enqueued before item ids were recorded: the blob was written
@@ -769,6 +784,12 @@ async fn analyze_design(
             serde_json::json!({ "skipped": true, "reason": "solvecraft-cli not configured" }),
         );
     };
+    if !cad_cli_tool_enabled(pool).await {
+        return Ok(serde_json::json!({
+            "skipped": true,
+            "reason": "SolidCraft CLI is turned off in Settings › System"
+        }));
+    }
 
     // Measurements come from the CLI opening the file: only formats it opens
     // directly (not the convert-then-read B-rep set, not documents at all).
@@ -850,6 +871,13 @@ async fn generate_flat_pattern(
         );
         return Ok(());
     };
+    if !cad_cli_tool_enabled(pool).await {
+        debug!(
+            version = %version_id,
+            "sheet.flat-pattern skipped: SolidCraft CLI is turned off in Settings › System"
+        );
+        return Ok(());
+    }
     let source = pdm_db::version_source(pool, job.org_id, version_id)
         .await?
         .ok_or_else(|| PdmError::NotFound("source version".into()))?;
@@ -1441,6 +1469,7 @@ async fn run_laser_nest(
         &sheet_rows,
         &solve,
         &sheet_mounts,
+        mount_settings.as_ref().map(|settings| settings.outside_tool_diameter),
         seed,
         &bin,
     );
@@ -1590,6 +1619,7 @@ async fn stale_versions(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn nest_manifest(
     nest: &pdm_core::LaserNest,
     part_rows: &[pdm_core::LaserNestPart],
@@ -1597,6 +1627,7 @@ fn nest_manifest(
     sheet_rows: &[pdm_core::LaserNestSheet],
     solve: &[(pdm_nesting::batch::BatchSheet, (f64, f64))],
     sheet_mounts: &[Option<pdm_nesting::mount::MountPlacement>],
+    mount_outside_tool_mm: Option<f64>,
     seed: Option<i64>,
     bin: &str,
 ) -> serde_json::Value {
@@ -1685,6 +1716,7 @@ fn nest_manifest(
                     "diameter_mm": h.diameter,
                 })).collect::<Vec<_>>(),
                 "achieved_clearance_mm": m.achieved_clearance,
+                "outside_tool_diameter_mm": mount_outside_tool_mm,
                 "enough_room": m.enough_room,
                 "note": m.note,
             })),
@@ -1986,6 +2018,13 @@ async fn render_preview(
         debug!(version = %version_id, "preview.render skipped: solvecraft-cli not configured");
         return Ok(None);
     };
+    if !cad_cli_tool_enabled(pool).await {
+        debug!(
+            version = %version_id,
+            "preview.render skipped: SolidCraft CLI is turned off in Settings › System"
+        );
+        return Ok(None);
+    }
 
     let version = pdm_db::get_version(pool, version_id)
         .await?
@@ -2160,6 +2199,13 @@ async fn export_model(
         debug!(version = %version_id, "preview.model skipped: solvecraft-cli not configured");
         return Ok(None);
     };
+    if !cad_cli_tool_enabled(pool).await {
+        debug!(
+            version = %version_id,
+            "preview.model skipped: SolidCraft CLI is turned off in Settings › System"
+        );
+        return Ok(None);
+    }
 
     let version = pdm_db::get_version(pool, version_id)
         .await?
@@ -2301,6 +2347,13 @@ async fn convert_cad(
         debug!(version = %version_id, "cad.convert skipped: solvecraft-cli not configured");
         return Ok(None);
     };
+    if !cad_cli_tool_enabled(pool).await {
+        debug!(
+            version = %version_id,
+            "cad.convert skipped: SolidCraft CLI is turned off in Settings › System"
+        );
+        return Ok(None);
+    }
 
     let version = pdm_db::get_version(pool, version_id)
         .await?
@@ -2410,23 +2463,39 @@ async fn convert_to_solidcraft(
                 .dutchman_cli
                 .clone()
                 .unwrap_or_else(pdm_update::dutchman_cli_path);
-            // No binary, or the wrong release channel: pull what the org's
-            // settings reference before converting. Updates are off when
-            // PDM_DUTCHMAN_UPDATE=0 or the System panel's host-admin switch is
-            // off (either keeps the fallback below).
-            let updates_enabled = !pdm_update::dutchman_update_disabled()
-                && pdm_db::host_auto_update_enabled(pool, pdm_db::AutoUpdateTarget::Dutchman)
-                    .await?;
+            // The server's settings name the release repo and version; a tool
+            // turned off in Settings › System refuses the conversion.
+            let tool = pdm_db::host_tool_setting(pool, pdm_db::ToolKey::Dutchman).await?;
+            if !tool.enabled {
+                return Err(PdmError::BadRequest(
+                    "Dutchman is turned off in Settings › System — the conversion needs it"
+                        .into(),
+                ));
+            }
+            let repo = pdm_update::repo_in_effect(
+                std::env::var(pdm_update::DUTCHMAN_REPO_ENV).ok().as_deref(),
+                &tool.repo,
+                pdm_update::DUTCHMAN_GITHUB,
+            );
+            let channel = pdm_update::version_in_effect(
+                std::env::var(pdm_update::DUTCHMAN_CHANNEL_ENV).ok().as_deref(),
+                &tool.version,
+            );
+            // No binary, or the wrong release: pull what the settings reference
+            // before converting. Pulling is off when PDM_DUTCHMAN_UPDATE=0
+            // (that keeps the fallback below).
+            let updates_enabled = !pdm_update::dutchman_update_disabled();
             let _ = pdm_db::set_job_progress(pool, job.id, 20, "Checking Dutchman release").await;
             if updates_enabled {
-                match pdm_update::ensure_dutchman_for(
+                match pdm_update::ensure_dutchman_for_repo(
                     std::path::Path::new(&dutchman),
-                    &settings.channel,
+                    &repo,
+                    &channel,
                 )
                 .await
                 {
                     Ok(Some(tag)) => {
-                        info!(channel = %settings.channel, tag = %tag, "pulled the referenced Dutchman release for conversion");
+                        info!(channel = %channel, tag = %tag, "pulled the referenced Dutchman release for conversion");
                     }
                     Ok(None) => {}
                     Err(e) => debug!(%e, "Dutchman release pull failed"),
@@ -2437,8 +2506,17 @@ async fn convert_to_solidcraft(
                     return Err(PdmError::Cancelled);
                 }
                 let _ = pdm_db::set_job_progress(pool, job.id, 30, "Decoding with Dutchman").await;
-                run_dutchman(cfg, &dutchman, &input, &output, &settings, cancel).await?;
+                // History verification runs the SolidCraft CLI: only while
+                // that tool is on (Settings › System).
+                let verify_cli = if settings.verify && cad_cli_tool_enabled(pool).await {
+                    cfg.solve_cli.as_deref()
+                } else {
+                    None
+                };
+                run_dutchman(cfg, &dutchman, &input, &output, &settings, verify_cli, cancel)
+                    .await?;
             } else if let Some(cli) = cfg.solve_cli.as_deref()
+                && cad_cli_tool_enabled(pool).await
                 && pdm_core::CAD_CONVERT_EXTS.contains(&file.ext.as_str())
             {
                 warn!(
@@ -2458,6 +2536,11 @@ async fn convert_to_solidcraft(
                 .solve_cli
                 .as_deref()
                 .ok_or_else(|| PdmError::BadRequest("SolidCraft CLI is not configured".into()))?;
+            if !cad_cli_tool_enabled(pool).await {
+                return Err(PdmError::BadRequest(
+                    "SolidCraft CLI is turned off in Settings › System".into(),
+                ));
+            }
             run_solidcraft_cli(cli, &input, &output, cfg.cpu_cores, cancel).await?;
         }
     }
@@ -2495,6 +2578,7 @@ async fn run_dutchman(
     input: &std::path::Path,
     output: &std::path::Path,
     settings: &pdm_core::DutchmanSettings,
+    verify_cli: Option<&str>,
     cancel: &mut Cancel,
 ) -> Result<(), PdmError> {
     let mut command = tokio::process::Command::new(dutchman);
@@ -2515,7 +2599,7 @@ async fn run_dutchman(
             .arg(settings.part_positions.as_str());
     }
     if settings.verify {
-        if let Some(cli) = cfg.solve_cli.as_deref() {
+        if let Some(cli) = verify_cli {
             command.arg("--solidcraft").arg(cli);
         }
     } else {
@@ -2605,20 +2689,35 @@ async fn onshape_import(
         .dutchman_cli
         .clone()
         .unwrap_or_else(pdm_update::dutchman_cli_path);
-    let updates_enabled = !pdm_update::dutchman_update_disabled()
-        && pdm_db::host_auto_update_enabled(pool, pdm_db::AutoUpdateTarget::Dutchman)
-            .await?;
+    // The server's settings name the release repo and version; a tool turned
+    // off in Settings › System refuses the import.
+    let tool = pdm_db::host_tool_setting(pool, pdm_db::ToolKey::Dutchman).await?;
+    if !tool.enabled {
+        return Err(PdmError::BadRequest(
+            "Dutchman is turned off in Settings › System — the Onshape bundle import needs it"
+                .into(),
+        ));
+    }
+    let repo = pdm_update::repo_in_effect(
+        std::env::var(pdm_update::DUTCHMAN_REPO_ENV).ok().as_deref(),
+        &tool.repo,
+        pdm_update::DUTCHMAN_GITHUB,
+    );
+    let channel = pdm_update::version_in_effect(
+        std::env::var(pdm_update::DUTCHMAN_CHANNEL_ENV).ok().as_deref(),
+        &tool.version,
+    );
+    let updates_enabled = !pdm_update::dutchman_update_disabled();
     if updates_enabled {
-        match pdm_update::ensure_dutchman_for(std::path::Path::new(&dutchman), &settings.channel).await
+        match pdm_update::ensure_dutchman_for_repo(std::path::Path::new(&dutchman), &repo, &channel).await
         {
             Ok(Some(tag)) => {
-                info!(channel = %settings.channel, tag = %tag, "pulled the referenced Dutchman release for the Onshape import");
+                info!(channel = %channel, tag = %tag, "pulled the referenced Dutchman release for the Onshape import");
             }
             Ok(None) => {}
             Err(e) => {
                 return Err(PdmError::Internal(format!(
-                    "pulling Dutchman for channel {channel} failed: {e}",
-                    channel = settings.channel
+                    "pulling Dutchman for {channel} failed: {e}",
                 )));
             }
         }
@@ -3422,15 +3521,37 @@ printf '{"ok":true,"mode":"history","history":{"rebuilt":3,"needing":3}}\n'
 
         let mut cfg = cfg_with_cli(None);
         cfg.dutchman_cli = Some(dutchman_str.to_string());
-        let job = job_with(
+        // A real job row in the version's org: the worker resolves the source
+        // scoped to the job's org (`version_source` filters on it), and it
+        // writes the artifact only while the version points at this job.
+        // Production creates the row and the link in
+        // `queue_solidcraft_conversion`; mirror both here.
+        let job = match pdm_db::enqueue_job(
+            &pool,
+            org.id,
             "cad.solidcraft",
-            serde_json::json!({
+            &serde_json::json!({
                 "version_id": version.id,
                 "item_id": item.id,
                 "filename": "bracket.f3d"
             }),
-        );
-        let outcome = run_job_kind(&pool, &store, &cfg, &job, &mut cancel_unrequested()).await;
+        )
+        .await
+        {
+            Ok(j) => j,
+            Err(_) => return,
+        };
+        let linked = sqlx::query(
+            "UPDATE file_versions SET derived_solidcraft_job_id = $2 WHERE id = $1",
+        )
+        .bind(version.id)
+        .bind(job.id)
+        .execute(&pool)
+        .await;
+        assert!(linked.is_ok(), "linking the version to the job: {linked:?}");
+        // The sender must outlive the run: a gone sender reads as an end request.
+        let (_keep, mut cancel) = cancel_idle();
+        let outcome = run_job_kind(&pool, &store, &cfg, &job, &mut cancel).await;
         assert!(
             matches!(&outcome, Ok(Outcome::Done)),
             "cad.solidcraft through Dutchman should store the design: {outcome:?}"

@@ -269,3 +269,74 @@ test("opening a finished nest shows each sheet's size in the line its drawing po
   assert.match(box.innerHTML, /alt='Layout of sheet 0' aria-describedby='lnsum-n1-0'/);
   assert.match(box.innerHTML, /id='lnsum-n1-0'>Sheet 0 · 48 × 96 in · 8 part\(s\)/);
 });
+
+test("router builds queue the selected sheet and show ordered download links", async () => {
+  const calls = [];
+  const downloads = [];
+  const ctx = loadNest({
+    isRole: role => role === "editor",
+    clearTimeout(){},
+    openModal: async (_title, _fields, options) => options.onSubmit({
+      pool: "cam", mount_tool: "M", inside_tool: "I", outside_tool: "O",
+    }),
+    api: async (method, url, body) => {
+      calls.push({method, url, body: body && JSON.parse(JSON.stringify(body))});
+      if (method === "POST") return { job: {id: "test"} };
+      return { jobs: [{
+        payload: {router: {sheet_index: 1}}, status: "done", result: {
+          posted: [{stage: 3, name: "outside.nc", id: "c"}, {stage: 1, name: "mount.nc", id: "a"}, {stage: 2, name: "inside.nc", id: "b"}],
+          setup_sheet: {version_id: "setup", name: "setup.md"},
+        },
+      }] };
+    },
+    downloadDesign: (url, name) => downloads.push([url, name]),
+  });
+  assert.match(ctx.sheetCard("nest", {sheet_index: 1, dxf_sha: "sha", mounts: {enough_room: true, holes: [{}]}}, ""), /Build router programs/);
+  assert.doesNotMatch(ctx.sheetCard("nest", {sheet_index: 2, dxf_sha: "sha"}, ""), /Build router programs/);
+  const nc = {dataset: {nc: "a"}, textContent: "mount.nc"};
+  const setup = {};
+  const result = {querySelectorAll: () => [nc], querySelector: () => setup};
+  const button = {};
+  const area = {dataset: {router: "1"}, querySelector: selector => selector === "button" ? button : result};
+  const box = {isConnected: true, querySelectorAll: () => [area]};
+  await ctx.queueRouterPrograms({id: "nest"}, {sheet_index: 1}, box);
+  assert.deepEqual(calls[0], {method: "POST", url: "/jobs", body: {
+    kind: "cam.sheet", pool: "cam", max_attempts: 1, payload: {
+      router: {nest: "nest", sheet_index: 1, mount_tool: "M", inside_tool: "I", outside_tool: "O"},
+    },
+  }});
+  await ctx.refreshRouterPrograms("nest", box);
+  assert.equal(calls.at(-1).url, "/jobs?router_nest=nest");
+  assert.match(result.innerHTML, /mount\.nc.*inside\.nc.*outside\.nc/);
+  nc.onclick();
+  setup.onclick();
+  assert.deepEqual(downloads, [["/nc-programs/a/file", "mount.nc"], ["/versions/setup/blob", "setup.md"]]);
+});
+
+test("a router build with a skipped stage still shows its programs in run order", async () => {
+  const downloads = [];
+  const ctx = loadNest({
+    isRole: role => role === "editor",
+    clearTimeout(){},
+    api: async () => ({ jobs: [{
+      payload: {router: {sheet_index: 1}}, status: "done", result: {
+        posted: [{stage: 2, name: "outside.nc", id: "b"}, {stage: 1, name: "mount.nc", id: "a"}],
+        setup_sheet: {version_id: "setup", name: "setup.md"},
+      },
+    }] }),
+    downloadDesign: (url, name) => downloads.push([url, name]),
+  });
+  const ncA = {dataset: {nc: "a"}, textContent: "mount.nc"};
+  const ncB = {dataset: {nc: "b"}, textContent: "outside.nc"};
+  const setup = {};
+  const result = {querySelectorAll: () => [ncA, ncB], querySelector: () => setup};
+  const button = {};
+  const area = {dataset: {router: "1"}, querySelector: selector => selector === "button" ? button : result};
+  const box = {isConnected: true, querySelectorAll: () => [area]};
+  await ctx.refreshRouterPrograms("nest", box);
+  // Two programs, not three: the empty inside stage was skipped, and the list still shows.
+  assert.match(result.innerHTML, /mount\.nc.*outside\.nc/);
+  ncA.onclick();
+  ncB.onclick();
+  assert.deepEqual(downloads, [["/nc-programs/a/file", "mount.nc"], ["/nc-programs/b/file", "outside.nc"]]);
+});
