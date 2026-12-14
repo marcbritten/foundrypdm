@@ -88,6 +88,18 @@ Foundry PDM server. Dates are UTC.
   Install switches of the tools its target covers: the repo and the version are never touched (a
   Dutchman `nightly` stays `nightly`), and a pinned tag resolves with or without the repo's
   leading `v`.
+- **Onshape parts can be sent as router parts.** The Onshape send panel gains a *Router part*
+  flag: a send with it marks the item a sheet part and chains the work the router nest needs —
+  the SolidCraft conversion (`cad.solidcraft`) runs on the checked-in STEP, and when its design
+  is stored the worker generates the flat-pattern DXF (`sheet.flat-pattern`) from that exact
+  design. A restated design has no sheet-metal body, so the flat-pattern job now recognizes one
+  first (`sheet.recognize`: the sheet's thickness from the geometry, the pockets and cut-outs
+  from the model) before `sheet.export_dxf`; the DXF carries the router layers (`OUTLINE`,
+  `THROUGH`, `DEPTH_<mm>`) whatever the org's nest defaults say when the send asked for a router
+  part. The artifact records the generator and the Onshape document/element the DXF came from
+  (the version's commit message), and a newer Onshape send marks the nests that pinned the
+  superseded version stale. `POST /integrations/onshape/send` takes `router: true` and answers
+  `flat_pattern_queued`.
 - **Quick preview in the vault browser.** An item's right-click and ⋮ menus (Items, Search and
   the project explorer) gain a **Preview** entry: it opens the stored file in a dialog without
   leaving the list. Images pan and zoom, PDFs open in the browser's viewer, DXFs draw in CADCraft

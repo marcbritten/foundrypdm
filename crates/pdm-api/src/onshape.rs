@@ -85,6 +85,10 @@ pub struct SendReq {
     pub source_workspace_id: Option<String>,
     pub source_workspace_type: Option<String>,
     pub source_configuration: Option<String>,
+    /// "Send as router part": mark the item a sheet part and chain the
+    /// SolidCraft conversion into a flat-pattern DXF (router layers) the
+    /// router nest accepts.
+    pub router: bool,
 }
 
 fn http_err(e: reqwest::Error) -> PdmError {
@@ -836,6 +840,7 @@ pub(crate) async fn sync_folder(
                     source_workspace_id: None,
                     source_workspace_type: None,
                     source_configuration: None,
+                    router: false,
                 };
                 let kind = if part.is_some() { "part" } else { "assembly" };
                 folder_sync_progress(
@@ -1083,6 +1088,35 @@ async fn import_to_pdm(
         let _ = pdm_db::upsert_property(&state.pool, org, item_id, k, "string", &v).await;
     }
 
+    // A router send also marks the item a sheet part and queues the SolidCraft
+    // conversion whose completion chains the flat-pattern DXF (router layers)
+    // the router nest accepts. Any nest that pinned the version this send
+    // supersedes is marked stale: the new Onshape version is the part's
+    // current geometry.
+    let mut flat_pattern_queued = false;
+    if req.router {
+        if let Err(e) = pdm_db::auto_flag_sheet_metal(&state.pool, org, item_id).await {
+            tracing::warn!(%item_id, "onshape router send: sheet-metal flag failed: {e}");
+        }
+        let source = pdm_db::VersionSource {
+            item_id,
+            filename: filename.clone(),
+            seq: version.seq,
+            native_format: version.native_format.clone(),
+        };
+        pdm_db::queue_solidcraft_conversion(&state.pool, org, version.id, &source, true).await?;
+        flat_pattern_queued = true;
+    }
+    if let Some(old_head) = &head {
+        let _ = pdm_db::mark_laser_nests_stale_for_version(
+            &state.pool,
+            org,
+            old_head.id,
+            "a new Onshape version was checked in",
+        )
+        .await;
+    }
+
     Ok(json!({
         "item_id": item_id,
         "part_number": item.part_number,
@@ -1090,14 +1124,18 @@ async fn import_to_pdm(
         "filename": filename,
         "size_bytes": size,
         "sha256": sha,
+        "flat_pattern_queued": flat_pattern_queued,
     }))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{OnshapeClient, is_direct_folder_document, translation_url};
-    use serde_json::json;
+    use super::{
+        OnshapeClient, OnshapeSettings, SendReq, export_bytes, is_direct_folder_document,
+        translation_url,
+    };
+    use serde_json::{Value, json};
 
     #[tokio::test]
     async fn retries_rejected_translation_request_with_the_same_body() {
@@ -1188,5 +1226,125 @@ mod tests {
             ),
             "https://cad.onshape.com/api/assemblies/d/doc/v/version/e/element/translations"
         );
+    }
+
+    /// The send's `router` flag reaches the export: absent reads as false,
+    /// set reads as set (the route passes it to [`SendReq`]).
+    #[test]
+    fn send_requests_carry_the_router_flag() {
+        let plain: crate::routes::OnshapeSendReq = serde_json::from_value(json!({
+            "document_id": "d", "workspace_id": "w", "element_id": "e"
+        }))
+        .unwrap();
+        assert_eq!(plain.router, None);
+        let router: crate::routes::OnshapeSendReq = serde_json::from_value(json!({
+            "document_id": "d", "workspace_id": "w", "element_id": "e", "router": true
+        }))
+        .unwrap();
+        assert_eq!(router.router, Some(true));
+    }
+
+    /// A full export against a fake Onshape: the translation request names the
+    /// format and the picked part/configuration, the poll is followed to DONE,
+    /// and the translated file is downloaded from the source document — the
+    /// BOM sub-assembly pick's document, not the panel's.
+    #[tokio::test]
+    async fn export_bytes_requests_the_translation_and_downloads_its_file() {
+        use axum::{
+            Json, Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use std::sync::Arc;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let step = b"ISO-10303-21; fake router panel".to_vec();
+        let seen = Arc::new(Mutex::new(None::<Value>));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let served = step.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/partstudios/d/source-doc/w/source-ws/e/source-el/translations",
+                post({
+                    let seen = seen.clone();
+                    move |body: Json<Value>| {
+                        let seen = seen.clone();
+                        async move {
+                            *seen.lock().unwrap() = Some(body.0.clone());
+                            (
+                                StatusCode::ACCEPTED,
+                                Json(json!({"id": "t1", "requestState": "IN_PROGRESS"})),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/translations/t1",
+                get({
+                    let polls = polls.clone();
+                    move || {
+                        let polls = polls.clone();
+                        async move {
+                            polls.fetch_add(1, Ordering::SeqCst);
+                            Json(json!({
+                                "requestState": "DONE",
+                                "resultExternalDataIds": ["f1"]
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/documents/d/source-doc/externaldata/f1",
+                get(move || {
+                    let step = served.clone();
+                    async move { (StatusCode::OK, step) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let settings = OnshapeSettings {
+            base_url: format!("http://{address}"),
+            access_key: "key".into(),
+            secret: "secret".into(),
+            default_project_id: None,
+            folder_sync_enabled: false,
+        };
+        let req = SendReq {
+            document_id: "panel-doc".into(),
+            workspace_id: "panel-ws".into(),
+            element_id: "panel-el".into(),
+            element_type: "partstudio".into(),
+            project_id: None,
+            item_id: None,
+            part_number: None,
+            description: None,
+            format: "STEP".into(),
+            part_id: Some("part-1".into()),
+            part_name: None,
+            source_element_id: Some("source-el".into()),
+            source_document_id: Some("source-doc".into()),
+            source_workspace_id: Some("source-ws".into()),
+            source_workspace_type: Some("w".into()),
+            source_configuration: Some("cfg-1".into()),
+            router: true,
+        };
+        let client = OnshapeClient::new(10).unwrap();
+        let (bytes, ext) = export_bytes(&client, &settings, &req, "STEP").await.unwrap();
+
+        let body = seen.lock().unwrap().clone().expect("translation request");
+        assert_eq!(body["formatName"], json!("STEP"));
+        assert_eq!(body["storeInDocument"], json!(false));
+        assert_eq!(body["partIds"], json!("part-1"));
+        assert_eq!(body["configuration"], json!("cfg-1"));
+        assert!(polls.load(Ordering::SeqCst) >= 1, "the poll was followed");
+        assert_eq!(bytes, step);
+        assert_eq!(ext, "step");
+        server.abort();
     }
 }

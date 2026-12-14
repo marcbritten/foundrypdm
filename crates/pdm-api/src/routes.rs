@@ -1146,6 +1146,9 @@ pub struct OnshapeSendReq {
     pub source_workspace_id: Option<String>,
     pub source_workspace_type: Option<String>,
     pub source_configuration: Option<String>,
+    /// "Send as router part": also queue the SolidCraft conversion → flat-pattern
+    /// DXF chain (see [`crate::onshape::SendReq::router`]).
+    pub router: Option<bool>,
 }
 
 /// POST /integrations/onshape/send — export the Onshape element and check it into PDM.
@@ -1186,6 +1189,7 @@ pub async fn onshape_send(
             source_workspace_id: body.source_workspace_id,
             source_workspace_type: body.source_workspace_type,
             source_configuration: body.source_configuration,
+            router: body.router.unwrap_or(false),
         },
     )
     .await?;
@@ -4483,7 +4487,8 @@ pub async fn request_solidcraft_conversion(
             "SolidCraft conversion is not configured (no CAD CLI, and Dutchman updates are disabled)".into(),
         )));
     }
-    pdm_db::queue_solidcraft_conversion(&state.pool, authed.org_id, version_id, &source).await?;
+    pdm_db::queue_solidcraft_conversion(&state.pool, authed.org_id, version_id, &source, false)
+        .await?;
     pdm_db::record_audit(
         &state.pool,
         authed.org_id,

@@ -210,6 +210,10 @@ function renderForm(){
     "</select></div>" +
     "<div class='modal-field'><label>Part number (blank = auto)</label><input id='pn'></div>" +
     "<div class='modal-field'><label>Format</label><select id='fmt'><option>STEP</option><option>STL</option></select></div>" +
+    "<div class='modal-field' style='display:flex;gap:8px;align-items:flex-start'>" +
+      "<input type='checkbox' id='router' style='margin-top:3px'>" +
+      "<label for='router' style='font-weight:400'>Router part — also generate a flat-pattern DXF (OUTLINE / THROUGH / DEPTH layers) the router nest can use. Sent as STEP.</label>" +
+    "</div>" +
     "<button class='primary' id='send'>Send to manufacturing</button>" +
     "<p class='dim' id='stat'></p>" +
     "<p class='dim' id='dbg'></p>" +
@@ -224,6 +228,15 @@ function renderForm(){
   $("pick").onclick = loadPicker;
   $("viewport-pick").onclick = selectInOnshape;
   if (selectedPart) showPreview(selectedPart);
+  // A router part is restated from STEP for its flat pattern: keep the
+  // format on STEP while the box is checked.
+  const routerBox = $("router");
+  const fmtSel = $("fmt");
+  const syncRouter = () => {
+    fmtSel.value = "STEP";
+    fmtSel.disabled = routerBox.checked;
+  };
+  routerBox.onchange = syncRouter;
   $("send").onclick = async () => {
     const project_id = $("proj").value;
     if (!project_id) { $("stat").className = "err"; $("stat").textContent = "Pick a PDM project."; return; }
@@ -248,10 +261,12 @@ function renderForm(){
         source_workspace_id: pick.sourceWorkspaceId || null,
         source_workspace_type: pick.sourceWorkspaceType || null,
         source_configuration: pick.sourceConfiguration || null,
-        format: $("fmt").value
+        format: fmtSel.value,
+        router: routerBox.checked
       });
       $("stat").className = "ok";
-      $("stat").innerHTML = "Manufacturing has <b>" + esc(d.part_number || "the part") + "</b>";
+      $("stat").innerHTML = "Manufacturing has <b>" + esc(d.part_number || "the part") + "</b>" +
+        (d.flat_pattern_queued ? " — its flat-pattern DXF is being generated for nesting." : "");
       postToOnshape("showMessageBubble", { message: "Sent " + (d.part_number || "model") + " to manufacturing" });
     } catch(e){
       $("stat").className = "err";

@@ -5086,11 +5086,15 @@ pub async fn get_solidcraft_artifact(
 }
 
 /// Row locking makes repeated/concurrent clicks reuse the same active job.
+/// `router` marks the conversion as the first step of a router part's flat
+/// pattern: the worker chains a `sheet.flat-pattern` job once the design is
+/// stored (see `convert_to_solidcraft`).
 pub async fn queue_solidcraft_conversion(
     pool: &PgPool,
     org: Uuid,
     version_id: Uuid,
     source: &VersionSource,
+    router: bool,
 ) -> Result<(), PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     let ready: Option<String> = sqlx::query_scalar(
@@ -5108,7 +5112,7 @@ pub async fn queue_solidcraft_conversion(
             Some(pdm_core::ScConverter::Dutchman) => "dutchman",
             _ => "solidcraft-cli",
         };
-        let payload = serde_json::json!({"version_id":version_id,"item_id":source.item_id,"filename":source.filename,"converter":converter});
+        let payload = serde_json::json!({"version_id":version_id,"item_id":source.item_id,"filename":source.filename,"converter":converter,"router":router});
         let job_id: Uuid = sqlx::query_scalar("INSERT INTO jobs (org_id, kind, payload, max_attempts) VALUES ($1, 'cad.solidcraft', $2, 2) RETURNING id")
             .bind(org).bind(payload).fetch_one(&mut *tx).await.map_err(PdmError::Db)?;
         sqlx::query("UPDATE file_versions SET derived_solidcraft_job_id = $2, derived_solidcraft_error = NULL WHERE id = $1")
