@@ -88,6 +88,26 @@ Foundry PDM server. Dates are UTC.
   Install switches of the tools its target covers: the repo and the version are never touched (a
   Dutchman `nightly` stays `nightly`), and a pinned tag resolves with or without the repo's
   leading `v`.
+- **ERP link: the release feed (issue #156, part 1).** `GET /releases?since=<cursor>` lists
+  the organization's releases in release order, oldest first, production and preliminary
+  alike: each entry carries the item, the part number at the release, the label and kind, the
+  version and its SHA-256, the release time, who released and who approved it, the note, the
+  snapshot the release froze, the state (`current`, `superseded` by a newer release of the
+  same kind, or `obsolete`) and the link to the released file. `GET /releases/{id}` gives one
+  entry. The cursor pages without losing or repeating a release, so a consumer that missed a
+  message reads the feed again from its last cursor; the feed holds back releases newer than
+  a short safety window, so a release that commits late can never sort before the cursor of
+  an earlier one. A release made by approving a request records the request it came from
+  (migration 0065 adds `file_revisions.approval_request_id`), so the feed can name the
+  approver.
+- **Service accounts (issue #156, part 4).** An org admin creates the account an outside
+  system signs in with (`/service-accounts`) and issues it a token whose value is shown once;
+  the server stores only its hash. The token carries only the integration scopes
+  (`releases.read`, `files.read`): it reads the feed and downloads the released files, and it
+  cannot check out, check in, release or write. Token scopes are checked from now on: a token
+  without the `full` scope reaches only the feed and the released-file download
+  (`crates/pdm-api/src/scopes.rs`), and a scoped download answers `404` unless the version is
+  one a release of the organization released. User tokens carry `full` and are unchanged.
 - **Quick preview in the vault browser.** An item's right-click and ⋮ menus (Items, Search and
   the project explorer) gain a **Preview** entry: it opens the stored file in a dialog without
   leaving the list. Images pan and zoom, PDFs open in the browser's viewer, DXFs draw in CADCraft

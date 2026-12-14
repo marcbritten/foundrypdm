@@ -300,6 +300,31 @@ An audit row about a project, an item, a production job, a print job or a laser 
 
 To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and continue from `next`. Live hints from `GET /events/stream` carry `project_id`, so a client checks that field to find the project's changes.
 
+### ERP release feed and service accounts (`crates/pdm-api/src/releases.rs`)
+
+An ERP sees releases only: work in progress never leaves the PDM. The PDM owns the part identity, the revisions, the released files and the EBOM; the ERP owns stock, purchasing, prices and manufacturing. The feed is the record of the releases: a consumer that misses a message reads the feed again from its last cursor, so it loses no release.
+
+- `GET /releases?since=<cursor>&limit=` → `{ releases, next_cursor }`. Any member. The organization's releases in release order, oldest first, production and preliminary alike. `limit` defaults to 200 and is kept between 1 and 500. `since` is the opaque cursor of the last entry the consumer saw (the `next_cursor` of its previous page); a cursor that is not one of the server's answers `400`. `next_cursor` is the cursor of the page's last entry, or `null` when the feed has no more entries after this page. Each entry has:
+  - `id` — the release id (the revision id). `item_id`, `part_number` (the part number at the release), `label` and `kind` (`production` or `preliminary`).
+  - `state` — `current` (the item's latest release), `superseded` (a newer label exists) or `obsolete` (the item is obsolete).
+  - `released_at`, `note`, `released_by` (`{ id, name }`, null when the release records no user) and `approved_by` (`{ id, name }`, null when no approval made the release; when an approval made it, the approver is the one who released it).
+  - `snapshot` — the part number, description and properties frozen at the release. Null for a release made before snapshots.
+  - `version` — `id`, `seq`, `sha256`, `size_bytes`, `filename`, `mime_type` — and `download_url`, `/versions/{version_id}/blob`, which returns the released bytes.
+- `GET /releases/{id}` → one entry, in the same shape. `404` for an unknown release or one of another organization.
+
+Service accounts are the accounts outside systems sign in with, not people. An org admin creates one, issues it a token, and gives the token to the system. The token carries only the integration scopes (`releases.read`, `files.read`): it reads the feed and downloads the released files, and it cannot check out, check in, release or write anything. The token value is shown once, at creation; the server stores only its hash.
+
+A token carries a space-separated list of scopes. `full` — what every user token carries — grants everything. A token without `full` reaches only the feed and the released-file download; every other route answers `403`, so a route added later is closed to scoped tokens until it is listed in `crates/pdm-api/src/scopes.rs`.
+
+- `GET /service-accounts` → `{ service_accounts }`. Org admin. Each has `id`, `name`, `created_at` and `token_count`.
+- `POST /service-accounts` `{ name }` → `{ service_account }`. Org admin. The name is trimmed, 1 to 100 characters, and one per organization: a name in use answers `409`. Audited as `service_account.created`.
+- `DELETE /service-accounts/{id}` → `{ ok: true }`. Org admin. Deletes the account and, with it, its tokens. `404` for an unknown account. Audited as `service_account.deleted`.
+- `POST /service-accounts/{id}/tokens` `{ name?, expires_in_days? }` → `{ token, account_token }`. Org admin. The token value is shown once, here. `name` defaults to `integration-token`. `expires_in_days` is 1 to 3650; without it the token does not expire on its own. Audited as `service_account.token_created`.
+- `GET /service-accounts/{id}/tokens` → `{ tokens }`. Org admin. Each has `id`, `name`, `scopes`, `created_at`, `last_used_at` and `expires_at` — never the hash or the value.
+- `DELETE /service-accounts/{id}/tokens/{token_id}` → `{ ok: true }`. Org admin. Revokes one token; it stops working at once. `404` for an unknown or already revoked token. Audited as `service_account.token_deleted`.
+
+A scoped token downloads released files only: `GET /versions/{version_id}/blob` answers `404` unless the version is one a release of the organization released, so ids cannot be probed.
+
 ### Files / versions
 - `PUT /blobs` — raw body → `{ blob: { sha256, size_bytes, ... } }` (content-addressed, org-scoped).
 - A lease is held by one holder: the user, the `workstation` and an optional `session` (trimmed text, at most

@@ -66,6 +66,8 @@ const HANDLER_CHECKED_READS: &[(&str, &str, u8)] = &[
     ("/settings/mail", "Admin (handler)", 4),
     ("/settings/onshape", "Admin (handler)", 4),
     ("/host-admins", "host admin (handler)", 5),
+    ("/service-accounts", "Admin (handler)", 4),
+    ("/service-accounts/{service_account_id}/tokens", "Admin (handler)", 4),
 ];
 
 /// Whether a refusal is a role refusal: the role middleware, or a handler's own role check.

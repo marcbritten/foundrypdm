@@ -2120,6 +2120,166 @@ pub async fn delete_own_token(pool: &PgPool, user_id: Uuid, token_id: Uuid) -> R
     Ok(r.rows_affected() > 0)
 }
 
+// ── Service accounts ───────────────────────────────────────────────────────
+
+/// An account for an outside system (an ERP, a CRM), not a person. Its tokens carry only the
+/// integration scopes (see `pdm_api::scopes`); they cannot act as a user. One name per
+/// organization.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ServiceAccount {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    /// How many tokens the account holds.
+    pub token_count: i64,
+}
+
+const SERVICE_ACCOUNT_COLS: &str = "sa.id, sa.org_id, sa.name, sa.created_at,
+               (SELECT count(*) FROM api_tokens t WHERE t.service_account_id = sa.id) AS token_count";
+
+/// Create a service account. `Conflict` when the organization already has one with this name.
+pub async fn create_service_account(
+    pool: &PgPool,
+    org_id: Uuid,
+    name: &str,
+) -> Result<ServiceAccount, PdmError> {
+    let sql = "WITH ins AS (INSERT INTO service_accounts (org_id, name) VALUES ($1, $2) RETURNING *)
+         SELECT ins.id, ins.org_id, ins.name, ins.created_at,
+                (SELECT count(*) FROM api_tokens t WHERE t.service_account_id = ins.id) AS token_count
+           FROM ins";
+    match sqlx::query_as::<_, ServiceAccount>(sql)
+        .bind(org_id)
+        .bind(name)
+        .fetch_one(pool)
+        .await
+    {
+        Ok(account) => Ok(account),
+        Err(e) if is_unique_violation_of(&e, "service_accounts_org_id_name_key") => Err(PdmError::Conflict(
+            "a service account with this name already exists".into(),
+        )),
+        Err(e) => Err(PdmError::Db(e)),
+    }
+}
+
+/// The organization's service accounts, oldest first.
+pub async fn list_service_accounts(pool: &PgPool, org_id: Uuid) -> Result<Vec<ServiceAccount>, PdmError> {
+    let sql = format!(
+        "SELECT {SERVICE_ACCOUNT_COLS} FROM service_accounts sa
+          WHERE sa.org_id = $1 ORDER BY sa.created_at, sa.id"
+    );
+    sqlx::query_as::<_, ServiceAccount>(&sql)
+        .bind(org_id)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// The service account of the organization, or `None` when it does not exist or is another
+/// organization's.
+pub async fn get_service_account(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<ServiceAccount>, PdmError> {
+    let sql = format!("SELECT {SERVICE_ACCOUNT_COLS} FROM service_accounts sa WHERE sa.org_id = $1 AND sa.id = $2");
+    sqlx::query_as::<_, ServiceAccount>(&sql)
+        .bind(org_id)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Delete a service account and, with it, its tokens (the foreign key cascades). False when it
+/// is not the organization's or does not exist.
+pub async fn delete_service_account(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<bool, PdmError> {
+    let r = sqlx::query("DELETE FROM service_accounts WHERE id = $1 AND org_id = $2")
+        .bind(id)
+        .bind(org_id)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(r.rows_affected() > 0)
+}
+
+/// One of a service account's tokens, as its admin sees it: no hash, no token value.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ServiceToken {
+    pub id: Uuid,
+    pub name: String,
+    pub scopes: String,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Create a token of a service account: no user behind it, the given scopes. The caller makes
+/// the token value, hashes it and shows the value once.
+pub async fn create_service_token(
+    pool: &PgPool,
+    org_id: Uuid,
+    service_account_id: Uuid,
+    name: &str,
+    token_hash: &str,
+    scopes: &str,
+    expires_at: Option<DateTime<Utc>>,
+) -> Result<ServiceToken, PdmError> {
+    sqlx::query_as::<_, ServiceToken>(
+        "INSERT INTO api_tokens (org_id, user_id, service_account_id, name, token_hash, scopes,
+                                 expires_at)
+         VALUES ($1, NULL, $2, $3, $4, $5, $6)
+         RETURNING id, name, scopes, created_at, last_used_at, expires_at",
+    )
+    .bind(org_id)
+    .bind(service_account_id)
+    .bind(name)
+    .bind(token_hash)
+    .bind(scopes)
+    .bind(expires_at)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// A service account's tokens, oldest first.
+pub async fn list_service_tokens(
+    pool: &PgPool,
+    org_id: Uuid,
+    service_account_id: Uuid,
+) -> Result<Vec<ServiceToken>, PdmError> {
+    sqlx::query_as::<_, ServiceToken>(
+        "SELECT id, name, scopes, created_at, last_used_at, expires_at FROM api_tokens
+         WHERE org_id = $1 AND service_account_id = $2
+         ORDER BY created_at, id",
+    )
+    .bind(org_id)
+    .bind(service_account_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Revoke one of a service account's tokens. False when it is not the account's or does not
+/// exist.
+pub async fn delete_service_token(
+    pool: &PgPool,
+    org_id: Uuid,
+    service_account_id: Uuid,
+    token_id: Uuid,
+) -> Result<bool, PdmError> {
+    let r = sqlx::query(
+        "DELETE FROM api_tokens WHERE id = $1 AND org_id = $2 AND service_account_id = $3",
+    )
+    .bind(token_id)
+    .bind(org_id)
+    .bind(service_account_id)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(r.rows_affected() > 0)
+}
+
 /// A device sign-in request that waits for approval, as the approving user sees it.
 #[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
 pub struct DeviceLogin {
@@ -6756,6 +6916,7 @@ pub async fn release_revision(
         scheme,
         kind,
         None,
+        None,
     )
     .await?;
     tx.commit().await.map_err(PdmError::Db)?;
@@ -6765,7 +6926,8 @@ pub async fn release_revision(
 /// `release_revision` inside the caller's transaction, which commits or rolls back. No label
 /// means the next automatic label of `kind`, picked after the item is locked. With `snapshot`,
 /// the revision stores it. Without, it stores the item's values now, read under the item lock.
-/// Only a production release moves the item to released. A preliminary release leaves its
+/// `approval_request` names the approval request the release came from, when an approval made
+/// it. Only a production release moves the item to released. A preliminary release leaves its
 /// state alone.
 #[allow(clippy::too_many_arguments)]
 async fn release_revision_in(
@@ -6779,6 +6941,7 @@ async fn release_revision_in(
     scheme: &str,
     kind: ReleaseKind,
     snapshot: Option<&serde_json::Value>,
+    approval_request: Option<Uuid>,
 ) -> Result<FileRevision, PdmError> {
     let owned: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM items WHERE id = $1 AND org_id = $2 FOR UPDATE")
@@ -6816,11 +6979,11 @@ async fn release_revision_in(
     // lock sorts after the release that held it.
     let insert_sql = format!(
         "INSERT INTO file_revisions (item_id, label, version_id, released_by, release_note, scheme,
-                                     kind, released_at, snapshot)
+                                     kind, released_at, snapshot, approval_request_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp(),
-                 COALESCE($8::jsonb, {}))
+                 COALESCE($8::jsonb, {}), $9)
          RETURNING id, item_id, label, version_id, released_by, released_at, release_note, scheme,
-                   snapshot, kind",
+                   snapshot, kind, approval_request_id",
         item_snapshot_sql("$1")
     );
     let revision = sqlx::query_as::<_, FileRevision>(&insert_sql)
@@ -6832,6 +6995,7 @@ async fn release_revision_in(
         .bind(scheme)
         .bind(kind.as_str())
         .bind(snapshot)
+        .bind(approval_request)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| {
@@ -6988,12 +7152,143 @@ pub async fn released_version_id(
 pub async fn list_revisions(pool: &PgPool, item_id: Uuid) -> Result<Vec<FileRevision>, PdmError> {
     sqlx::query_as::<_, FileRevision>(
         "SELECT id, item_id, label, version_id, released_by, released_at, release_note, scheme,
-                snapshot, kind
+                snapshot, kind, approval_request_id
              FROM file_revisions WHERE item_id = $1
              ORDER BY released_at, length(label), label",
     )
     .bind(item_id)
     .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+// ── Release feed ────────────────────────────────────────────────────────────
+
+/// One release as the ERP feed carries it (issue #156 part 1): the release itself, its item's
+/// part number at the release, who released and who approved it, the frozen snapshot, the state
+/// and the released file's identity. Built by [`list_release_feed`] and [`get_release_feed`].
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct FeedRelease {
+    pub revision_id: Uuid,
+    pub item_id: Uuid,
+    pub label: String,
+    /// "production" or "preliminary".
+    pub kind: String,
+    pub released_at: DateTime<Utc>,
+    pub release_note: String,
+    /// The part number, description and properties frozen at the release (migration 0058).
+    /// `None` for a release made before snapshots.
+    pub snapshot: Option<serde_json::Value>,
+    /// The part number at the release: the snapshot's when there is one, the item's now otherwise.
+    pub part_number: String,
+    pub lifecycle_state: String,
+    pub released_by: Option<Uuid>,
+    pub released_by_name: Option<String>,
+    /// The user who approved the release, when an approval made it (the approver of the request
+    /// the revision records). `None` for a direct release.
+    pub approved_by: Option<Uuid>,
+    pub approved_by_name: Option<String>,
+    pub version_id: Uuid,
+    pub version_seq: i32,
+    pub sha256: String,
+    pub size_bytes: i64,
+    pub filename: String,
+    pub mime_type: String,
+    /// "current" (the item's latest release), "superseded" (a newer label exists) or
+    /// "obsolete" (the item is obsolete).
+    pub state: String,
+}
+
+/// The feed query: the organization's releases in release order, each with its item, version,
+/// blob, releaser, approver and state. `since` is the keyset cursor (the last row the consumer
+/// saw, as `(released_at, id)`); `None` starts from the beginning. `revision_id`, when given,
+/// picks the one release. The state compares the revision with the item's latest release.
+fn feed_sql() -> String {
+    "SELECT r.id AS revision_id, r.item_id, r.label, r.kind, r.released_at, r.release_note,
+            r.snapshot,
+            COALESCE(r.snapshot->>'part_number', i.part_number) AS part_number,
+            i.lifecycle_state,
+            r.released_by,
+            COALESCE(NULLIF(ru.display_name, ''), ru.email) AS released_by_name,
+            ap.user_id AS approved_by,
+            COALESCE(NULLIF(au.display_name, ''), au.email) AS approved_by_name,
+            v.id AS version_id, v.seq AS version_seq, b.sha256, b.size_bytes,
+            f.filename, f.mime_type,
+            CASE WHEN i.lifecycle_state = 'obsolete' THEN 'obsolete'
+                 WHEN r.id = (SELECT r2.id FROM file_revisions r2
+                               WHERE r2.item_id = r.item_id
+                               ORDER BY r2.released_at DESC, r2.id DESC LIMIT 1)
+                 THEN 'current'
+                 ELSE 'superseded' END AS state
+       FROM file_revisions r
+       JOIN items i ON i.id = r.item_id
+       JOIN file_versions v ON v.id = r.version_id
+       JOIN files f ON f.id = v.file_id
+       JOIN file_blobs b ON b.id = v.blob_id
+       LEFT JOIN users ru ON ru.id = r.released_by
+       LEFT JOIN LATERAL (SELECT d.user_id
+                            FROM approval_decisions d
+                           WHERE d.request_id = r.approval_request_id
+                             AND d.decision = 'approve'
+                           ORDER BY d.decided_at DESC LIMIT 1) ap ON TRUE
+       LEFT JOIN users au ON au.id = ap.user_id
+      WHERE i.org_id = $1".to_string()
+}
+
+/// The organization's releases in release order (`released_at`, then id), oldest first.
+/// `limit + 1` rows are read so the caller can tell whether another page follows.
+pub async fn list_release_feed(
+    pool: &PgPool,
+    org_id: Uuid,
+    since: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> Result<Vec<FeedRelease>, PdmError> {
+    let sql = format!(
+        "{} AND ($2::timestamptz IS NULL OR (r.released_at, r.id) > ($2, $3))
+      ORDER BY r.released_at, r.id
+      LIMIT $4",
+        feed_sql()
+    );
+    let (since_at, since_id) = since.unzip();
+    sqlx::query_as::<_, FeedRelease>(&sql)
+        .bind(org_id)
+        .bind(since_at)
+        .bind(since_id)
+        .bind(limit + 1)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// The one release of the organization, by revision id. `None` when it does not exist or is
+/// another organization's.
+pub async fn get_release_feed(
+    pool: &PgPool,
+    org_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Option<FeedRelease>, PdmError> {
+    let sql = format!("{} AND r.id = $2", feed_sql());
+    sqlx::query_as::<_, FeedRelease>(&sql)
+        .bind(org_id)
+        .bind(revision_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Whether the version is the one a release of the organization released (the feed's released
+/// files). An integration token that may read released files may download these and no others.
+pub async fn version_is_released(pool: &PgPool, org_id: Uuid, version_id: Uuid) -> Result<bool, PdmError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1
+                          FROM file_revisions r
+                          JOIN items i ON i.id = r.item_id
+                          JOIN file_versions v ON v.id = r.version_id
+                         WHERE v.id = $1 AND i.org_id = $2)",
+    )
+    .bind(version_id)
+    .bind(org_id)
+    .fetch_one(pool)
     .await
     .map_err(PdmError::Db)
 }
@@ -7828,6 +8123,7 @@ pub async fn decide_approval_request(
                 "alpha",
                 kind,
                 stored_snapshot.as_ref(),
+                Some(id),
             )
             .await
             .map_err(|e| match e {

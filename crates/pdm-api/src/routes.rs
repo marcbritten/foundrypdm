@@ -14,6 +14,7 @@ use crate::auth::{Authed, require_user};
 use crate::design_link;
 use crate::error::AppError;
 use crate::oidc_routes;
+use crate::releases;
 use crate::state::AppState;
 
 // ── Request body types ──────────────────────────────────────────────────
@@ -12034,6 +12035,9 @@ pub fn api_router() -> Router<AppState> {
             "/projects/{project_id}/releases",
             get(list_project_releases_handler),
         )
+        // The ERP feed (issue #156): the organization's releases, oldest first, and one entry.
+        .route("/releases", get(releases::list_releases))
+        .route("/releases/{revision_id}", get(releases::get_release))
         .route(
             "/projects/{project_id}/jobs",
             get(list_project_jobs_handler),
@@ -12156,6 +12160,23 @@ pub fn api_router() -> Router<AppState> {
         .route("/users/{user_id}/password-link", post(create_password_link_handler))
         .route("/users/{user_id}/sign-in-lock", delete(clear_sign_in_lock_handler))
         .route("/users/{user_id}/tokens", post(create_token_handler))
+        // Service accounts: the accounts outside systems sign in with (issue #156 part 4).
+        .route(
+            "/service-accounts",
+            get(releases::list_service_accounts).post(releases::create_service_account),
+        )
+        .route(
+            "/service-accounts/{service_account_id}",
+            delete(releases::delete_service_account),
+        )
+        .route(
+            "/service-accounts/{service_account_id}/tokens",
+            get(releases::list_service_tokens).post(releases::create_service_token),
+        )
+        .route(
+            "/service-accounts/{service_account_id}/tokens/{token_id}",
+            delete(releases::delete_service_token),
+        )
         .route("/users/{user_id}/kind", put(set_user_kind_handler))
         .route("/users/{user_id}/sign-in", put(set_sign_in_handler))
         .route("/users/{user_id}/sso-link", delete(remove_sso_link_handler))
