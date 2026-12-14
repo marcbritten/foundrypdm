@@ -1023,14 +1023,27 @@ pub async fn pin_tool_version_to_installed(
 }
 
 /// Apply the image's tool exclusions once per database: tools the image was
-/// built without (`PDM_IMAGE_EXCLUDED_TOOLS`, a comma-separated list of API
-/// names the Dockerfile sets when `WITH_DUTCHMAN=0`, `WITH_WEB_EDITORS=0` and
-/// friends leave them out) start off. A host admin can turn one back on later
-/// — it then downloads at runtime — and the flag makes the exclusion apply
-/// once, so a later re-enable survives restarts and image rebuilds.
+/// built without start off. The image records them in `PDM_IMAGE_EXCLUDED_TOOLS`
+/// (a comma-separated list of API names) or in `/etc/pdm/excluded-tools` (one
+/// name per line, written by the install scripts when a `WITH_*` build arg
+/// left the tool out). A host admin can turn one back on later — it then
+/// downloads at runtime — and the flag makes the exclusion apply once, so a
+/// later re-enable survives restarts and image rebuilds.
 pub async fn apply_image_tool_exclusions(pool: &PgPool) -> Result<(), PdmError> {
-    let excluded = std::env::var("PDM_IMAGE_EXCLUDED_TOOLS").unwrap_or_default();
-    if excluded.trim().is_empty() {
+    let mut excluded: Vec<String> = std::env::var("PDM_IMAGE_EXCLUDED_TOOLS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Ok(text) = std::fs::read_to_string("/etc/pdm/excluded-tools") {
+        excluded.extend(
+            text.lines()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        );
+    }
+    if excluded.is_empty() {
         return Ok(());
     }
     let applied: Option<bool> =
@@ -1042,18 +1055,14 @@ pub async fn apply_image_tool_exclusions(pool: &PgPool) -> Result<(), PdmError> 
     if applied == Some(true) {
         return Ok(());
     }
-    for name in excluded.split(',') {
-        let name = name.trim();
-        if name.is_empty() {
-            continue;
-        }
-        if let Some(tool) = ToolKey::parse(name) {
+    for name in excluded {
+        if let Some(tool) = ToolKey::parse(&name) {
             let mut setting = host_tool_setting(pool, tool).await?;
             setting.enabled = false;
             set_host_tool_setting(pool, tool, &setting).await?;
             tracing::info!(tool = tool.api_name(), "the image was built without this tool: it starts off");
         } else {
-            tracing::debug!(name, "PDM_IMAGE_EXCLUDED_TOOLS names an unknown tool");
+            tracing::debug!(name, "the image excludes an unknown tool");
         }
     }
     set_host_setting_bool(pool, "image_tool_exclusions_applied", true).await
