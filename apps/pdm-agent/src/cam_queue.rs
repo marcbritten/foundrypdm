@@ -607,14 +607,32 @@ fn sheet(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, job: &AgentJob, p: &S
         let mut posted = Vec::new();
         let mut jobs = Vec::new();
         if let Some(out) = &out {
+            // The programs posted so far, by program name: a failure partway keeps their NC
+            // records and the built jobs, so the error says how to finish instead of letting a
+            // retry post a program twice.
+            let mut done = Vec::new();
             for stage in programs {
                 let path = text_of(stage, "job")?;
-                let mut entries = post(tools, &path, out)?;
+                let mut entries = match post(tools, &path, out) {
+                    Ok(entries) => entries,
+                    Err(Stop::Failed(why)) => {
+                        let kept = if done.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" Program {} was posted already and its NC record stays with the PDM.", done.join(","))
+                        };
+                        return Err(Stop::Failed(format!(
+                            "{why}{kept} The built jobs stay: post the missing programs one by one with pdm_cam_post (queueing them again is refused, since a job is never built over)."
+                        )));
+                    }
+                    Err(stop) => return Err(stop),
+                };
                 for entry in &mut entries {
                     let id = text_of(entry, "id")?;
                     tools.workspace.server().cam_program(&id).map_err(|e| format!("program {path} posted locally, but the PDM could not confirm NC record {id}: {e}"))?;
                     entry["stage"] = stage["stage"].clone();
                 }
+                done.push(entries.first().and_then(|e| e["name"].as_str()).map(str::to_string).unwrap_or_else(|| path.clone()));
                 posted.extend(entries);
                 jobs.push(path);
                 let number = u8::try_from(stage["stage"].as_u64().unwrap_or_default()).map_err(|e| e.to_string())?;
@@ -720,7 +738,19 @@ fn router_operations(features: &Value, router: &RouterRequest) -> Result<Vec<Val
         };
         groups.entry((kind, tool, layer)).or_default().push(id);
     }
-    Ok(groups.into_iter().map(|((kind, tool, _), chains)| json!({"kind": kind, "tool": tool, "chains": chains})).collect())
+    Ok(groups
+        .into_iter()
+        .map(|((kind, tool, _), chains)| {
+            let mut op = json!({"kind": kind, "tool": tool, "chains": chains});
+            if kind == "inside_cut_out" {
+                // The web flow has no shop hold settings of its own to fall back on, and the
+                // runner can't read the connector's: the vacuum table alone holds the slugs,
+                // which needs no configuration (sheet.rs: "tabs or onion skin or vacuum").
+                op["hold"] = json!("vacuum");
+            }
+            op
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -1240,5 +1270,33 @@ mod tests {
             assert_eq!(done.status, "failed");
             assert!(done.last_error.contains("isn't in the PDM"), "{}", done.last_error);
         });
+    }
+
+    #[test]
+    fn router_operations_group_the_contours_and_hold_inside_cut_outs_by_vacuum() {
+        let features = json!({
+            "chains": [
+                {"id": "m1", "layer": "MOUNT"},
+                {"id": "o1", "layer": "OUTLINE"},
+                {"id": "h1", "layer": "THROUGH", "circle_diameter": 8.0},
+                {"id": "s1", "layer": "THROUGH"},
+                {"id": "d1", "layer": "DEPTH_6.35"},
+            ],
+            "tools": [{"name": "inside", "diameter": 6.0}],
+        });
+        let router = RouterRequest { nest: "n".into(), sheet_index: 0, mount_tool: "mount".into(), inside_tool: "inside".into(), outside_tool: "outside".into() };
+        let ops = router_operations(&features, &router).unwrap();
+        let by_kind = |kind| ops.iter().find(|op| op["kind"] == kind).cloned().unwrap_or_else(|| panic!("no {kind} operation in {ops:?}"));
+        // The 8 mm THROUGH circle is wider than twice the 6 mm tool, so it is a hole, not a cut-out.
+        assert_eq!(by_kind("holes")["chains"], json!(["h1"]));
+        assert!(by_kind("holes").get("hold").is_none(), "only a cut-out takes a hold");
+        // The web flow has no shop hold settings to fall back on: inside cut-outs go by vacuum.
+        assert_eq!(by_kind("inside_cut_out")["chains"], json!(["s1"]));
+        assert_eq!(by_kind("inside_cut_out")["hold"], json!("vacuum"));
+        assert_eq!(by_kind("mount_holes")["chains"], json!(["m1"]));
+        assert_eq!(by_kind("cut_out")["chains"], json!(["o1"]));
+        assert_eq!(by_kind("pocket")["chains"], json!(["d1"]));
+        let bad = json!({"chains": [{"id": "x", "layer": "FOO"}], "tools": []});
+        assert!(router_operations(&bad, &router).unwrap_err().contains("has no router program"));
     }
 }

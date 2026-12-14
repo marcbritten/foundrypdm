@@ -358,18 +358,24 @@ impl CamCraftConnector {
             (paths.into_iter().collect::<Vec<_>>(), router_programs(&plan, &features, &self.settings.sheet, route).map_err(refused)?)
         } else {
             let (operations, steps) = plan_steps(&plan, &features, &self.settings.sheet, route).map_err(refused)?;
-            (vec![job.clone()], vec![crate::sheet::RouterProgram { operations, steps }])
+            (vec![job.clone()], vec![crate::sheet::RouterProgram { stage: 0, operations, steps }])
         };
         let (repoint, notes) = self.repoints(&template, args)?;
         let dir = job.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(dir).map_err(|e| failed(format!("{}: {e}", dir.display())))?;
         let mut reserved = Vec::new();
+        // The job files keep their stage names (a skipped stage leaves no file); the answer and the
+        // setup sheet number the programs by their place in the run.
+        let mut sheet_paths: Vec<(usize, PathBuf)> = Vec::new();
         let built = (|| {
             let mut answers = Vec::new();
-            for (index, (path, program)) in paths.iter().zip(programs).enumerate() {
+            for program in &programs {
+                let path = paths
+                    .get(program.stage)
+                    .ok_or_else(|| failed(format!("the router program for stage {} has no job path", program.stage)))?;
                 std::fs::OpenOptions::new().write(true).create_new(true).open(path)
                     .map_err(|e| failed(format!("{}: {e}", path.display())))?;
-                reserved.push(path);
+                reserved.push(path.clone());
                 let steps = with_repoints(repoint.clone(), &program.steps);
                 let result = self.save_sheet_job(&template, path, &steps)?;
                 let mut answer = json!({
@@ -388,10 +394,11 @@ impl CamCraftConnector {
                     "steps": result.steps.len(),
                 });
                 if router {
-                    answer["stage"] = json!(index + 1);
+                    answer["stage"] = json!(answers.len() + 1);
+                    sheet_paths.push((program.stage, path.clone()));
                     if let Some(nest) = &nest {
                         let sheet_index = nest.sheet.checked_sub(1).ok_or_else(|| failed("the nest sidecar has an invalid sheet number"))?;
-                        answer["router_sheet"] = json!({"nest_id": nest.nest, "sheet_index": sheet_index, "stage": index + 1});
+                        answer["router_sheet"] = json!({"nest_id": nest.nest, "sheet_index": sheet_index, "stage": answers.len() + 1});
                     }
                     answer["job_sha256"] = json!(sha256_file(path).map_err(|e| failed(e.to_string()))?.0);
                 }
@@ -418,7 +425,7 @@ impl CamCraftConnector {
             Ok(json!({
                 "job": job.display().to_string(),
                 "programs": answers,
-                "setup_sheet": crate::sheet::router_setup_sheet(&features, &paths),
+                "setup_sheet": crate::sheet::router_setup_sheet(&features, &sheet_paths),
             }))
         } else {
             answers.into_iter().next().ok_or_else(|| failed("the sheet build returned no job"))

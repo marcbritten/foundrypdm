@@ -1213,8 +1213,13 @@ pub fn plan_steps(plan: &SheetPlan, features: &Features, settings: &SheetSetting
     plan_stage(plan, features, settings, route, None)
 }
 
+/// One router program: the operations and steps of one stage. `stage` is the stage it cuts
+/// (0 = mount holes, 1 = inside, 2 = outside), which picks its job file; a build runs the
+/// programs in order and numbers them by their place in the run, so a skipped stage leaves no
+/// program and no step.
 #[derive(Debug)]
 pub struct RouterProgram {
+    pub stage: usize,
     pub operations: Vec<BuiltOp>,
     pub steps: Vec<Value>,
 }
@@ -1229,16 +1234,37 @@ pub fn router_programs(plan: &SheetPlan, features: &Features, settings: &SheetSe
         }
     }
     let assigned: BTreeSet<_> = plan.operations.iter().flat_map(|op| &op.chains).collect();
+    // A pocket takes the islands inside it that the plan leaves out (`plan_stage` adds them and
+    // reports them as `islands_added`), so one is not "missing from the plan".
+    let by_id: BTreeMap<&str, &Chain> = features.chains.iter().map(|c| (c.id.as_str(), c)).collect();
+    let auto_islands: BTreeSet<&str> = plan
+        .operations
+        .iter()
+        .filter(|op| op.kind == OpKind::Pocket)
+        .flat_map(|op| op.chains.iter().filter_map(|id| by_id.get(id.as_str()).copied()))
+        .filter(|c| c.closed && matches!(layer_role(&c.layer), Role::Feature(Depth::Blind(_))))
+        .flat_map(|p| islands_inside(p, &features.chains))
+        .filter(|q| !assigned.contains(&q.id))
+        .map(|q| q.id.as_str())
+        .collect();
     for chain in &features.chains {
-        if layer_role(&chain.layer) != Role::Stock && !assigned.contains(&chain.id) {
+        if layer_role(&chain.layer) != Role::Stock && !assigned.contains(&chain.id) && !auto_islands.contains(chain.id.as_str()) {
             problems.push(format!("contour {} on {} is missing from the plan", chain.id, chain.layer));
         }
+    }
+    if plan.operations.is_empty() {
+        problems.push("the plan has no operations".into());
     }
     for stage in 0..3 {
         let mut stage_plan = plan.clone();
         stage_plan.operations.retain(|op| op.kind.stage() == stage);
+        if stage_plan.operations.is_empty() {
+            // A stage the plan gives no operations for is skipped, not refused: a nest of plain
+            // parts has no inside program, and a nest with no mounting holes has no first one.
+            continue;
+        }
         match plan_stage(&stage_plan, features, settings, route, Some(stage)) {
-            Ok((operations, steps)) => programs.push(RouterProgram { operations, steps }),
+            Ok((operations, steps)) => programs.push(RouterProgram { stage, operations, steps }),
             Err(errors) => problems.extend(errors.into_iter().map(|error| format!("program {}: {error}", stage + 1))),
         }
     }
@@ -1246,27 +1272,50 @@ pub fn router_programs(plan: &SheetPlan, features: &Features, settings: &SheetSe
 }
 
 /// The setup instructions use the same contour IDs and sheet coordinates as the feature read.
-pub fn router_setup_sheet(features: &Features, paths: &[std::path::PathBuf]) -> String {
-    let name = |i: usize| paths.get(i).and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or_default();
+/// `programs` are the built programs in run order, each with its stage and its job file. The steps
+/// are numbered in run order, so a skipped stage leaves no step and the programs renumber.
+pub fn router_setup_sheet(features: &Features, programs: &[(usize, std::path::PathBuf)]) -> String {
+    let name = |stage: usize| {
+        programs
+            .iter()
+            .find(|(s, _)| *s == stage)
+            .map(|(_, p)| p.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned())
+            .unwrap_or_default()
+    };
+    let number = |stage: usize| programs.iter().position(|(s, _)| *s == stage).map_or(0, |i| i + 1);
+    let has = |stage: usize| programs.iter().any(|(s, _)| *s == stage);
     let mounts = features.chains.iter().filter(|c| layer_role(&c.layer) == Role::Mount).count();
-    let mut text = format!(
-        "# Router programs\n\n1. Run program 1 — {}.\n2. Screw the sheet down through the {mounts} mounting holes.\n3. Run program 2 — {}.\n4. Clear any retained inside slugs and screw each part down through its inside cuts. Verify each screw and clamp clears the outside toolpath.\n",
-        name(0), name(1),
-    );
-    let outlines: Vec<_> = features.chains.iter().filter(|c| layer_role(&c.layer) == Role::Outline).collect();
-    let contains = |outer: &Chain, inner: &Chain| (0..2).all(|axis| {
-        outer.min[axis] < inner.min[axis] && inner.max[axis] < outer.max[axis]
-    });
-    for outline in &outlines {
-        let candidates = features.chains.iter().filter(|c| {
-            layer_role(&c.layer) == Role::Feature(Depth::Through)
-                && contains(outline, c)
-                && outlines.iter().filter(|other| contains(other, c)).count() == 1
-        }).map(|c| c.id.as_str()).collect::<Vec<_>>();
-        let cuts = if candidates.is_empty() { "confirm hold-down on this part".into() } else { candidates.join(", ") };
-        text.push_str(&format!("   - Outline {} — {cuts}\n", outline.id));
+    let mut text = String::from("# Router programs\n\n");
+    let mut step = 0usize;
+    let mut say = |line: String| {
+        step += 1;
+        format!("{step}. {line}\n")
+    };
+    if has(0) {
+        text.push_str(&say(format!("Run program {} — {}.", number(0), name(0))));
+        text.push_str(&say(format!("Screw the sheet down through the {mounts} mounting holes.")));
     }
-    text.push_str(&format!("5. After every part is secure, run program 3 — {}.\n", name(2)));
+    if has(1) {
+        text.push_str(&say(format!("Run program {} — {}.", number(1), name(1))));
+        text.push_str(&say("Clear any retained inside slugs and screw each part down through its inside cuts. Verify each screw and clamp clears the outside toolpath.".to_string()));
+        let outlines: Vec<_> = features.chains.iter().filter(|c| layer_role(&c.layer) == Role::Outline).collect();
+        let contains = |outer: &Chain, inner: &Chain| (0..2).all(|axis| {
+            outer.min[axis] < inner.min[axis] && inner.max[axis] < outer.max[axis]
+        });
+        for outline in &outlines {
+            let candidates = features.chains.iter().filter(|c| {
+                layer_role(&c.layer) == Role::Feature(Depth::Through)
+                    && contains(outline, c)
+                    && outlines.iter().filter(|other| contains(other, c)).count() == 1
+            }).map(|c| c.id.as_str()).collect::<Vec<_>>();
+            let cuts = if candidates.is_empty() { "confirm hold-down on this part".to_string() } else { candidates.join(", ") };
+            text.push_str(&format!("   - Outline {} — {cuts}\n", outline.id));
+        }
+    }
+    if has(2) {
+        let run = if has(1) { format!("After every part is secure, run program {} — {}.", number(2), name(2)) } else { format!("Run program {} — {}.", number(2), name(2)) };
+        text.push_str(&say(run));
+    }
     text
 }
 
@@ -1991,6 +2040,9 @@ mod tests {
         let (p, f) = router_fixture();
         let programs = router_programs(&p, &f, &settings(tabs()), PocketRoute::Pocket).unwrap();
         let [mount, inside, outside]: &[RouterProgram; 3] = programs.as_slice().try_into().unwrap();
+        assert_eq!(mount.stage, 0);
+        assert_eq!(inside.stage, 1);
+        assert_eq!(outside.stage, 2);
         assert_eq!(mount.operations[0].kind, OpKind::MountHoles);
         assert_eq!(inside.operations[0].kind, OpKind::Pocket);
         assert_eq!(inside.operations[1].hold, Some(HoldKind::Tabs));
@@ -2025,6 +2077,71 @@ mod tests {
         p.operations[2].kind = OpKind::Holes;
         let err = router_programs(&p, &f, &settings(tabs()), PocketRoute::Pocket).err().unwrap().join("\n");
         assert!(err.contains("hole sketch_chain:h35 leaves a slug"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_stage_is_skipped_and_the_programs_renumber() {
+        // A nest of plain parts: no THROUGH and no DEPTH contour, so the inside stage is empty.
+        let mut f = features();
+        f.chains.retain(|c| ["sketch_chain:stock", "sketch_chain:outA"].contains(&c.id.as_str()));
+        f.chains.push(Chain::from_json(&circle("mount1", "MOUNT", 0.0, 10.0, 10.0)).unwrap());
+        let mut p = plan(vec![
+            op(OpKind::CutOut, "1/4 Compression", &["sketch_chain:outA"], None),
+            op(OpKind::MountHoles, "1/4 Compression", &["mount1"], None),
+        ]);
+        p.mode = SheetMode::Router3Stage;
+        let programs = router_programs(&p, &f, &settings(tabs()), PocketRoute::Pocket).unwrap();
+        let stages: Vec<usize> = programs.iter().map(|pr| pr.stage).collect();
+        assert_eq!(stages, vec![0, 2], "the empty inside stage is skipped, not refused");
+        // The job files keep their stage names; the run numbers renumber.
+        let all = [
+            std::path::PathBuf::from("Sheet 1-1-mount.camproj"),
+            std::path::PathBuf::from("Sheet 1-2-inside.camproj"),
+            std::path::PathBuf::from("Sheet 1-3-outside.camproj"),
+        ];
+        let built: Vec<(usize, std::path::PathBuf)> = programs.iter().map(|pr| (pr.stage, all[pr.stage].clone())).collect();
+        let sheet = router_setup_sheet(&f, &built);
+        assert!(sheet.contains("Run program 1 — Sheet 1-1-mount."), "{sheet}");
+        assert!(sheet.contains("Run program 2 — Sheet 1-3-outside."), "{sheet}");
+        assert!(!sheet.contains("program 3"), "the skipped stage leaves no step: {sheet}");
+        assert!(sheet.contains("mounting holes"), "{sheet}");
+        // A full nest keeps its three steps.
+        let (p3, f3) = router_fixture();
+        let programs3 = router_programs(&p3, &f3, &settings(tabs()), PocketRoute::Pocket).unwrap();
+        let built3: Vec<(usize, std::path::PathBuf)> = programs3.iter().map(|pr| (pr.stage, all[pr.stage].clone())).collect();
+        let sheet3 = router_setup_sheet(&f3, &built3);
+        assert!(sheet3.contains("Run program 1 — ") && sheet3.contains("Run program 2 — ") && sheet3.contains("run program 3 — "), "{sheet3}");
+    }
+
+    #[test]
+    fn a_router_plan_with_no_operations_is_refused() {
+        let (mut p, f) = router_fixture();
+        p.operations.clear();
+        let err = router_programs(&p, &f, &settings(tabs()), PocketRoute::Pocket).err().unwrap().join("\n");
+        assert!(err.contains("the plan has no operations"), "{err}");
+    }
+
+    #[test]
+    fn a_pocket_takes_the_island_the_plan_leaves_out() {
+        // pkisle lies inside pkrect on its own layer: the plan lists only the pocket, and the
+        // island is added to it, not refused as missing from the plan.
+        let mut f = features();
+        f.chains.retain(|c| ["sketch_chain:stock", "sketch_chain:outA", "sketch_chain:pkrect", "sketch_chain:pkisle"].contains(&c.id.as_str()));
+        f.chains.push(Chain::from_json(&circle("mount1", "MOUNT", 0.0, 10.0, 10.0)).unwrap());
+        let mut p = plan(vec![
+            op(OpKind::Pocket, "1/4 Compression", &["sketch_chain:pkrect"], None),
+            op(OpKind::CutOut, "1/4 Compression", &["sketch_chain:outA"], None),
+            op(OpKind::MountHoles, "1/4 Compression", &["mount1"], None),
+        ]);
+        p.mode = SheetMode::Router3Stage;
+        let programs = router_programs(&p, &f, &settings(tabs()), PocketRoute::Pocket).unwrap();
+        let inside = programs.iter().find(|pr| pr.stage == 1).unwrap();
+        assert_eq!(inside.operations[0].islands, vec!["sketch_chain:pkisle".to_string()]);
+        // An island another operation holds is still refused by name.
+        let mut p2 = p.clone();
+        p2.operations.push(op(OpKind::Holes, "1/4 Compression", &["sketch_chain:pkisle"], None));
+        let err = router_programs(&p2, &f, &settings(tabs()), PocketRoute::Pocket).err().unwrap().join("\n");
+        assert!(err.contains("lies inside pocket contour sketch_chain:pkrect"), "{err}");
     }
 
     #[test]

@@ -593,8 +593,17 @@ pub fn post_job(
     };
     let records = CamRecords::load(root)?;
     if let Some(sheet) = records.sheets.get(&job.key()).filter(|sheet| sheet.built["stage"].is_number()) {
-        if shop.as_ref().map(|check| &check.posts) != Some(&sheet.posts) {
-            return Err(CamError::Shop(vec![format!("the post for router job {job} changed after build; rebuild the three programs together")]));
+        // The build checked its post against the shop folder, so the post here must be that one.
+        // A build that checked none (no shop folder) has nothing to compare; a post without the
+        // shop folder can't be checked at all, and says so instead of claiming a change.
+        match shop.as_ref() {
+            Some(check) if !sheet.posts.is_empty() && check.posts != sheet.posts => {
+                return Err(CamError::Shop(vec![format!("the post for router job {job} changed after build; rebuild the three programs together")]));
+            }
+            None if !sheet.posts.is_empty() => {
+                return Err(CamError::Shop(vec![format!("the router job {job} was built with its post checked against the shop folder; post it with the shop folder (shop_dir) so its post can be checked again")]));
+            }
+            _ => {}
         }
         if out.exists() {
             return Err(CamError::NotAllowed(format!("{} already exists; move it before posting the router program again", out.display())));
@@ -987,15 +996,22 @@ pub struct SheetPush {
     pub result: Value,
     /// The sheet's PDM version, when it is checked in and the file is that version.
     pub sheet_number: Option<u32>,
+    /// The router setup sheet written beside the sheet DXF and checked in: its name and version.
+    /// `None` for a single job, which has no setup sheet.
+    pub setup_sheet_file: Option<Value>,
 }
 
 /// Build a sheet job from a plan (`{sheet, operations}`; the dxf and job are given here) with the
 /// first connector that offers `cam_build_sheet_job`. The job goes in `jobs_dir`, never over one
-/// that is there. With `shop_dir`, the template and the posts the new job reads must be current PDM
-/// shop files, as for a piece job; otherwise the new job is removed again. The sheet's hash is kept,
-/// so a program is never posted from a job whose sheet was replaced ([`check_pinned`]).
+/// that is there. A router build (`mode: "router_3_stage"`) writes one job per stage the plan uses
+/// (a stage with no contours is skipped), the setup sheet beside the sheet DXF, and checks the
+/// setup sheet in before the job records are saved: if any of it fails, the jobs are taken back and
+/// the build can be run again. With `shop_dir`, the template and the posts the new job reads must be
+/// current PDM shop files, as for a piece job; otherwise the new job is removed again. The sheet's
+/// hash is kept, so a program is never posted from a job whose sheet was replaced
+/// ([`check_pinned`]).
 pub fn push_sheet_to_cam(
-    ws: &Workspace,
+    ws: &mut Workspace,
     registry: &mut Registry,
     jobs_dir: &ProjectPath,
     sheet: &ProjectPath,
@@ -1044,11 +1060,32 @@ pub fn push_sheet_to_cam(
         args["shop"] = shop_arg(ws.root(), dir);
     }
     let result = c.call(Operation::CamBuildSheetJob, &args).map_err(|e| CamError::Connector(format!("{id}: {e}")))?;
-    let save = (|| -> Result<(), CamError> {
+    let setup_sheet = router_setup_sheet_path(sheet, job)?;
+    let save = (|| -> Result<Option<Value>, CamError> {
         let mut shared_posts = None;
-        for (index, job) in jobs.iter().enumerate() {
+        // A router build writes one program per stage the plan uses; the answer names each job
+        // file, and each must be one of the files this call pre-checked.
+        let programs: Vec<Value> = if router {
+            let programs = result["programs"].as_array().cloned().unwrap_or_default();
+            if programs.is_empty() {
+                return Err(CamError::Connector(format!("{id} built no router programs")));
+            }
+            programs
+        } else {
+            vec![result.clone()]
+        };
+        for (index, stage_result) in programs.iter().enumerate() {
+            let job = if router {
+                let given = stage_result["job"].as_str().ok_or_else(|| CamError::Connector(format!("{id} did not say which job file it wrote")))?;
+                jobs
+                    .iter()
+                    .find(|j| j.to_local(ws.root()) == Path::new(given))
+                    .ok_or_else(|| CamError::Connector(format!("{id} wrote {given}, which is not one of the router job files")))?
+                    .clone()
+            } else {
+                job.clone()
+            };
             let job_file = job.to_local(ws.root());
-            let stage_result = &result["programs"][index];
             if router && (stage_result["stage"] != index + 1 || !job_file.is_file() || stage_result["job"].as_str().map(Path::new) != Some(job_file.as_path())) {
                 return Err(CamError::Connector(format!("{id} did not build router program {} at {job}", index + 1)));
             }
@@ -1112,17 +1149,60 @@ pub fn push_sheet_to_cam(
             records.sheets.insert(job.key(), record);
             records.queue(ws.root(), server_record, None)?;
         }
+        // The setup sheet is written and checked in before the records are saved: if it can't be,
+        // the jobs are taken back and the build can be run again.
+        let setup_sheet_file = if router {
+            let markdown = result["setup_sheet"].as_str().ok_or_else(|| CamError::Connector(format!("{id} built the router programs without a setup sheet")))?;
+            Some(write_router_setup_sheet(ws, &setup_sheet, markdown)?)
+        } else {
+            None
+        };
         records.save(ws.root())?;
-        Ok(())
+        Ok(setup_sheet_file)
     })();
-    if let Err(error) = save {
-        for job in &jobs {
-            let _ = std::fs::remove_file(job.to_local(ws.root()));
+    let setup_sheet_file = match save {
+        Ok(setup_sheet_file) => setup_sheet_file,
+        Err(error) => {
+            for job in &jobs {
+                let _ = std::fs::remove_file(job.to_local(ws.root()));
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
+    };
     let sheet_number = item.as_ref().map(|i| i.current.number);
-    Ok(SheetPush { job: job_file, connector: id, result, sheet_number })
+    Ok(SheetPush { job: job_file, connector: id, result, sheet_number, setup_sheet_file })
+}
+
+/// The router setup sheet beside the sheet DXF: `<job stem>-setup.md` in the sheet's folder.
+fn router_setup_sheet_path(sheet: &ProjectPath, job: &ProjectPath) -> Result<ProjectPath, CamError> {
+    let name = format!("{}-setup.md", job.stem());
+    let text = match sheet.as_str().rsplit_once('/') {
+        Some((folder, _)) => format!("{folder}/{name}"),
+        None => name,
+    };
+    ProjectPath::new(&text).map_err(CamError::Io)
+}
+
+/// Write the setup sheet and check it in as an item. On any failure the file is taken back, so the
+/// build can be run again. The answer names it and its version.
+fn write_router_setup_sheet(ws: &mut Workspace, path: &ProjectPath, markdown: &str) -> Result<Value, CamError> {
+    use std::io::Write;
+
+    let local = ws.local_path(path);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&local)
+        .map_err(|e| CamError::Io(format!("{}: {e}", path.as_str())))?;
+    let written = file.write_all(markdown.as_bytes());
+    drop(file);
+    let added = written
+        .map_err(|e| CamError::Io(format!("{}: {e}", path.as_str())))
+        .and_then(|()| ws.add(path).map_err(|e| CamError::Io(format!("{} could not be checked in: {e}", path.as_str()))));
+    match added {
+        Ok(item) => Ok(json!({"name": path.file_name(), "version_id": item.current.id})),
+        Err(error) => {
+            let _ = std::fs::remove_file(&local);
+            Err(error)
+        }
+    }
 }
 
 /// Refuse a job whose pinned model isn't the checked-in version it pins any more (another file slid

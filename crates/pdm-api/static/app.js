@@ -4550,7 +4550,7 @@ async function refreshRouterPrograms(nestId, box){
       active ||= building;
       if (building) {
         result.textContent = job.progress_note || (job.status === "queued" ? "Queued for CAM runner" : "Building router programs…");
-      } else if (job.status === "done" && job.result?.posted?.length === 3) {
+      } else if (job.status === "done" && job.result?.posted?.length > 0) {
         const programs = job.result.posted.slice().sort((a,b) => a.stage - b.stage);
         const setup = job.result.setup_sheet;
         result.innerHTML = "<ol>" + programs.map(program =>

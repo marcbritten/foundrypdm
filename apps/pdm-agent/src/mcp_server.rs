@@ -301,29 +301,6 @@ impl PdmTools<'_, '_> {
         }
     }
 
-    fn add_router_setup_sheet(&mut self, sheet: &ProjectPath, job: &ProjectPath, markdown: &str) -> Result<Value, String> {
-        use std::io::Write;
-
-        let name = format!("{}-setup.md", job.stem());
-        let path = match sheet.as_str().rsplit_once('/') {
-            Some((folder, _)) => ProjectPath::new(&format!("{folder}/{name}"))?,
-            None => ProjectPath::new(&name)?,
-        };
-        let local = self.workspace.local_path(&path);
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&local)
-            .map_err(|e| format!("{path}: {e}"))?;
-        let written = file.write_all(markdown.as_bytes());
-        drop(file);
-        let added = written.map_err(|e| e.to_string()).and_then(|()| self.workspace.add(&path).map_err(|e| e.to_string()));
-        match added {
-            Ok(item) => Ok(json!({"name": name, "version_id": item.current.id})),
-            Err(error) => {
-                self.roll_back(&[path]);
-                Err(error)
-            }
-        }
-    }
-
     pub(crate) fn read_tool(&mut self, name: &str, args: &Value) -> Option<Result<Value, String>> {
         Some(match name {
             "pdm_status" => self.workspace.status().map_err(|e| e.to_string()).map(|lines| {
@@ -691,7 +668,6 @@ impl PdmTools<'_, '_> {
                         Ok(stage)
                     }).collect::<Result<Vec<_>, String>>()
                 }).transpose()?;
-                let setup_file = push.result["setup_sheet"].as_str().map(|markdown| self.add_router_setup_sheet(&dxf_p, &job, markdown)).transpose()?;
                 Ok(json!({
                     "job": job.as_str(),
                     "file": push.job.display().to_string(),
@@ -699,7 +675,7 @@ impl PdmTools<'_, '_> {
                     "sheet_version": push.sheet_number,
                     "programs": programs,
                     "setup_sheet": push.result["setup_sheet"],
-                    "setup_sheet_file": setup_file,
+                    "setup_sheet_file": push.setup_sheet_file,
                     "connector": push.connector,
                     "operations": push.result.get("operations").cloned().unwrap_or(Value::Null),
                     "template": push.result.get("template").cloned().unwrap_or(Value::Null),
@@ -954,7 +930,7 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         tool(
             "pdm_cam_sheet_job",
-            "Build a CamCraft sheet job from a plan. With mode router_3_stage, saves three numbered jobs and returns the setup sheet. Use mount_holes for MOUNT, holes/pocket/inside_cut_out for THROUGH and DEPTH_<mm>, and cut_out for OUTLINE. Single job operations: holes (round contours, cut inside), pockets (blind contours, to the model's depth: with sheet.pockets on `pocket` (auto on CamCraft 0.29.0+), one 2D Pocket per operation that also takes the islands inside its pockets, reported as islands_added; on `circular`, round pockets only) and cut-outs (OUTLINE and THROUGH contours, through, held by tabs by part size (the shop's bands; vacuum past the last), or one hold the plan names; smallest parts first, inside cut-outs before any part is freed; always last; they ramp in along the cut at the shop's angle for the material and tool, with no lead, and their tool must be no wider than the gap the nest left between parts, pdm_cam_sheet_features' part_gap). The agent checks the plan against the sheet first and names every problem; machine, post, tools, work zero and through-cut allowance come from the shop's template and settings. Saves the job only: post it with pdm_cam_post. Asks the user.",
+            "Build a CamCraft sheet job from a plan. With mode router_3_stage, saves one numbered job per stage the plan uses (mount_holes, then holes/pocket/inside_cut_out, then cut_out; a stage with no contours is skipped and the programs renumber) and returns the setup sheet. Use mount_holes for MOUNT, holes/pocket/inside_cut_out for THROUGH and DEPTH_<mm>, and cut_out for OUTLINE. Single job operations: holes (round contours, cut inside), pockets (blind contours, to the model's depth: with sheet.pockets on `pocket` (auto on CamCraft 0.29.0+), one 2D Pocket per operation that also takes the islands inside its pockets, reported as islands_added; on `circular`, round pockets only) and cut-outs (OUTLINE and THROUGH contours, through, held by tabs by part size (the shop's bands; vacuum past the last), or one hold the plan names; smallest parts first, inside cut-outs before any part is freed; always last; they ramp in along the cut at the shop's angle for the material and tool, with no lead, and their tool must be no wider than the gap the nest left between parts, pdm_cam_sheet_features' part_gap). The agent checks the plan against the sheet first and names every problem; machine, post, tools, work zero and through-cut allowance come from the shop's template and settings. Saves the job only: post it with pdm_cam_post. Asks the user.",
             schema(
                 json!({
                     "plan": {

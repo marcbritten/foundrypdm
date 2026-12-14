@@ -312,3 +312,31 @@ test("router builds queue the selected sheet and show ordered download links", a
   setup.onclick();
   assert.deepEqual(downloads, [["/nc-programs/a/file", "mount.nc"], ["/versions/setup/blob", "setup.md"]]);
 });
+
+test("a router build with a skipped stage still shows its programs in run order", async () => {
+  const downloads = [];
+  const ctx = loadNest({
+    isRole: role => role === "editor",
+    clearTimeout(){},
+    api: async () => ({ jobs: [{
+      payload: {router: {sheet_index: 1}}, status: "done", result: {
+        posted: [{stage: 2, name: "outside.nc", id: "b"}, {stage: 1, name: "mount.nc", id: "a"}],
+        setup_sheet: {version_id: "setup", name: "setup.md"},
+      },
+    }] }),
+    downloadDesign: (url, name) => downloads.push([url, name]),
+  });
+  const ncA = {dataset: {nc: "a"}, textContent: "mount.nc"};
+  const ncB = {dataset: {nc: "b"}, textContent: "outside.nc"};
+  const setup = {};
+  const result = {querySelectorAll: () => [ncA, ncB], querySelector: () => setup};
+  const button = {};
+  const area = {dataset: {router: "1"}, querySelector: selector => selector === "button" ? button : result};
+  const box = {isConnected: true, querySelectorAll: () => [area]};
+  await ctx.refreshRouterPrograms("nest", box);
+  // Two programs, not three: the empty inside stage was skipped, and the list still shows.
+  assert.match(result.innerHTML, /mount\.nc.*outside\.nc/);
+  ncA.onclick();
+  ncB.onclick();
+  assert.deepEqual(downloads, [["/nc-programs/a/file", "mount.nc"], ["/nc-programs/b/file", "outside.nc"]]);
+});
