@@ -137,6 +137,17 @@ Foundry PDM server. Dates are UTC.
   Onshape document, workspace or version, and element. A newer send marks nests that pinned the
   superseded version stale. `POST /integrations/onshape/send` takes `router: true` and answers
   `flat_pattern_queued`.
+- **Vault folder validation** (roadmap #81). When the server stores blobs in a folder
+  (`PDM_STORAGE_LOCAL`), it validates the admin-provided folder at start, before any blob is
+  written: permissions, a write/fsync/read-back probe, atomic replacement (rename over an
+  existing file), exclusive interprocess locking (`flock`), the backing filesystem (network
+  shares warn) and cloud-sync compatibility (provider markers, conflict copies,
+  interrupted-write leftovers warn). A failed check blocks blob writes — uploads, check-ins and
+  jobs answer with the reason, reads keep working — until a host admin re-checks from the
+  System panel (Infrastructure now shows the folder, its report and a **Check vault folder**
+  button; `GET /system-info` carries `storage.local_path` and `storage.vault_check`, and
+  `POST /host/vault-check` re-runs the check). The same checks run before a deployment with
+  `pdm-cli vault-check [FOLDER] [--json]`. The probes clean up after themselves.
 - **Quick preview in the vault browser.** An item's right-click and ⋮ menus (Items, Search and
   the project explorer) gain a **Preview** entry: it opens the stored file in a dialog without
   leaving the list. Images pan and zoom, PDFs open in the browser's viewer, DXFs draw in CADCraft

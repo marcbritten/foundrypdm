@@ -57,4 +57,8 @@ pub struct AppState {
     /// never sort before a cursor a consumer already holds (see `releases` and
     /// `pdm_db::list_release_feed`). Read once at start.
     pub feed_hold_back_secs: i64,
+    /// The latest validation of the admin-provided vault folder (`PDM_STORAGE_LOCAL`), run at
+    /// start and re-run by host admins (`POST /host/vault-check`). `None` when storage is
+    /// S3/MinIO. A report with `ok == false` also blocks blob writes in `store`.
+    pub vault_check: Arc<tokio::sync::RwLock<Option<pdm_storage::vault_check::VaultReport>>>,
 }

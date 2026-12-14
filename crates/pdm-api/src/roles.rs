@@ -218,6 +218,9 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("PUT", "/projects/{project_id}/members/{user_id}", Admin),
     ("DELETE", "/projects/{project_id}/members/{user_id}", Admin),
     ("PUT", "/users/{user_id}/host-admin", Admin),
+    // The vault folder check re-runs the start validation of the admin-provided folder; the
+    // handler narrows it to host admins.
+    ("POST", "/host/vault-check", Admin),
     ("PUT", "/settings/gpu-policy", Admin),
     ("PUT", "/settings/worker-limits", Admin),
     ("PUT", "/settings/preview-style", Admin),

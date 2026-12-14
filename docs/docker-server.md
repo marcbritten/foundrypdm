@@ -68,6 +68,7 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_S3_BUCKET` | `pdm` | Bucket name (create it first) |
 | `PDM_S3_ACCESS_KEY` | `pdm` | S3 access key |
 | `PDM_S3_SECRET_KEY` | `pdmsecret` | S3 secret |
+| `PDM_STORAGE_LOCAL` | `/var/lib/pdm/blobs` | Store the blobs in a folder on the server's disk instead of S3/MinIO. The folder must exist (the server creates it when missing) and passes the [vault folder check](#vault-folder-check) before the server writes to it. Set it on both the API and the worker. |
 | `PDM_BUILD_TAG` | `V.01-37` | Shown in the portal / `/version` |
 | `PDM_SOLVECRAFT_CLI` | `/usr/local/bin/solidcraft-cli` | CLI for snapshots |
 | `PDM_DUTCHMAN_CLI` | `/usr/local/bin/dutchman` | Dutchman binary (native CAD → SolidCraft with feature history) |
@@ -127,6 +128,36 @@ The sign-in page is public: anyone who can reach the server sees the sign-in org
 display name and logo (`/public/branding*`, see `docs/api-specification.md`). After sign-in,
 `GET /settings/branding` returns each user's own organization's branding, whatever
 `PDM_SIGNIN_ORG` says.
+
+### Vault folder check
+
+When `PDM_STORAGE_LOCAL` names a folder, the server validates it at start, before any blob is
+written: it checks that the folder exists and can be listed, that a file can be written,
+fsynced, read back and deleted, that a file can be renamed over another (atomic replacement),
+that an exclusive advisory lock (`flock`) is held by one process and refused by the next, which
+filesystem backs the folder (a network share warns), and what a cloud-sync client may have left
+in it (provider markers in the path, conflict copies, interrupted-write leftovers — warnings).
+
+A check that fails (permissions, writes, atomic replacement or locking) blocks blob writes:
+uploads, check-ins and jobs answer with the reason, while reads keep working. The start log
+names every failed check, and the System panel (host admins) shows the folder, its report and a
+**Check vault folder** button that re-runs the check; a report without failures lifts the block.
+The probes write and remove their own files, so re-checking is safe at any time. Every process
+with the folder mounted (each API process and the worker) validates at its own start and gates
+its own writes; re-checking lifts the block on the process that received the request, so after
+fixing a folder, restart the stack (or re-check each process) to bring them all back.
+
+The same checks run from the command line before a deployment:
+
+```sh
+pdm-cli vault-check /var/lib/pdm/blobs        # human-readable report, exit 1 on failures
+pdm-cli vault-check /var/lib/pdm/blobs --json # the same report as JSON
+```
+
+With no folder argument it checks `PDM_STORAGE_LOCAL`. Cloud-synced folders (OneDrive, Dropbox,
+Nextcloud, …) work but are not recommended for the vault: the sync client owns the files, and
+online-only placeholders, conflict copies and re-uploads of stale files are exactly what the
+check warns about. Prefer a folder outside the sync root, or mark it offline-available.
 
 ### Sign-in sessions
 

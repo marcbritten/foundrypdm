@@ -54,6 +54,8 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 
 # object storage
 object_store = { version = "0.12", features = ["aws"] }
+# system calls for the vault-folder checks (advisory file locking, mount table)
+libc = "0.2"
 
 # serialization / ids / time
 serde = { version = "1", features = ["derive", "rc"] }

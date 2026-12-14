@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use sqlx::postgres::PgPoolOptions;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Foundry PDM server
 #[derive(Parser)]
@@ -215,6 +215,17 @@ async fn main() -> Result<(), MainError> {
         }
     }
 
+    // Vault folder validation (roadmap issue #81): the host admin points PDM_STORAGE_LOCAL at
+    // an existing folder — a local disk, a mounted SMB/NFS share or a cloud-synced directory.
+    // Check what it must support (permissions, writes, exclusive locking, atomic replacement)
+    // and what a sync client may leave in it, before the store can write a single blob. A
+    // report with failures blocks blob writes (uploads and jobs answer with the reason) until
+    // a host admin re-checks from System; warnings are logged but do not block. The check runs
+    // after the backend resolved the folder — on a fresh install the backend creates it first,
+    // and an empty folder it just made validates as the empty folder it is.
+    let vault_dir = std::env::var("PDM_STORAGE_LOCAL")
+        .ok()
+        .map(std::path::PathBuf::from);
     let backend = pdm_storage::Backend::from_env()
         .map_err(|e| format!("storage backend config failed: {e}"))?;
     let store = Arc::new(
@@ -223,6 +234,36 @@ async fn main() -> Result<(), MainError> {
             .map_err(|e| format!("storage init failed: {e}"))?,
     );
     info!(backend = %backend.bucket_name(), "object storage ready");
+    let vault_report = match &vault_dir {
+        Some(dir) => {
+            let report = pdm_storage::vault_check::validate_vault_dir(dir);
+            for check in &report.checks {
+                match check.status {
+                    pdm_storage::vault_check::CheckStatus::Fail => {
+                        error!(check = check.name, detail = %check.detail, "vault folder check failed");
+                    }
+                    pdm_storage::vault_check::CheckStatus::Warn => {
+                        warn!(check = check.name, detail = %check.detail, "vault folder check warning");
+                    }
+                    pdm_storage::vault_check::CheckStatus::Pass => {
+                        debug!(check = check.name, "vault folder check passed");
+                    }
+                }
+            }
+            Some(report)
+        }
+        None => None,
+    };
+    let vault_check = Arc::new(tokio::sync::RwLock::new(vault_report.clone()));
+    if let Some(report) = &vault_report
+        && !report.ok
+    {
+        store.block_writes(report.summary());
+        error!(
+            summary = %report.summary(),
+            "the vault folder failed its validation; blob writes are blocked until a host admin re-checks it (System › Infrastructure)"
+        );
+    }
 
     // 2 GiB: a native CAD file with its history (Inventor, SolidWorks) easily exceeds the old
     // 256 MB cap; blobs are content-addressed and stored on the vault's disk.
@@ -280,6 +321,7 @@ async fn main() -> Result<(), MainError> {
         mail_oauth,
         mail_oauth_providers: std::sync::Arc::new(pdm_api::MailOAuthProviders::default()),
         feed_hold_back_secs,
+        vault_check,
     };
     // Live updates: pass audit hints (also from a separate worker process) to open streams.
     pdm_api::spawn_event_listener(pool.clone(), state.events.clone());
