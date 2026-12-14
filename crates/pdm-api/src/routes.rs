@@ -9808,6 +9808,21 @@ pub async fn upload_item_flat_pattern(
             "uploaded flat pattern",
         )
         .await;
+        // Record it in the item's output registry too (issue #86), marked as
+        // attached by hand so it is never mistaken for a generated file.
+        let _ = pdm_db::create_item_output(
+            &state.pool,
+            org,
+            item_id,
+            pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF,
+            &sha,
+            i64::try_from(size).map_err(|_| PdmError::Validation("file too large".into()))?,
+            head.id,
+            "uploaded",
+            "user upload",
+            &serde_json::json!({}),
+        )
+        .await;
     }
     pdm_db::record_audit(
         &state.pool,
@@ -10020,7 +10035,258 @@ pub async fn flat_pattern_layers(
     Ok(serde_json::json!({ "item_id": item_id, "layers": rows }).into())
 }
 
-/// GET /sheet-metal/flat-patterns?items=id1,id2,… — export the flat patterns
+// ── Generated outputs: the item's outputs folder (issue #86) ─────────────
+
+/// GET /items/{item_id}/outputs — the item's generated outputs (its
+/// `outputs/` folder): one entry per generated file — flat pattern DXF,
+/// converted STEP, PDF drawing — with the exact source version and inputs it
+/// came from, the release that pins it (when its source version was
+/// released), and its state:
+///
+/// * `current` — the stored bytes match the recorded SHA-256, the source
+///   version is still the head and the inputs have not changed;
+/// * `stale` — the source version is no longer the head, or the inputs the
+///   generator saw (e.g. the router-layers setting) changed since; the
+///   reason says which. Regenerate to refresh it;
+/// * `tampered` — the stored blob no longer hashes to the recorded SHA-256:
+///   it changed outside the PDM and is not served as a verified file;
+/// * `unavailable` — the blob could not be read at all.
+///
+/// Entries with `origin: "uploaded"` were attached by hand, never generated;
+/// they carry no verified-generated claim.
+pub async fn list_item_outputs(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let item = owned_item(&state, org, item_id).await?;
+    let outputs = pdm_db::list_item_outputs(&state.pool, org, item_id).await?;
+    // What "current" is measured against: the head version and the inputs a
+    // generator would see today.
+    let head = match pdm_db::get_file(&state.pool, item_id).await? {
+        Some(file) => pdm_db::get_head_version(&state.pool, file.id).await?,
+        None => None,
+    };
+    let org_defaults = pdm_db::get_org_nest_defaults(&state.pool, org).await?;
+    // The same two sources the worker's `router_layers_on` reads. The server
+    // runs the worker in-process, so both see the same environment.
+    let env_router_layers = std::env::var("PDM_ROUTER_LAYERS")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
+    let router_layers_now =
+        env_router_layers || org_defaults.as_ref().and_then(|d| d.router_layers) == Some(true);
+    // The source versions' labels and the releases that pin them.
+    let mut versions = std::collections::HashMap::new();
+    let mut releases = std::collections::HashMap::new();
+    for rev in pdm_db::list_revisions(&state.pool, item_id).await? {
+        releases.insert(rev.version_id, rev.label);
+    }
+    let mut rows = Vec::with_capacity(outputs.len());
+    for o in &outputs {
+        if !versions.contains_key(&o.source_version_id)
+            && let Ok(Some(v)) = pdm_db::get_version(&state.pool, o.source_version_id).await
+        {
+            versions.insert(o.source_version_id, v);
+        }
+        let source = versions.get(&o.source_version_id);
+        // Tamper detection: re-hash the stored bytes against the record.
+        let (state, reason) = match state.store.verify_by_sha(&o.sha256).await {
+            Ok(()) => {
+                let mut reasons = Vec::new();
+                match (head.as_ref(), source) {
+                    (Some(h), Some(s)) if h.id != o.source_version_id => reasons.push(format!(
+                        "generated from v{}; v{} is the head version",
+                        s.seq, h.seq
+                    )),
+                    _ => {}
+                }
+                if o.kind == pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF {
+                    let recorded = o.inputs.get("router_layers").and_then(|v| v.as_bool());
+                    if let Some(recorded) = recorded
+                        && recorded != router_layers_now
+                    {
+                        reasons.push(
+                            "the router-layers setting changed since this was generated".into(),
+                        );
+                    }
+                }
+                if reasons.is_empty() {
+                    ("current".to_string(), None)
+                } else {
+                    ("stale".to_string(), Some(reasons.join("; ")))
+                }
+            }
+            Err(pdm_storage::StorageError::IntegrityMismatch { .. }) => (
+                "tampered".to_string(),
+                Some(
+                    "the stored file no longer matches its recorded SHA-256: it changed \
+                     outside the PDM and must be regenerated"
+                        .into(),
+                ),
+            ),
+            Err(e) => (
+                "unavailable".to_string(),
+                Some(format!("the stored file could not be read: {e}")),
+            ),
+        };
+        rows.push(serde_json::json!({
+            "id": o.id,
+            "kind": o.kind,
+            "kind_label": pdm_core::ItemOutput::kind_label(&o.kind),
+            "sha256": o.sha256,
+            "size_bytes": o.size_bytes,
+            "source_version_id": o.source_version_id,
+            "source_version_seq": source.map(|v| v.seq),
+            "origin": o.origin,
+            "generator": o.generator,
+            "inputs": o.inputs,
+            "state": state,
+            "state_reason": reason,
+            "pinned_release": releases.get(&o.source_version_id),
+            "created_at": o.created_at,
+        }));
+    }
+    Ok(serde_json::json!({
+        "item_id": item_id,
+        "part_number": item.part_number,
+        "head_version_seq": head.as_ref().map(|h| h.seq),
+        "outputs": rows,
+    }).into())
+}
+
+/// GET /items/{item_id}/outputs/{output_id} — download one recorded output.
+/// The stored bytes are checked against the recorded SHA-256 first: an output
+/// whose blob changed outside the PDM is refused (409) instead of being served
+/// as if it were the verified generated file.
+pub async fn download_item_output(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((item_id, output_id)): Path<(Uuid, Uuid)>,
+) -> Result<Response, AppError> {
+    let org = require_org(&authed);
+    let item = owned_item(&state, org, item_id).await?;
+    let out = pdm_db::get_item_output(&state.pool, org, output_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("output {output_id}"))))?;
+    if out.item_id != item_id {
+        return Err(AppError(PdmError::NotFound(format!(
+            "output {output_id} is not on item {item_id}"
+        ))));
+    }
+    state
+        .store
+        .verify_by_sha(&out.sha256)
+        .await
+        .map_err(|e| match e {
+            pdm_storage::StorageError::IntegrityMismatch { .. } => AppError(PdmError::Conflict(
+                "this output was modified outside the PDM (it no longer matches its recorded \
+                 SHA-256); regenerate it"
+                    .into(),
+            )),
+            other => AppError(PdmError::Storage(other.to_string())),
+        })?;
+    let data = state
+        .store
+        .get_by_sha(&out.sha256)
+        .await
+        .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+    let content_type = match out.kind.as_str() {
+        pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF => "application/dxf",
+        pdm_core::ItemOutput::KIND_STEP => "model/step",
+        pdm_core::ItemOutput::KIND_PDF => "application/pdf",
+        _ => "application/octet-stream",
+    };
+    axum::http::Response::builder()
+        .status(200)
+        .header("content-type", content_type)
+        .header("content-length", data.len().to_string())
+        .header("content-digest", format!("sha-256={}", out.sha256))
+        .header(
+            "content-disposition",
+            format!(
+                "attachment; filename=\"{}\"",
+                pdm_core::ItemOutput::download_name(&item.part_number, &out.kind)
+            ),
+        )
+        .body(axum::body::Body::from(data))
+        .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))
+}
+
+/// POST /items/{item_id}/outputs/regenerate — queue a fresh generation of one
+/// output kind for the item's head version. The existing outputs stay: a
+/// successful run appends a new recorded output, so an output pinned to an
+/// earlier release keeps its own row.
+#[derive(Deserialize)]
+pub struct RegenerateOutputReq {
+    /// 'flat_pattern_dxf' | 'step' ('pdf' has no generator yet).
+    pub kind: String,
+}
+
+pub async fn regenerate_item_output(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+    Json(body): Json<RegenerateOutputReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "editor")?.clone();
+    let org = require_org(&authed);
+    owned_item(&state, org, item_id).await?;
+    let file = pdm_db::get_file(&state.pool, item_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::Validation("item has no file yet".into())))?;
+    let head = pdm_db::get_head_version(&state.pool, file.id)
+        .await?
+        .ok_or_else(|| {
+            AppError(PdmError::Validation(
+                "item has no checked-in version yet".into(),
+            ))
+        })?;
+    let payload = serde_json::json!({
+        "version_id": head.id,
+        "item_id": item_id,
+        "filename": file.filename,
+    });
+    let job = match body.kind.as_str() {
+        pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF => {
+            pdm_db::enqueue_job(&state.pool, org, "sheet.flat-pattern", &payload).await?
+        }
+        pdm_core::ItemOutput::KIND_STEP => {
+            if !pdm_core::is_cad_convert_path(&file.filename) {
+                let ext = file
+                    .filename
+                    .rsplit_once('.')
+                    .map(|(_, e)| e.to_lowercase())
+                    .unwrap_or_default();
+                return Err(AppError(PdmError::Validation(format!(
+                    "the head file (.{ext}) does not convert to STEP"
+                ))));
+            }
+            pdm_db::enqueue_job(&state.pool, org, "cad.convert", &payload).await?
+        }
+        pdm_core::ItemOutput::KIND_PDF => {
+            return Err(AppError(PdmError::Validation(
+                "no PDF generator is configured yet".into(),
+            )));
+        }
+        other => {
+            return Err(AppError(PdmError::Validation(format!(
+                "unknown output kind '{other}'"
+            ))));
+        }
+    };
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "item.output_regenerate",
+        "item",
+        Some(item_id),
+        Some(serde_json::json!({ "kind": body.kind })),
+    )
+    .await?;
+    Ok(serde_json::json!({ "job": job, "item_id": item_id, "kind": body.kind }).into())
+}
 /// of several items as a single ZIP (one DXF per part plus a manifest
 /// listing what was included and what was missing).
 pub async fn export_flat_patterns(
@@ -12598,6 +12864,15 @@ pub fn api_router() -> Router<AppState> {
         .route(
             "/items/{item_id}/flat-pattern/layers",
             get(flat_pattern_layers),
+        )
+        .route("/items/{item_id}/outputs", get(list_item_outputs))
+        .route(
+            "/items/{item_id}/outputs/regenerate",
+            post(regenerate_item_output),
+        )
+        .route(
+            "/items/{item_id}/outputs/{output_id}",
+            get(download_item_output),
         )
         .route(
             "/sheet-materials",

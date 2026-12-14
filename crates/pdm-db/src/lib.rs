@@ -13424,6 +13424,74 @@ pub async fn list_flat_pattern_artifacts(
     .map_err(PdmError::Db)
 }
 
+// ── Generated output registry (issue #86) ────────────────────────────────
+
+/// Record one generated output on an item (its `outputs/` folder). Append-only
+/// like the rest of the provenance data: regenerating writes a new row, so a
+/// row pinned to a released version is never rewritten.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_item_output(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+    kind: &str,
+    sha256: &str,
+    size_bytes: i64,
+    source_version_id: Uuid,
+    origin: &str,
+    generator: &str,
+    inputs: &serde_json::Value,
+) -> Result<pdm_core::ItemOutput, PdmError> {
+    sqlx::query_as::<_, pdm_core::ItemOutput>(
+        r#"INSERT INTO item_outputs
+             (org_id, item_id, kind, sha256, size_bytes, source_version_id,
+              origin, generator, inputs)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *"#,
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .bind(kind)
+    .bind(sha256)
+    .bind(size_bytes)
+    .bind(source_version_id)
+    .bind(origin)
+    .bind(generator)
+    .bind(inputs)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+pub async fn get_item_output(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<pdm_core::ItemOutput>, PdmError> {
+    sqlx::query_as::<_, pdm_core::ItemOutput>(
+        "SELECT * FROM item_outputs WHERE id = $1 AND org_id = $2",
+    )
+    .bind(id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+pub async fn list_item_outputs(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+) -> Result<Vec<pdm_core::ItemOutput>, PdmError> {
+    sqlx::query_as::<_, pdm_core::ItemOutput>(
+        "SELECT * FROM item_outputs WHERE org_id = $1 AND item_id = $2 ORDER BY created_at DESC",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
 // ── Sheet-metal standards library (MFG reference data) ──────────────────
 
 /// Idempotently seed an organization's sheet-metal standards library from the

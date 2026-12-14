@@ -60,6 +60,21 @@ Foundry PDM server. Dates are UTC.
   folder-tree export writes each part's shared-document links as `[[links]]`
   in `item.toml` and reports the documents it owns (their `files/` layout is not decided yet). The
   capability `part_documents` is listed.
+- **Generated output provenance and staleness** (issue #86). The item's `outputs/` folder — the
+  vault layout's reserved place for generated files — is now tracked: migration 0068 adds
+  `item_outputs`, one append-only row per generated file (flat pattern DXF, converted STEP, PDF
+  drawing) recording the exact source version, the inputs the generator saw, the tool that made
+  it and whether a person attached it by hand. The worker records the rows (`sheet.flat-pattern`,
+  `cad.convert`, and the flat-pattern attach route as `uploaded`); `GET /items/{id}/outputs`
+  lists them with a state computed on read — `current`, `stale` (the source version is no longer
+  the head or the inputs changed, with the reason), `tampered` (the stored blob no longer hashes
+  to the recorded SHA-256: it changed outside the PDM) or `unavailable` — and the release that
+  pins each output's version. `GET /items/{id}/outputs/{id}` downloads one output, refusing a
+  tampered blob with 409 instead of serving it as verified; `POST /items/{id}/outputs/regenerate`
+  (editor) queues a fresh generation for the head version, appending a new recorded output so an
+  output pinned to an earlier release keeps its own row. The item page gains an **Outputs** tab
+  with the provenance, the state and the regenerate action. `flat_pattern_artifacts` (0021) stays
+  the nesting resolution's table.
 - **Vault folder tree: design and pilot** (issue #84). The folder-backed vault makes the mounted
   directory tree authoritative: projects, folders and items are directories; an item is a folder
   holding a schema-versioned `item.toml` (stable id, part number, properties, tooling, links);

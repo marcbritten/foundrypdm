@@ -2404,6 +2404,7 @@ const EVENT_LABELS = {
   "item.sheet_metal":"changed the sheet-metal settings of {t}",
   "item.flat_pattern":"attached a flat pattern to {t}",
   "item.flat_pattern_generate":"requested a flat pattern for {t}",
+  "item.output_regenerate":"requested a regenerated output for {t}",
   "approval.requested":"requested approval for {t}",
   "approval.decided":"decided on the release of {t}",
   "approval.approve":"approved the release of {t}",
@@ -9796,6 +9797,7 @@ function detailTabs(){
     ["versions", "Versions", vs || null],
     ["files", "Files", (DETAIL.docs || []).length || null],
     ["revisions", "Revisions", (DETAIL.revs || []).length || null],
+    ["outputs", "Outputs"],
     ["mfg", "Sheet metal"],
     ["whereused", "Where used", DETAIL.whereUsedCount || null],
     ["comments", "Comments", (DETAIL.comments || []).length || null],
@@ -10224,6 +10226,7 @@ async function renderDetailTab(){
   else if (t === "versions") await tabVersions(box);
   else if (t === "files") tabFiles(box);
   else if (t === "revisions") tabRevisions(box);
+  else if (t === "outputs") await tabOutputs(box);
   else if (t === "comments") tabComments(box);
   else if (t === "activity") await tabActivity(box);
   else if (t === "perm") tabPermissions(box);
@@ -10723,6 +10726,164 @@ async function tabSheetMetal(box){
       await render(false);
     } catch(e){ toast("Attach failed: " + e.message, "err"); }
   };
+}
+
+// ── outputs tab: the item's generated files, their provenance and staleness ──
+// Issue #86: every generated file (flat pattern DXF, STEP, PDF) records the
+// exact version and inputs it came from. Outputs are never edited in place:
+// regenerating appends a new recorded output, so one pinned to a release keeps
+// its own. The server computes each state; these helpers only present it.
+
+// The kinds with a regenerate action on the server (a PDF generator does not
+// exist yet). Kept next to the badge mapping so both stay in step.
+const OUTPUT_KINDS = {
+  flat_pattern_dxf: { label: "Flat pattern (DXF)", badge: "dxf", tag: "DXF" },
+  step: { label: "STEP model", badge: "cad", tag: "STEP" },
+  pdf: { label: "PDF drawing", badge: "pdf", tag: "PDF" },
+};
+const OUTPUT_STATES = {
+  current: { label: "Current", cls: "current" },
+  stale: { label: "Stale", cls: "stale" },
+  tampered: { label: "Modified outside the PDM", cls: "tampered" },
+  unavailable: { label: "Unavailable", cls: "unavailable" },
+};
+
+// The state pill. The server's reason (why it is stale, what changed) rides
+// in the title, so the pill stays short.
+function outputStatePill(o){
+  const st = OUTPUT_STATES[o.state] || { label: o.state, cls: "" };
+  const title = o.state_reason ? " title='" + esc(o.state_reason) + "'" : "";
+  return "<span class='state " + st.cls + "'" + title + ">" + esc(st.label) + "</span>";
+}
+
+// The inputs the generator saw, in words. Only the flat pattern records inputs
+// that mean something to a person (the router-layers setting and which design
+// source was used); a STEP's only input is its source version.
+function outputInputsText(o){
+  if (o.origin === "uploaded") return "—";
+  const inp = o.inputs || {};
+  if (o.kind === "flat_pattern_dxf"){
+    const parts = [];
+    if (inp.router_layers != null) parts.push("router layers " + (inp.router_layers ? "on" : "off"));
+    if (inp.design_source) parts.push(inp.design_source === "native" ? "native design" : "converted design");
+    return parts.length ? parts.join(" · ") : "—";
+  }
+  return "—";
+}
+
+// The file name a download gets: the part number plus the kind's suffix, the
+// same rule the server's download name uses.
+function outputDownloadName(partNumber, kind){
+  const clean = String(partNumber || "output").replace(/[/\\:]/g, "_");
+  const suffix = kind === "flat_pattern_dxf" ? "-flat.dxf"
+    : kind === "step" ? ".step"
+    : kind === "pdf" ? ".pdf" : ".bin";
+  return clean + suffix;
+}
+
+// One row. The regenerate button is the supported way to refresh an output;
+// there is no edit or replace for a recorded output (a hand-attached DXF goes
+// through the Sheet metal tab and is labelled as such here).
+function outputRowHtml(o, canEdit){
+  const kind = OUTPUT_KINDS[o.kind] || { label: o.kind, badge: "", tag: o.kind };
+  const src = o.source_version_seq != null ? "v" + o.source_version_seq : "—";
+  const pinned = o.pinned_release
+    ? " <span class='rev' title='pinned: its source version was released as " + esc(o.pinned_release) + "'>" + esc(o.pinned_release) + "</span>"
+    : "";
+  const regen = canEdit && (o.kind === "flat_pattern_dxf" || o.kind === "step")
+    ? " <button class='small' data-output-regen='" + esc(o.kind) + "' data-output-id='" + esc(o.id) + "'>Regenerate</button>"
+    : "";
+  return "<tr>" +
+    "<td><span class='badge " + kind.badge + "'>" + esc(kind.tag) + "</span> " + esc(kind.label) +
+      (o.origin === "uploaded" ? " <span class='badge' title='attached by hand, not generated'>hand-attached</span>" : "") + "</td>" +
+    "<td>" + outputStatePill(o) +
+      (o.state_reason && o.state !== "current"
+        ? "<div class='dim muted' style='font-size:var(--fs-sm)'>" + esc(o.state_reason) + "</div>" : "") + "</td>" +
+    "<td>" + src + pinned + "</td>" +
+    "<td class='muted'>" + esc(o.generator || "—") + "</td>" +
+    "<td class='muted'>" + esc(outputInputsText(o)) + "</td>" +
+    "<td class='muted' title='" + esc(o.sha256 || "") + "'>" + bytes(o.size_bytes) + "</td>" +
+    "<td class='muted' title='" + fmtDate(o.created_at) + "'>" + fmtTime(o.created_at) + "</td>" +
+    "<td><button class='small' data-output-download='" + esc(o.id) + "'>Download</button>" + regen + "</td>" +
+    "</tr>";
+}
+
+// The whole tab body: the table, or the empty state with what produces each
+// kind. Pure so the UI tests can check the wording without a server.
+function outputsTableHtml(rows, canEdit){
+  if (!rows.length){
+    return "<div class='empty'>No generated outputs yet. A flat pattern DXF comes from the " +
+      "Sheet metal tab (Generate from 3D model, or attach one from your CAD system). " +
+      "A STEP model is made automatically when a convertible CAD file is checked in.</div>";
+  }
+  return "<table><thead><tr><th>Output</th><th>State</th><th>Source</th><th>Generator</th>" +
+    "<th>Inputs</th><th>Size</th><th>Generated</th><th></th></tr></thead><tbody>" +
+    rows.map(o => outputRowHtml(o, canEdit)).join("") + "</tbody></table>" +
+    "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>Each output records the exact " +
+    "version and inputs it was generated from. Outputs are never edited in place: regenerating adds " +
+    "a new one, and an output whose source version was released stays pinned to that release " +
+    "(shown as its label). An output marked “Modified outside the PDM” no longer matches its " +
+    "recorded SHA-256 — regenerate it.</div>";
+}
+
+async function tabOutputs(box){
+  const it = DETAIL.data.item;
+  const canEdit = isRole("editor");
+  let d;
+  try {
+    d = await api("GET", "/items/" + it.id + "/outputs");
+  } catch(e){
+    box.innerHTML = emptyState("ic-warning", "The outputs did not load", e.message, "");
+    return;
+  }
+  const paint = fresh => {
+    box.innerHTML = outputsTableHtml(fresh.outputs || [], canEdit);
+    wireOutputs(box, it, canEdit, fresh, async () => {
+      // After a regeneration job settles, refetch so the new output shows up
+      // and the refreshed ones lose their stale badge.
+      const next = await api("GET", "/items/" + it.id + "/outputs").catch(() => null);
+      if (next) paint(next);
+    });
+  };
+  paint(d);
+}
+
+// Wires the download and regenerate buttons of a rendered outputs table. The
+// optional `onRegenerated` runs after a regeneration job settles.
+function wireOutputs(box, it, canEdit, d, onRegenerated){
+  box.querySelectorAll("[data-output-download]").forEach(button => button.addEventListener("click", async () => {
+    const o = (d.outputs || []).find(x => x.id === button.dataset.outputDownload);
+    if (!o) return;
+    try {
+      const buf = await api("GET", "/items/" + it.id + "/outputs/" + encodeURIComponent(o.id));
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([buf]));
+      a.download = outputDownloadName(it.part_number, o.kind);
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    } catch(e){ toast("Download failed: " + e.message, "err"); }
+  }));
+  box.querySelectorAll("[data-output-regen]").forEach(button => button.addEventListener("click", async () => {
+    const kind = button.dataset.outputRegen;
+    button.disabled = true;
+    const prev = button.textContent;
+    button.textContent = "Queued…";
+    try {
+      const r = await api("POST", "/items/" + it.id + "/outputs/regenerate", { kind });
+      let job = r.job;
+      for (let i = 0; i < 80; i++){
+        await new Promise(res => setTimeout(res, 1500));
+        try { job = (await api("GET", "/jobs/" + job.id)).job; } catch(e){ continue; }
+        if (job.status === "done" || job.status === "failed" || job.status === "dead") break;
+      }
+      if (job.status === "done") toast("Output regenerated", "ok");
+      else toast("Regeneration did not finish: " + jobStateLabel(job.status) + ". " +
+        (job.last_error || "The job can still finish in the background."), "err");
+    } catch(e){ toast("Regenerate failed: " + e.message, "err"); }
+    button.disabled = false;
+    button.textContent = prev;
+    if (onRegenerated) await onRegenerated(kind);
+  }));
 }
 
 // The rows of the Properties card. An editor gets a Delete button on each row that the server

@@ -1653,6 +1653,70 @@ pub struct FlatPatternArtifact {
     pub created_at: DateTime<Utc>,
 }
 
+/// One generated file in an item's outputs folder (issue #86): the exact
+/// source version and the inputs the generator saw, with the tool that made
+/// it. Rows are append-only — regenerating adds a row for the current head
+/// version, so an output whose source version was released keeps its own row
+/// and stays pinned to that release. Staleness and tamper state are computed
+/// when outputs are read, never stored here.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ItemOutput {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub item_id: Uuid,
+    /// 'flat_pattern_dxf' | 'step' | 'pdf' ([`Self::KIND_*`]).
+    pub kind: String,
+    pub sha256: String,
+    pub size_bytes: i64,
+    /// The exact file version the output was generated from.
+    pub source_version_id: Uuid,
+    /// 'generated' (the server made it) | 'uploaded' (a person attached it).
+    pub origin: String,
+    pub generator: String,
+    /// The inputs the generator saw, snapshotted at generation time.
+    pub inputs: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
+impl ItemOutput {
+    pub const KIND_FLAT_PATTERN_DXF: &'static str = "flat_pattern_dxf";
+    pub const KIND_STEP: &'static str = "step";
+    pub const KIND_PDF: &'static str = "pdf";
+
+    /// The kind's human-readable name.
+    pub fn kind_label(kind: &str) -> &'static str {
+        match kind {
+            Self::KIND_FLAT_PATTERN_DXF => "Flat pattern (DXF)",
+            Self::KIND_STEP => "STEP model",
+            Self::KIND_PDF => "PDF drawing",
+            _ => "Output",
+        }
+    }
+
+    /// The file name a download of this output gets: the part number (with
+    /// the characters a file name cannot hold replaced) plus the kind's
+    /// usual suffix.
+    pub fn download_name(part_number: &str, kind: &str) -> String {
+        let clean: String = part_number
+            .chars()
+            .map(|c| {
+                if matches!(c, '/' | '\\' | ':') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let suffix = match kind {
+            Self::KIND_FLAT_PATTERN_DXF => "-flat.dxf",
+            Self::KIND_STEP => ".step",
+            Self::KIND_PDF => ".pdf",
+            _ => ".bin",
+        };
+        format!("{clean}{suffix}")
+    }
+}
+
 /// One sheet-size definition within a nesting run. The worker works through
 /// definitions in order, filling each up to its quantity.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq)]

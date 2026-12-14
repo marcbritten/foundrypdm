@@ -626,6 +626,46 @@ the part (owned and shared) in the same transaction as the revision.
   `version_in_use`); deleting the released part takes its releases, pins and owned documents with it.
 - The capability `part_documents` is listed by `GET /capabilities`.
 
+### Generated outputs (issue #86)
+
+The item's `outputs/` folder: the generated files (flat pattern DXF, converted STEP, PDF drawing)
+with the provenance and staleness rules of `docs/vault-folder-tree.md` §1. Every row records the
+exact source version and the inputs the generator saw. Outputs are never edited in place:
+regenerating appends a new recorded output, so an output pinned to an earlier release keeps its
+own row. `flat_pattern_artifacts` (migration 0021) remains the nesting resolution's table.
+
+- `GET /items/{id}/outputs` → `{ item_id, part_number, head_version_seq, outputs: [Output] }`
+  (any signed-in user). **Output**: `id`, `kind` (`flat_pattern_dxf`|`step`|`pdf`), `kind_label`,
+  `sha256`, `size_bytes`, `source_version_id`, `source_version_seq` (null when the version is
+  gone), `origin` (`generated` when the server made it, `uploaded` when a person attached it —
+  an uploaded file is never presented as a verified generated file), `generator`, `inputs`,
+  `state`, `state_reason`, `pinned_release` and `created_at`, newest first.
+  `state` is computed on read, never stored:
+  - `current` — the stored bytes hash to the recorded SHA-256, the source version is still the
+    head and the inputs have not changed;
+  - `stale` — the source version is no longer the head (`state_reason` names both versions), or
+    for a flat pattern the router-layers setting changed since generation;
+  - `tampered` — the stored blob no longer hashes to the recorded SHA-256: it changed outside
+    the PDM and is not served as a verified file;
+  - `unavailable` — the blob could not be read at all.
+  `pinned_release` is the label of the release whose version is this output's source version
+  (null when it was never released). Every output is verified against the blob store on read,
+  so a changed file is caught here, not only at download.
+- `GET /items/{id}/outputs/{output_id}` — the recorded output's bytes, with
+  `Content-Digest: sha-256=…` and a `Content-Disposition` name of the part number plus the
+  kind's suffix (`<part>-flat.dxf`, `<part>.step`, `<part>.pdf`). The stored bytes are checked
+  against the recorded SHA-256 first: an output modified outside the PDM answers **409** with
+  "modified outside the PDM … regenerate it" instead of being served as verified.
+- `POST /items/{id}/outputs/regenerate` `{ kind }` (editor) → `{ job, item_id, kind }`. Queues a
+  fresh generation of `kind` for the item's head version (`flat_pattern_dxf` → the
+  `sheet.flat-pattern` job, `step` → `cad.convert`). `pdf` answers **422** (no PDF generator is
+  configured yet); any other kind **422**. The item must have a checked-in version. The existing
+  outputs stay: a successful run appends a new recorded output. The audit event is
+  `item.output_regenerate` with the `kind`.
+- The worker records the rows: `sheet.flat-pattern` writes a `flat_pattern_dxf` output (inputs:
+  the router-layers setting and which design source it used), `cad.convert` a `step` output, and
+  `POST /items/{id}/flat-pattern` (attach) a `flat_pattern_dxf` output with `origin: uploaded`.
+
 ### Search / audit
 - `GET /search` → `{ results: [ItemSummary], page, limit, total, has_more }`. `q` is full text over
   the part number, the description and the item's full-text index; it may be empty or omitted, in

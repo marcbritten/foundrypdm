@@ -147,6 +147,7 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/items/{item_id}/sheet-metal", Editor),
     ("POST", "/items/{item_id}/flat-pattern", Editor),
     ("POST", "/items/{item_id}/flat-pattern/generate", Editor),
+    ("POST", "/items/{item_id}/outputs/regenerate", Editor),
     ("PUT", "/blobs", Editor),
     ("PUT", "/versions/{version_id}/thumbnail", Editor),
     ("POST", "/versions/{version_id}/solidcraft", Editor),

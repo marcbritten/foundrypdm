@@ -413,6 +413,10 @@ button.tab:focus-visible { outline-offset:-2px; }
 .state.draft { color:var(--life-draft, var(--warn)); border-color:var(--life-draft, var(--warn)); }
 .state.failed, .state.rejected { color:var(--err); border-color:var(--err); }
 .state.outdated { color:var(--warn); border-color:var(--warn); }
+/* Generated-output states (issue #86): current, stale, tampered, unavailable. */
+.state.current { color:var(--ok); border-color:var(--ok); }
+.state.stale { color:var(--warn); border-color:var(--warn); }
+.state.tampered, .state.unavailable { color:var(--err); border-color:var(--err); }
 .jobstat { font-size:var(--fs-sm); }
 .jobstat.pending { color:var(--warn); }
 .jobstat.done { color:var(--ok); }
