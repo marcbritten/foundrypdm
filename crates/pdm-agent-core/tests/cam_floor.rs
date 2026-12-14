@@ -28,7 +28,7 @@ fn posted(server: &MemoryServer, job: &str, name: &str, bytes: &[u8]) -> String 
     let id = CamRecord::new_id();
     let record = CamRecord {
         id: id.clone(),
-        event: CamEvent::Posted { program: format!("{}/{name}", job.rsplit_once('/').unwrap().0), sha256: sha256_bytes(bytes), size: bytes.len() as u64 },
+        event: CamEvent::Posted { program: format!("{}/{name}", job.rsplit_once('/').unwrap().0), sha256: sha256_bytes(bytes), size: bytes.len() as u64, router_sheet: None },
         job: p(job),
         piece: None,
         posts: Vec::new(),

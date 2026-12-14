@@ -59,8 +59,36 @@ impl Connector for ShopCam {
             }
             Operation::CamBuildSheetJob => {
                 let job = args["plan"]["job"].as_str().unwrap();
-                assert!(std::path::Path::new(args["plan"]["dxf"].as_str().unwrap()).is_file(), "the agent passes the sheet's local file");
+                let dxf = args["plan"]["dxf"].as_str().unwrap();
+                assert!(std::path::Path::new(dxf).is_file(), "the agent passes the sheet's local file");
                 std::fs::create_dir_all(std::path::Path::new(job).parent().unwrap()).unwrap();
+                if args["plan"]["mode"].as_str() == Some("router_3_stage") {
+                    // One program per stage the plan uses, in run order, each at its stage file.
+                    let (sha, _) = pdm_agent_core::hash::sha256_file(std::path::Path::new(dxf)).unwrap();
+                    let paths = pdm_agent_core::cam::router_job_paths(std::path::Path::new(job)).unwrap();
+                    let kinds: Vec<&str> = args["plan"]["operations"].as_array().unwrap().iter().map(|op| op["kind"].as_str().unwrap()).collect();
+                    let mut programs = Vec::new();
+                    for (stage, of_stage) in [
+                        (0usize, vec!["mount_holes"]),
+                        (1, vec!["holes", "pocket", "inside_cut_out"]),
+                        (2, vec!["cut_out"]),
+                    ] {
+                        if !of_stage.iter().any(|k| kinds.contains(k)) {
+                            continue;
+                        }
+                        std::fs::write(&paths[stage], b"a router job").unwrap();
+                        let number = programs.len() + 1;
+                        programs.push(json!({
+                            "job": paths[stage].display().to_string(),
+                            "stage": number,
+                            "router_sheet": {"nest_id": "nest-1", "sheet_index": 0, "stage": number},
+                            "sheet_dxf_sha256": sha,
+                            "template": self.template.display().to_string(),
+                            "operations": [],
+                        }));
+                    }
+                    return Ok(json!({"programs": programs, "setup_sheet": "# Router programs\n\n1. Run program 1.\n"}));
+                }
                 std::fs::write(job, b"a sheet job").unwrap();
                 Ok(json!({"template": self.template.display().to_string(), "camcraft": "0.26.0", "repointed": self.repointed.lock().unwrap().clone(),
                     "operations": [{"name": "Holes 1", "depth_source": "model"}, {"name": "Cut out 1", "hold": "vacuum"}]}))
@@ -642,10 +670,10 @@ fn a_sheet_job_is_recorded_with_its_sheet_and_refused_once_the_sheet_is_replaced
     let plan = json!({"sheet": {"length": 2438.4, "width": 1219.2, "thickness": 19}, "operations": []});
 
     // Never outside the CAM jobs folder.
-    let outside = push_sheet_to_cam(&ws, &mut reg, &p("CAM"), &p("Project A/Nests/Sheet 1.dxf"), &p("Project A/Sheet 1.camproj"), plan.clone(), Some(&shop_dir));
+    let outside = push_sheet_to_cam(&mut ws, &mut reg, &p("CAM"), &p("Project A/Nests/Sheet 1.dxf"), &p("Project A/Sheet 1.camproj"), plan.clone(), Some(&shop_dir));
     assert!(outside.unwrap_err().to_string().contains("CAM jobs folder"));
 
-    let push = push_sheet_to_cam(&ws, &mut reg, &p("CAM"), &p("Project A/Nests/Sheet 1.dxf"), &job, plan.clone(), Some(&shop_dir)).unwrap();
+    let push = push_sheet_to_cam(&mut ws, &mut reg, &p("CAM"), &p("Project A/Nests/Sheet 1.dxf"), &job, plan.clone(), Some(&shop_dir)).unwrap();
     assert!(push.job.is_file());
     assert_eq!(push.sheet_number, Some(1), "the sheet is checked in, so its version is recorded");
     let records = CamRecords::load(bed.root.path()).unwrap();
@@ -659,7 +687,7 @@ fn a_sheet_job_is_recorded_with_its_sheet_and_refused_once_the_sheet_is_replaced
 
     // Never over a job that is there.
     assert!(matches!(
-        push_sheet_to_cam(&ws, &mut reg, &p("CAM"), &p("Project A/Nests/Sheet 1.dxf"), &job, plan, Some(&shop_dir)),
+        push_sheet_to_cam(&mut ws, &mut reg, &p("CAM"), &p("Project A/Nests/Sheet 1.dxf"), &job, plan, Some(&shop_dir)),
         Err(CamError::JobExists(_))
     ));
 
@@ -679,6 +707,62 @@ fn a_sheet_job_is_recorded_with_its_sheet_and_refused_once_the_sheet_is_replaced
         other => panic!("{other:?}"),
     }
     assert!(!out2.exists());
+}
+
+/// A router build skips the stages the plan has no contours for, records only the programs it
+/// built, and checks the setup sheet in beside the sheet DXF. If the setup sheet can't be written,
+/// the jobs are taken back and the build can be run again.
+#[test]
+fn a_router_build_skips_empty_stages_and_checks_the_setup_sheet_in() {
+    let bed = Bed::new();
+    let mut ws = shop(&bed);
+    let sheet_file = bed.local("Project A/Nests/Sheet 1.dxf");
+    std::fs::create_dir_all(sheet_file.parent().unwrap()).unwrap();
+    std::fs::write(&sheet_file, b"0\nSECTION\n").unwrap();
+    ws.add(&p("Project A/Nests/Sheet 1.dxf")).unwrap();
+    let mut reg = bed.registry("Shop/Router.camproj", true);
+    bed.job_reads(&[("file", &post_file(&bed))], true);
+    let shop_dir = p("Shop");
+    let job = p("CAM/Sheets/Sheet 1/Sheet 1.camproj");
+    // Plain parts: mounting holes and outside cuts, no inside features.
+    let plan = json!({"mode": "router_3_stage", "sheet": {"length": 2438.4, "width": 1219.2, "thickness": 19}, "operations": [
+        {"kind": "mount_holes", "tool": "t", "chains": ["m1"]},
+        {"kind": "cut_out", "tool": "t", "chains": ["o1"]},
+    ]});
+
+    // The setup sheet's name is taken by someone's file: the build is refused, and its jobs are
+    // taken back, so it can be run again once the file is moved.
+    let setup = bed.local("Project A/Nests/Sheet 1-setup.md");
+    std::fs::write(&setup, b"someone's setup sheet").unwrap();
+    let err = push_sheet_to_cam(&mut ws, &mut reg, &p("CAM"), &p("Project A/Nests/Sheet 1.dxf"), &job, plan.clone(), Some(&shop_dir)).unwrap_err().to_string();
+    assert!(err.contains("Sheet 1-setup.md"), "{err}");
+    assert!(!bed.local("CAM/Sheets/Sheet 1/Sheet 1-1-mount.camproj").exists(), "the refused build's jobs are taken back");
+    assert!(CamRecords::load(bed.root.path()).unwrap().sheets.is_empty(), "no job is recorded");
+    std::fs::remove_file(&setup).unwrap();
+
+    let push = push_sheet_to_cam(&mut ws, &mut reg, &p("CAM"), &p("Project A/Nests/Sheet 1.dxf"), &job, plan, Some(&shop_dir)).unwrap();
+    let records = CamRecords::load(bed.root.path()).unwrap();
+    let keys: Vec<&String> = records.sheets.keys().collect();
+    assert_eq!(records.sheets.len(), 2, "only the two programs the plan uses are recorded: {keys:?}");
+    assert!(records.sheets.contains_key(&p("CAM/Sheets/Sheet 1/Sheet 1-1-mount.camproj").key()));
+    assert!(records.sheets.contains_key(&p("CAM/Sheets/Sheet 1/Sheet 1-3-outside.camproj").key()));
+    assert!(!bed.local("CAM/Sheets/Sheet 1/Sheet 1-2-inside.camproj").exists(), "the empty stage has no job file");
+    let setup_file = push.setup_sheet_file.unwrap_or_else(|| panic!("the router build has no setup sheet: {:?}", push.result));
+    assert_eq!(setup_file["name"], json!("Sheet 1-setup.md"));
+    assert!(setup_file["version_id"].as_str().is_some_and(|id| !id.is_empty()), "{setup_file}");
+    assert!(setup.is_file(), "the setup sheet is beside the sheet DXF");
+    assert!(ws.server().find(&p("Project A/Nests/Sheet 1-setup.md")).unwrap().is_some(), "and checked in");
+    let programs = push.result["programs"].as_array().unwrap();
+    assert_eq!(programs.len(), 2);
+    assert_eq!(programs[0]["stage"], json!(1));
+    assert_eq!(programs[1]["stage"], json!(2), "the programs renumber: the outside program runs second");
+
+    // The build checked its post against the shop folder: posting without it says the post can't
+    // be checked, not that it changed.
+    let out = bed.root.path().join("Sheet 1-1-mount.nc");
+    let e = post_job(&ws, &mut reg, None, &p("CAM/Sheets/Sheet 1/Sheet 1-1-mount.camproj"), &out, None, None).unwrap_err().to_string();
+    assert!(e.contains("shop folder"), "{e}");
+    assert!(!out.exists(), "nothing is posted");
 }
 
 /// A built job, as `a_job_is_built_and_posted...` builds it, ready to post: `(job, out)`.
@@ -795,7 +879,7 @@ fn builds_tell_the_cam_program_this_computers_shop_folder() {
     std::fs::write(&sheet_file, b"0\nSECTION\n").unwrap();
     ws.add(&p("Project A/Nests/Sheet 1.dxf")).unwrap();
     let plan = json!({"sheet": {"length": 2438.4, "width": 1219.2, "thickness": 19}, "operations": []});
-    push_sheet_to_cam(&ws, &mut reg, &p("CAM"), &p("Project A/Nests/Sheet 1.dxf"), &p("CAM/Sheets/Sheet 1/Sheet 1.camproj"), plan, Some(&p("Shop"))).unwrap();
+    push_sheet_to_cam(&mut ws, &mut reg, &p("CAM"), &p("Project A/Nests/Sheet 1.dxf"), &p("CAM/Sheets/Sheet 1/Sheet 1.camproj"), plan, Some(&p("Shop"))).unwrap();
     let args = bed.last(Operation::CamBuildSheetJob).unwrap();
     assert_eq!(args["shop"], want, "beside the plan, not in it");
     assert!(args["plan"].get("shop").is_none());
@@ -863,7 +947,7 @@ fn a_sheet_build_that_points_the_machine_at_a_file_not_in_the_pdm_is_refused() {
     bed.job_reads(&[("file", &post_file(&bed))], true);
     let job = p("CAM/Sheets/Sheet 1/Sheet 1.camproj");
     let plan = json!({"sheet": {"length": 2438.4, "width": 1219.2, "thickness": 19}, "operations": []});
-    let text = push_sheet_to_cam(&ws, &mut reg, &p("CAM"), &p("Project A/Nests/Sheet 1.dxf"), &job, plan, Some(&p("Shop"))).unwrap_err().to_string();
+    let text = push_sheet_to_cam(&mut ws, &mut reg, &p("CAM"), &p("Project A/Nests/Sheet 1.dxf"), &job, plan, Some(&p("Shop"))).unwrap_err().to_string();
     assert!(text.contains(&from) && text.contains("Shop/Other.mch isn't in the PDM"), "{text}");
     assert!(!job.to_local(bed.root.path()).exists(), "the refused job is taken away");
 }

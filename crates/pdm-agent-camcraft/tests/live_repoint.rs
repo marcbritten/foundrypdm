@@ -231,7 +231,7 @@ fn the_agent_records_a_repointed_build_and_post_with_no_local_folder() {
     let mut reg = Registry::new(connectors);
 
     // Built with this computer's shop folder: the Built record names this computer's copies.
-    push_sheet_to_cam(&ws, &mut reg, &p("CAM"), &p("Project A/Nests/Sheet 1.dxf"), &p("CAM/Sheets/Sheet 1/Sheet 1.camproj"), plan.clone(), Some(&p("Shop"))).unwrap();
+    push_sheet_to_cam(&mut ws, &mut reg, &p("CAM"), &p("Project A/Nests/Sheet 1.dxf"), &p("CAM/Sheets/Sheet 1/Sheet 1.camproj"), plan.clone(), Some(&p("Shop"))).unwrap();
     let records = CamRecords::load(&root).unwrap();
     let built = records
         .outbox
@@ -245,7 +245,7 @@ fn the_agent_records_a_repointed_build_and_post_with_no_local_folder() {
     assert!(built.warnings.iter().any(|w| w == &w_machine), "{:?}", built.warnings);
 
     // Built without the shop folder, so the job names the other computer's post. Posted with this computer's shop folder.
-    push_sheet_to_cam(&ws, &mut reg, &p("CAM"), &p("Project A/Nests/Sheet 1.dxf"), &p("CAM/Sheets/Sheet 2/Sheet 2.camproj"), plan.clone(), None).unwrap();
+    push_sheet_to_cam(&mut ws, &mut reg, &p("CAM"), &p("Project A/Nests/Sheet 1.dxf"), &p("CAM/Sheets/Sheet 2/Sheet 2.camproj"), plan.clone(), None).unwrap();
     let outcome = post_job(&ws, &mut reg, Some(&p("Shop")), &p("CAM/Sheets/Sheet 2/Sheet 2.camproj"), &root.join("Sheet 2.sbp"), None, None).unwrap();
     assert_eq!(outcome.shop.as_ref().unwrap().repointed.len(), 1);
     common::keep(&outcome.out, "repoint-agent-posted.sbp");

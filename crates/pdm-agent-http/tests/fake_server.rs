@@ -1061,7 +1061,7 @@ fn built() -> CamRecord {
 }
 
 fn posted_program(name: &str) -> CamRecord {
-    cam_record(CamEvent::Posted { program: name.into(), sha256: sha(b"G0 X0"), size: 5 })
+    cam_record(CamEvent::Posted { program: name.into(), sha256: sha(b"G0 X0"), size: 5, router_sheet: None })
 }
 
 /// A floor edit of `PROGRAM` by `os_user`, with the given changed lines and file time.

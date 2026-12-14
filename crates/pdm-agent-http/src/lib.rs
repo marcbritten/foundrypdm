@@ -722,7 +722,7 @@ impl Server for HttpServer {
                 });
                 self.cam_call("POST", &format!("/cam-projects/{}/events", seg(&project)?), Body::Json(body))?
             }
-            CamEvent::Posted { program: name, sha256, .. } => {
+            CamEvent::Posted { program: name, sha256, router_sheet, .. } => {
                 let bytes = program.ok_or_else(|| ServerError::Other("a posted program's record comes with the program".into()))?;
                 let blob = self.cam_call("PUT", "/blobs", Body::Bytes(bytes))?;
                 let stored = text(&blob["blob"], "sha256")?;
@@ -751,6 +751,7 @@ impl Server for HttpServer {
                     "warnings": cam_warnings(&warnings),
                     "inputs": inputs,
                     "checks": shop_check(record),
+                    "router_sheet": router_sheet,
                 });
                 self.cam_call("POST", "/nc-programs", Body::Json(body))?
             }
@@ -1829,6 +1830,7 @@ mod tests {
         assert_eq!(
             info.sheet_mounts[1],
             Some(NestMount {
+                outside_tool_diameter_mm: None,
                 holes: vec![NestMountHole { x: 20.0, y: 20.0, diameter_mm: 8.0 }],
                 achieved_clearance_mm: Some(12.5),
                 enough_room: true,
@@ -1838,6 +1840,7 @@ mod tests {
         assert_eq!(
             info.sheet_mounts[2],
             Some(NestMount {
+                outside_tool_diameter_mm: None,
                 holes: vec![NestMountHole { x: 30.0, y: 40.0, diameter_mm: 10.0 }],
                 achieved_clearance_mm: None,
                 enough_room: false,

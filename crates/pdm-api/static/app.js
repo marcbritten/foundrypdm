@@ -4499,6 +4499,13 @@ async function toggleNestDetail(row, force){
     act("cancel", () => cancelNest(n.id));
     box.querySelectorAll("[data-dl]").forEach(b =>
       b.onclick = e => { e.stopPropagation(); downloadNestSheet(n.id, b.dataset.dl, n.name); });
+    if (n.status === "completed" && box.querySelector("[data-router]")){
+      for (const sheet of sheets){
+        const area = box.querySelector("[data-router='" + sheet.sheet_index + "']");
+        if (area) area.querySelector("button").onclick = () => queueRouterPrograms(n, sheet, box);
+      }
+      refreshRouterPrograms(n.id, box);
+    }
     // Previews (authenticated SVG).
     for (const s of sheets){
       if (!s.preview_sha) continue;
@@ -4533,7 +4540,74 @@ function sheetCard(nestId, s, size){
     (s.utilization ? " · " + Math.round(s.utilization*100) + "% fill" : "") +
     "</div>" +
     (s.dxf_sha ? "<button class='small' data-dl='" + s.sheet_index + "'>DXF</button>" : "") +
+    (s.dxf_sha && s.mounts && isRole("editor") ?
+      "<div data-router='" + s.sheet_index + "'><button class='small'" +
+      (!s.mounts.enough_room || !s.mounts.holes?.length ? " disabled title='This sheet needs a complete mounting-hole layout'" : "") +
+      ">Build router programs</button><div data-router-result aria-live='polite'></div></div>" : "") +
     "</div>";
+}
+async function queueRouterPrograms(nest, sheet, box){
+  const fields = [
+    {id:"pool", label:"CAM runner pool", required:true},
+    {id:"mount_tool", label:"Program 1 mounting-hole end mill", required:true},
+    {id:"inside_tool", label:"Program 2 inside-cut tool", required:true},
+    {id:"outside_tool", label:"Program 3 outside-cut tool", required:true},
+  ];
+  const queued = await openModal("Build router programs", fields, {
+    label:"Queue build and post",
+    busyLabel:"Queuing…",
+    onSubmit: async values => {
+      const {pool, ...tools} = Object.fromEntries(Object.entries(values).map(([key,val]) => [key,val.trim()]));
+      if (![pool, ...Object.values(tools)].every(Boolean)) throw new Error("Enter the CAM pool and all three template tool names.");
+      return api("POST", "/jobs", {kind:"cam.sheet", pool, max_attempts:1, payload:{
+        router:{nest:nest.id, sheet_index:sheet.sheet_index, ...tools},
+      }});
+    },
+  }, "<p>Use the tool names from the CamCraft sheet template. The CAM runner verifies and posts each job in order.</p>");
+  if (queued) refreshRouterPrograms(nest.id, box);
+}
+
+async function refreshRouterPrograms(nestId, box){
+  clearTimeout(box.routerRefresh);
+  const request = Symbol();
+  box.routerRequest = request;
+  try {
+    const {jobs} = await api("GET", "/jobs?router_nest=" + encodeURIComponent(nestId));
+    if (!box.isConnected || box.routerRequest !== request) return;
+    let active = false;
+    for (const area of box.querySelectorAll("[data-router]")){
+      const job = jobs.find(j => String(j.payload?.router?.sheet_index) === area.dataset.router);
+      if (!job) continue;
+      const result = area.querySelector("[data-router-result]");
+      const building = ["queued", "running"].includes(job.status);
+      const button = area.querySelector("button");
+      if (!button.title) button.disabled = building;
+      active ||= building;
+      if (building) {
+        result.textContent = job.progress_note || (job.status === "queued" ? "Queued for CAM runner" : "Building router programs…");
+      } else if (job.status === "done" && job.result?.posted?.length > 0) {
+        const programs = job.result.posted.slice().sort((a,b) => a.stage - b.stage);
+        const setup = job.result.setup_sheet;
+        result.innerHTML = "<ol>" + programs.map(program =>
+          "<li><button class='small' data-nc='" + esc(program.id) + "'>" + esc(program.name) + "</button></li>").join("") +
+          "</ol>" + (setup ? "<button class='small' data-setup>Download setup sheet</button>" : "");
+        for (const item of result.querySelectorAll("[data-nc]")){
+          item.onclick = () => downloadDesign("/nc-programs/" + encodeURIComponent(item.dataset.nc) + "/file", item.textContent);
+        }
+        if (setup) result.querySelector("[data-setup]").onclick = () =>
+          downloadDesign("/versions/" + encodeURIComponent(setup.version_id) + "/blob", setup.name);
+      } else {
+        result.textContent = job.last_error || job.status;
+      }
+    }
+    if (active) box.routerRefresh = setTimeout(() => {
+      if (box.isConnected) refreshRouterPrograms(nestId, box);
+    }, 2500);
+  } catch(e) {
+    if (box.isConnected && box.routerRequest === request){
+      for (const status of box.querySelectorAll("[data-router-result]")) status.textContent = e.message;
+    }
+  }
 }
 // Download names carry the nest's name, so repeated downloads do not pile up
 // as "nest-package (1).zip"; characters a file system refuses become "-".

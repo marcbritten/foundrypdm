@@ -1469,6 +1469,7 @@ async fn run_laser_nest(
         &sheet_rows,
         &solve,
         &sheet_mounts,
+        mount_settings.as_ref().map(|settings| settings.outside_tool_diameter),
         seed,
         &bin,
     );
@@ -1618,6 +1619,7 @@ async fn stale_versions(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn nest_manifest(
     nest: &pdm_core::LaserNest,
     part_rows: &[pdm_core::LaserNestPart],
@@ -1625,6 +1627,7 @@ fn nest_manifest(
     sheet_rows: &[pdm_core::LaserNestSheet],
     solve: &[(pdm_nesting::batch::BatchSheet, (f64, f64))],
     sheet_mounts: &[Option<pdm_nesting::mount::MountPlacement>],
+    mount_outside_tool_mm: Option<f64>,
     seed: Option<i64>,
     bin: &str,
 ) -> serde_json::Value {
@@ -1713,6 +1716,7 @@ fn nest_manifest(
                     "diameter_mm": h.diameter,
                 })).collect::<Vec<_>>(),
                 "achieved_clearance_mm": m.achieved_clearance,
+                "outside_tool_diameter_mm": mount_outside_tool_mm,
                 "enough_room": m.enough_room,
                 "note": m.note,
             })),

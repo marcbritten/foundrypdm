@@ -7632,7 +7632,10 @@ pub async fn list_jobs_handler(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     let limit = q.limit.unwrap_or(20).min(100) as i32;
-    let jobs = if matches!(
+    let jobs = if let Some(nest_id) = q.router_nest {
+        require_role(&authed, "editor")?;
+        pdm_db::list_nest_router_jobs(&state.pool, org, nest_id).await?
+    } else if matches!(
         q.active.as_deref().map(str::trim),
         Some("1" | "true" | "yes" | "on")
     ) {
@@ -7645,6 +7648,7 @@ pub async fn list_jobs_handler(
 
 #[derive(Deserialize)]
 pub struct JobsQuery {
+    pub router_nest: Option<Uuid>,
     pub limit: Option<u32>,
     /// `1` or `true`: only queued and running jobs, queue order.
     pub active: Option<String>,
@@ -8475,6 +8479,7 @@ pub struct CreateCamProjectReq {
 
 #[derive(Deserialize)]
 pub struct CreateNcProgramReq {
+    pub router_sheet: Option<pdm_db::RouterSheetInput>,
     pub item_id: Uuid,
     pub file_version_id: Option<Uuid>,
     pub mfg_setup_id: Option<Uuid>,
@@ -8713,6 +8718,7 @@ pub async fn create_nc_program(
     let org = require_org(&authed);
     let prov = pdm_db::NcProgramProvenance {
         id: body.id,
+        router_sheet: body.router_sheet,
         generator: body.generator,
         generator_version: body.generator_version,
         warnings: body.warnings,
