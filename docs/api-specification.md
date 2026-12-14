@@ -93,11 +93,14 @@ Base URL in the dev image: `http://<host>:8080`.
   - `GET /settings/tools/{tool}/versions` — the version menu for the tool's repo: `latest`,
     `nightly` where the repo publishes one, and recent release tags, each checked to carry the
     asset the tool needs for this platform/architecture; a repo whose releases carry nothing
-    usable answers `400` with a clear message.
+    usable answers `400` with a clear message. The menu always carries the current version, so a
+    pin the recent-tags list does not show stays selectable.
   - `POST /settings/tools/{tool}/install` — install or update the tool now (a tool turned off,
-    or opted out by its env var, answers `400`).
+    or opted out by its env var, answers `400`). The older `POST /settings/{tool}/update`
+    endpoints refuse a turned-off tool the same way.
   - `DELETE /settings/tools/{tool}/files` — remove the tool's installed files from this host
-    (host admin; audited as `host.tool_files_removed`). Turning the tool on again installs it.
+    (host admin; audited as `host.tool_files_removed`). The removal turns the tool's Install
+    switch off, so the hourly loop does not reinstall it; turning Install back on installs it.
   - With Dutchman turned off, `POST /projects/{id}/onshape-import` answers `400` (the worker's
     conversion refuses too); with the CAD CLI turned off, the worker skips `design.analyze`,
     `sheet.flat-pattern`, `preview.render` and `cad.convert` jobs with a message.

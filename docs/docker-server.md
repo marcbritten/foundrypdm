@@ -315,8 +315,11 @@ The `cad.solidcraft` job:
    the version is `latest`, `nightly` where the repo publishes one, or a
    pinned tag. A change installs the tool right away, and the env vars above
    stay the deployment-level override (a set variable locks its field).
-   The older **Auto-update** switch (`PUT /settings/auto-update`) still works:
-   off pins the tool's version to the build it has.
+   **Remove installed files** turns the tool's Install switch off with the
+   removal, so the hourly loop does not reinstall it. The older
+   **Auto-update** switch (`PUT /settings/auto-update`) still works: off
+   turns the covered tools' Install switches off, on turns them back on; the
+   repo and the version are never touched.
 
 The source version is never modified: the conversion is stored as a derived
 artifact and can be checked in as a new version.
