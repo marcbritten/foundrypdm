@@ -89,7 +89,13 @@ Not: system ID, foreign key.
 
 The CAD model, drawing or other content that an item holds. Each item has one file. Each check-in adds a new version of that file.
 
-Not: document, attachment.
+Not: part document, attachment.
+
+### Part document
+
+A document that belongs to a part, such as a datasheet, a drawing or a certificate. A part can own documents stored under it: they show in the part's Files tab, stay out of the item lists and go with the part when it is deleted. A part can also link to a shared document kept in one managed place: the link names the document by its id, never by its path, so moving the document keeps every link working, and the document's Where used lists every part that owns or links it. A release of the part pins the exact version of every document of the part; replacing a document with a new version never changes an earlier release.
+
+Not: file (the part's own file), attachment.
 
 ### Property
 
@@ -349,7 +355,7 @@ Not: task, job (alone).
 
 ### Where used
 
-The NC programs, nests and production jobs that use a version of an item. Each one names the version it uses, so a user sees which records a change to the item can affect. The Where used tab of the item page lists them.
+The NC programs, nests and production jobs that use a version of an item. The assemblies whose newest version uses it and the parts that own or link it as a document are listed too. Each manufacturing record names the version it uses, so a user sees which records a change to the item can affect. The Where used tab of the item page lists them.
 
 Not: usage, references, used in.
 

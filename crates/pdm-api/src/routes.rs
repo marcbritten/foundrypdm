@@ -453,6 +453,7 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "laser_nests",
         "lease_holders",
         "nc_programs",
+        "part_documents",
         "preliminary_release",
         "preview_model",
         "property_delete",
@@ -556,7 +557,8 @@ pub async fn system_info(
             .await
             .unwrap_or(0);
     let items = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*)::bigint FROM items WHERE org_id = $1 AND archived_at IS NULL",
+        "SELECT count(*)::bigint FROM items
+          WHERE org_id = $1 AND archived_at IS NULL AND document_of IS NULL",
     )
     .bind(org)
     .fetch_one(&state.pool)
@@ -5210,9 +5212,38 @@ pub async fn list_revisions(
     Extension(authed): Extension<Authed>,
     Path(item_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    owned_item(&state, require_org(&authed), item_id).await?;
+    let org = require_org(&authed);
+    owned_item(&state, org, item_id).await?;
     let revisions = pdm_db::list_revisions(&state.pool, item_id).await?;
-    Ok(serde_json::json!({ "revisions": revisions }).into())
+    // The documents each release pinned (issue #83): owned and shared documents of the part at
+    // their exact versions. Releases made before part documents keep an empty list.
+    let docs = pdm_db::revision_documents(&state.pool, org, item_id).await?;
+    let mut out: Vec<serde_json::Value> = Vec::with_capacity(revisions.len());
+    for r in &revisions {
+        let mut v = serde_json::to_value(r).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(o) = v.as_object_mut() {
+            o.insert(
+                "documents".into(),
+                serde_json::json!(
+                    docs.iter()
+                        .filter(|d| d.revision_id == r.id)
+                        .map(|d| serde_json::json!({
+                            "document_id": d.document_id,
+                            "part_number": d.part_number,
+                            "role": d.role,
+                            "shared": d.shared,
+                            "filename": d.filename,
+                            "version_id": d.version_id,
+                            "seq": d.seq,
+                            "sha256": d.sha256,
+                        }))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+        out.push(v);
+    }
+    Ok(serde_json::json!({ "revisions": out }).into())
 }
 
 /// GET /items/{item_id}/revisions/{label}/blob — original design bytes pinned by the release.
@@ -5521,6 +5552,225 @@ pub async fn delete_property(
     owned_item(&state, org, item_id).await?;
     let prop = pdm_db::delete_property(&state.pool, org, item_id, &key, Some(user.id)).await?;
     Ok(serde_json::json!({ "property": prop }).into())
+}
+
+// ── Part documents (issue #83) ───────────────────────────────────────────
+//
+// A part's documents come in two kinds. An owned document is stored under the part: it is an
+// item of its own (so it has versions, a preview and a page of its own) that the part's file
+// list shows and that goes with the part when it is deleted. A shared document is kept in one
+// managed place and linked from parts by its id, so moving it keeps every link working and its
+// where-used lists every part that links to it. A release pins the exact version of every
+// document of the released part (see `release_documents`).
+
+/// GET /items/{item_id}/documents — the part's file list: the documents it owns and the shared
+/// documents linked to it, each with the head version of its file. Any member who can open the
+/// item can read it.
+pub async fn list_item_documents(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    owned_item(&state, org, item_id).await?;
+    let documents = pdm_db::list_part_documents(&state.pool, org, item_id).await?;
+    Ok(serde_json::json!({ "documents": documents }).into())
+}
+
+/// The body of `POST /items/{item_id}/documents`. The bytes go up first (`PUT /blobs`); this
+/// names them as a document the part owns.
+#[derive(Deserialize)]
+pub struct CreateDocumentReq {
+    pub filename: String,
+    pub sha256: String,
+    pub mime_type: Option<String>,
+    pub description: Option<String>,
+}
+
+/// POST /items/{item_id}/documents — a document the part owns (issue #83). Upload the bytes
+/// first (`PUT /blobs`), then name them here: the document becomes an item stored under the
+/// part, with its first version. It is hidden from the item lists, browsed from the part's file
+/// list, and a release of the part pins its version.
+pub async fn create_item_document(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+    Json(body): Json<CreateDocumentReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_role(&authed, "editor")?.clone();
+    require_item_in_org(&state, org, item_id).await?;
+    pdm_core::check_name("File", &body.filename)?;
+    // The blob must exist and verify, as a check-in requires (routes.rs checkin).
+    let blob = pdm_db::get_blob_by_sha(&state.pool, org, &body.sha256)
+        .await?
+        .ok_or_else(|| AppError(PdmError::IntegrityMismatch {
+            expected: body.sha256.clone(),
+            actual: "not_found".into(),
+        }))?;
+    state.store.verify_by_sha(&body.sha256).await.map_err(|e| {
+        AppError(PdmError::IntegrityMismatch {
+            expected: body.sha256.clone(),
+            actual: e.to_string(),
+        })
+    })?;
+    // The document gets its own part number, in the DOC category like every document.
+    let prefixes = pdm_db::list_part_number_prefixes(&state.pool, org).await?;
+    let prefix = pdm_core::prefix_for_category(&prefixes, "DOC");
+    let seq = pdm_db::next_part_number(&state.pool, org, &prefix).await?;
+    let part_number = pdm_core::generate_part_number(&prefix, seq);
+    let mime = body
+        .mime_type
+        .clone()
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let description = body.description.clone().unwrap_or_default();
+    let document = pdm_db::create_owned_document(
+        &state.pool,
+        org,
+        item_id,
+        user.id,
+        &part_number,
+        &description,
+        "DOC",
+        &body.filename,
+        &mime,
+        blob.id,
+    )
+    .await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "item.document_added",
+        "item",
+        Some(item_id),
+        Some(serde_json::json!({
+            "document_id": document.document_id,
+            "part_number": document.part_number,
+            "filename": document.filename,
+        })),
+    )
+    .await?;
+    Ok(serde_json::json!({ "document": document }).into())
+}
+
+/// The body of `POST /items/{item_id}/document-links`.
+#[derive(Deserialize)]
+pub struct LinkDocumentReq {
+    pub document_id: Uuid,
+    /// What the document is to the part: "datasheet", "drawing", … "document" when empty.
+    pub role: Option<String>,
+}
+
+/// POST /items/{item_id}/document-links — link a shared document to the part (issue #83). The
+/// document is an item kept in one managed place; the link names it by its id, so moving the
+/// document keeps the link working. The document's where-used lists every part that links to
+/// it. Editors and admins.
+pub async fn link_item_document(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+    Json(body): Json<LinkDocumentReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_role(&authed, "editor")?.clone();
+    require_item_in_org(&state, org, item_id).await?;
+    let role = document_link_role(body.role.as_deref())?;
+    pdm_db::link_document(&state.pool, org, item_id, body.document_id, &role, user.id).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "item.document_linked",
+        "item",
+        Some(item_id),
+        Some(serde_json::json!({
+            "document_id": body.document_id,
+            "role": role,
+        })),
+    )
+    .await?;
+    Ok(serde_json::json!({ "linked": true, "role": role }).into())
+}
+
+/// The role of a document link: trimmed, "document" when empty, at most 64 characters.
+fn document_link_role(role: Option<&str>) -> Result<String, AppError> {
+    let role = role.unwrap_or("").trim();
+    if role.is_empty() {
+        return Ok("document".to_string());
+    }
+    if role.chars().count() > 64 {
+        return Err(AppError(PdmError::Validation(
+            "the document role must be 64 characters or fewer".into(),
+        )));
+    }
+    Ok(role.to_string())
+}
+
+/// DELETE /items/{item_id}/document-links/{document_id} — unlink a shared document from the
+/// part (issue #83). The document stays where it is; the other parts' links are untouched.
+pub async fn unlink_item_document(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((item_id, document_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_role(&authed, "editor")?.clone();
+    require_item_in_org(&state, org, item_id).await?;
+    pdm_db::unlink_document(&state.pool, org, item_id, document_id).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "item.document_unlinked",
+        "item",
+        Some(item_id),
+        Some(serde_json::json!({ "document_id": document_id })),
+    )
+    .await?;
+    Ok(serde_json::json!({ "unlinked": true }).into())
+}
+
+/// DELETE /items/{item_id}/documents/{document_id} — delete a document the part owns (issue
+/// #83). Only the part that owns the document can delete it; a document another part links to
+/// is unlinked, not deleted. An archived document the part owns is deleted like any other. A
+/// live checkout of the document refuses the delete, as it does for any item.
+pub async fn delete_item_document(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((item_id, document_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_role(&authed, "editor")?.clone();
+    require_item_in_org(&state, org, item_id).await?;
+    let (part_number, filename) =
+        pdm_db::owned_document_record(&state.pool, org, item_id, document_id)
+            .await?
+            .ok_or_else(|| {
+                AppError(PdmError::NotFound(format!(
+                    "document {document_id} of item {item_id}"
+                )))
+            })?;
+    pdm_db::delete_item(&state.pool, org, document_id).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "item.document_deleted",
+        "item",
+        Some(item_id),
+        Some(serde_json::json!({
+            "document_id": document_id,
+            "part_number": part_number,
+            "filename": filename,
+        })),
+    )
+    .await?;
+    Ok(serde_json::json!({ "deleted": true }).into())
 }
 
 // ── Release ─────────────────────────────────────────────────────────────
@@ -11834,6 +12084,19 @@ pub fn api_router() -> Router<AppState> {
             get(download_revision_blob),
         )
         .route("/items/{item_id}/where-used", get(item_where_used))
+        .route(
+            "/items/{item_id}/documents",
+            get(list_item_documents).post(create_item_document),
+        )
+        .route(
+            "/items/{item_id}/documents/{document_id}",
+            delete(delete_item_document),
+        )
+        .route("/items/{item_id}/document-links", post(link_item_document))
+        .route(
+            "/items/{item_id}/document-links/{document_id}",
+            delete(unlink_item_document),
+        )
         .route(
             "/items/{item_id}/comments",
             get(list_comments).post(add_comment),

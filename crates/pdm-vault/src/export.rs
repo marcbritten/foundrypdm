@@ -242,6 +242,35 @@ async fn export_item(
     let mut item_toml = ItemToml::new(item.id, ItemKind::Part, &item.part_number);
     item_toml.description = item.description.clone();
     item_toml.properties = properties;
+    // Shared documents linked to this item (issue #83): the tree keeps each link as the
+    // document's id, never a path, so a move keeps it working.
+    let links: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT document_id FROM document_links WHERE org_id = $1 AND item_id = $2
+          ORDER BY document_id",
+    )
+    .bind(item.org_id)
+    .bind(item.id)
+    .fetch_all(pool)
+    .await
+    .map_err(pdm_core::PdmError::Db)?;
+    item_toml.links = links.into_iter().map(|id| ItemLink { item: id }).collect();
+    // Documents the part owns live under the part in its `files/` folder; the folder-tree
+    // format for them is not decided yet (docs/vault-folder-tree.md §11), so the export
+    // reports them instead of writing them.
+    let owned: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM items WHERE org_id = $1 AND document_of = $2",
+    )
+    .bind(item.org_id)
+    .bind(item.id)
+    .fetch_one(pool)
+    .await
+    .map_err(pdm_core::PdmError::Db)?;
+    if owned > 0 {
+        report.notes.push(format!(
+            "item '{}' owns {} document(s); the files/ folder layout is not exported yet",
+            item.part_number, owned
+        ));
+    }
     if let Some(file) = &file {
         item_toml.file = safe_file_name(&file.filename, &mut report.notes);
     }

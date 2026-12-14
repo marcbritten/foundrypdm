@@ -175,10 +175,12 @@ async fn labels(c: &Client, token: &str, item: &str) -> Vec<Value> {
 }
 
 async fn latest_in_list(c: &Client, token: &str, project: &str, item: &str) -> Value {
+    // The project's own item list: GET /items is org-wide and has no project filter, so a busy
+    // organization would page this item off the first page.
     let (_, v) = send(
         c,
         Method::GET,
-        &format!("/items?project_id={project}"),
+        &format!("/projects/{project}/items?limit=100"),
         token,
         None,
     )
