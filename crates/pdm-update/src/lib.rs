@@ -769,7 +769,8 @@ pub async fn ensure_cad_cli_for(
     if !dest.exists() {
         return apply_cad_cli_for(dest, repo, version).await.map(Some);
     }
-    if let Some(info) = read_tool_info(dest)
+    let info = read_tool_info(dest);
+    if let Some(info) = &info
         && info.repo == repo
         && info.channel == version
     {
@@ -781,8 +782,18 @@ pub async fn ensure_cad_cli_for(
     }
     let rel = fetch_release(repo, version).await?;
     let tag = rel.tag_name.trim_start_matches('v').to_string();
-    let local = binary_version_of(dest).await;
-    let adopt = match &local {
+    // Adopting records the installed build as this repo's release: only when
+    // the build can really be that repo's (see [`may_adopt_installed`]) — a
+    // build recorded from another repo (a fork switch) is replaced, not
+    // adopted, and an image-baked one only when `repo` is the one the image
+    // bakes from.
+    let may_adopt = may_adopt_installed(info.as_ref().map(|i| i.repo.as_str()), repo, CAD_CLI_GITHUB);
+    let local = if may_adopt {
+        binary_version_of(dest).await
+    } else {
+        None
+    };
+    let adopt = may_adopt && match &local {
         // At or above the newest release: keep it, record it.
         Some(l) if version == "latest" => !is_newer(&tag, l),
         // A pinned spec: only the very release it names.
@@ -1052,8 +1063,31 @@ fn tool_marker(channel: &str, rel: &Release) -> String {
 
 /// A release by repo and version spec: `latest` (newest stable) or an exact
 /// tag (`nightly`, `v0.2.9`, …), from any GitHub `owner/repo` (public; no
-/// token). The general form of every tool's release fetch.
+/// token). The general form of every tool's release fetch. A tag is matched
+/// as the repo publishes it: a version stored without the repo's leading `v`
+/// (or with one the repo does not use) still finds its release — upstream
+/// tags are `v0.64.0` while a `--version` output reads `0.64.0`, so a pin
+/// written by an older server or by hand keeps working.
 pub async fn fetch_release(repo: &str, version: &str) -> Result<Release, Error> {
+    if version == "latest" {
+        return fetch_release_at(repo, "latest").await;
+    }
+    // The exact tag first, then the same tag with its leading `v` flipped.
+    let alt = match version.strip_prefix('v') {
+        Some(stripped) => stripped.to_string(),
+        None => format!("v{version}"),
+    };
+    for tag in [version, alt.as_str()].into_iter().filter(|t| !t.is_empty()) {
+        match fetch_release_at(repo, tag).await {
+            Ok(rel) => return Ok(rel),
+            Err(Error::NoReleases) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::NoReleases)
+}
+
+async fn fetch_release_at(repo: &str, version: &str) -> Result<Release, Error> {
     let url = if version == "latest" {
         format!("https://api.github.com/repos/{repo}/releases/latest")
     } else {
@@ -1135,6 +1169,18 @@ pub fn tool_loop(env_disabled: bool, setting_enabled: bool) -> ToolLoop {
         ToolLoop::Run
     } else {
         ToolLoop::Idle
+    }
+}
+
+/// Whether an installed build may be adopted into `repo`'s record without
+/// downloading: a build whose record names another repo is not that repo's
+/// build — a fork publishing the same tag must not keep the other repo's
+/// binary — and an unrecorded build (one the image baked) only where `repo`
+/// is the repo the image bakes from (`baked_repo`).
+pub fn may_adopt_installed(recorded_repo: Option<&str>, repo: &str, baked_repo: &str) -> bool {
+    match recorded_repo {
+        Some(recorded) => recorded == repo,
+        None => repo == baked_repo,
     }
 }
 
@@ -1748,7 +1794,8 @@ pub async fn ensure_solidcraft_web_for(
     }
     let rel = fetch_release(repo, version).await?;
     let tag = rel.tag_name.trim_start_matches('v').to_string();
-    if let Some(info) = read_scweb_info(dest)
+    let info = read_scweb_info(dest);
+    if let Some(info) = &info
         && info.repo == repo
         && info.channel == version
         && installed_solidcraft_web_version(dest).as_deref() == Some(tag.as_str())
@@ -1756,8 +1803,12 @@ pub async fn ensure_solidcraft_web_for(
         return Ok(None);
     }
     // No record, or another repo/spec: adopt the build already there when it
-    // is the one the spec names, so a boot does not re-download it.
-    let adopt = match installed_solidcraft_web_version(dest).as_deref() {
+    // can really be this repo's build (see [`may_adopt_installed`]) — a build
+    // recorded from another repo (a fork switch) is replaced, not adopted —
+    // so a boot does not re-download the image-baked one.
+    let may_adopt =
+        may_adopt_installed(info.as_ref().map(|i| i.repo.as_str()), repo, CAD_CLI_GITHUB);
+    let adopt = may_adopt && match installed_solidcraft_web_version(dest).as_deref() {
         // At or above the newest release: keep it, record it.
         Some(cur) if version == "latest" => !is_newer(&tag, cur),
         // A pinned spec: only the very release it names.
@@ -2900,6 +2951,32 @@ mod tests {
         assert_eq!(version_in_effect(Some(""), "v0.2.9"), "v0.2.9");
         assert_eq!(version_in_effect(None, "v0.2.9"), "v0.2.9");
         assert_eq!(version_in_effect(None, ""), "latest");
+    }
+
+    #[test]
+    fn an_install_is_adopted_only_from_a_repo_that_can_have_built_it() {
+        // A recorded build is adopted only into the repo its record names:
+        // switching to a fork that publishes the same tag must not keep the
+        // other repo's binary and record it as the fork's.
+        assert!(may_adopt_installed(
+            Some("upstream/tool"),
+            "upstream/tool",
+            "upstream/tool"
+        ));
+        assert!(!may_adopt_installed(
+            Some("fork/tool"),
+            "upstream/tool",
+            "upstream/tool"
+        ));
+        assert!(!may_adopt_installed(
+            Some("upstream/tool"),
+            "fork/tool",
+            "upstream/tool"
+        ));
+        // An unrecorded build (the image baked it) is adopted only where the
+        // referenced repo is the one the image bakes from.
+        assert!(may_adopt_installed(None, "upstream/tool", "upstream/tool"));
+        assert!(!may_adopt_installed(None, "fork/tool", "upstream/tool"));
     }
 
     #[test]
