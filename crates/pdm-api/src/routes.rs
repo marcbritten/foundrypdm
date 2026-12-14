@@ -1932,12 +1932,20 @@ pub async fn save_auto_update(
 // the System panel shows the field as locked with the variable's name.
 
 /// The env vars that lock a tool's repo / version fields for this deployment:
-/// a set variable wins over the saved setting. Only Dutchman has them today.
+/// a set variable wins over the saved setting, and the panel shows the field
+/// as locked with the variable's name. An unset variable locks nothing.
+/// Only Dutchman has them today.
 fn env_locks(tool: pdm_db::ToolKey) -> (Option<&'static str>, Option<&'static str>) {
+    let set = |name: &'static str| -> Option<&'static str> {
+        std::env::var(name)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|_| name)
+    };
     match tool {
         pdm_db::ToolKey::Dutchman => (
-            Some(pdm_update::DUTCHMAN_REPO_ENV),
-            Some(pdm_update::DUTCHMAN_CHANNEL_ENV),
+            set(pdm_update::DUTCHMAN_REPO_ENV),
+            set(pdm_update::DUTCHMAN_CHANNEL_ENV),
         ),
         _ => (None, None),
     }
