@@ -109,7 +109,7 @@ impl fmt::Display for Operation {
 pub struct ConnectorInfo {
     /// The configuration's id for it (`solidcraft`, `fusion`, `drawings`).
     pub id: String,
-    /// The connector kind (`solidcraft`, `camcraft`, `files`, `mcp`).
+    /// The connector kind (`solidcraft`, `camcraft`, `files`, `export`, `mcp`).
     pub kind: String,
     /// File extensions it handles, lower case, no dot.
     pub extensions: Vec<String>,
@@ -159,6 +159,10 @@ pub enum ConnectorError {
 /// model file of a build.
 pub const IMPORT_MODEL_STEP: &str = "import model";
 
+/// The step a CAM connector names in [`ConnectorError::StepFailed`] when the imported model is not where
+/// the design puts it ([`crate::place`]). It never starts the STEP fallback.
+pub const CHECK_PLACE_STEP: &str = "check model place";
+
 impl fmt::Display for ConnectorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -197,9 +201,26 @@ pub trait Connector: Send {
         None
     }
 
+    /// For a connector whose program writes a sidecar file beside each export ([`crate::export`]): how to read it.
+    /// The saved check, the design check and the check-in note use it.
+    fn sidecar(&self) -> Option<crate::export::SidecarSpec> {
+        None
+    }
+
+    /// Whether the always-running agent checks in this connector's files on its own after a complete save
+    /// (the configuration's `auto_checkin`).
+    fn auto_checkin(&self) -> bool {
+        false
+    }
+
     /// Reading and writing the design properties in the program's design files, if it can
     /// ([`crate::props`]).
     fn design_properties(&self) -> Option<Arc<dyn crate::props::DesignProperties>> {
+        None
+    }
+
+    /// Measuring the bodies of the program's design files, if it can ([`crate::place`]).
+    fn body_boxes(&self) -> Option<Arc<dyn crate::place::BodyBoxes>> {
         None
     }
 

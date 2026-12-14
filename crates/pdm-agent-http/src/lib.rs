@@ -20,8 +20,8 @@ use pdm_agent_core::config::is_loopback_url;
 use pdm_agent_core::hash::sha256_bytes;
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::server::{
-    AgentJob, AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, ItemFields, Lease, Link, LinkKind, NestInfo, Result, Server, ServerError, Unresolved, Uses,
-    Version, collapse_links, collapse_unresolved,
+    AgentJob, AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, ItemFields, Lease, Link, LinkKind, NestInfo, NestMount, Result, Server, ServerError,
+    Unresolved, Uses, Version, collapse_links, collapse_unresolved,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -323,7 +323,23 @@ impl HttpServer {
         if v["head_version"].is_null() && mine { Ok(Some(text(&v["item"], "id")?)) } else { Ok(None) }
     }
 
-    /// Upload `bytes` and check them in from `base` (`(id, seq)`, none for a first version).
+    /// [`Server::check_in_using`]: a check-in with its uses and an optional note for the version's history.
+    #[allow(clippy::too_many_arguments)]
+    fn check_in_with(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, uses: &Uses, keep_lease: bool, note: Option<&str>) -> Result<Version> {
+        let host = self.acting(holder)?;
+        // The item's own list, not `GET /versions/{id}`: that answer has no `item_id`, so only
+        // the list shows that `base` is a version of `item`.
+        let base_version = version_from(&self.version_row(item, base)?, item)?;
+        if base_version.item != item {
+            return Err(ServerError::Other(format!("version {base} isn't a version of item {item}")));
+        }
+        let v = self.get_json(&format!("/items/{}", seg(item)?))?;
+        let filename = text(&v["file"], "filename")?;
+        self.upload_and_check_in(item, Some((base, base_version.number)), &filename, bytes, host, uses, keep_lease, note)
+    }
+
+    /// Upload `bytes` and check them in from `base` (`(id, seq)`, none for a first version). A `note`
+    /// goes in as the check-in's commit message.
     #[allow(clippy::too_many_arguments)]
     fn upload_and_check_in(
         &self,
@@ -334,6 +350,7 @@ impl HttpServer {
         host: &str,
         uses: &Uses,
         keep_lease: bool,
+        note: Option<&str>,
     ) -> Result<Version> {
         let blob = self.json_call("PUT", "/blobs", Body::Bytes(bytes))?;
         let stored = text(&blob["blob"], "sha256")?;
@@ -348,6 +365,9 @@ impl HttpServer {
             "workstation": host,
             "keep_lease": keep_lease,
         });
+        if let Some(note) = note {
+            body["commit_message"] = json!(note);
+        }
         // Upstream takes the links as `references` only with `version_references`, and the files
         // that are not in the PDM only with `unresolved_references`. Without them the body names none.
         if self.has_references() && !uses.links.is_empty() {
@@ -549,7 +569,7 @@ impl Server for HttpServer {
         // Nothing is checked out or uploaded when the bytes can't be made.
         let bytes = first(&number).map_err(ServerError::Other)?;
         self.check_out(&item_id, by)?;
-        self.upload_and_check_in(&item_id, None, path.file_name(), &bytes, host, uses, false)?;
+        self.upload_and_check_in(&item_id, None, path.file_name(), &bytes, host, uses, false, None)?;
         self.item(&item_id)
     }
 
@@ -631,20 +651,17 @@ impl Server for HttpServer {
     }
 
     fn check_in(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool) -> Result<Version> {
-        self.check_in_using(item, base, bytes, holder, &Uses::links(links), keep_lease)
+        self.check_in_with(item, base, bytes, holder, &Uses::links(links), keep_lease, None)
     }
 
-    fn check_in_using(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, uses: &Uses, keep_lease: bool) -> Result<Version> {
-        let host = self.acting(holder)?;
-        // The item's own list, not `GET /versions/{id}`: that answer has no `item_id`, so only
-        // the list shows that `base` is a version of `item`.
-        let base_version = version_from(&self.version_row(item, base)?, item)?;
-        if base_version.item != item {
-            return Err(ServerError::Other(format!("version {base} isn't a version of item {item}")));
-        }
-        let v = self.get_json(&format!("/items/{}", seg(item)?))?;
-        let filename = text(&v["file"], "filename")?;
-        self.upload_and_check_in(item, Some((base, base_version.number)), &filename, bytes, host, uses, keep_lease)
+    #[allow(clippy::too_many_arguments)]
+    fn check_in_noted(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool, note: &str) -> Result<Version> {
+        self.check_in_with(item, base, bytes, holder, &Uses::links(links), keep_lease, Some(note))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_in_using(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, uses: &Uses, keep_lease: bool, note: Option<&str>) -> Result<Version> {
+        self.check_in_with(item, base, bytes, holder, uses, keep_lease, note)
     }
 
     fn items(&self) -> Result<Vec<Item>> {
@@ -1275,25 +1292,31 @@ pub fn keep_sign_in(
 
 /// A nest's info from `GET /laser-nests/{id}`'s answer, `{"detail": {"nest": {...}, "sheets": [...]}}`:
 /// the name, status, thickness and material from `detail.nest`, and the `sheet_index` of each
-/// entry of `detail.sheets` that has a `dxf_sha`, ascending.
+/// entry of `detail.sheets` that has a `dxf_sha`, ascending. A sheet's optional `mounts` (the
+/// mounting holes the nest placed on it, from the nest manifest) rides along in `sheet_mounts`,
+/// in the same order.
 pub fn nest_info_from_detail(v: &Value) -> Result<NestInfo> {
     let nest = &v["detail"]["nest"];
-    let mut sheets = Vec::new();
+    let mut found: Vec<(u32, Option<NestMount>)> = Vec::new();
     for sheet in v["detail"]["sheets"].as_array().ok_or_else(|| ServerError::Other("the server's answer has no `sheets`".into()))? {
         if sheet["dxf_sha"].is_null() {
             continue;
         }
         let index = sheet["sheet_index"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| ServerError::Other("a nest sheet with a DXF has no `sheet_index`".into()))?;
-        sheets.push(index);
+        let mounts = serde_json::from_value::<Option<NestMount>>(sheet["mounts"].clone())
+            .ok()
+            .flatten();
+        found.push((index, mounts));
     }
-    sheets.sort_unstable();
+    found.sort_unstable_by_key(|(index, _)| *index);
     Ok(NestInfo {
         id: text(nest, "id")?,
         name: text(nest, "name")?,
         status: text(nest, "status")?,
         thickness_mm: nest["thickness_mm"].as_f64(),
         material: nest["material"].as_str().map(str::to_string),
-        sheets,
+        sheet_mounts: found.iter().map(|(_, m)| m.clone()).collect(),
+        sheets: found.into_iter().map(|(i, _)| i).collect(),
     })
 }
 
@@ -1630,6 +1653,7 @@ fn unix_seconds(time: &str) -> Result<u64> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pdm_agent_core::server::NestMountHole;
 
     #[test]
     fn capabilities_read_the_full_answer() {
@@ -1791,6 +1815,52 @@ mod tests {
         assert_eq!(info.material.as_deref(), Some("Birch ply"));
         // Sheet 0 has no DXF, so it is left out; the rest come out ascending.
         assert_eq!(info.sheets, vec![1, 2]);
+        assert_eq!(info.sheet_mounts, vec![None, None], "a sheet without `mounts` places no holes");
+    }
+
+    #[test]
+    fn a_nest_answer_carries_the_mounts_the_nest_placed_on_its_sheets() {
+        let v = json!({"detail": {
+            "nest": {"id": "n-3", "name": "Panel C", "status": "completed", "thickness_mm": 18.0, "material": "Birch ply"},
+            "sheets": [
+                {"sheet_index": 1, "dxf_sha": "b2", "mounts": {
+                    "layer": "MOUNT",
+                    "holes": [{"x": 20.0, "y": 20.0, "diameter_mm": 8.0}],
+                    "achieved_clearance_mm": 12.5,
+                    "enough_room": true,
+                    "note": null,
+                }},
+                {"sheet_index": 0, "dxf_sha": "a1"},
+                {"sheet_index": 2, "dxf_sha": "c3", "mounts": {
+                    "holes": [{"x": 30.0, "y": 40.0, "diameter_mm": 10.0}],
+                    "achieved_clearance_mm": null,
+                    "enough_room": false,
+                    "note": "the nest leaves no room for a mounting hole",
+                }}
+            ]
+        }});
+        let info = nest_info_from_detail(&v).unwrap();
+        // The mounts ride along in the sheets' (ascending) order; the extra `layer` key is no news.
+        assert_eq!(info.sheets, vec![0, 1, 2]);
+        assert_eq!(info.sheet_mounts[0], None, "a sheet without a `mounts` entry places no holes");
+        assert_eq!(
+            info.sheet_mounts[1],
+            Some(NestMount {
+                holes: vec![NestMountHole { x: 20.0, y: 20.0, diameter_mm: 8.0 }],
+                achieved_clearance_mm: Some(12.5),
+                enough_room: true,
+                note: None,
+            })
+        );
+        assert_eq!(
+            info.sheet_mounts[2],
+            Some(NestMount {
+                holes: vec![NestMountHole { x: 30.0, y: 40.0, diameter_mm: 10.0 }],
+                achieved_clearance_mm: None,
+                enough_room: false,
+                note: Some("the nest leaves no room for a mounting hole".into()),
+            })
+        );
     }
 
     #[test]

@@ -1,0 +1,9 @@
+{
+  "target": "pdm",
+  "export_on_save": true,
+  "projects": { "Desk Project": "Desks" },
+  "targets": {
+    "pdm":   { "root": "C:/PDM", "sub_path": "", "fusion_folders": true },
+    "share": { "root": "//fileserver/Jobs", "sub_path": "CAD/Exports", "fusion_folders": false }
+  }
+}

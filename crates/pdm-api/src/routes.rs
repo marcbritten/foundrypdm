@@ -198,6 +198,22 @@ pub struct ReleaseReq {
     /// approval: active users of the org only. Empty/default routes to the
     /// org's active editors/admins.
     pub assignee_ids: Option<Vec<Uuid>>,
+    /// "production" (the default) or "preliminary". A preliminary release gets a label P1, P2 and so on,
+    /// and does not mark the item released.
+    pub kind: Option<String>,
+}
+
+/// The release kind that a request names. No kind, or an empty one, is a production release, so
+/// clients that send no kind keep today's behavior. 400 for any other text.
+fn release_kind(text: Option<&str>) -> Result<pdm_core::revision::ReleaseKind, AppError> {
+    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(pdm_core::revision::ReleaseKind::Production);
+    };
+    pdm_core::revision::ReleaseKind::parse(text).ok_or_else(|| {
+        AppError(PdmError::BadRequest(
+            "kind must be 'production' or 'preliminary'".into(),
+        ))
+    })
 }
 
 /// Pagination + server-side filters shared by `GET /items`, `GET
@@ -437,6 +453,9 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "laser_nests",
         "lease_holders",
         "nc_programs",
+        "preliminary_release",
+        "preview_model",
+        "property_delete",
         "unresolved_references",
         "version_references",
     ];
@@ -1522,10 +1541,17 @@ pub async fn get_nest_defaults(
 pub async fn save_nest_defaults(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
-    Json(body): Json<pdm_core::NestDefaults>,
+    Json(mut body): Json<pdm_core::NestDefaults>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_admin(&authed)?;
     let org = require_org(&authed);
+    // The portal form has no mounting-hole fields: a save without them keeps the saved ones
+    // rather than wiping the shop's values.
+    if body.mount_holes.is_none() {
+        body.mount_holes = pdm_db::get_org_nest_defaults(&state.pool, org)
+            .await?
+            .and_then(|d| d.mount_holes);
+    }
     pdm_db::set_org_nest_defaults(&state.pool, org, &body).await?;
     Ok(serde_json::json!({ "defaults": body }).into())
 }
@@ -3435,14 +3461,16 @@ pub async fn checkin(
     let head = checked_in.previous_head;
     let kept_lock = checked_in.lock;
 
-    // 4b. Enqueue background analysis (measurements via `solvecraft-cli eval`) and
-    //     thumbnail rendering (`solvecraft-cli snapshot`). The jobs are independent
-    //     so a missing CLI does not block analysis; the worker stores each result
-    //     on the version when it succeeds.
+    // 4b. Enqueue background analysis (measurements via `solvecraft-cli eval`),
+    //     thumbnail rendering (`solvecraft-cli snapshot`) and the interactive 3D
+    //     model export (`solvecraft-cli run --out model.obj`). The jobs are
+    //     independent so a missing CLI does not block analysis; the worker
+    //     stores each result on the version when it succeeds.
     let job_payload =
         serde_json::json!({ "version_id": version.id, "item_id": item_id, "filename":filename });
     let _ = pdm_db::enqueue_job(&state.pool, org, "design.analyze", &job_payload).await;
     let _ = pdm_db::enqueue_job(&state.pool, org, "preview.render", &job_payload).await;
+    let _ = pdm_db::enqueue_job(&state.pool, org, "preview.model", &job_payload).await;
     // Inventor, FreeCAD, Rhino, STEP and IGES files are additionally restated as STEP
     // (the worker's `cad.convert` job), so the portal and SolidCraft can open or download
     // the part without the native format.
@@ -3603,6 +3631,80 @@ pub async fn download_version_derived_step(
         .body(axum::body::Body::from(data))
         .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))?;
     Ok(response)
+}
+
+/// GET /versions/{version_id}/model — the interactive 3D model (OBJ mesh) the
+/// `preview.model` job exported for a version, if any. The portal's Preview tab
+/// loads it into a WebGL viewer; 404 says why there is none (`model_error`).
+pub async fn download_version_model(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(version_id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    owned_version_source(&state, &authed, version_id).await?;
+    let version = pdm_db::get_version(&state.pool, version_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("version {version_id}"))))?;
+    let Some(sha) = version.model_sha256.clone() else {
+        let why = version
+            .model_error
+            .as_deref()
+            .map(|e| format!(" (the model job recorded: {e})"))
+            .unwrap_or_default();
+        return Err(AppError(PdmError::NotFound(format!(
+            "version {version_id} has no 3D model{why}",
+        ))));
+    };
+    let data = state
+        .store
+        .get_by_sha(&sha)
+        .await
+        .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+    let digest = format!("sha-256={sha}");
+    let response = axum::http::Response::builder()
+        .status(200)
+        .header("content-type", "application/octet-stream")
+        .header("content-length", data.len().to_string())
+        .header("content-digest", digest)
+        .body(axum::body::Body::from(data))
+        .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))?;
+    Ok(response)
+}
+
+/// POST /versions/{version_id}/model — queue the interactive 3D model export
+/// for a version (the `preview.model` worker job), reusing a queued or running
+/// one for the same version. Mirrors `regenerate_preview`: the portal calls it
+/// when a version has no model and the file type supports one.
+pub async fn request_version_model(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(version_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "editor")?;
+    let source = owned_version_source(&state, &authed, version_id).await?;
+    if pdm_core::preview_plan(&source.filename) == pdm_core::PreviewPlan::Skip {
+        return Err(AppError(PdmError::Validation(
+            "this file type has no server-exported 3D model".into(),
+        )));
+    }
+    if !std::env::var("PDM_SOLVECRAFT_CLI").is_ok_and(|p| !p.trim().is_empty()) {
+        return Err(AppError(PdmError::BadRequest(
+            "SolidCraft CLI is not configured".into(),
+        )));
+    }
+    let job = pdm_db::queue_preview_model(&state.pool, authed.org_id, version_id, &source).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        authed.org_id,
+        Some(user.id),
+        "",
+        "version.export_model",
+        "version",
+        Some(version_id),
+        None,
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"job":job})))
 }
 
 async fn owned_version_source(
@@ -4377,7 +4479,9 @@ pub async fn add_comment(
 
 // ── Revisions ───────────────────────────────────────────────────────────
 
-/// GET /items/{item_id}/revisions — released revision labels for an item.
+/// GET /items/{item_id}/revisions: every release of the item, of both kinds, in release order. Each
+/// has `kind` ("production" or "preliminary") and the snapshot of the values it released (null for
+/// a release made before snapshots).
 pub async fn list_revisions(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -4402,17 +4506,27 @@ pub async fn download_revision_blob(
 }
 
 /// GET /items/{item_id}/revisions/next: the label the next release gets when it names none.
-/// That is the one after the latest release (A to Z, then AA), skipping labels in use and labels
-/// that pending approval requests ask for. The portal shows it in the release dialog, so the
-/// portal and the server never pick different labels.
+/// The next production label follows production labels only (A to Z, then AA). It skips labels in
+/// use and labels that pending approval requests ask for. `?kind=preliminary` asks for the next P
+/// label. The portal shows it in the release dialog, so the portal and the server never pick
+/// different labels.
 pub async fn next_revision(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
     Path(item_id): Path<Uuid>,
+    Query(q): Query<NextRevisionQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     owned_item(&state, require_org(&authed), item_id).await?;
-    let label = pdm_db::next_revision_label(&state.pool, item_id).await?;
-    Ok(serde_json::json!({ "label": label }).into())
+    let kind = release_kind(q.kind.as_deref())?;
+    let label = pdm_db::next_revision_label(&state.pool, item_id, kind).await?;
+    Ok(serde_json::json!({ "label": label, "kind": kind.as_str() }).into())
+}
+
+/// Query of `GET /items/{item_id}/revisions/next`.
+#[derive(Deserialize)]
+pub struct NextRevisionQuery {
+    /// `?kind=preliminary` asks for the next P label.
+    pub kind: Option<String>,
 }
 
 // ── Where used ──────────────────────────────────────────────────────────
@@ -4647,7 +4761,8 @@ pub async fn get_properties(
     Ok(serde_json::json!({ "properties": props }).into())
 }
 
-/// PUT /items/{item_id}/properties/{key}
+/// PUT /items/{item_id}/properties/{key}. A change of the value or its type records
+/// `item.property_set`. A write with the same value and type records nothing.
 pub async fn set_property(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -4655,16 +4770,45 @@ pub async fn set_property(
     Json(body): Json<SetPropertyReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
-    require_role(&authed, "editor")?;
+    let user = require_role(&authed, "editor")?.clone();
     let value_type = body.value_type.unwrap_or_else(|| "text".to_string());
-    let prop =
-        pdm_db::upsert_property(&state.pool, org, item_id, &key, &value_type, &body.value).await?;
+    let prop = pdm_db::set_property(
+        &state.pool,
+        org,
+        item_id,
+        &key,
+        &value_type,
+        &body.value,
+        Some(user.id),
+    )
+    .await?;
+    Ok(serde_json::json!({ "property": prop }).into())
+}
+
+/// DELETE /items/{item_id}/properties/{key}: removes one property (editor) and answers
+/// `{ property }`, the removed row. Records `item.property_deleted` with the key and the old
+/// value. 404 when the item is not the organization's or has no such key.
+pub async fn delete_property(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((item_id, key)): Path<(Uuid, String)>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_role(&authed, "editor")?.clone();
+    owned_item(&state, org, item_id).await?;
+    let prop = pdm_db::delete_property(&state.pool, org, item_id, &key, Some(user.id)).await?;
     Ok(serde_json::json!({ "property": prop }).into())
 }
 
 // ── Release ─────────────────────────────────────────────────────────────
 
-/// POST /items/{item_id}/release
+/// POST /items/{item_id}/release: release the newest version, or the version the caller names
+/// when it is the one sent out for approval.
+///
+/// `kind` is "production" (the default) or "preliminary". A preliminary release takes the next P
+/// label and does not mark the item released. A typed label must match its kind (400 with reason
+/// `label_kind` otherwise). A production release may name an older version that has a
+/// preliminary release. It releases that version, also when a newer version exists.
 pub async fn release(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -4673,6 +4817,19 @@ pub async fn release(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
+    let kind = release_kind(body.kind.as_deref())?;
+    // A release that needs approval keeps the label and note as asked. No label (or an empty
+    // one) means the next label at approval.
+    let asked_label = body.label.clone().filter(|l| !l.trim().is_empty());
+    if let Some(label) = &asked_label {
+        pdm_core::revision::check_typed_label(kind, label).map_err(|message| {
+            AppError(PdmError::BadRequestBecause {
+                reason: "label_kind",
+                message,
+            })
+        })?;
+    }
+    let asked_note = body.note.clone();
     require_item_in_org(&state, org, item_id).await?;
 
     let file = pdm_db::get_file(&state.pool, item_id)
@@ -4681,22 +4838,34 @@ pub async fn release(
     let head = pdm_db::get_head_version(&state.pool, file.id)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound("no versions".into())))?;
-    if let Some(asked) = body.version_id.filter(|v| *v != head.id) {
-        // Release only the version the caller looked at.
-        let versions = pdm_db::list_versions(&state.pool, file.id).await?;
-        let Some(seen) = versions.iter().find(|v| v.id == asked) else {
-            return Err(AppError(PdmError::NotFound(format!("version {asked}"))));
-        };
-        return Err(AppError(PdmError::Conflict(format!(
-            "v{} is not the newest version: v{} was checked in after it. \
-             Look at v{}, then release again.",
-            seen.seq, head.seq, head.seq
-        ))));
-    }
-    // A release that needs approval keeps the label and note as asked. No label (or an empty
-    // one) means the next label at approval.
-    let asked_label = body.label.clone().filter(|l| !l.trim().is_empty());
-    let asked_note = body.note.clone();
+    // The version that this release makes a release of. It is the head, unless the caller names
+    // an older version that is in the approval flow (see the doc comment above).
+    let (target_id, target_seq) = match body.version_id.filter(|v| *v != head.id) {
+        None => (head.id, head.seq),
+        Some(asked) => {
+            let versions = pdm_db::list_versions(&state.pool, file.id).await?;
+            let Some(seen) = versions.iter().find(|v| v.id == asked) else {
+                return Err(AppError(PdmError::NotFound(format!("version {asked}"))));
+            };
+            // A production release promotes the version that was sent out for approval. pdm-db
+            // refuses it when a newer version already has a production release. So the route
+            // does not check that.
+            let revisions = pdm_db::list_revisions(&state.pool, item_id).await?;
+            let promotes = kind == pdm_core::revision::ReleaseKind::Production
+                && revisions
+                    .iter()
+                    .any(|r| r.version_id == asked && r.kind == "preliminary");
+            if !promotes {
+                // Release only the version the caller looked at.
+                return Err(AppError(PdmError::Conflict(format!(
+                    "v{} is not the newest version: v{} was checked in after it. \
+                     Look at v{}, then release again.",
+                    seen.seq, head.seq, head.seq
+                ))));
+            }
+            (seen.id, seen.seq)
+        }
+    };
 
     let note = body.note.unwrap_or_default();
 
@@ -4719,9 +4888,10 @@ pub async fn release(
         // Approving the request releases this version with this label and note. The request
         // and the item's move into review are stored together or not at all.
         let ask = pdm_db::ReleaseAsk {
-            version_id: head.id,
+            version_id: target_id,
             label: asked_label.as_deref(),
             note: asked_note.as_deref(),
+            kind,
         };
         let request = pdm_db::create_approval_request(
             &state.pool,
@@ -4740,7 +4910,11 @@ pub async fn release(
             "item.release_requested",
             "item",
             Some(item_id),
-            Some(serde_json::json!({ "assignees": assignees })),
+            Some(serde_json::json!({
+                "assignees": assignees,
+                "kind": kind.as_str(),
+                "version_seq": target_seq,
+            })),
         )
         .await?;
         pdm_db::enqueue_outbox(
@@ -4752,6 +4926,7 @@ pub async fn release(
                 "item_id": item_id,
                 "requested_by": user.id,
                 "assignees": assignees,
+                "kind": kind.as_str(),
             }),
         )
         .await?;
@@ -4768,10 +4943,11 @@ pub async fn release(
         org,
         item_id,
         asked_label.as_deref(),
-        head.id,
+        target_id,
         Some(user.id),
         &note,
         "alpha",
+        kind,
     )
     .await?;
 
@@ -4783,7 +4959,11 @@ pub async fn release(
         "item.release",
         "item",
         Some(item_id),
-        Some(serde_json::json!({ "revision": revision.label, "version_seq": head.seq })),
+        Some(serde_json::json!({
+            "revision": revision.label,
+            "version_seq": target_seq,
+            "kind": kind.as_str(),
+        })),
     )
     .await?;
     pdm_db::enqueue_outbox(
@@ -4793,8 +4973,10 @@ pub async fn release(
         &serde_json::json!({
             "item_id": item_id,
             "revision": revision.label,
-            "version_seq": head.seq,
+            "version_seq": target_seq,
             "user_id": user.id,
+            "revision_id": revision.id,
+            "kind": kind.as_str(),
         }),
     )
     .await?;
@@ -6630,6 +6812,7 @@ pub async fn decide_approval_handler(
                     "revision": rev.label,
                     "version_seq": version_seq,
                     "approval_request": request_id,
+                    "kind": rev.kind,
                 })),
             )
             .await?;
@@ -6643,6 +6826,8 @@ pub async fn decide_approval_handler(
                     "version_seq": version_seq,
                     "user_id": user.id,
                     "approval_request": request_id,
+                    "revision_id": rev.id,
+                    "kind": rev.kind,
                 }),
             )
             .await?;
@@ -10380,7 +10565,30 @@ pub async fn get_laser_nest(
     let detail = pdm_db::get_laser_nest_detail(&state.pool, id, org)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound("laser nest".into())))?;
-    Ok(serde_json::json!({ "detail": detail }).into())
+    let mut out = serde_json::to_value(&detail)
+        .map_err(|e| AppError(PdmError::Internal(e.to_string())))?;
+    // The mounting holes the run placed on each sheet, from the run's manifest (nests from
+    // before it kept none have none). A manifest that cannot be read leaves the detail
+    // without them: the sheet DXFs and the pull are unaffected.
+    if let Some(sha) = &detail.nest.manifest_sha
+        && let Ok(Some(blob)) = pdm_db::get_blob_by_sha(&state.pool, org, sha).await
+        && let Ok(data) = state.store.get_by_sha(&blob.sha256).await
+        && let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&data)
+        && let (Some(msheets), Some(sheets)) =
+            (manifest["sheets"].as_array(), out["sheets"].as_array_mut())
+    {
+        for sheet in sheets.iter_mut() {
+            let index = sheet["sheet_index"].as_i64().unwrap_or(-1);
+            let mount = msheets
+                .iter()
+                .find(|m| m["sheet_index"].as_i64() == Some(index))
+                .and_then(|m| (!m["mounts"].is_null()).then(|| m["mounts"].clone()));
+            if let Some(mount) = mount {
+                sheet["mounts"] = mount;
+            }
+        }
+    }
+    Ok(serde_json::json!({ "detail": out }).into())
 }
 
 /// POST /laser-nests/{id}/cancel — cancel a queued/running nest.
@@ -10884,7 +11092,10 @@ pub fn api_router() -> Router<AppState> {
         .route("/items/{item_id}/checkin", post(checkin))
         .route("/items/{item_id}/versions", get(list_item_versions))
         .route("/items/{item_id}/properties", get(get_properties))
-        .route("/items/{item_id}/properties/{key}", put(set_property))
+        .route(
+            "/items/{item_id}/properties/{key}",
+            put(set_property).delete(delete_property),
+        )
         .route("/items/{item_id}/release", post(release))
         .route("/items/{item_id}/revisions", get(list_revisions))
         .route("/items/{item_id}/revisions/next", get(next_revision))
@@ -10903,6 +11114,10 @@ pub fn api_router() -> Router<AppState> {
         .route("/versions/{version_id}/used-by", get(get_version_used_by))
         .route("/versions/{version_id}/unresolved-references", get(get_version_unresolved_references))
         .route("/versions/{version_id}/blob", get(download_version_blob))
+        .route(
+            "/versions/{version_id}/model",
+            get(download_version_model).post(request_version_model),
+        )
         .route(
             "/versions/{version_id}/derived-step",
             get(download_version_derived_step),
@@ -11225,6 +11440,35 @@ mod tests {
     fn capability_features_lists_agent_jobs() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"agent_jobs"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_preliminary_release() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"preliminary_release"));
+        }
+    }
+
+    #[test]
+    fn release_kind_defaults_to_production_and_refuses_other_text() {
+        use pdm_core::revision::ReleaseKind;
+        for text in [None, Some(""), Some("  "), Some("production")] {
+            assert_eq!(super::release_kind(text).ok(), Some(ReleaseKind::Production));
+        }
+        for text in [Some("preliminary"), Some(" preliminary ")] {
+            assert_eq!(super::release_kind(text).ok(), Some(ReleaseKind::Preliminary));
+        }
+        for text in [Some("Preliminary"), Some("draft")] {
+            let err = super::release_kind(text).err();
+            assert_eq!(err.as_ref().map(|e| e.0.status_code()), Some(400));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_property_delete() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"property_delete"));
         }
     }
 

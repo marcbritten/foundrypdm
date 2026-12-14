@@ -114,6 +114,7 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
     let reg = registry(&config);
     ws.set_lock_conventions(reg.lock_conventions());
     ws.set_design_stamp(config.design_stamp_key.clone(), reg.design_stamps());
+    ws.set_sidecars(reg.sidecars());
     ws.set_design_properties(if config.design_properties { reg.design_properties() } else { Vec::new() });
     ws.set_design_links(if config.design_references { reg.design_links() } else { Vec::new() });
     drop(reg);
@@ -137,6 +138,9 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
             println!("added {path} as item {}, version 1 (now read-only)", added.item.id);
             print_lines(&added.properties.lines());
             print_lines(&added.references.lines());
+            for w in ws.take_warnings() {
+                eprintln!("warning: {w}");
+            }
         }
         Some("checkout") => {
             let path = target(&ws, &args)?;
@@ -183,6 +187,9 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
             }
             print_lines(&lines);
             print_lines(&checked.references.lines());
+            for w in ws.take_warnings() {
+                eprintln!("warning: {w}");
+            }
         }
         Some("properties") => {
             let path = target(&ws, &args)?;
@@ -272,6 +279,9 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                     println!("{}", step.note);
                 }
             }
+            if let Some(note) = &push.place_note {
+                println!("{note}");
+            }
             if shop.is_none() {
                 println!("shop files not checked: no shop_dir in the configuration");
             }
@@ -333,6 +343,9 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                     println!("{} now links a STEP copy of the design: {note}", r.job);
                 }
                 if let Some(note) = &r.note {
+                    println!("{}: {note}", r.job);
+                }
+                if let Some(note) = &r.place_note {
                     println!("{}: {note}", r.job);
                 }
             }

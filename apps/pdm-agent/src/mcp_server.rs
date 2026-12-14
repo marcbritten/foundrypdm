@@ -201,6 +201,14 @@ fn plain_folder_name(name: &str, fallback: &str) -> String {
     if plain.is_empty() { fallback.to_string() } else { plain.to_string() }
 }
 
+/// `out` with the problems that did not stop the change, under `warnings`, when there are any.
+fn with_warnings(mut out: Value, warnings: Vec<String>) -> Value {
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    out
+}
+
 fn item_json(item: &Item) -> Value {
     json!({
         "id": item.id,
@@ -483,10 +491,11 @@ impl PdmTools<'_, '_> {
                 self.ask(format!("Add {p} to the PDM as a new item?{stamp}{props}{first}"), by)?;
                 let added = self.workspace.add_noting(&p).map_err(|e| e.to_string())?;
                 let added_first: Vec<&str> = added.references.added.iter().map(|x| x.as_str()).collect();
-                Ok(json!({
+                let out = json!({
                     "added": p.as_str(), "item": added.item.id, "version": 1, "properties": added.properties.lines(),
                     "references": added.references.lines(), "added_first": added_first,
-                }))
+                });
+                Ok(with_warnings(out, self.workspace.take_warnings()))
             }),
             "pdm_check_out" => self.path(args).and_then(|p| {
                 self.ask(format!("Check out {p} (it becomes writable, and nobody else can check it in)?"), by)?;
@@ -548,10 +557,11 @@ impl PdmTools<'_, '_> {
                 })?;
                 let lines = checked.properties.lines();
                 let references = checked.references.lines();
-                match checked.result {
-                    CheckIn::NewVersion(v) => Ok(json!({"checked_in": p.as_str(), "version": v.number, "properties": lines, "references": references})),
-                    CheckIn::Unchanged => Ok(json!({"checked_in": p.as_str(), "unchanged": true, "properties": lines, "references": references})),
-                }
+                let out = match checked.result {
+                    CheckIn::NewVersion(v) => json!({"checked_in": p.as_str(), "version": v.number, "properties": lines, "references": references}),
+                    CheckIn::Unchanged => json!({"checked_in": p.as_str(), "unchanged": true, "properties": lines, "references": references}),
+                };
+                Ok(with_warnings(out, self.workspace.take_warnings()))
             }),
             "pdm_undo_check_out" => self.path(args).and_then(|p| {
                 let discard = flag("discard_changes");
@@ -612,6 +622,7 @@ impl PdmTools<'_, '_> {
                     "job": push.job.display().to_string(),
                     "model": push.model.display().to_string(),
                     "step_copy": push.step_copy.as_ref().map(|s| json!({"pinned": s.pinned.display().to_string(), "refused": s.refused, "note": s.note})),
+                    "place_note": push.place_note,
                     "version": push.number,
                     "connector": push.connector,
                     "repointed": push.result.get("repointed").cloned().unwrap_or(Value::Null),
@@ -641,7 +652,7 @@ impl PdmTools<'_, '_> {
                 self.ask(format!("Bring the CAM jobs of {p} to its checked-in version {number}: replace each job's pinned copy, and import it again into each job?"), by)?;
                 let done = pdm_agent_core::cam::refresh_jobs(self.workspace, self.registry, &p).map_err(|e| e.to_string())?;
                 Ok(json!({
-                    "jobs": done.iter().map(|r| json!({"job": r.job.as_str(), "pinned": r.pinned, "reimported": r.reimported, "note": r.note, "step_copy": r.step_copy})).collect::<Vec<_>>(),
+                    "jobs": done.iter().map(|r| json!({"job": r.job.as_str(), "pinned": r.pinned, "reimported": r.reimported, "note": r.note, "step_copy": r.step_copy, "place_note": r.place_note})).collect::<Vec<_>>(),
                     "server_record": cam_send_note(self.workspace),
                 }))
             }),
@@ -769,7 +780,18 @@ impl PdmTools<'_, '_> {
                 let mut plan = Vec::new();
                 for (n, bytes) in downloads {
                     let dxf = ProjectPath::new(&format!("{folder}/Sheet {n}.dxf")).map_err(|e| e.to_string())?;
-                    let record = json!({"nest": nest.id, "name": nest.name, "sheet": n, "thickness_mm": nest.thickness_mm, "material": nest.material});
+                    // The sheet's mounting holes (the nest's `MOUNT` layer) and the clearance
+                    // they achieved, from the nest manifest; `null` when the nest placed none.
+                    let mount = nest
+                        .sheets
+                        .iter()
+                        .position(|s| *s + 1 == n)
+                        .and_then(|pos| nest.sheet_mounts.get(pos).cloned().flatten());
+                    let record = json!({
+                        "nest": nest.id, "name": nest.name, "sheet": n,
+                        "thickness_mm": nest.thickness_mm, "material": nest.material,
+                        "mount": mount,
+                    });
                     let [sidecar_name, _] = pdm_agent_core::cam::nest_sidecar_names(&format!("Sheet {n}"));
                     let sidecar = ProjectPath::new(&format!("{folder}/{sidecar_name}")).map_err(|e| e.to_string())?;
                     plan.push((dxf, bytes));
@@ -1364,6 +1386,7 @@ mod tests {
             status: status.into(),
             thickness_mm: Some(18.0),
             material: Some("Birch ply".into()),
+            sheet_mounts: vec![None, None],
             sheets: vec![0, 1],
         };
         server.add_nest(info, vec![(0, b"DXF ONE".to_vec()), (1, b"DXF TWO".to_vec())]);
@@ -1391,7 +1414,7 @@ mod tests {
         assert_eq!(std::fs::read(folder.join("Sheet 1.dxf")).unwrap(), b"DXF ONE");
         assert_eq!(std::fs::read(folder.join("Sheet 2.dxf")).unwrap(), b"DXF TWO");
         let sidecar: Value = serde_json::from_slice(&std::fs::read(folder.join("Sheet 1.nest")).unwrap()).unwrap();
-        assert_eq!(sidecar, json!({"nest": "n1", "name": "Panel A", "sheet": 1, "thickness_mm": 18.0, "material": "Birch ply"}));
+        assert_eq!(sidecar, json!({"nest": "n1", "name": "Panel A", "sheet": 1, "thickness_mm": 18.0, "material": "Birch ply", "mount": null}));
         let sidecar2: Value = serde_json::from_slice(&std::fs::read(folder.join("Sheet 2.nest")).unwrap()).unwrap();
         assert_eq!(sidecar2["sheet"], 2);
 
@@ -1415,6 +1438,57 @@ mod tests {
         assert_eq!(sheets[0]["sidecar"], "CAM/Nests/Panel A/Sheet 1.nest");
         assert_eq!(sheets[0]["sidecar_item"], side1.id.as_str());
         assert_eq!(sheets[1]["sheet"], 2);
+    }
+
+    #[test]
+    fn a_pulled_sheet_sidecar_carries_the_mount_holes_the_nest_placed() {
+        let root = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        let info = pdm_agent_core::server::NestInfo {
+            id: "n3".into(),
+            name: "Panel A".into(),
+            status: "completed".into(),
+            thickness_mm: Some(18.0),
+            material: Some("Birch ply".into()),
+            sheet_mounts: vec![
+                Some(pdm_agent_core::server::NestMount {
+                    holes: vec![
+                        pdm_agent_core::server::NestMountHole { x: 20.0, y: 20.0, diameter_mm: 8.0 },
+                        pdm_agent_core::server::NestMountHole { x: 2418.4, y: 1199.2, diameter_mm: 8.0 },
+                    ],
+                    achieved_clearance_mm: Some(12.5),
+                    enough_room: true,
+                    note: None,
+                }),
+                None,
+            ],
+            sheets: vec![0, 1],
+        };
+        server.add_nest(info, vec![(0, b"DXF ONE".to_vec()), (1, b"DXF TWO".to_vec())]);
+        let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+        let mut reg = registry();
+        let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::new(RefCell::new(Vec::new())) };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+
+        let out = tools.call("pdm_nest_sheet_pull", &json!({"nest": "n3"})).unwrap();
+        assert!(!out.is_error, "{}", out.text);
+        let folder = panel_folder(&root);
+        // The holes the nest placed on the sheet ride in its sidecar, for the CAM side to read.
+        let sidecar: Value = serde_json::from_slice(&std::fs::read(folder.join("Sheet 1.nest")).unwrap()).unwrap();
+        assert_eq!(
+            sidecar["mount"],
+            json!({
+                "holes": [
+                    {"x": 20.0, "y": 20.0, "diameter_mm": 8.0},
+                    {"x": 2418.4, "y": 1199.2, "diameter_mm": 8.0},
+                ],
+                "achieved_clearance_mm": 12.5,
+                "enough_room": true,
+                "note": null,
+            })
+        );
+        let sidecar2: Value = serde_json::from_slice(&std::fs::read(folder.join("Sheet 2.nest")).unwrap()).unwrap();
+        assert!(sidecar2["mount"].is_null(), "a sheet the nest placed no hole on says null");
     }
 
     #[test]
@@ -1624,6 +1698,7 @@ mod tests {
             status: "completed".into(),
             thickness_mm: Some(19.05),
             material: Some("Birch ply".into()),
+            sheet_mounts: vec![None],
             sheets: vec![0],
         };
         server.add_nest(info, vec![(0, stock_dxf().into_bytes())]);

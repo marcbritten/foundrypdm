@@ -1,7 +1,8 @@
 //! What the always-running agent reports about its local root between requests (M5 part 3): the
 //! folder watcher's events, read against the agent's records.
 //!
-//! - **Report only.** A save never makes the agent act; it shows in the status and the tray.
+//! - **Report only.** A save never makes this module act. The daemon's automatic check-in of
+//!   export files (`auto_checkin`) is the one exception, and it shows in the tray.
 //! - **Checked-out files:** unchanged, changed (waiting to be checked in) or missing, and whether a
 //!   program has them open.
 //! - **A file changed without a check-out** (its read-only attribute was cleared, or a program
@@ -344,6 +345,7 @@ impl Activity {
                         self.open.remove(&pp.key());
                     }
                 }
+                FolderEvent::SidecarChanged { .. } => {}
                 FolderEvent::Error(e) => notes.push(Note::warning("Folder watcher", e.clone())),
             }
         }

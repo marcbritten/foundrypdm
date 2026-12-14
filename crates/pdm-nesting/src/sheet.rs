@@ -680,6 +680,19 @@ pub fn export_sheet_dxf(
     labels: &[String],
     cfg: &NestConfig,
 ) -> String {
+    export_sheet_dxf_mounted(layout, parts, labels, cfg, None)
+}
+
+/// As [`export_sheet_dxf`], but with the sheet's mounting holes written on the
+/// [`crate::cnc_layers::MOUNT`] layer when `mounts` has them (the first program of a router
+/// sheet drills them).
+pub fn export_sheet_dxf_mounted(
+    layout: &SheetLayout,
+    parts: &[Part],
+    labels: &[String],
+    cfg: &NestConfig,
+    mounts: Option<&crate::mount::MountPlacement>,
+) -> String {
     let mut prims = sheet_primitives(layout, parts);
     // Optional part labels (text, not cutting geometry).
     if cfg.add_part_labels {
@@ -698,6 +711,16 @@ pub fn export_sheet_dxf(
                 pos: c,
                 height: 3.0,
                 content: text,
+            });
+        }
+    }
+    // The sheet's hold-down holes, clear of every part's outside cut (see `crate::mount`).
+    if let Some(m) = mounts {
+        for hole in &m.holes {
+            prims.push(dxf::Primitive::Circle {
+                layer: crate::cnc_layers::MOUNT.to_string(),
+                center: crate::geom::Point::new(hole.x, hole.y),
+                radius: hole.diameter / 2.0,
             });
         }
     }

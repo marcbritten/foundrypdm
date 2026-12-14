@@ -189,6 +189,20 @@ fn with_version_references_a_check_in_sends_references_and_reads_links_back() {
     assert_eq!(count(&seen, &format!("GET /versions/{V2}")), 0, "{seen:?}");
 }
 
+#[test]
+fn a_noted_check_in_sends_a_commit_message() {
+    let (fake, bodies) = reference_fake(Some(&["item_paths", "version_references"]));
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    let note = "fusion_version: 7, from the sidecar file part.sc.x.json";
+    server.check_in_noted(ITEM, V2, b"new", &holder, &[], false, note).unwrap();
+    let kept = bodies.lock().unwrap()[0].clone();
+    assert_eq!(kept["commit_message"], note, "{kept}");
+    server.check_in(ITEM, V2, b"new", &holder, &[], false).unwrap();
+    let plain = bodies.lock().unwrap()[1].clone();
+    assert!(plain.get("commit_message").is_none(), "{plain}");
+}
+
 /// The bytes of a new item added with one link, on a `reference_fake` with `features`: the
 /// add's check-in body.
 fn added_part_body(features: Option<&'static [&'static str]>) -> serde_json::Value {
@@ -230,7 +244,7 @@ fn a_check_in_sends_collapsed_references_and_unresolved_names_with_kinds() {
     let (fake, bodies) = reference_fake(Some(&["version_references", "unresolved_references"]));
     let server = connect(&fake);
     let holder = server.holder("PC-A");
-    server.check_in_using(ITEM, V2, b"new", &holder, &mixed_uses(), false).unwrap();
+    server.check_in_using(ITEM, V2, b"new", &holder, &mixed_uses(), false, None).unwrap();
     let body = bodies.lock().unwrap()[0].clone();
     assert_eq!(
         body["references"],
@@ -249,7 +263,7 @@ fn unresolved_names_are_sent_only_with_their_feature() {
     let (fake, bodies) = reference_fake(Some(&["version_references"]));
     let server = connect(&fake);
     let holder = server.holder("PC-A");
-    server.check_in_using(ITEM, V2, b"new", &holder, &mixed_uses(), false).unwrap();
+    server.check_in_using(ITEM, V2, b"new", &holder, &mixed_uses(), false, None).unwrap();
     let body = bodies.lock().unwrap()[0].clone();
     assert!(body.get("references").is_some(), "{body}");
     assert!(body.get("unresolved_references").is_none(), "{body}");
@@ -257,7 +271,7 @@ fn unresolved_names_are_sent_only_with_their_feature() {
     let (fake, bodies) = reference_fake(None);
     let server = connect(&fake);
     let holder = server.holder("PC-A");
-    server.check_in_using(ITEM, V2, b"new", &holder, &mixed_uses(), false).unwrap();
+    server.check_in_using(ITEM, V2, b"new", &holder, &mixed_uses(), false, None).unwrap();
     let body = bodies.lock().unwrap()[0].clone();
     assert!(body.get("references").is_none(), "{body}");
     assert!(body.get("unresolved_references").is_none(), "{body}");
@@ -269,13 +283,13 @@ fn a_422_on_a_check_in_with_references_is_refused_with_the_servers_message() {
     let (fake, _) = reference_fake_with(Some(&["version_references"]), Some((422, refused)), "model");
     let server = connect(&fake);
     let holder = server.holder("PC-A");
-    let e = server.check_in_using(ITEM, V2, b"new", &holder, &Uses::links(&[link(PART_A, PART_A_V)]), false).unwrap_err();
+    let e = server.check_in_using(ITEM, V2, b"new", &holder, &Uses::links(&[link(PART_A, PART_A_V)]), false, None).unwrap_err();
     assert_eq!(e, ServerError::ReferencesRefused("version is not in this project".into()));
 
     let silent = serde_json::json!({ "error": { "reason": "validation" } });
     let (fake, _) = reference_fake_with(Some(&["version_references"]), Some((422, silent)), "model");
     let server = connect(&fake);
-    let e = server.check_in_using(ITEM, V2, b"new", &holder, &Uses::links(&[link(PART_A, PART_A_V)]), false).unwrap_err();
+    let e = server.check_in_using(ITEM, V2, b"new", &holder, &Uses::links(&[link(PART_A, PART_A_V)]), false, None).unwrap_err();
     assert_eq!(e, ServerError::ReferencesRefused("the PDM server answered 422".into()));
 }
 
@@ -908,6 +922,7 @@ fn a_nest_and_its_sheet_dxf_come_from_the_laser_nest_routes() {
             status: "completed".into(),
             thickness_mm: Some(19.05),
             material: Some("Birch ply".into()),
+            sheet_mounts: vec![None, None],
             sheets: vec![1, 2],
         }
     );

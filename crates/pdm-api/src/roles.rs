@@ -137,6 +137,7 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/items/{item_id}/checkout", Editor),
     ("POST", "/items/{item_id}/checkin", Editor),
     ("PUT", "/items/{item_id}/properties/{key}", Editor),
+    ("DELETE", "/items/{item_id}/properties/{key}", Editor),
     ("POST", "/items/{item_id}/release", Editor),
     ("POST", "/items/{item_id}/sheet-metal", Editor),
     ("POST", "/items/{item_id}/flat-pattern", Editor),
@@ -145,6 +146,7 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("PUT", "/versions/{version_id}/thumbnail", Editor),
     ("POST", "/versions/{version_id}/solidcraft", Editor),
     ("POST", "/versions/{version_id}/preview", Editor),
+    ("POST", "/versions/{version_id}/model", Editor),
     // Approvals and integrations.
     ("POST", "/approvals", Editor),
     ("POST", "/integrations/onshape/send", Editor),

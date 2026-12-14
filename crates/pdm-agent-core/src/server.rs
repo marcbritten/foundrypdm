@@ -416,6 +416,31 @@ pub struct NestInfo {
     pub material: Option<String>,
     /// The server's 0-based `sheet_index` of each sheet that has a DXF, ascending.
     pub sheets: Vec<u32>,
+    /// The mounting holes the nest placed on each sheet (the sheet DXF's `MOUNT` layer), in
+    /// `sheets`' order, from the nest manifest. `None` where the nest placed none.
+    pub sheet_mounts: Vec<Option<NestMount>>,
+}
+
+/// The mounting (hold-down) holes the nest placed on one sheet, and what the placement achieved.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NestMount {
+    pub holes: Vec<NestMountHole>,
+    /// The least distance (mm) of a hole centre to any part `OUTLINE`; `None` when no hole was
+    /// placed.
+    pub achieved_clearance_mm: Option<f64>,
+    /// Whether the sheet had room for the requested holes.
+    pub enough_room: bool,
+    /// When the ask could not be met, what that is.
+    pub note: Option<String>,
+}
+
+/// One mounting hole, in the sheet's stock coordinates (mm).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NestMountHole {
+    pub x: f64,
+    pub y: f64,
+    /// The hole's diameter, mm.
+    pub diameter_mm: f64,
 }
 
 /// A job the server runs on a desktop agent (`/jobs`). It is queued, then running, then done,
@@ -489,10 +514,21 @@ pub trait Server: Send + Sync {
     /// A new version from `base`. Refused when `base` isn't current or `holder` has no lease.
     /// Bytes equal to the current version make no new version. The lease is kept or released.
     fn check_in(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool) -> Result<Version>;
-    /// [`Server::check_in`], also with the files the version uses that are not in the PDM. A
-    /// server that keeps none of them drops `uses.unresolved`.
-    fn check_in_using(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, uses: &Uses, keep_lease: bool) -> Result<Version> {
-        self.check_in(item, base, bytes, holder, &uses.links, keep_lease)
+    /// [`Server::check_in`] with a note for the version's history. A server that keeps no notes checks in without it.
+    #[allow(clippy::too_many_arguments)]
+    fn check_in_noted(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool, note: &str) -> Result<Version> {
+        let _ = note;
+        self.check_in(item, base, bytes, holder, links, keep_lease)
+    }
+    /// [`Server::check_in`], also with the files the version uses that are not in the PDM, and
+    /// with an optional note ([`Server::check_in_noted`]). A server that keeps none of those files
+    /// drops `uses.unresolved`.
+    #[allow(clippy::too_many_arguments)]
+    fn check_in_using(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, uses: &Uses, keep_lease: bool, note: Option<&str>) -> Result<Version> {
+        match note {
+            Some(note) => self.check_in_noted(item, base, bytes, holder, &uses.links, keep_lease, note),
+            None => self.check_in(item, base, bytes, holder, &uses.links, keep_lease),
+        }
     }
     /// Every item, for listings.
     fn items(&self) -> Result<Vec<Item>>;
@@ -634,6 +670,9 @@ struct StoredJob {
 struct Inner {
     next_id: u64,
     items: BTreeMap<String, ItemRecord>,
+    /// The note of each version checked in with one (version id -> note).
+    #[serde(default)]
+    notes: BTreeMap<String, String>,
     #[serde(skip)]
     blobs: HashMap<String, Vec<u8>>,
     /// CAM records, as the server keeps them.
@@ -916,6 +955,11 @@ impl MemoryServer {
 
     fn lock(&self) -> Result<MutexGuard<'_, Inner>> {
         self.inner.lock().map_err(|_| ServerError::Other("the development server's state is poisoned".into()))
+    }
+
+    /// The note a version was checked in with, if any.
+    pub fn note(&self, version: &str) -> Option<String> {
+        self.lock().ok()?.notes.get(version).cloned()
     }
 
     fn persist(&self, inner: &Inner, new_blob: Option<(&str, &[u8])>) -> Result<()> {
@@ -1358,10 +1402,10 @@ impl Server for MemoryServer {
     }
 
     fn check_in(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool) -> Result<Version> {
-        self.check_in_using(item, base, bytes, holder, &Uses::links(links), keep_lease)
+        self.check_in_using(item, base, bytes, holder, &Uses::links(links), keep_lease, None)
     }
 
-    fn check_in_using(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, uses: &Uses, keep_lease: bool) -> Result<Version> {
+    fn check_in_using(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, uses: &Uses, keep_lease: bool, note: Option<&str>) -> Result<Version> {
         let mut inner = self.lock()?;
         let record = inner.items.get(item).ok_or_else(|| ServerError::NotFound(format!("item {item}")))?;
         match &record.lease {
@@ -1386,12 +1430,21 @@ impl Server for MemoryServer {
             }
             v
         };
+        if let Some(note) = note
+            && version.id != base
+        {
+            inner.notes.insert(version.id.clone(), note.to_string());
+        }
         if !keep_lease && let Some(r) = inner.items.get_mut(item) {
             r.lease = None;
         }
         Self::audit(&mut inner, "item.checkin", item);
         self.persist(&inner, Some((&version.sha256, bytes)))?;
         Ok(version)
+    }
+
+    fn check_in_noted(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool, note: &str) -> Result<Version> {
+        self.check_in_using(item, base, bytes, holder, &Uses::links(links), keep_lease, Some(note))
     }
 
     fn items(&self) -> Result<Vec<Item>> {
@@ -1491,6 +1544,26 @@ mod tests {
     }
 
     #[test]
+    fn a_noted_check_in_keeps_its_note_and_an_unchanged_one_keeps_none() {
+        let s = MemoryServer::new();
+        let item = s.add(&p("A/Note.sc"), b"one", &me(), &[]).unwrap();
+        s.check_out(&item.id, &me()).unwrap();
+        let v2 = s.check_in_noted(&item.id, &item.current.id, b"two", &me(), &[], true, "version 2 note").unwrap();
+        assert_eq!(s.note(&v2.id).as_deref(), Some("version 2 note"));
+        assert_eq!(s.note(&item.current.id), None, "a plain add has no note");
+        // The same bytes again: no new version, and the note stays as it was.
+        let again = s.check_in_noted(&item.id, &v2.id, b"two", &me(), &[], true, "not kept").unwrap();
+        assert_eq!(again.id, v2.id);
+        assert_eq!(s.note(&v2.id).as_deref(), Some("version 2 note"));
+
+        let other = s.add(&p("A/Same.sc"), b"same", &me(), &[]).unwrap();
+        s.check_out(&other.id, &me()).unwrap();
+        let same = s.check_in_noted(&other.id, &other.current.id, b"same", &me(), &[], true, "not kept").unwrap();
+        assert_eq!(same.id, other.current.id);
+        assert_eq!(s.note(&same.id), None, "an unchanged check-in keeps no note");
+    }
+
+    #[test]
     fn an_add_gets_a_number_and_keeps_its_fields() {
         let s = MemoryServer::new();
         let plain = s.add(&p("A/Plain.sc"), b"one", &me(), &[]).unwrap();
@@ -1555,7 +1628,8 @@ mod tests {
     }
 
     fn a_nest(id: &str, status: &str, sheets: Vec<u32>) -> NestInfo {
-        NestInfo { id: id.into(), name: "Panel A".into(), status: status.into(), thickness_mm: Some(18.0), material: Some("Birch ply".into()), sheets }
+        let sheet_mounts = vec![None; sheets.len()];
+        NestInfo { id: id.into(), name: "Panel A".into(), status: status.into(), thickness_mm: Some(18.0), material: Some("Birch ply".into()), sheet_mounts, sheets }
     }
 
     #[test]
@@ -1795,7 +1869,7 @@ mod tests {
             links: vec![lk(&part.id, &part.current.id, LinkKind::Model), lk(&part.id, &part.current.id, LinkKind::Model)],
             unresolved: vec![Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Drawing }, Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Drawing }],
         };
-        let v2 = s.check_in_using(&item.id, &item.current.id, b"asm two", &me(), &uses, true).unwrap();
+        let v2 = s.check_in_using(&item.id, &item.current.id, b"asm two", &me(), &uses, true, None).unwrap();
         assert_eq!(v2.links, vec![lk(&part.id, &part.current.id, LinkKind::Model)]);
         assert_eq!(v2.unresolved, vec![Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Drawing }]);
         let kept = s.versions(&item.id).unwrap();
@@ -1811,11 +1885,11 @@ mod tests {
         s.check_out(&item.id, &me()).unwrap();
         let uses = Uses::links(&[lk(&part.id, &part.current.id, LinkKind::Model)]);
         s.refuse_references(true);
-        let e = s.check_in_using(&item.id, &item.current.id, b"two", &me(), &uses, true).unwrap_err();
+        let e = s.check_in_using(&item.id, &item.current.id, b"two", &me(), &uses, true, None).unwrap_err();
         assert!(matches!(e, ServerError::ReferencesRefused(_)), "{e:?}");
         assert_eq!(s.versions(&item.id).unwrap().len(), 1, "no version is made");
 
-        let v2 = s.check_in_using(&item.id, &item.current.id, b"two", &me(), &Uses::default(), true).unwrap();
+        let v2 = s.check_in_using(&item.id, &item.current.id, b"two", &me(), &Uses::default(), true, None).unwrap();
         assert_eq!(v2.number, 2);
         assert!(v2.links.is_empty());
     }
@@ -1826,7 +1900,7 @@ mod tests {
         let item = s.add(&p("A/Asm.sc"), b"asm", &me(), &[]).unwrap();
         s.check_out(&item.id, &me()).unwrap();
         let stray = Uses::links(&[lk(&item.id, "no-such-version", LinkKind::Model)]);
-        let e = s.check_in_using(&item.id, &item.current.id, b"two", &me(), &stray, true).unwrap_err();
+        let e = s.check_in_using(&item.id, &item.current.id, b"two", &me(), &stray, true, None).unwrap_err();
         assert!(matches!(e, ServerError::ReferencesRefused(ref why) if why.contains("no-such-version")), "{e:?}");
         assert_eq!(s.versions(&item.id).unwrap().len(), 1);
     }

@@ -109,6 +109,12 @@ A picture of a version that the preview renderer makes after a check-in. The ite
 
 Not: thumbnail.
 
+### Quick preview
+
+The dialog that an item's Preview entry opens from the vault browser's lists (Items, Search and the project explorer). It shows the stored file in place — an image with pan and zoom, a PDF in the browser's viewer, a DXF in CADCraft or a design as its rendered preview — with a picker for the item's stored versions and a download for the selected one. It reads through the same signed routes as the item page, so preview and download carry the same access rules. The item's own page keeps the full Preview tab.
+
+Not: Preview, the rendered picture a version carries.
+
 ### Design link
 
 A link that opens one version of a design in the SolidCraft web editor. The link works without a sign-in. For this reason, the server signs each link and ends it after 10 minutes. Only a signed-in user of the same organization can get a design link.

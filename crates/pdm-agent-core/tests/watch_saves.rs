@@ -84,3 +84,32 @@ fn a_primed_file_is_not_reported_and_removal_is() {
     let events = collect(&mut w, Duration::from_secs(3));
     assert!(events.contains(&FolderEvent::Removed { path: design.clone() }), "{events:?}");
 }
+
+#[test]
+fn a_sidecar_written_after_its_export_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let options = WatchOptions { sidecar_suffixes: vec![".fusion.json".into()], ..options_for(&["step"]) };
+    let export = root.join("Desk.step");
+    let sidecar = root.join("Desk.step.fusion.json");
+    let mut w = SaveWatcher::new(&root, options).unwrap();
+
+    std::fs::write(&export, b"step").unwrap();
+    let events = collect(&mut w, Duration::from_secs(3));
+    let got = saves(&events);
+    assert_eq!(got.len(), 1, "{events:?}");
+    assert!(matches!(got[0], FolderEvent::Saved { path, .. } if *path == export), "{events:?}");
+
+    std::fs::write(&sidecar, b"{}").unwrap();
+    let events = collect(&mut w, Duration::from_secs(3));
+    assert!(events.contains(&FolderEvent::SidecarChanged { export: export.clone() }), "{events:?}");
+    let on_json = events.iter().any(|e| match e {
+        FolderEvent::Saved { path, .. } | FolderEvent::Removed { path } => path.to_string_lossy().ends_with(".json"),
+        _ => false,
+    });
+    assert!(!on_json, "a sidecar is never a save or a removal: {events:?}");
+}
+
+fn options_for(extensions: &[&str]) -> WatchOptions {
+    WatchOptions { quiet: Duration::from_millis(250), ..WatchOptions::new(extensions) }
+}

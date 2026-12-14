@@ -55,13 +55,16 @@ Legend: **[PDM]** = this repo; **[CAD]** = outer SolidCraft monorepo; deps in `(
 
 Tracked here so desired features are not lost. None of these are in the prioritized backlog above yet.
 
-- **Interactive 3D web viewer for models** — rotate the stored model (orbit/pan/zoom/fit) in the
-  portal and get dimensions off it: bounding box (width × height × depth) and, later, point-to-point
-  / edge measurements. Today's item *Preview* tab only shows a rendered PNG (2D pan/zoom).
-  A spec already exists — the `preview.model` worker job (OBJ mesh export via solvecraft-cli
-  `file.export`, new `file_versions.model_*` columns) and the WebGL viewer surfacing in
-  `docs/worker-jobs-spec.md` §2.2; bbox/mass data is already produced by `design.analyze`
-  (`file_versions.measurements`). Tracked as issue #88.
+Plans from the PDM requirements review (RFC 0022), with their issues and status, are in
+[`proposed-plans.md`](proposed-plans.md).
+
+- **~~Interactive 3D web viewer for models~~ — implemented** (card:29 / issue #88, 2026-12-13): the
+  worker's `preview.model` job exports an OBJ mesh per version (`file_versions.model_*` columns,
+  migration 0060), `GET/POST /versions/{id}/model` serves and re-queues it, and the Preview tab
+  (item page and vault quick preview) mounts a vendored WebGL viewer (`static/model-viewer.js`):
+  orbit/pan/zoom/fit, standard views, bounding-box overlay and point-to-point measurement, with a
+  dimensions panel (mesh bbox + `design.analyze` volume/mass/bodies). The rendered PNG stays the
+  fallback. Spec: `docs/worker-jobs-spec.md` §2.2. Not built yet: A/B version compare.
 
 ## Build & test commands
 ```bash

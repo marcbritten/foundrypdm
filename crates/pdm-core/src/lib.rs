@@ -139,6 +139,14 @@ impl PdmError {
     }
 }
 
+impl From<std::io::Error> for PdmError {
+    /// An io error becomes an internal error. Code with file context (the vault, the CLI) maps
+    /// its own messages around it.
+    fn from(e: std::io::Error) -> Self {
+        PdmError::Internal(format!("io error: {e}"))
+    }
+}
+
 // ── Names ────────────────────────────────────────────────────────────────
 
 /// Why `name` can't be a project, folder or file name, or `None` when it can.
@@ -654,7 +662,8 @@ pub struct ItemSummary {
     pub modified_at: Option<DateTime<Utc>>,
     /// Display name (falling back to email) of the head version's author.
     pub modified_by: Option<String>,
-    /// Label of the revision released last for the item from `file_revisions`, if any.
+    /// Label of the production revision released last for the item, if any. Preliminary releases
+    /// are left out.
     pub latest_revision: Option<String>,
     /// Display name (falling back to email) of the user holding a live lock.
     pub locked_by: Option<String>,
@@ -722,6 +731,25 @@ pub struct FileVersion {
     /// file), or `None` while the preview is pending / deliberately skipped.
     #[serde(default)]
     pub thumbnail_error: Option<String>,
+    /// SHA-256 hex of the exported 3D model (OBJ mesh), set after `preview.model`
+    /// succeeds. Kept apart from `thumbnail_sha256`: model and thumbnail are
+    /// separate deliverables with separate lifecycles.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub model_sha256: Option<String>,
+    /// Byte size of the exported 3D model.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub model_size_bytes: Option<i64>,
+    /// Format of the exported model (`obj` today; `gltf` when the CLI gains a writer).
+    #[serde(default)]
+    #[sqlx(default)]
+    pub model_format: Option<String>,
+    /// Clear reason no model was produced (the CLI could not open or export the
+    /// file), or `None` while the export is pending / deliberately skipped.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub model_error: Option<String>,
 }
 
 /// A version with its blob's SHA-256 and byte size joined in, for listing and the portal.
@@ -751,6 +779,24 @@ pub struct VersionDetail {
     /// file), if one has been recorded.
     #[serde(default)]
     pub thumbnail_error: Option<String>,
+    /// SHA-256 hex of the exported 3D model (OBJ mesh), if the `preview.model`
+    /// job stored one. The portal's 3D viewer loads it from
+    /// `GET /versions/{id}/model`.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub model_sha256: Option<String>,
+    /// Size of the exported model in bytes.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub model_size_bytes: Option<i64>,
+    /// Format of the exported model (`obj` today).
+    #[serde(default)]
+    #[sqlx(default)]
+    pub model_format: Option<String>,
+    /// Clear reason no model was produced, if one has been recorded.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub model_error: Option<String>,
     /// SHA-256 hex of the converted STEP, if the `cad.convert` job stored one
     /// (Inventor, FreeCAD, Rhino, STEP and IGES files reopen from it).
     #[serde(default)]
@@ -1111,6 +1157,15 @@ pub struct NestDefaults {
     /// Keep router layers (OUTLINE, THROUGH, DEPTH_<mm>) for this org's flat patterns and nests.
     #[serde(default)]
     pub router_layers: Option<bool>,
+    /// Shop values for the sheet's mounting (hold-down) holes, saved as `mountHoles`: a JSON
+    /// table with camelCase keys (`holeDiameter`, `screwHeadDiameter`, `outsideToolDiameter`,
+    /// `safetyMargin`, `edgeMargin`, `targetSpacing`, `minHoles`, `maxHoles`, mm / counts).
+    /// When set and the nest keeps router layers, each sheet's DXF gets a `MOUNT` layer of holes
+    /// placed clear of every part's outside cut. Absent: no mounting holes are placed. The
+    /// portal's Nesting defaults form has no field for it, so a save that omits it keeps the
+    /// saved value.
+    #[serde(default)]
+    pub mount_holes: Option<serde_json::Value>,
 }
 
 impl DutchmanSettings {
@@ -1255,6 +1310,12 @@ pub struct FileRevision {
     pub released_at: DateTime<Utc>,
     pub release_note: String,
     pub scheme: String,
+    /// The item's part number, description and properties at the release. None for a release made
+    /// before snapshots.
+    pub snapshot: Option<serde_json::Value>,
+    /// "production" or "preliminary" (see `revision::ReleaseKind`). Releases made before preliminary
+    /// releases are production releases.
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -1909,6 +1970,11 @@ pub struct ApprovalRequestSummary {
     pub assignees: Vec<Uuid>,
     pub status: String,
     pub created_at: DateTime<Utc>,
+    /// The values that approving the request releases. None for a request made before
+    /// snapshots.
+    pub release_snapshot: Option<serde_json::Value>,
+    /// The kind of release that approving the request makes: "production" or "preliminary".
+    pub release_kind: String,
 }
 
 // ── Event outbox ─────────────────────────────────────────────────────────

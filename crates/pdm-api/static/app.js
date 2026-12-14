@@ -957,6 +957,8 @@ function openModal(title, fields, submit, extraHtml, into){
         const isObj = typeof o === "object" && o !== null;
         op.value = isObj ? o.value : o; op.textContent = isObj ? o.label : o; el.appendChild(op); }
       if (f.value !== undefined) el.value = f.value;
+      // A field can react to a change of its own value, for example to fill another field.
+      if (f.onChange) el.addEventListener("change", () => f.onChange(el.value, inputs));
       div.appendChild(el); body.appendChild(div); inputs[f.id] = el;
     }
     const err = document.createElement("div"); err.className = "modal-err"; err.id = uid + "-err";
@@ -2337,6 +2339,7 @@ function feedIcon(action){
     "user.created":"ic-settings", "user.login":"ic-settings", "user.token_created":"ic-settings",
     "item.created":"ic-plus", "item.updated":"ic-plus", "item.archived":"ic-warning",
     "item.unarchived":"ic-warning", "item.deleted":"ic-warning",
+    "item.property_set":"ic-plus", "item.property_deleted":"ic-warning",
   };
   return m[action] || "ic-activity";
 }
@@ -2354,6 +2357,7 @@ const EVENT_LABELS = {
   "item.lifecycle_transitioned":"changed the state of {t}",
   "item.comment":"commented on {t}",
   "item.archived":"archived {t}", "item.unarchived":"unarchived {t}", "item.deleted":"deleted {t}",
+  "item.property_set":"changed a property of {t}", "item.property_deleted":"deleted a property of {t}",
   "item.sheet_metal":"changed the sheet-metal settings of {t}",
   "item.flat_pattern":"attached a flat pattern to {t}",
   "item.flat_pattern_generate":"requested a flat pattern for {t}",
@@ -2384,6 +2388,7 @@ const EVENT_LABELS = {
   "user.token_created":"created an access token for {t}",
   "version.convert_solidcraft":"queued a design conversion of {t}",
   "version.regenerate_preview":"queued a new preview of {t}",
+  "version.export_model":"queued a 3D model export of {t}",
   "laser_nest.create":"queued a nest", "laser_nest.rerun":"re-ran a nest",
   "laser_nest.cancel":"cancelled a nest",
   "job.cancel_requested":"asked to end a background task",
@@ -2426,6 +2431,7 @@ const DETAIL_LABELS = {
   description:"Description", display_name:"Name", email:"Email", role:"Role", active:"Active",
   token_name:"API token", workstation:"Workstation", assignees:"Assignees", owner_id:"Owner", url:"Link",
   size_bytes:"Size", system:"System", external_id:"External ID", previous:"Replaced", status:"Status",
+  key:"Property", old_value:"Old value", new_value:"New value", value_type:"Type",
 };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function clipText(s, n){ s = String(s); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
@@ -2535,16 +2541,34 @@ function feed(events, max){
 }
 
 // ── approvals (shared by dashboard widget, approval center, detail) ─────
+// The approval requests the lists show, by id, so the decision dialog can show what a request releases.
+const APPR_SEEN = {};
 async function decideApproval(id, decision){
   const approve = decision === "approve";
-  const f = await openModal(approve ? "Approve release" : "Reject release",
+  const a = APPR_SEEN[id];
+  const prelim = !!a && a.release_kind === "preliminary";
+  let extra;
+  if (approve){
+    if (a && a.release_snapshot){
+      extra = "<p class='modal-note'>Approving releases these values:</p>" +
+        snapshotTable(a.release_snapshot);
+    } else if (a){
+      extra = "<p class='modal-note'>This request has no stored values. " +
+        "The release keeps the values at approval.</p>";
+    }
+  }
+  if (prelim) extra = "<p class='modal-note'>This request asks for a preliminary release. The item keeps the state that it had before the request.</p>" + (extra || "");
+  const title = prelim
+    ? (approve ? "Approve preliminary release" : "Reject preliminary release")
+    : (approve ? "Approve release" : "Reject release");
+  const f = await openModal(title,
     [{ id:"note", label:"Note (optional)", type:"textarea",
        placeholder: approve ? "e.g. meets the release criteria" : "e.g. the hole positions are wrong" }],
     { label: approve ? "Approve" : "Reject", busyLabel: approve ? "Approving…" : "Rejecting…",
-      onSubmit: v => api("POST", "/approvals/" + id + "/decide", { decision, note: v.note || null }) });
+      onSubmit: v => api("POST", "/approvals/" + id + "/decide", { decision, note: v.note || null }) }, extra);
   if (!f) return;
   // The approval leaves the list in place; the release itself happens on the item's page.
-  if (approve) toast("Approved. The item is released.", "ok");
+  if (approve) toast(prelim ? "Approved. The preliminary release is made." : "Approved. The item is released.", "ok");
   ALLITEMS = [];
   CUR_RELOAD && CUR_RELOAD();
   refreshApprovalsBadge();
@@ -2872,7 +2896,11 @@ function itemMenuEntries(it){
   const ed = isRole("editor"), pid = it._project_id || it.project_id || ROUTE.pid;
   const onPage = ROUTE.name === "detail" && DETAIL.id === it.id;
   const entries = [];
-  if (!onPage) entries.push({ label:"Open details", key:"↵", act: () => openDetail(it.id) });
+  if (!onPage){
+    entries.push({ label:"Open details", key:"↵", act: () => openDetail(it.id) });
+    // The quick preview needs a stored file to show; an item without a version has none.
+    if (it.head_version_seq) entries.push({ label:"Preview", act: () => quickPreview(it.id) });
+  }
   if (it.head_version_seq) entries.push({ label:"Download latest", act: () => downloadLatest(it) });
   const editor = PdmEditors.forFile(it.mime_type, it.filename);
   if (it.head_version_seq && editor) entries.push({ label:"Open in " + editor.label + " (web)", act: () => openWebEditor(it.id) });
@@ -5006,19 +5034,23 @@ function collabChips(){
 function apprMiniTable(list){
   if (!list.length) return "<div class='empty'>Nothing waits for you. Approval requests that you made or that name you appear here.</div>";
   return "<table><thead><tr><th>Item</th><th>Requested by</th><th>Since</th><th></th></tr></thead><tbody>" +
-    list.map(a => "<tr class='clickable' data-aid='" + a.id + "'>" +
-      "<td class='mono'>" + esc(a.item_part_number || "no item") + "</td>" +
+    list.map(a => {
+      APPR_SEEN[a.id] = a;
+      return "<tr class='clickable' data-aid='" + a.id + "'>" +
+      "<td class='mono'>" + esc(a.item_part_number || "no item") +
+      (a.release_kind === "preliminary" ? " <span class='dim'>preliminary</span>" : "") + "</td>" +
       "<td class='muted'>" + esc(a.requested_by_name || "—") + "</td>" +
       "<td class='muted'>" + fmtTime(a.created_at) + "</td>" +
       "<td style='white-space:nowrap'>" +
       (isRole("editor") ?
         "<button class='small' data-ap='" + a.id + "'>Approve</button> " +
         "<button class='small' data-rj='" + a.id + "'>Reject</button>" : "") +
-      "</td></tr>").join("") +
+      "</td></tr>";
+    }).join("") +
     "</tbody></table>";
 }
 // The words people see for the worker's job kinds. An unknown kind shows in plain words (humanize).
-const JOB_KINDS = { "preview.render":"Preview", "cad.convert":"CAD conversion", "cad.solidcraft":"SolidCraft import",
+const JOB_KINDS = { "preview.render":"Preview", "preview.model":"3D model", "cad.convert":"CAD conversion", "cad.solidcraft":"SolidCraft import",
   "design.analyze":"Design analysis", "sheet.flat-pattern":"Flat pattern", "laser.nest":"Nest",
   "onshape.import":"Onshape import", "onshape.folder-sync":"Onshape folder sync" };
 // Job states in words. "dead" is a job that failed on its last attempt;
@@ -5028,7 +5060,7 @@ function jobStateLabel(s){ return ownEntry(JOB_STATES, String(s || "")) || human
 function jobKindLabel(kind){ const k = ownEntry(JOB_KINDS, String(kind || "")); return k || humanize(kind); }
 const JOB_NAMES = {
   "laser.nest":"Nest", "design.analyze":"Measure design", "preview.render":"Preview",
-  "cad.convert":"Convert CAD", "cad.solidcraft":"SolidCraft conversion",
+  "preview.model":"3D model export", "cad.convert":"Convert CAD", "cad.solidcraft":"SolidCraft conversion",
   "sheet.flat-pattern":"Flat pattern", "onshape.import":"Onshape import",
   "onshape.folder-sync":"Onshape folder sync"
 };
@@ -6623,6 +6655,7 @@ function apprFullTable(list){
   return "<table><thead><tr><th>Item</th><th>Requester</th><th>Assignees</th>" +
     "<th>Status</th><th>Since</th><th></th></tr></thead><tbody>" +
     list.map(a => {
+      APPR_SEEN[a.id] = a;
       const requester = a.requested_by_name ||
         (UMAP[a.requested_by] ? (UMAP[a.requested_by].display_name || UMAP[a.requested_by].email) : "—");
       const assignees = (a.assignees || [])
@@ -6634,7 +6667,8 @@ function apprFullTable(list){
       return "<tr class='clickable' data-aid='" + a.id + "'>" +
         "<td>" + (a.item_part_number ?
           "<span class='mono'>" + esc(a.item_part_number) + "</span>" :
-          "<span class='dim'>no item</span>") + "</td>" +
+          "<span class='dim'>no item</span>") +
+        (a.release_kind === "preliminary" ? " <span class='dim'>preliminary</span>" : "") + "</td>" +
         "<td class='muted'>" + esc(requester) + "</td>" +
         "<td class='muted'>" + esc(assignees) +
           (mine && a.status === "pending" ? " <span class='dim' style='font-size:var(--fs-sm)'>(you)</span>" : "") + "</td>" +
@@ -9816,6 +9850,34 @@ async function tabSheetMetal(box){
   };
 }
 
+// The rows of the Properties card. An editor gets a Delete button on each row that the server
+// did not compute. The button holds the row's index, never the key, because a key can hold any text.
+function propertyRows(list, canEdit){
+  if (!list.length) return "<tr><td class='dim' colspan='5'>No custom properties stored.</td></tr>";
+  return list.map((p, i) => {
+    const label = "Delete property " + esc(p.prop_key || "");
+    return "<tr><td class='mono muted'>" + esc(p.prop_key || "") + "</td>" +
+      "<td>" + esc(typeof p.value === "object" ? JSON.stringify(p.value) : String(p.value != null ? p.value : "")) + "</td>" +
+      "<td class='dim'>" + esc(p.value_type || "") + "</td>" +
+      (p.computed ? "<td class='dim' title='computed by the server'>⚙</td>" : "<td></td>") +
+      (canEdit && !p.computed
+        ? "<td><button class='small danger' data-prop-del='" + i + "' aria-label='" + label + "' title='" + label + "'>Delete</button></td>"
+        : "<td></td>") +
+      "</tr>";
+  }).join("");
+}
+
+// Asks before it deletes one property of an item. Resolves true when the server deleted it.
+async function deleteProperty(itemId, key){
+  const ok = await openModal("Delete property " + key + "?", [],
+    { label:"Delete property", busyLabel:"Deleting…", danger:true, onSubmit: async () => {
+      await api("DELETE", "/items/" + itemId + "/properties/" + encodeURIComponent(key));
+      return true;
+    } },
+    "<p class='modal-note'>Deletes the property <b>" + esc(key) + "</b> from this item. The activity log keeps its last value.</p>");
+  return !!ok;
+}
+
 // ── overview tab ──
 async function tabOverview(box){
   const d = DETAIL.data, it = d.item, head = d.head_version;
@@ -9864,13 +9926,7 @@ async function tabOverview(box){
       "<div class='card'>" +
         "<h3 class='dim' style='margin:0 0 10px;font-size:var(--fs-sm)'>Properties</h3>" +
         "<table style='margin:0 0 8px'><tbody>" +
-          (list.length ? list.map(p =>
-            "<tr><td class='mono muted'>" + esc(p.prop_key || "") + "</td>" +
-            "<td>" + esc(typeof p.value === "object" ? JSON.stringify(p.value) : String(p.value != null ? p.value : "")) + "</td>" +
-            "<td class='dim'>" + esc(p.value_type || "") + "</td>" +
-            (p.computed ? "<td class='dim' title='computed by the server'>⚙</td>" : "<td></td>") +
-            "</tr>").join("") :
-            "<tr><td class='dim' colspan='3'>No custom properties stored.</td></tr>") +
+          propertyRows(list, isRole("editor")) +
         "</tbody></table>" +
         "<div class='row'>" +
           "<input id='pk' placeholder='key' style='width:140px'>" +
@@ -9892,6 +9948,14 @@ async function tabOverview(box){
       CUR_RELOAD && CUR_RELOAD();
     } catch(e){ toast("Save: " + e.message, "err"); }
   };
+  box.querySelectorAll("[data-prop-del]").forEach(b => b.onclick = async () => {
+    const p = list[Number(b.dataset.propDel)];
+    if (!p) return;
+    if (await deleteProperty(it.id, p.prop_key)){
+      toast("Property " + p.prop_key + " deleted", "ok");
+      CUR_RELOAD && CUR_RELOAD();
+    }
+  });
   $("padd").onclick = async () => {
     const k = $("pk").value.trim();
     if (!k){ toast("Property key required", "err"); return; }
@@ -9910,9 +9974,13 @@ async function tabOverview(box){
 // ── preview tab (rendered PNG with pan/zoom; 2D for image/PDF/DXF) ───────
 let PZV = null;
 let DXF_PREVIEW_DISPOSE = null;
-function setupPanzoom(port, img, hint){
+// ctl wires the zoom buttons and the zoom label when the host has them:
+// { zin, zout, fit, one, label }. Any of them may be missing (the quick preview and
+// the item page each pass their own); wheel and drag pan/zoom work without them.
+function setupPanzoom(port, img, ctl){
+  ctl = ctl || {};
   PZV = { port: port, img: img, s: 1, x: 0, y: 0 };
-  const zlab = $("pvzlab");
+  const zlab = ctl.label;
   function applyPZ(){
     img.style.transform = "translate(" + PZV.x + "px," + PZV.y + "px) scale(" + PZV.s + ")";
     if (zlab) zlab.textContent = Math.round(PZV.s * 100) + "%";
@@ -9957,12 +10025,11 @@ function setupPanzoom(port, img, hint){
     PZV.apply();
   };
   port.onpointerup = port.onpointercancel = () => { drag = null; };
-  const zin = $("pvzin"), zout = $("pvzout"), fitb = $("pvfit"), o100 = $("pv100");
+  const zin = ctl.zin, zout = ctl.zout, fitb = ctl.fit, o100 = ctl.one;
   if (zin) zin.onclick = () => PZV && PZV.zoomAt(0, 0, 1.25);
   if (zout) zout.onclick = () => PZV && PZV.zoomAt(0, 0, 0.8);
   if (fitb) fitb.onclick = () => PZV && PZV.fit();
   if (o100) o100.onclick = () => PZV && PZV.one();
-  if (hint) hint.textContent = "Rendered preview of this version. Drag to pan · scroll to zoom. Use Regenerate preview to apply the current renderer style.";
 }
 async function tabPreview(box){
   const d = DETAIL.data, head = d.head_version;
@@ -9995,10 +10062,12 @@ async function tabPreview(box){
           "<button id='pv100' title='Actual size'>100%</button>" +
         "</div>" +
         "<div class='pv-hint' id='pvhint'></div>" +
+        "<div id='pvside3d'></div>" +
         "<button id='pvdwn' style='width:100%'>⬇ Download file</button>" +
         "<div id='pvscweb'></div>" +
         "<div id='pvnative'></div>" +
-        (isRole("editor") ? "<button id='pvregen' style='width:100%'>Regenerate preview</button>" : "") +
+        "<div id='pvdims'></div>" +
+        (isRole("editor") ? "<button id='pvregen' style='width:100%' title='Render the preview again with the current Preview renderer style'>Regenerate preview</button>" : "") +
         (PdmEditors.forFile(head.mime_type || (d.file && d.file.mime_type), d.file && d.file.filename) ?
           "<button id='pvwebeditor' style='width:100%'>Open in web editor</button>" : "") +
       "</div>" +
@@ -10020,6 +10089,7 @@ async function tabPreview(box){
   await loadPreview($("pvver").value);
 }
 async function loadPreview(vid){
+  // A preview that is replaced (or no longer exists) lets go of its DXF viewer first.
   if (DXF_PREVIEW_DISPOSE){ DXF_PREVIEW_DISPOSE(); DXF_PREVIEW_DISPOSE = null; }
   PZV = null;
   const canvas = $("pvcanvas"), port = $("pvport"), hint = $("pvhint");
@@ -10030,9 +10100,6 @@ async function loadPreview(vid){
     canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big'>◻</span><div>No version selected.</div></div>";
     return;
   }
-  canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big spinner'></span><div>loading preview…</div></div>";
-  if (hint) hint.textContent = "";
-  const fn = sourceFilename(vv,d) || d.item.filename || "";
   if ($("pvnative")){ $("pvnative").innerHTML=nativeAction(vv,d); wireNativeActions($("pvnative")); }
   const scweb = $("pvscweb");
   if (scweb){
@@ -10046,26 +10113,84 @@ async function loadPreview(vid){
     $("pvregen").classList.toggle("hidden",!serverPreviewAllowed(vv,d));
     $("pvregen").onclick=()=>regenerateVersionPreview(vv.id,$("pvregen"));
   }
-  const k = kindInfo(vv.mime_type, fn);
-  const controls = port.parentElement.querySelector(".pv-ctl");
-  if (controls) controls.classList.toggle("hidden", k.label === "DXF" || k.label === "PDF");
+  await renderVersionPreview({
+    canvas: canvas, port: port, hint: hint,
+    ctl: { zin: $("pvzin"), zout: $("pvzout"), fit: $("pvfit"), one: $("pv100"), label: $("pvzlab") },
+    ctlGroup: port.parentElement ? port.parentElement.querySelector(".pv-ctl") : null,
+    urls: PREVIEW_URLS,
+    sideBox: $("pvside3d"), dimsBox: $("pvdims"),
+    itemId: DETAIL.id,
+    // After a model export lands: re-read the item so every panel sees the new
+    // version, then re-render the selected one.
+    reload: async () => {
+      const itemId = DETAIL.id;
+      const data = await api("GET", "/items/" + itemId);
+      if (DETAIL.id !== itemId) return;
+      DETAIL.data = data;
+      const sel = $("pvver");
+      if (sel) await loadPreview(sel.value);
+    },
+  }, vv, d);
+}
+// The object URLs of the last preview render on the item page. A new render revokes them
+// once its loading state has replaced the old markup; the quick preview revokes its own
+// when its dialog closes.
+const PREVIEW_URLS = [];
+// Show one version's stored file in a preview surface, picking the viewer by file kind:
+// an image pans and zooms, a PDF opens in the browser's viewer, a DXF draws in CADCraft,
+// and CAD shows the interactive 3D model when the worker exported one (rotate, pan, zoom,
+// fit, bounding box and point-to-point measurement), else the server's rendered preview
+// (or says why there is none). The item page's Preview tab and the vault browser's quick
+// preview both use it, so the two never drift.
+// host = { canvas, port, hint, ctl, ctlGroup, urls, sideBox?, dimsBox?, itemId?, reload?,
+//          mode?, viewer? }: ctl wires the zoom buttons ({zin,zout,fit,one,label}, see
+// setupPanzoom); ctlGroup is the zoom button column, hidden for the viewers that bring
+// their own controls; urls collects the object URLs and is emptied of the previous
+// render's URLs when this render starts; sideBox/dimsBox are side-panel slots this render
+// fills (the 3D/image toggle and the dimensions panel); mode "2d" forces the rendered
+// image over the 3D model; viewer is the live PdmModelViewer, disposed on the next render.
+async function renderVersionPreview(host, vv, d){
+  if (DXF_PREVIEW_DISPOSE){ DXF_PREVIEW_DISPOSE(); DXF_PREVIEW_DISPOSE = null; }
+  if (host.viewer){ try { host.viewer.dispose(); } catch(e){} host.viewer = null; }
+  // The side slots belong to the CAD branch; every other kind starts clean.
+  if (host.sideBox) host.sideBox.innerHTML = "";
+  if (host.dimsBox) host.dimsBox.innerHTML = "";
+  PZV = null;
+  const canvas = host.canvas, port = host.port, hint = host.hint;
+  if (!canvas) return;
+  const fn = sourceFilename(vv, d) || (d.item && d.item.filename) || "";
+  canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big spinner'></span><div>loading preview…</div></div>";
+  if (hint) hint.textContent = "";
+  // The old markup is gone with the loading state: its object URLs can go now.
+  if (host.urls){ for (const u of host.urls) URL.revokeObjectURL(u); host.urls.length = 0; }
   // Remove handlers from an image preview before mounting an interactive viewer.
-  port.onwheel = port.onpointerdown = port.onpointermove = port.onpointerup = port.onpointercancel = null;
+  if (port) port.onwheel = port.onpointerdown = port.onpointermove = port.onpointerup = port.onpointercancel = null;
+  const k = kindInfo(vv.mime_type, fn);
+  if (host.ctlGroup) host.ctlGroup.classList.toggle("hidden", k.label === "DXF" || k.label === "PDF");
+  const track = u => { if (host.urls) host.urls.push(u); };
   try {
     if (k.cls === "img"){
       const buf = await api("GET", "/versions/" + vv.id + "/blob");
       const url = URL.createObjectURL(new Blob([buf], { type: vv.mime_type || "image/png" }));
-      canvas.innerHTML = "<img id='pvimg' src='" + url + "' alt='preview'>";
+      track(url);
+      canvas.innerHTML = "";
+      const img = document.createElement("img");
+      img.alt = "preview"; img.src = url;
+      canvas.appendChild(img);
       if (hint) hint.textContent = "Image. Drag to pan, scroll to zoom.";
-      setupPanzoom(port, $("pvimg"), hint);
+      if (port) setupPanzoom(port, img, host.ctl);
     } else if (k.label === "PDF"){
       const buf = await api("GET", "/versions/" + vv.id + "/blob");
       const url = URL.createObjectURL(new Blob([buf], { type: "application/pdf" }));
-      canvas.innerHTML = "<iframe src='" + url + "' title='pdf preview'></iframe>";
+      track(url);
+      canvas.innerHTML = "";
+      const frame = document.createElement("iframe");
+      frame.src = url; frame.title = "PDF preview";
+      canvas.appendChild(frame);
       if (hint) hint.textContent = "PDF preview. Use the pan and zoom controls of the PDF viewer.";
     } else if (k.label === "DXF"){
-      DXF_PREVIEW_DISPOSE = PdmEditors.preview({ container:canvas,
-        name:fn || d.item.part_number + ".dxf",
+      DXF_PREVIEW_DISPOSE = PdmEditors.preview({ container: canvas,
+        name: fn || d.item.part_number + ".dxf",
         load: async signal => {
           const r = await fetch("/versions/" + vv.id + "/blob", {
             headers:{ Authorization:"Bearer " + TOKEN }, signal,
@@ -10076,6 +10201,16 @@ async function loadPreview(vid){
         onStatus: message => { if (hint) hint.textContent = message; },
       });
     } else {
+      // CAD: the interactive 3D model when the worker exported one; the rendered
+      // PNG stays the fallback and the "no model" state.
+      const hasModel = !!vv.model_sha256;
+      const show3d = hasModel && host.mode !== "2d" && !!window.PdmModelViewer;
+      if (show3d){
+        if (host.ctlGroup) host.ctlGroup.classList.add("hidden");
+        await mountModelViewer(host, vv, d);
+        return;
+      }
+      if (host.ctlGroup) host.ctlGroup.classList.remove("hidden");
       let url = null;
       if (vv.thumbnail_sha256){
         const r = await fetch("/versions/" + vv.id + "/thumbnail",
@@ -10083,25 +10218,372 @@ async function loadPreview(vid){
         if (r.ok) url = URL.createObjectURL(await r.blob());
       }
       if (url){
-        canvas.innerHTML = "<img id='pvimg' class='model-preview' src='" + url + "' alt='rendered preview'>";
-        setupPanzoom(port, $("pvimg"), hint);
+        track(url);
+        canvas.innerHTML = "";
+        const img = document.createElement("img");
+        img.className = "model-preview"; img.alt = "rendered preview"; img.src = url;
+        canvas.appendChild(img);
+        if (hint) hint.textContent = "Rendered preview of this version. Drag to pan · scroll to zoom.";
+        if (port) setupPanzoom(port, img, host.ctl);
       } else if (vv.thumbnail_error){
         canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big'>!</span>" +
           "<div>No rendered preview for v" + vv.seq + ".</div>" +
           "<div class='pv-hint'>" + esc(vv.thumbnail_error) + "</div>" +
+          (vv.model_error ? "<div class='pv-hint'>The 3D model job recorded: " + esc(vv.model_error) + "</div>" : "") +
           "<div class='pv-hint'>You can still download the file (⬇).</div></div>";
       } else {
         canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big'>⬢</span>" +
-          "<div>No rendered preview for v" + vv.seq + " yet.</div>" +
-          "<div class='pv-hint'>The server renders previews for CAD files (designs, STEP/IGES, FreeCAD, " +
-          "Rhino, Inventor and meshes, and other B-rep CAD after conversion). The Jobs page shows the status of background jobs.</div></div>";
+          "<div>No preview yet for v" + vv.seq + ".</div>" +
+          "<div class='pv-hint'>The server renders a preview image and exports a 3D model for CAD files " +
+          "(designs, STEP/IGES, FreeCAD, Rhino, Inventor and meshes, and other B-rep CAD after conversion). " +
+          "The Jobs page shows the status of background jobs.</div></div>";
       }
+      fillPreviewSide(host, vv, d, false, null);
+      if (!hasModel) await modelExportPanel(host, vv, d);
     }
   } catch(e){
     canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big'>!</span>" +
       "<div>Preview failed: " + esc(e.message) + "</div>" +
       "<div class='pv-hint'>You can still download the file (⬇).</div></div>";
   }
+}
+
+// ── the 3D model viewer's side of the preview ──────────────────────────────
+// The worker's `preview.model` job exports an OBJ mesh per version; these helpers
+// mount it (model-viewer.js), keep the dimensions panel and the 3D/image toggle
+// in step, and offer the export when a version has no model yet.
+
+// The file types the server can export a model for — the mirror of the
+// worker's preview plan (pdm-core PREVIEW_DIRECT_EXTS + PREVIEW_CONVERT_EXTS).
+const MODEL_EXPORT_EXTS = [
+  "sc","solvecraft","solidcraft","json","step","stp","igs","iges","fcstd","3dm",
+  "ipt","iam","3mf","stl","obj","glb","gltf",
+  "sldprt","sldasm","slddrw","cgr","prt","x_t","f3d","sat","sab","smt","smb","idw","ipj","jt","wrl",
+];
+function modelExportable(vv, d){
+  return MODEL_EXPORT_EXTS.includes(extOf(sourceFilename(vv, d) || (d.file && d.file.filename) || ""));
+}
+// A dimension in millimetres, trimmed like the viewer's own labels.
+function fmtMM(v){
+  if (!Number.isFinite(v)) return "?";
+  const a = Math.abs(v);
+  const s = a >= 100 ? v.toFixed(0) : a >= 10 ? v.toFixed(1) : v.toFixed(2);
+  return s.includes(".") ? s.replace(/0+$/, "").replace(/\.$/, "") : s;
+}
+// A measured quantity (volume, mass): grouped thousands, sensible decimals.
+function fmtNum(v){
+  if (!Number.isFinite(v)) return "?";
+  const a = Math.abs(v);
+  if (a >= 1000) return Math.round(v).toLocaleString("en-US");
+  const s = a >= 10 ? v.toFixed(1) : v.toFixed(2);
+  return s.includes(".") ? s.replace(/0+$/, "").replace(/\.$/, "") : s;
+}
+// The design.analyze measurements (the JSON of solvecraft-cli eval) as panel
+// facts. The shape is the CLI's; read it leniently and show only what is there.
+function measurementFacts(m){
+  if (!m || typeof m !== "object" || Array.isArray(m) || m.skipped) return null;
+  const num = v => (typeof v === "number" && Number.isFinite(v)) ? v : null;
+  const tot = (m.total && typeof m.total === "object" && !Array.isArray(m.total)) ? m.total : {};
+  const pick = vals => { for (const v of vals){ const n = num(v); if (n !== null) return n; } return null; };
+  const vol = pick([tot.volume_mm3, tot.volume, m.volume_mm3, m.volume]);
+  const massG = pick([tot.mass_g, m.mass_g]);
+  const massKg = pick([tot.mass_kg, m.mass_kg]);
+  const massAny = pick([tot.mass, m.mass]);
+  const mass = massG !== null ? { v: massG, u: "g" }
+    : massKg !== null ? { v: massKg, u: "kg" }
+    : massAny !== null ? { v: massAny, u: "" } : null;
+  const bodies = num(m.body_count) !== null ? num(m.body_count)
+    : (Array.isArray(m.bodies) ? m.bodies.length : null);
+  return (vol !== null || mass || bodies !== null) ? { vol, mass, bodies } : null;
+}
+// The dimensions panel: the mesh's bounding box and triangle count (from the
+// viewer), then whatever design.analyze measured (volume, mass, body count).
+function renderDimsPanel(box, vv, d, dims){
+  if (!box) return;
+  const rows = [];
+  if (dims && Array.isArray(dims.extents)){
+    const e = dims.extents;
+    rows.push(["Bounding box (X × Y × Z)", fmtMM(e[0]) + " × " + fmtMM(e[1]) + " × " + fmtMM(e[2]) + " mm"]);
+    if (dims.triangles != null) rows.push(["Mesh", fmtNum(dims.triangles) + " triangles"]);
+  }
+  const facts = measurementFacts(vv && vv.measurements);
+  if (facts){
+    if (facts.vol !== null) rows.push(["Volume", fmtNum(facts.vol) + " mm³"]);
+    if (facts.mass) rows.push(["Mass", fmtNum(facts.mass.v) + (facts.mass.u ? " " + facts.mass.u : "")]);
+    if (facts.bodies !== null) rows.push(["Bodies", String(facts.bodies)]);
+  }
+  if (!rows.length){ box.innerHTML = ""; return; }
+  box.innerHTML = "<div class='pv-dims'><div class='pv-dims-t'>Dimensions</div>" +
+    rows.map(r => "<div class='pv-dims-r'><span class='dim'>" + esc(r[0]) +
+      "</span><span class='v'>" + esc(r[1]) + "</span></div>").join("") +
+    "</div>";
+}
+// The side-panel slots of a CAD preview: the 3D/image toggle (when a model
+// exists) and the dimensions panel. is3d says which surface is on screen;
+// dims is the viewer's bounding box once it has loaded one.
+function fillPreviewSide(host, vv, d, is3d, dims){
+  const side = host.sideBox;
+  if (side){
+    side.innerHTML = "";
+    if (vv.model_sha256 && window.PdmModelViewer){
+      const b = document.createElement("button");
+      b.type = "button"; b.style.width = "100%";
+      b.textContent = is3d ? "Show rendered image" : "Show 3D model";
+      b.title = is3d
+        ? "The flat render the server made of this version"
+        : "Rotate and measure the exported 3D model";
+      b.onclick = () => { host.mode = is3d ? "2d" : "3d"; renderVersionPreview(host, vv, d); };
+      side.appendChild(b);
+    }
+  }
+  renderDimsPanel(host.dimsBox, vv, d, dims);
+}
+// Mount the interactive 3D viewer for a version's exported model. On a load
+// failure or missing WebGL it falls back to the rendered image path.
+async function mountModelViewer(host, vv, d){
+  const canvas = host.canvas;
+  canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big spinner'></span><div>loading 3D model…</div></div>";
+  let text;
+  try {
+    const r = await fetch("/versions/" + vv.id + "/model",
+      { cache:"no-store", headers: { Authorization: "Bearer " + TOKEN } });
+    if (!r.ok){
+      throw new Error(r.status === 404
+        ? "The 3D model is not available for this version."
+        : "Could not load the 3D model (HTTP " + r.status + ").");
+    }
+    text = await r.text();
+  } catch(e){
+    canvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big'>!</span>" +
+      "<div>" + esc(e.message) + "</div>" +
+      "<div class='pv-hint'>You can still download the file (⬇).</div></div>";
+    fillPreviewSide(host, vv, d, false, null);
+    return;
+  }
+  canvas.innerHTML = "";
+  let lastDims = null;
+  const viewer = window.PdmModelViewer.mount(canvas, {
+    text,
+    onStatus: msg => { if (host.hint) host.hint.textContent = msg || ""; },
+    // The viewer reports its bounding box as soon as the mesh is parsed (that
+    // happens inside mount); measurements keep the panel in step with it.
+    onDims: dims => { lastDims = dims; fillPreviewSide(host, vv, d, true, dims); },
+    onMeasures: () => fillPreviewSide(host, vv, d, true, lastDims),
+  });
+  if (!viewer){
+    // No WebGL here: show the rendered image instead.
+    host.mode = "2d";
+    await renderVersionPreview(host, vv, d);
+    return;
+  }
+  host.viewer = viewer;
+  fillPreviewSide(host, vv, d, true, lastDims);
+}
+// The side-panel extras of a CAD preview without a 3D model yet: while an
+// export runs, a status chip; otherwise an export button for editors.
+async function modelExportPanel(host, vv, d){
+  const side = host.sideBox;
+  if (!side || !modelExportable(vv, d) || !isRole("editor")) return;
+  let running = false;
+  try {
+    const { jobs } = await api("GET", "/jobs?active=1");
+    running = (jobs || []).some(j => j.kind === "preview.model" && j.payload && j.payload.version_id === vv.id);
+  } catch(e){ /* the job list is a nicety; the button stands without it */ }
+  if (running){
+    const chip = document.createElement("div");
+    chip.className = "pv-hint";
+    chip.textContent = "3D model export is running…";
+    side.appendChild(chip);
+    return;
+  }
+  const b = document.createElement("button");
+  b.type = "button"; b.style.width = "100%";
+  b.textContent = "Export 3D model";
+  b.title = "Export this version as an OBJ mesh the 3D viewer can rotate and measure";
+  b.onclick = () => regenerateVersionModel(host, vv, b);
+  side.appendChild(b);
+}
+// Queue the version's model export and re-render once it lands. Mirrors
+// regenerateVersionPreview (the thumbnail's own regenerate button).
+async function regenerateVersionModel(host, vv, button){
+  button.disabled = true; button.textContent = "Exporting…";
+  try {
+    const { job } = await api("POST", "/versions/" + vv.id + "/model");
+    if (!await waitForVersionJob(job.id, button)) return;
+    if (host.reload) await host.reload();
+    else toast("3D model exported — reopen the preview to see it", "ok");
+  } catch(e){ toast("3D model: " + e.message, "err", 8000); }
+  finally { button.disabled = false; button.textContent = "Export 3D model"; }
+}
+
+// ── quick preview (vault browser) ────────────────────────────────────────
+// The Preview entry in an item's context and ⋮ menus opens the stored file in place,
+// without leaving the list: the same viewers as the item page's Preview tab (one shared
+// renderer, renderVersionPreview), a picker for the item's stored versions, and a
+// download for the selected one. Every byte comes from the same signed, organization-
+// scoped routes the item page uses (GET /items/{id}, /versions/{id}/blob and
+// /versions/{id}/thumbnail), so preview and download carry the same access rules.
+// Formats without a viewer say so and offer the download.
+async function quickPreview(itemId){
+  let d;
+  try { d = await api("GET", "/items/" + itemId); }
+  catch(e){ toast("Could not open the preview: " + e.message, "err"); return; }
+  const it = d.item;
+  // vs and head are re-read by the reload path (a 3D model export landing).
+  let vs = d.versions || [], head = d.head_version;
+  const opener = document.activeElement;
+  // The object URLs of this dialog's previews, revoked when it closes. A new render
+  // revokes the previous one's URLs once its loading state has replaced the old markup.
+  const urls = [];
+  const uid = "qpv" + Math.random().toString(36).slice(2, 8);
+  const wrap = document.createElement("dialog");
+  wrap.className = "modal-backdrop quickpv-backdrop";
+  wrap.setAttribute("aria-labelledby", uid + "-t");
+  const win = document.createElement("div"); win.className = "modal quickpv";
+  const headBar = document.createElement("div"); headBar.className = "modal-head";
+  const ht = document.createElement("h3"); ht.id = uid + "-t";
+  ht.textContent = itemName(it) + " · " + it.part_number;
+  headBar.appendChild(ht);
+  const x = document.createElement("button"); x.type = "button"; x.className = "modal-x"; x.textContent = "✕";
+  x.setAttribute("aria-label", "Close preview"); x.title = "Close"; headBar.appendChild(x);
+  const body = document.createElement("div"); body.className = "modal-body quickpv-body";
+
+  // The version picker and the file's kind and size, over the preview surface.
+  const metaRow = document.createElement("div"); metaRow.className = "row qpv-meta";
+  let sel = null;
+  // The picker's options, rebuilt from `vs` (the reload path refreshes them).
+  const fillVersionOptions = () => {
+    if (!sel) return;
+    const cur = sel.value;
+    sel.innerHTML = "";
+    for (const vv of vs){
+      const op = document.createElement("option"); op.value = vv.id;
+      op.textContent = "v" + vv.seq + " · " + (vv.author_name || "?") + " · " + fmtTime(vv.committed_at) +
+        (["PDF", "DXF"].includes(kindInfo(vv.mime_type, sourceFilename(vv, d)).label) ? "" :
+          vv.thumbnail_sha256 ? "" : vv.thumbnail_error ? " · no preview" : " · no image yet");
+      sel.appendChild(op);
+    }
+    if (cur && Array.from(sel.options).some(o => o.value === cur)) sel.value = cur;
+  };
+  if (vs.length){
+    const lab = document.createElement("label"); lab.className = "dim"; lab.textContent = "Version";
+    lab.htmlFor = uid + "-ver";
+    sel = document.createElement("select"); sel.id = uid + "-ver"; sel.style.maxWidth = "380px";
+    fillVersionOptions();
+    metaRow.appendChild(lab); metaRow.appendChild(sel);
+  }
+  const shown = head || vs[0] || null;
+  const meta = document.createElement("span"); meta.className = "dim grow";
+  if (shown) meta.innerHTML = kindBadge(shown.mime_type, sourceFilename(shown, d)) +
+    " · " + bytes(shown.size_bytes) + " · " + vs.length + (vs.length === 1 ? " version" : " versions");
+  else meta.textContent = "No file yet";
+  metaRow.appendChild(meta);
+  body.appendChild(metaRow);
+
+  const pvwrap = document.createElement("div"); pvwrap.className = "pv-wrap";
+  const vport = document.createElement("div"); vport.className = "pv-vport";
+  const vcanvas = document.createElement("div"); vcanvas.className = "pv-canvas";
+  vport.appendChild(vcanvas);
+  const side = document.createElement("div"); side.className = "pv-side";
+  const ctlRow = document.createElement("div"); ctlRow.className = "pv-ctl";
+  const mkBtn = (txt, title) => { const b = document.createElement("button");
+    b.type = "button"; b.textContent = txt; if (title) b.title = title; return b; };
+  const bIn = mkBtn("＋", "Zoom in"), bOut = mkBtn("−", "Zoom out");
+  const zlab = document.createElement("span"); zlab.className = "zlabel"; zlab.textContent = "…";
+  const bFit = mkBtn("Fit", "Fit to view"), b100 = mkBtn("100%", "Actual size");
+  ctlRow.appendChild(bIn); ctlRow.appendChild(bOut); ctlRow.appendChild(zlab);
+  ctlRow.appendChild(bFit); ctlRow.appendChild(b100);
+  const hint = document.createElement("div"); hint.className = "pv-hint";
+  const sideBox = document.createElement("div");
+  const dl = document.createElement("button"); dl.type = "button"; dl.id = uid + "-dl"; dl.style.width = "100%";
+  dl.innerHTML = kindSvg("ic-download") + " Download";
+  const scwebBox = document.createElement("div");
+  const dimsBox = document.createElement("div");
+  const detailsBtn = document.createElement("button"); detailsBtn.type = "button";
+  detailsBtn.style.width = "100%"; detailsBtn.textContent = "Open details";
+  side.appendChild(ctlRow); side.appendChild(hint); side.appendChild(sideBox); side.appendChild(dl);
+  side.appendChild(scwebBox); side.appendChild(detailsBtn); side.appendChild(dimsBox);
+  pvwrap.appendChild(vport); pvwrap.appendChild(side);
+  body.appendChild(pvwrap);
+
+  let gone = false;
+  const shut = () => {
+    if (gone) return; gone = true;
+    if (DXF_PREVIEW_DISPOSE){ DXF_PREVIEW_DISPOSE(); DXF_PREVIEW_DISPOSE = null; }
+    PZV = null;
+    if (qHost.viewer){ try { qHost.viewer.dispose(); } catch(e){} qHost.viewer = null; }
+    for (const u of urls) URL.revokeObjectURL(u);
+    urls.length = 0;
+    if (wrap.open && wrap.close) wrap.close();
+    wrap.remove();
+    if (opener && opener.isConnected && opener.focus) opener.focus();
+  };
+  x.onclick = shut;
+  // Escape (the dialog's cancel) and a click on the dimmed backdrop close the preview.
+  wrap.addEventListener("cancel", e => { e.preventDefault(); shut(); });
+  wrap.onmousedown = e => { if (e.target === wrap) shut(); };
+
+  const selected = () => (sel ? vs.find(vv => vv.id === sel.value) : null) || head || vs[0] || null;
+  // The dialog's preview host, shared by every render so the 3D viewer and the
+  // side panels survive a version switch; `reload` re-reads the item after a
+  // 3D model export lands.
+  const qHost = {
+    canvas: vcanvas, port: vport, hint: hint,
+    ctl: { zin: bIn, zout: bOut, fit: bFit, one: b100, label: zlab },
+    ctlGroup: ctlRow,
+    urls: urls,
+    sideBox: sideBox, dimsBox: dimsBox,
+    itemId: it.id,
+    reload: async () => {
+      const data = await api("GET", "/items/" + it.id);
+      d = data;
+      vs = data.versions || [];
+      head = data.head_version;
+      fillVersionOptions();
+      await renderSelected();
+    },
+  };
+  // Renders run one after another: switching versions quickly keeps the last choice on
+  // screen instead of letting a slow earlier read finish on top of it.
+  let rendering = Promise.resolve();
+  const renderSelectedNow = async () => {
+    const vv = selected();
+    if (!vv) return;
+    scwebBox.innerHTML = "";
+    if (solidcraftWebOpenable(vv, d)){
+      const b = document.createElement("button"); b.type = "button"; b.style.width = "100%";
+      b.title = "Open this version in the SolidCraft web CAD app. Check in there adds the edited design as a new version.";
+      b.textContent = "Edit in SolidCraft web";
+      b.onclick = () => openSolidcraftWeb(it.id, vv.id);
+      scwebBox.appendChild(b);
+    }
+    await renderVersionPreview(qHost, vv, d);
+  };
+  const renderSelected = () => { rendering = rendering.then(renderSelectedNow); return rendering; };
+  dl.onclick = () => {
+    const vv = selected();
+    if (vv) downloadDesign("/versions/" + vv.id + "/blob", versionDownloadName(vv, d));
+  };
+  detailsBtn.onclick = () => { shut(); openDetail(it.id); };
+
+  if (!vs.length){
+    // S6: the empty state names what is missing and the next step; the download says why.
+    vcanvas.innerHTML = "<div class='pv-empty' style='height:100%'><span class='big'>◻</span>" +
+      "<div>This item has no file yet.</div>" +
+      "<div class='pv-hint'>Upload a file or check in a design; it appears here at once.</div></div>";
+    ctlRow.classList.add("hidden");
+    dl.disabled = true; dl.title = "There is no file to download yet";
+  } else {
+    if (sel){ sel.value = head ? head.id : vs[0].id; sel.onchange = () => renderSelected(); }
+    await renderSelected();
+  }
+
+  win.appendChild(headBar); win.appendChild(body);
+  wrap.appendChild(win);
+  document.body.appendChild(wrap);
+  if (typeof wrap.showModal === "function") wrap.showModal();
+  else wrap.setAttribute("open", "");
+  if (sel) sel.focus(); else x.focus();
 }
 
 // ── versions tab ──
@@ -10233,8 +10715,11 @@ async function restoreVersion(vv){
 }
 
 // ── revisions tab / release ──
-// The server picks the next label (A to Z, then AA, after the latest release) and allows one
-// label per version, so the dialog asks the server and stops early for a released version.
+// The kind of a release. Releases from older servers have none and are production releases.
+function releaseKindOf(r){ return r && r.kind === "preliminary" ? "preliminary" : "production"; }
+// The server picks the next label (A to Z, then AA, after the latest release). A version can have one
+// preliminary release and one production release. The dialog asks for both kinds and stops early only
+// for a version with a production release.
 async function releaseItem(){
   // A second click while the label loads or the dialog is open does nothing.
   if (releaseItem.busy) return;
@@ -10246,7 +10731,7 @@ async function releaseItemNow(){
   const id = DETAIL.id;
   const head = DETAIL.data.head_version;
   if (!head){ toast("Check in a version first", "err"); return; }
-  const done = (DETAIL.revs || []).find(r => r.version_id === head.id);
+  const done = (DETAIL.revs || []).find(r => r.version_id === head.id && releaseKindOf(r) === "production");
   if (done){
     // The page may be old: a newer version gets the usual "checked in after" banner instead.
     const now = (await api("GET", "/items/" + id).catch(() => ({}))).head_version;
@@ -10260,21 +10745,36 @@ async function releaseItemNow(){
     toast("v" + head.seq + " is already released as revision " + done.label + ". Check in a new version, then release that version.", "err");
     return;
   }
-  let next = "";
-  try { next = (await api("GET", "/items/" + id + "/revisions/next")).label || ""; }
+  const next = { production: "", preliminary: "" };
+  try { next.production = (await api("GET", "/items/" + id + "/revisions/next")).label || ""; }
   catch(e){}   // an empty label still gets the next label from the server
+  try { next.preliminary = (await api("GET", "/items/" + id + "/revisions/next?kind=preliminary")).label || ""; }
+  catch(e){}   // an empty label still gets the next P label from the server
   // Say exactly which version is released; the server releases the head at that moment.
   const lock = DETAIL.data.lock;
   const unresolved = await unresolvedWarningHTML(head);
+  const prelim = (DETAIL.revs || []).find(r => r.version_id === head.id && releaseKindOf(r) === "preliminary");
+  const kindNote = (prelim ? "<br>v" + esc(head.seq) + " has preliminary release " + esc(prelim.label) +
+    ". A production release of v" + esc(head.seq) + " is possible." : "") +
+    "<br>A preliminary release sends v" + esc(head.seq) + " out for approval. It gets the next P label and does not mark the item released.";
   const note = unresolved + "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
     esc(head.author_name || "someone") + " at " + clockTime(head.committed_at) + "." +
     (lock ? "<br><span style='color:var(--warn)'>This item is " + esc(lockSummary(lock)) +
       ". If a newer version is checked in first, this release stops so you can look at it.</span>" : "") +
     "<br>Where releases need approval, the approval releases v" + head.seq +
     " with the label and note entered here. An empty label gets the next label, " +
-    "and an empty note gets the approver's note.</div>";
+    "and an empty note gets the approver's note." + kindNote + "</div>";
+  // The label follows the release kind until the user types a label of their own.
+  let filled = next.production;
   const f = await openModal("Release revision", [
-    { id:"label", label:"Revision label", value: next },
+    { id:"kind", label:"Release kind", type:"select", value:"production", options:[
+      { value:"production", label:"Production release" }, { value:"preliminary", label:"Preliminary release" } ],
+      onChange: (v, inputs) => {
+        if (inputs.label.value !== filled && inputs.label.value !== "") return;
+        filled = next[v] || "";
+        inputs.label.value = filled;
+      } },
+    { id:"label", label:"Revision label", value: next.production },
     { id:"note", label:"Release note", placeholder:"optional" }
   ], { label:"Release v" + head.seq, busyLabel:"Releasing…", onSubmit: async f => {
     // A refusal (a label in use) stays in the dialog with what was typed. A newer version
@@ -10287,11 +10787,18 @@ async function releaseItemNow(){
       return;
     }
     const r = await api("POST", "/items/" + id + "/release",
-      { version_id: head.id, label: f.label || null, note: f.note || null });
+      { version_id: head.id, kind: f.kind || "production", label: f.label || null, note: f.note || null });
+    const preliminary = f.kind === "preliminary";
     if (r.status === "pending_approval"){
-      toast("Sent for approval. Approval releases v" + head.seq +
-        (f.label ? " as revision " + f.label : " with the next revision label") + ".", "ok", 8000);
+      toast(preliminary
+        ? "Sent for approval. Approval makes a preliminary release of v" + head.seq +
+          (f.label ? " as revision " + f.label : " with the next P label") + "."
+        : "Sent for approval. Approval releases v" + head.seq +
+          (f.label ? " as revision " + f.label : " with the next revision label") + ".", "ok", 8000);
       DETAIL.tab = "overview";
+    } else if (preliminary){
+      toast("Preliminary release " + (r.revision ? r.revision.label : "") + " made", "ok");
+      DETAIL.tab = "revisions";
     } else {
       toast("Released as revision " + (r.revision ? r.revision.label : ""), "ok");
       DETAIL.tab = "revisions";
@@ -10301,28 +10808,103 @@ async function releaseItemNow(){
   // Redrawn once the dialog has closed and given focus back, so the redraw keeps that focus.
   if (f && CUR_RELOAD) CUR_RELOAD();
 }
+// The values a release snapshot holds, as a small table: part number, description, then each property.
+function snapshotTable(s){
+  const val = v => v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+  const rows = [
+    "<tr><td class='muted'>Part number</td><td><span class='mono'>" + esc(s.part_number) + "</span></td></tr>",
+    "<tr><td class='muted'>Description</td><td>" + esc(s.description) + "</td></tr>"
+  ].concat((s.properties || []).map(p =>
+    "<tr><td class='mono muted'>" + esc(p.key) + "</td><td>" + esc(val(p.value)) + "</td></tr>"));
+  return "<table class='snapshot'><tbody>" + rows.join("") + "</tbody></table>";
+}
+
+// The Values cell of a revision: the values it released, or "not recorded" for a release made
+// before releases kept them.
+function revisionValuesCell(r){
+  if (!r || r.snapshot == null) return "<span class='dim'>not recorded</span>";
+  return "<details><summary>Show values</summary>" + snapshotTable(r.snapshot) + "</details>";
+}
+
+// The Release kind cell: Production, or Preliminary for a release that was sent out for approval.
+function revisionKindCell(r){
+  return releaseKindOf(r) === "preliminary" ? "<span class='state draft'>Preliminary</span>" : "Production";
+}
+// A preliminary release can become the production release of the same version, unless that version
+// already has a production release. Only editors release, and not on an archived item.
+function canPromote(r, revs){
+  if (releaseKindOf(r) !== "preliminary") return false;
+  const list = revs || [];
+  const vs = (DETAIL.data && DETAIL.data.versions) || [];
+  const seqOf = id => { const v = vs.find(x => x.id === id); return v ? v.seq : 0; };
+  if (list.some(x => x.version_id === r.version_id && releaseKindOf(x) === "production")) return false;
+  // The server refuses a promotion while a production release sits on a newer version.
+  const mine = seqOf(r.version_id);
+  if (list.some(x => releaseKindOf(x) === "production" && seqOf(x.version_id) > mine)) return false;
+  if (!isRole("editor")) return false;
+  return !(DETAIL.data && DETAIL.data.item && DETAIL.data.item.archived_at);
+}
+// Releases the version of a preliminary release as a production release. It can be an older version:
+// the version that went out for approval is the version that is released.
+async function promoteRevision(r){
+  if (promoteRevision.busy) return;
+  promoteRevision.busy = true;
+  try {
+    const id = DETAIL.id;
+    const head = DETAIL.data.head_version;
+    const vv = (DETAIL.data.versions || []).find(v => v.id === r.version_id);
+    const seq = vv ? vv.seq : "";
+    let next = "";
+    try { next = (await api("GET", "/items/" + id + "/revisions/next")).label || ""; }
+    catch(e){}   // an empty label still gets the next label from the server
+    let note = "<div class='modal-note'>Releases v" + esc(seq) + ", the version of preliminary release " + esc(r.label) + ", as a production release.";
+    if (head && head.id !== r.version_id) note += "<br>v" + esc(head.seq) + " is newer. This release does not include it.";
+    note += "<br>The release keeps the part number, description and properties that the item has now.";
+    note += "<br>Where releases need approval, the approval releases v" + esc(seq) + " with the label and note entered here.</div>";
+    const f = await openModal("Release " + r.label + " as production", [
+      { id:"label", label:"Revision label", value: next },
+      { id:"note", label:"Release note", placeholder:"optional" }
+    ], { label: "Release v" + seq, busyLabel: "Releasing…", onSubmit: async f => {
+      const res = await api("POST", "/items/" + id + "/release",
+        { version_id: r.version_id, kind: "production", label: f.label || null, note: f.note || null });
+      if (res.status === "pending_approval"){
+        toast("Sent for approval. Approval releases v" + seq + " as a production release.", "ok", 8000);
+      } else {
+        toast("Released as revision " + (res.revision ? res.revision.label : ""), "ok");
+      }
+      DETAIL.tab = "revisions";
+      refreshApprovalsBadge();
+    } }, note);
+    if (f && CUR_RELOAD) CUR_RELOAD();
+  } finally { promoteRevision.busy = false; }
+}
+
 function tabRevisions(box){
   const revs = DETAIL.revs, vs = DETAIL.data.versions || [];
   const byId = {}; vs.forEach(v => byId[v.id] = v);
   box.innerHTML = revs.length ?
-    "<table><thead><tr><th>Revision</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>File</th></tr></thead><tbody>" +
+    "<table><thead><tr><th>Revision</th><th>Release kind</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>Values</th><th>File</th></tr></thead><tbody>" +
     revs.map(r => {
       const vv = byId[r.version_id];
       return "<tr>" +
       "<td><span class='rev'>" + esc(r.label) + "</span></td>" +
+      "<td>" + revisionKindCell(r) + "</td>" +
       "<td class='muted'>" + esc(r.scheme || "") + "</td>" +
       "<td>" + (vv ? "v" + vv.seq : "—") + "</td>" +
       "<td>" + (vv ? kindBadge(vv.mime_type, vv.native_format || sourceFilename(vv, DETAIL.data)) : "—") + "</td>" +
       "<td class='muted'>" + esc((UMAP[r.released_by] && (UMAP[r.released_by].display_name || UMAP[r.released_by].email)) || "—") + "</td>" +
       "<td class='muted' title='" + fmtDate(r.released_at) + "'>" + fmtTime(r.released_at) + "</td>" +
       "<td class='muted'>" + esc(r.release_note || "") + "</td>" +
-      "<td>" + (vv ? "<button class='small' data-revision-download='" + esc(r.id) + "'>Download</button>" : "") + "</td></tr>";
+      "<td>" + revisionValuesCell(r) + "</td>" +
+      "<td>" + (canPromote(r, revs) ? "<button class='small' data-revision-promote='" + esc(r.id) + "'>Release as production</button> " : "") +
+      (vv ? "<button class='small' data-revision-download='" + esc(r.id) + "'>Download</button>" : "") + "</td></tr>";
     }).join("") +
     "</tbody></table>" +
     "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>A revision is a label that a release puts on one version. " +
-    "It never changes, and a release never overwrites a version.</div>" :
+    "It never changes, and a release never overwrites a version. Each release keeps the part number, description and properties that it released. " +
+    "A preliminary release (P1, P2 and so on) sends a version out for approval. It does not mark the item released.</div>" :
     "<div class='empty'>No revisions yet. Use “Release revision” in the header to release the current version " +
-    "(the labels go A, B, C…).</div>";
+    "(production labels go A, B, C, preliminary labels go P1, P2, P3).</div>";
   box.querySelectorAll("[data-revision-download]").forEach(button => button.addEventListener("click", () => {
     const revision = revs.find(r => r.id === button.dataset.revisionDownload);
     if (!revision) return;
@@ -10332,6 +10914,10 @@ function tabRevisions(box){
       ? "/versions/" + version.id + "/blob"
       : "/items/" + DETAIL.id + "/revisions/" + encodeURIComponent(revision.label) + "/blob";
     return downloadDesign(path, sourceFilename(version, DETAIL.data) || DETAIL.data.item.part_number);
+  }));
+  box.querySelectorAll("[data-revision-promote]").forEach(button => button.addEventListener("click", () => {
+    const revision = revs.find(r => r.id === button.dataset.revisionPromote);
+    if (revision) return promoteRevision(revision);
   }));
 }
 
