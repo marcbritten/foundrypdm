@@ -48,11 +48,15 @@ test("server-wide settings are read-only with a note for an org admin", () => {
   assert.doesNotMatch(host.gpuPickerHTML("auto", host.isHostAdmin()), /disabled/);
 });
 
-test("the System page disables the shared update controls for non-host admins", () => {
+test("the System page locks the tool controls for non-host admins", () => {
   const sys = app.slice(app.indexOf("function viewSystem("), app.indexOf("async function viewSettings("));
-  for (const id of ["cli-upd", "dm-upd", "scweb-upd", "craft-upd"])
-    assert.match(sys, new RegExp("id='" + id + "' class='primary'\" \\+ hostDis \\+"), id);
-  assert.match(sys, /<select id='dm-channel'" \+ hostDis \+/);
+  // Every tool's Install switch, repository field, version menu and buttons
+  // carry hostDis (the server's answer decides; a stale role changes nothing).
+  assert.match(sys, /id='" \+ key \+\s*"-install'[^]*?\(hostDis/, "install switch");
+  assert.match(sys, /id='" \+ key \+ "-repo'[^]*?: hostDis\)/, "repository field");
+  assert.match(sys, /id='" \+ key \+ "-version'"\s*\+\s*\(lock\.version[^]*?: hostDis\)/, "version menu");
+  assert.match(sys, /id='" \+ key \+ "-install-btn'[^]*?: hostDis\)/, "install button");
+  assert.match(sys, /id='" \+ key \+ "-remove-btn'" \+ hostDis/, "remove button");
   assert.equal((sys.match(/hostOnlyNote\(host\)/g) || []).length, 4);
 });
 

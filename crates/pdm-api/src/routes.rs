@@ -1262,6 +1262,17 @@ pub async fn onshape_import_request(
     let user = require_user(&authed)?.clone();
     let org = require_org(&authed);
     require_role(&authed, "editor")?;
+    // A tool turned off in Settings › System refuses the import first: the
+    // server never downloads Dutchman for it, and the bundle reader lives in
+    // it. (Checked before the Onshape keys and URL: it is the server's state,
+    // not the request's.)
+    let tool = pdm_db::host_tool_setting(&state.pool, pdm_db::ToolKey::Dutchman).await?;
+    if !tool.enabled {
+        return Err(AppError(PdmError::BadRequest(
+            "Dutchman is turned off in Settings › System — the Onshape bundle import needs it"
+                .into(),
+        )));
+    }
     let (doc, element) = parse_onshape_part_studio_url(&body.url).map_err(AppError)?;
     let settings = crate::onshape::OnshapeSettings::from_json(
         &pdm_db::get_onshape_settings(&state.pool, org).await?,
@@ -1408,8 +1419,10 @@ pub async fn get_cad_cli(
         .map(|s| s.trim().to_string());
     let setting = pdm_db::host_tool_setting(&state.pool, pdm_db::ToolKey::CadCli).await?;
     let repo = tool_repo_in_effect(pdm_db::ToolKey::CadCli, &setting);
+    let version = tool_version_in_effect(pdm_db::ToolKey::CadCli, &setting);
+    let host = caller_is_host_admin(&authed);
     // The release lookup goes to GitHub; only host admins, who can act on it, trigger it.
-    let latest = if caller_is_host_admin(&authed) {
+    let latest = if host {
         pdm_update::fetch_release(&repo, "latest")
             .await
             .ok()
@@ -1425,12 +1438,22 @@ pub async fn get_cad_cli(
     let env_off = pdm_update::cad_cli_update_disabled();
     let auto_update_setting =
         auto_update_setting(&state, pdm_db::AutoUpdateTarget::CadCli).await;
+    let provenance = pdm_update::read_tool_info(std::path::Path::new(&path));
+    let versions = tool_versions_json(host, "cad-cli", &repo, &version).await;
     let mut out = tool_setting_json(pdm_db::ToolKey::CadCli, &setting);
     let extra = serde_json::json!({
         "path": host_path(&authed, path),
         "installed": installed,
         "latest": latest,
         "update_available": update_available,
+        "versions": versions,
+        "provenance": provenance,
+        "needs_install": needs_install(
+            installed.is_some(),
+            provenance.as_ref().map(|i| (i.repo.as_str(), i.channel.as_str())),
+            &repo,
+            &version,
+        ),
         "auto_update": !env_off && auto_update_setting,
         "auto_update_env_off": env_off,
         "auto_update_setting": auto_update_setting,
@@ -1497,22 +1520,16 @@ pub async fn get_dutchman(
             .as_ref()
             .map(|i| i.channel != version || !i.repo.is_empty() && i.repo != repo)
             .unwrap_or(true);
-    let channels = if !host {
-        serde_json::json!([{ "value": version, "label": version }])
-    } else {
-        pdm_update::tool_versions("dutchman", &repo).await.map_or_else(
-            |_| serde_json::json!([{ "value": "latest", "label": format!("Latest stable ({})", latest.as_deref().unwrap_or("?")) }, { "value": "nightly", "label": "Nightly (includes unreleased work)" }]),
-            |opts| {
-                serde_json::json!(opts
-                    .into_iter()
-                    .map(|(value, label)| serde_json::json!({ "value": value, "label": label }))
-                    .collect::<Vec<_>>())
-            },
-        )
-    };
+    let channels = tool_versions_json(host, "dutchman", &repo, &version).await;
     let env_off = pdm_update::dutchman_update_disabled();
     let auto_update_setting =
         auto_update_setting(&state, pdm_db::AutoUpdateTarget::Dutchman).await;
+    let needs_install = needs_install(
+        std::path::Path::new(&path).exists(),
+        info.as_ref().map(|i| (i.repo.as_str(), i.channel.as_str())),
+        &repo,
+        &version,
+    );
     let mut out = tool_setting_json(pdm_db::ToolKey::Dutchman, &setting);
     let extra = serde_json::json!({
         // Where Dutchman lives on the host: host admins only, as for the CAD CLI.
@@ -1522,7 +1539,11 @@ pub async fn get_dutchman(
         "settings": settings,
         "latest": latest,
         "update_available": update_available,
+        // The version menu (the "channels" name stays for old clients).
+        "versions": channels.clone(),
         "channels": channels,
+        "provenance": info,
+        "needs_install": needs_install,
         "auto_update": !env_off && auto_update_setting,
         "auto_update_env_off": env_off,
         "auto_update_setting": auto_update_setting,
@@ -1681,12 +1702,25 @@ pub async fn get_solidcraft_web(
     let env_off = pdm_update::sc_web_update_disabled();
     let auto_update_setting =
         auto_update_setting(&state, pdm_db::AutoUpdateTarget::SolidcraftWeb).await;
+    let host = caller_is_host_admin(&authed);
+    let version = tool_version_in_effect(pdm_db::ToolKey::SolidcraftWeb, &setting);
+    let provenance = dir.as_ref().and_then(|d| pdm_update::read_scweb_info(d));
+    let versions =
+        tool_versions_json(host, "solidcraft-web", &repo, &version).await;
     let mut out = tool_setting_json(pdm_db::ToolKey::SolidcraftWeb, &setting);
     let extra = serde_json::json!({
         "dir": dir.and_then(|d| host_path(&authed, d.to_string_lossy().into_owned())),
         "installed": installed,
         "latest": latest,
         "update_available": update_available,
+        "versions": versions,
+        "provenance": provenance,
+        "needs_install": needs_install(
+            installed.is_some(),
+            provenance.as_ref().map(|i| (i.repo.as_str(), i.channel.as_str())),
+            &repo,
+            &version,
+        ),
         "auto_update": !env_off && auto_update_setting,
         "auto_update_env_off": env_off,
         "auto_update_setting": auto_update_setting,
@@ -1733,6 +1767,7 @@ pub async fn get_artcraft(
             .ok_or_else(|| AppError(PdmError::Internal("unknown craft editor".into())))?;
         let setting = pdm_db::host_tool_setting(&state.pool, tool).await?;
         let repo = tool_repo_in_effect(tool, &setting);
+        let version = tool_version_in_effect(tool, &setting);
         let latest = if host {
             pdm_update::fetch_release(&repo, "latest")
                 .await
@@ -1746,6 +1781,14 @@ pub async fn get_artcraft(
             (Some(_), None) => true,
             _ => false,
         };
+        // The record of what the installed build came from; an image-baked
+        // build has none (and needs install until the first check replaces it).
+        let provenance = pdm_update::read_craft_info(&dir).map(|i| {
+            serde_json::json!({
+                "repo": i.repo, "channel": i.channel, "tag": i.tag, "version": i.version,
+            })
+        });
+        let versions = tool_versions_json(host, tool.api_name(), &repo, &version).await;
         let mut editor = tool_setting_json(tool, &setting);
         let extra = serde_json::json!({
             "app": app,
@@ -1754,6 +1797,19 @@ pub async fn get_artcraft(
             "installed": installed,
             "latest": latest,
             "update_available": update_available,
+            "versions": versions,
+            "provenance": provenance,
+            "needs_install": needs_install(
+                installed.is_some(),
+                provenance.as_ref().and_then(|p| {
+                    Some((
+                        p.get("repo")?.as_str()?,
+                        p.get("channel")?.as_str()?,
+                    ))
+                }),
+                &repo,
+                &version,
+            ),
             "source": pdm_update::github_releases_url(&repo),
         });
         if let Some(extra) = extra.as_object() {
@@ -1907,6 +1963,17 @@ fn tool_version_in_effect(tool: pdm_db::ToolKey, setting: &pdm_db::ToolSetting) 
     pdm_update::version_in_effect(env.as_deref(), &setting.version)
 }
 
+/// The env var that is the deployment-level opt-out of a tool's updates:
+/// `0` there keeps the System panel's Install switch off for this deployment.
+fn update_env_name(tool: pdm_db::ToolKey) -> &'static str {
+    match tool {
+        pdm_db::ToolKey::CadCli => pdm_update::CAD_CLI_UPDATE_ENV,
+        pdm_db::ToolKey::SolidcraftWeb => pdm_update::SC_WEB_UPDATE_ENV,
+        pdm_db::ToolKey::Dutchman => pdm_update::DUTCHMAN_UPDATE_ENV,
+        pdm_db::ToolKey::Pdfcraft | pdm_db::ToolKey::Cadcraft => pdm_update::CRAFT_UPDATE_ENV,
+    }
+}
+
 /// The settings block every `/settings/{tool}` answer carries: the server-wide
 /// record, the repo and version in effect, and which fields the env locks.
 fn tool_setting_json(
@@ -1926,10 +1993,60 @@ fn tool_setting_json(
         serde_json::json!(tool_version_in_effect(tool, setting)),
     );
     map.insert(
+        "default_repo".into(),
+        serde_json::json!(tool.default_repo()),
+    );
+    map.insert(
+        "update_env".into(),
+        serde_json::json!(update_env_name(tool)),
+    );
+    map.insert(
         "locked_by_env".into(),
         serde_json::json!({ "repo": repo_env, "version": version_env }),
     );
     map
+}
+
+/// The version menu of a tool's repo for the answer: the host admin's pick
+/// list (`latest`, `nightly`, recent tags), or the current version alone for
+/// everyone else (the list goes to GitHub; only the picker needs it).
+async fn tool_versions_json(
+    host: bool,
+    tool: &str,
+    repo: &str,
+    version: &str,
+) -> serde_json::Value {
+    if !host {
+        return serde_json::json!([{ "value": version, "label": version }]);
+    }
+    pdm_update::tool_versions(tool, repo).await.map_or_else(
+        |_| {
+            serde_json::json!([
+                { "value": "latest", "label": "Latest stable" },
+                { "value": version, "label": version },
+            ])
+        },
+        |opts| {
+            serde_json::json!(opts
+                .into_iter()
+                .map(|(value, label)| serde_json::json!({ "value": value, "label": label }))
+                .collect::<Vec<_>>())
+        },
+    )
+}
+
+/// Whether the installed build matches the settings (the System panel's
+/// "Needs install" badge): a build is there, and its record names the same
+/// repo and version spec. No record (an image-baked build) needs install
+/// until the first check adopts it.
+fn needs_install(
+    installed_present: bool,
+    provenance: Option<(&str, &str)>,
+    repo: &str,
+    version: &str,
+) -> bool {
+    !installed_present
+        || !matches!(provenance, Some((p_repo, p_channel)) if p_repo == repo && p_channel == version)
 }
 
 /// Where a tool installs on this host, or `None` where there is nothing to
@@ -1991,6 +2108,26 @@ async fn run_tool_install(
         Err(e) => {
             tracing::warn!(tool = tool.api_name(), "install after a settings change failed: {e}")
         }
+    }
+}
+
+/// Whether a tool's updates are opted out at the deployment level (the env
+/// vars `PDM_CLI_UPDATE`, `PDM_WEB_UPDATE`, `PDM_DUTCHMAN_UPDATE` and
+/// `PDM_CRAFT_UPDATE`): where one is `0`, a settings change does not start an
+/// install and "Install now" is refused with the variable's name.
+fn update_env_gate(tool: pdm_db::ToolKey) -> Result<(), &'static str> {
+    let disabled = match tool {
+        pdm_db::ToolKey::CadCli => pdm_update::cad_cli_update_disabled(),
+        pdm_db::ToolKey::SolidcraftWeb => pdm_update::sc_web_update_disabled(),
+        pdm_db::ToolKey::Dutchman => pdm_update::dutchman_update_disabled(),
+        pdm_db::ToolKey::Pdfcraft | pdm_db::ToolKey::Cadcraft => {
+            pdm_update::craft_update_disabled()
+        }
+    };
+    if disabled {
+        Err(update_env_name(tool))
+    } else {
+        Ok(())
     }
 }
 
@@ -2099,9 +2236,13 @@ pub async fn save_tool_setting(
         })),
     )
     .await?;
-    // A settings change installs right away, not at the next hourly loop.
+    // A settings change installs right away, not at the next hourly loop —
+    // unless the deployment's env var opts this tool's updates out.
     let mut install_started = false;
-    if setting.enabled && let Some(dest) = tool_install_dir(tool) {
+    if setting.enabled
+        && update_env_gate(tool).is_ok()
+        && let Some(dest) = tool_install_dir(tool)
+    {
         let repo = tool_repo_in_effect(tool, &setting);
         let version = tool_version_in_effect(tool, &setting);
         tokio::spawn(run_tool_install(tool, dest, repo, version));
@@ -2130,6 +2271,12 @@ pub async fn install_tool_now(
     if !setting.enabled {
         return Err(AppError(PdmError::BadRequest(format!(
             "{} is turned off in Settings › System — turn Install on first",
+            tool.api_name()
+        ))));
+    }
+    if let Err(env) = update_env_gate(tool) {
+        return Err(AppError(PdmError::BadRequest(format!(
+            "{env}=0 keeps this deployment from downloading {}",
             tool.api_name()
         ))));
     }

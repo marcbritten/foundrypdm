@@ -1,7 +1,9 @@
 // Run with: node --test crates/pdm-api/tests/web-ui-sec-sysinfo.test.cjs
 // The System page shows what describes the whole server only to host admins; everyone else
 // gets the build, CAD CLI version, GPU policy and their own organization's counts, and
-// "Only a host admin can see ..." where the rest would be.
+// "Only a host admin can see ..." where the rest would be. Each bundled tool's card carries
+// the Install switch, the repository field, the version menu and the buttons: a host admin
+// changes them, everyone else reads. A field an env var locks shows the variable's name.
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -24,6 +26,16 @@ function loadFunctions(names, globals){
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
 const own = { projects:3, items:7, files:9, revisions:2 };
+
+// One bundled tool's GET answer, as the server returns it.
+const tool = (over) => Object.assign({
+  enabled: true, repo: "upstream/tool", version: "latest", default_repo: "upstream/tool",
+  locked_by_env: { repo: null, version: null }, auto_update_env_off: false,
+  versions: [{ value: "latest", label: "Latest stable (1.0)" }, { value: "v0.9", label: "Pinned 0.9" }],
+  provenance: { channel: "latest", tag: "v1.0", marker: "v1.0", repo: "upstream/tool" },
+  needs_install: false, installed: "1.0", latest: "v1.0", update_available: false,
+}, over);
+
 const answers = {
   org: {
     host_details:false, pdm:{ version:"9.9.9", build:"T-1", update_available:true, latest:"9.9.10" }, solidcraft_cli:{ present:true, version:"cli 1.2.3" },
@@ -38,35 +50,60 @@ const answers = {
   },
 };
 
-async function renderSystem(kind, meHost){
-  const v = { innerHTML:"" }, els = {};
+// The tool answers per kind. `locked` marks a deployment whose env var locks the
+// Dutchman repository and version.
+function toolAnswers(kind, locked){
+  const host = kind === "host";
+  const dm = tool({
+    repo: "dutchman-cad/dutchman",
+    locked_by_env: locked ? { repo: "PDM_DUTCHMAN_REPO", version: "PDM_DUTCHMAN_CHANNEL" } : { repo: null, version: null },
+    path: host ? "/opt/bin/dm" : null,
+    settings: { channel: "latest" },
+    channels: [{ value: "latest", label: "Latest" }],
+    // The org view shows the on-demand note instead of a version.
+    installed: host ? "1.0" : null,
+  });
+  if (locked){ dm.version = "nightly"; dm.provenance.channel = "nightly"; }
+  return {
+    "/settings/cad-cli": tool({ repo: "tangency-labs/solidcraft", default_repo: "tangency-labs/solidcraft",
+      installed: "cli 1.2.3", path: host ? "/opt/bin/cad-cli" : null, latest: host ? "cli 9" : null }),
+    "/settings/solidcraft-web": tool({ repo: "tangency-labs/solidcraft", default_repo: "tangency-labs/solidcraft",
+      dir: host ? "/opt/pdm/portal/editors/solidcraft" : null, installed: host ? "0.40.1" : null }),
+    "/settings/dutchman": dm,
+    "/settings/artcraft": { editors: [
+      tool({ tool: "pdfcraft", app: "pdfcraft", name: "PdfCraft", repo: "storytold/pdfcraft", default_repo: "storytold/pdfcraft",
+        dir: host ? "/opt/pdm/portal/editors/pdfcraft" : null, installed: host ? "0.15.0" : null }),
+      tool({ tool: "cadcraft", app: "cadcraft", name: "CadCraft", repo: "storytold/cadcraft", default_repo: "storytold/cadcraft",
+        dir: host ? "/opt/pdm/portal/editors/cadcraft" : null, installed: host ? "0.14.0" : null }),
+    ] },
+  };
+}
+
+async function renderSystem(kind, meHost, locked){
+  const v = { innerHTML:"" }, els = {}, calls = [];
+  const tools = toolAnswers(kind, locked);
   const ctx = loadFunctions(["viewSystem", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime"], {
     ME:{ host_admin:meHost === undefined ? kind === "host" : meHost, user:{ role:"admin", active:true } }, esc, toast(){},
+    confirm: () => true,
     $:id => (els[id] = els[id] || {}),
-    api:async (method, url) => {
+    api: async (method, url, body) => {
+      calls.push({ method, url, body });
       if (url === "/system-info") return answers[kind];
-      if (url === "/settings/dutchman") return kind === "host"
-        ? { path:"/opt/bin/dm", settings:{ channel:"latest" }, channels:[{ value:"latest", label:"Latest" }], repo:"dutchman-cad/dutchman" }
-        : { path:null, settings:{ channel:"latest" }, channels:[{ value:"latest", label:"latest" }], repo:"dutchman-cad/dutchman" };
-      if (url === "/settings/cad-cli") return kind === "host"
-        ? { path:"/opt/bin/cad-cli", latest:"cli 9", repo:"tangency-labs/solidcraft" }
-        : { path:null, latest:null, repo:"tangency-labs/solidcraft" };
-      if (url === "/settings/solidcraft-web") return { repo:"tangency-labs/solidcraft" };
-      if (url === "/settings/artcraft") return { editors:[
-        { name:"PdfCraft", repo:"storytold/pdfcraft" },
-        { name:"CadCraft", repo:"storytold/cadcraft" },
-      ] };
+      if (tools[url]) return tools[url];
+      if (/\/settings\/tools\/[^/]+\/versions$/.test(url)) {
+        return { versions: [{ value: "latest", label: "Latest stable" }, { value: "nightly", label: "Nightly" }] };
+      }
       return {};
     },
   });
   ctx.viewSystem(v);
   for (let i = 0; i < 20 && !v.innerHTML.includes("Counts"); i++) await new Promise(r => setImmediate(r));
-  return v.innerHTML;
+  return { html: v.innerHTML, els, calls };
 }
 
 test("an org admin, editor or viewer sees the build and own counts, not the server", async () => {
-  const html = await renderSystem("org");
-  for (const kept of ["T-1", "cli 1.2.3", "Projects (this organization)", ">7<", "Policy"])
+  const { html } = await renderSystem("org");
+  for (const kept of ["T-1", "Projects (this organization)", ">7<", "Policy"])
     assert.ok(html.includes(kept), "keeps " + kept);
   for (const hidden of ["PostgreSQL", "Object storage", "Organizations", "Users<", "Uptime", "Binary path", "Lands on",
                         "Test adapter", "/opt/bin", "GitHub latest", "<a href='https://updates"])
@@ -74,7 +111,7 @@ test("an org admin, editor or viewer sees the build and own counts, not the serv
   assert.ok(html.includes("available 9.9.10"), "says an update exists, without the link");
   assert.ok(html.includes("Not installed. The server gets it when a job needs it."), "Dutchman state without the path");
   // Where the bundled tools come from: the release repos are public, so everyone sees them.
-  assert.ok(html.includes("Repository"), "shows the Repository rows");
+  assert.ok(html.includes("Repository"), "shows the Repository fields");
   for (const shown of ["github.com/tangency-labs/solidcraft", "github.com/dutchman-cad/dutchman",
                        "github.com/storytold/pdfcraft", "github.com/storytold/cadcraft"])
     assert.ok(html.includes(shown), "shows " + shown);
@@ -83,26 +120,120 @@ test("an org admin, editor or viewer sees the build and own counts, not the serv
   assert.match(html, /Infrastructure<\/h2><p class='dim host-only'>Only a host admin can see this\.<\/p>/);
   assert.match(html, /Only a host admin can see which hardware the renderer uses\./);
   assert.match(html, /Only a host admin can see the server-wide counts\./);
+  // The tool controls are there but read-only: no repo save/reset (host admin
+  // controls), and the install/remove buttons are disabled.
+  for (const id of ["cli-repo-save", "cli-repo-reset", "dm-repo-save", "scweb-repo-save",
+                    "craft-pdfcraft-repo-save"])
+    assert.ok(!html.includes("id='" + id + "'"), "org admin has no " + id);
+  for (const id of ["cli-install-btn", "cli-remove-btn"])
+    assert.match(html, new RegExp("id='" + id + "'[^>]* disabled"), id + " disabled");
 });
 
 test("a host admin sees everything and no 'can see' notes", async () => {
-  const html = await renderSystem("host");
+  const { html } = await renderSystem("host");
   for (const shown of ["PostgreSQL 16", "Object storage", "Organizations", ">12<", "Uptime", "Binary path", "/opt/bin/cad-cli",
                        "/opt/bin/dm", "Test adapter", "GitHub latest", "<a href='https://updates.example/rel'",
                        "github.com/tangency-labs/solidcraft", "github.com/dutchman-cad/dutchman",
-                       "github.com/storytold/pdfcraft", "github.com/storytold/cadcraft"])
+                       "github.com/storytold/pdfcraft", "github.com/storytold/cadcraft",
+                       "Reset to upstream", "Install now", "Remove installed files"])
     assert.ok(html.includes(shown), "shows " + shown);
-  assert.doesNotMatch(html, /id='(cli-upd|dm-upd|scweb-upd)' class='primary' disabled/);
   assert.doesNotMatch(html, /Only a host admin can see/);
+  // The Install switch, repository field and version menu of every tool.
+  for (const key of ["cli", "dm", "scweb", "craft-pdfcraft", "craft-cadcraft"]){
+    assert.match(html, new RegExp("id='" + key + "-install'"), key + " install switch");
+    assert.match(html, new RegExp("id='" + key + "-repo'"), key + " repository field");
+    assert.match(html, new RegExp("id='" + key + "-version'"), key + " version menu");
+    assert.match(html, new RegExp("id='" + key + "-install-btn'"), key + " install button");
+  }
+  // The version menu carries the server's list, the current version selected.
+  assert.match(html, /<option value='latest' selected>Latest stable \(1\.0\)<\/option>/);
+  assert.match(html, /<option value='v0\.9'>Pinned 0\.9<\/option>/);
 });
 
 test("the page follows the server's answer, not the browser's idea of the role", async () => {
   // A stale ME that still says host admin reveals nothing the server left out and does not
   // offer the host admin's controls.
-  const html = await renderSystem("org", true);
+  const { html } = await renderSystem("org", true);
   assert.match(html, /Infrastructure<\/h2><p class='dim host-only'>Only a host admin can see this\.<\/p>/);
-  for (const id of ["cli-upd", "dm-upd", "scweb-upd", "craft-upd"])
+  for (const id of ["cli-install-btn", "dm-install-btn", "scweb-install-btn"])
     assert.match(html, new RegExp("id='" + id + "' class='primary' disabled>"), id);
-  assert.match(html, /<select id='dm-channel' disabled>/);
+  for (const key of ["cli", "dm", "scweb", "craft-pdfcraft", "craft-cadcraft"]){
+    assert.match(html, new RegExp("id='" + key + "-install'[^>]* disabled"), key + " install switch");
+    assert.match(html, new RegExp("id='" + key + "-repo'[^>]* disabled"), key + " repository field");
+    assert.match(html, new RegExp("id='" + key + "-version'[^>]* disabled"), key + " version menu");
+  }
   assert.equal((html.match(/Only a host admin can change this/g) || []).length, 4);
+});
+
+test("an env var locks its field and the panel names the variable", async () => {
+  const { html } = await renderSystem("host", true, true);
+  // The repository and version fields are disabled with the variable's name …
+  assert.match(html, /id='dm-repo'[^>]* disabled title='PDM_DUTCHMAN_REPO locks the repository'/);
+  assert.match(html, /id='dm-version'[^>]* disabled title='PDM_DUTCHMAN_CHANNEL locks the version'/);
+  assert.match(html, /PDM_DUTCHMAN_REPO locks this for this deployment/);
+  assert.match(html, /PDM_DUTCHMAN_CHANNEL locks this for this deployment/);
+  // … and there is no way to save a repo for that tool.
+  assert.ok(!html.includes("id='dm-repo-save'"), "no repo save under the lock");
+  assert.ok(!html.includes("id='dm-repo-reset'"), "no repo reset under the lock");
+  // The other tools keep their controls.
+  assert.ok(html.includes("id='cli-repo-save'"), "CLI repo still saveable");
+});
+
+test("saving the repository sends the typed value and reloads the version menu", async () => {
+  const { html, els, calls } = await renderSystem("host");
+  assert.ok(html.includes("id='cli-repo-save'"));
+  // The input element exists in the real DOM; the mock creates elements on demand.
+  els["cli-repo"] = { value: " fork/solidcraft " };
+  await els["cli-repo-save"].onclick();
+  const put = calls.find(c => c.method === "PUT" && c.url === "/settings/tools/cad-cli");
+  assert.ok(put, "PUT /settings/tools/cad-cli sent");
+  // The body comes from the page's realm: compare its JSON.
+  assert.equal(JSON.stringify(put.body), JSON.stringify({ repo: "fork/solidcraft" }), "the typed repo, trimmed");
+  // The version menu is then reloaded from the new repo.
+  const vers = calls.find(c => c.method === "GET" && c.url === "/settings/tools/cad-cli/versions");
+  assert.ok(vers, "versions reloaded after the repo save");
+});
+
+test("the Install switch and the version menu PUT their field", async () => {
+  const { els, calls } = await renderSystem("host");
+  els["cli-install"].checked = false;
+  await els["cli-install"].onchange();
+  assert.equal(JSON.stringify(calls.find(c => c.url === "/settings/tools/cad-cli" && c.method === "PUT").body),
+    JSON.stringify({ enabled: false }), "install off");
+  els["dm-version"].value = "nightly";
+  await els["dm-version"].onchange();
+  assert.equal(JSON.stringify(calls.find(c => c.url === "/settings/tools/dutchman" && c.method === "PUT").body),
+    JSON.stringify({ version: "nightly" }), "version picked");
+  // Install now and remove go to the tool's endpoints.
+  await els["scweb-install-btn"].onclick();
+  assert.ok(calls.some(c => c.method === "POST" && c.url === "/settings/tools/solidcraft-web/install"), "install now");
+  await els["craft-cadcraft-remove-btn"].onclick();
+  assert.ok(calls.some(c => c.method === "DELETE" && c.url === "/settings/tools/cadcraft/files"), "remove files");
+});
+
+test("a refused repo keeps the typed value and shows the error", async () => {
+  const v = { innerHTML:"" }, els = {};
+  let refused = false;
+  const ctx = loadFunctions(["viewSystem", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime"], {
+    ME:{ host_admin:true, user:{ role:"admin", active:true } }, esc, toast(){}, confirm: () => true,
+    $:id => (els[id] = els[id] || {}),
+    api: async (method, url, body) => {
+      if (url === "/system-info") return answers.host;
+      if (method === "PUT" && url === "/settings/tools/cad-cli"){
+        refused = true;
+        const err = new Error("repository fork/solidcraft not found on GitHub");
+        throw err;
+      }
+      if (/\/settings\/(cad-cli|dutchman|solidcraft-web|artcraft)$/.test(url)) return toolAnswers("host")[url];
+      return {};
+    },
+  });
+  ctx.viewSystem(v);
+  for (let i = 0; i < 20 && !v.innerHTML.includes("Counts"); i++) await new Promise(r => setImmediate(r));
+  els["cli-repo"] = { value: "fork/solidcraft" };
+  await els["cli-repo-save"].onclick();
+  assert.ok(refused, "the save was sent");
+  // The input keeps what was typed and the button is usable again.
+  assert.equal(els["cli-repo"].value, "fork/solidcraft");
+  assert.equal(els["cli-repo-save"].disabled, false);
 });

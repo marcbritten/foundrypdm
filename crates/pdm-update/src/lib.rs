@@ -1400,70 +1400,8 @@ pub async fn boot_dutchman_update_for(dest: &Path, repo: &str, channel: &str) {
     }
 }
 
-/// The System-panel channel menu: `latest`, `nightly`, the onshape-preview
-/// builds, and the recent stable tags.
-pub async fn dutchman_channels() -> Result<Vec<(String, String)>, Error> {
-    let client = reqwest::Client::new();
-    let url = format!(
-        "https://api.github.com/repos/{}/releases?per_page=20",
-        dutchman_repo()
-    );
-    let resp = client
-        .get(&url)
-        .header("User-Agent", "foundry-pdm")
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| Error::Network(e.to_string()))?;
-    if !resp.status().is_success() {
-        return Err(Error::Network(format!("HTTP {} from {url}", resp.status())));
-    }
-    let body = read_capped(resp, MAX_RELEASE_BYTES).await?;
-    let releases: Vec<Release> =
-        serde_json::from_slice(&body).map_err(|e| Error::Parse(format!("release list: {e}")))?;
-    let mut options: Vec<(String, String)> = Vec::new();
-    let mut stable: Vec<&Release> = Vec::new();
-    for rel in &releases {
-        if rel.prerelease && rel.tag_name == "nightly" {
-            let date = rel
-                .name
-                .as_deref()
-                .and_then(|n| n.rsplit(' ').next())
-                .unwrap_or("");
-            options.push((
-                "nightly".into(),
-                format!("Nightly {date} (includes unreleased work)"),
-            ));
-        } else if rel.prerelease && rel.tag_name.starts_with("onshape-preview") {
-            options.push((
-                rel.tag_name.clone(),
-                rel.name.clone().unwrap_or_else(|| rel.tag_name.clone()),
-            ));
-        } else if !rel.prerelease {
-            stable.push(rel);
-        }
-    }
-    if let Some(latest) = stable.first() {
-        options.insert(
-            0,
-            (
-                "latest".into(),
-                format!(
-                    "Latest stable ({})",
-                    latest.tag_name.trim_start_matches('v')
-                ),
-            ),
-        );
-    }
-    // Recent stable tags for pinning (newest first), after the channels above.
-    for rel in stable.iter().skip(1).take(5) {
-        options.push((
-            rel.tag_name.clone(),
-            format!("Pinned {}", rel.tag_name.trim_start_matches('v')),
-        ));
-    }
-    Ok(options)
-}
+// The System-panel version menu for any repo is `tool_versions` (see above);
+// the Dutchman-specific `dutchman_channels` it replaces is gone.
 
 // ── SolidCraft web build (the "Edit in SolidCraft web" app bundled in the
 //    portal image, installed under <portal>/editors/solidcraft/) ────────────

@@ -2495,7 +2495,15 @@ async fn convert_to_solidcraft(
                     return Err(PdmError::Cancelled);
                 }
                 let _ = pdm_db::set_job_progress(pool, job.id, 30, "Decoding with Dutchman").await;
-                run_dutchman(cfg, &dutchman, &input, &output, &settings, cancel).await?;
+                // History verification runs the SolidCraft CLI: only while
+                // that tool is on (Settings › System).
+                let verify_cli = if settings.verify && cad_cli_tool_enabled(pool).await {
+                    cfg.solve_cli.as_deref()
+                } else {
+                    None
+                };
+                run_dutchman(cfg, &dutchman, &input, &output, &settings, verify_cli, cancel)
+                    .await?;
             } else if let Some(cli) = cfg.solve_cli.as_deref()
                 && cad_cli_tool_enabled(pool).await
                 && pdm_core::CAD_CONVERT_EXTS.contains(&file.ext.as_str())
@@ -2554,6 +2562,7 @@ async fn run_dutchman(
     input: &std::path::Path,
     output: &std::path::Path,
     settings: &pdm_core::DutchmanSettings,
+    verify_cli: Option<&str>,
     cancel: &mut Cancel,
 ) -> Result<(), PdmError> {
     let mut command = tokio::process::Command::new(dutchman);
@@ -2574,7 +2583,7 @@ async fn run_dutchman(
             .arg(settings.part_positions.as_str());
     }
     if settings.verify {
-        if let Some(cli) = cfg.solve_cli.as_deref() {
+        if let Some(cli) = verify_cli {
             command.arg("--solidcraft").arg(cli);
         }
     } else {

@@ -891,8 +891,11 @@ impl ToolKey {
 
 /// One bundled tool's server-wide install settings, stored in `host_settings`
 /// under [`ToolKey::key`]. With no record the values are what the server did
-/// before the settings existed: the upstream repo, `latest`, enabled.
+/// before the settings existed: the upstream repo, `latest`, enabled. A record
+/// that misses fields reads them as the defaults (a hand-edited row cannot
+/// lose the Install switch).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct ToolSetting {
     /// Install on/off. Off means the server never downloads or updates the
     /// tool; the installed files stay until a host admin removes them.
@@ -901,6 +904,16 @@ pub struct ToolSetting {
     pub repo: String,
     /// `latest`, `nightly` where the repo publishes one, or a pinned release tag.
     pub version: String,
+}
+
+impl Default for ToolSetting {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            repo: String::new(),
+            version: "latest".to_string(),
+        }
+    }
 }
 
 impl ToolSetting {
@@ -952,8 +965,7 @@ pub async fn host_tool_setting(pool: &PgPool, tool: ToolKey) -> Result<ToolSetti
             .map_err(PdmError::Db)?;
     Ok(match value {
         Some(value) => {
-            let mut setting: ToolSetting =
-                serde_json::from_value(value).unwrap_or_else(|_| ToolSetting::for_tool(tool));
+            let mut setting: ToolSetting = serde_json::from_value(value).unwrap_or_default();
             if setting.repo.trim().is_empty() {
                 setting.repo = tool.default_repo().to_string();
             }

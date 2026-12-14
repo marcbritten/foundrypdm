@@ -283,10 +283,12 @@ test("repeated errors are not stacked twice and at most three stay", () => {
 
 // ── item action menus ────────────────────────────────────────────────────
 function menuCtx(role, extra){
-  return loadFunctions(["itemMenuEntries", "canHardDelete"], Object.assign({
+  return loadFunctions(["itemMenuEntries", "canHardDelete", "webEditorFor", "toolOn"], Object.assign({
     isRole: min => ({ viewer:0, editor:1, admin:2 })[role] >= ({ viewer:0, editor:1, admin:2 })[min],
     ME:{}, ROUTE:{ name:"items" }, DETAIL:{}, PMAP:{}, myName: () => "Me",
     PdmEditors:{ forFile: () => null }, convertibleByName: () => false,
+    // TOOLS null = the server has not answered yet: every tool stays offered.
+    TOOLS: null,
   }, extra));
 }
 const labels = entries => plain(entries).filter(e => e !== "sep").map(e => e.label);
@@ -300,6 +302,28 @@ test("viewers get no edit or destructive entries", () => {
     ["Open details", "Preview", "Download latest", "Undo checkout"], "anyone may let go of their own checkout");
   assert.deepEqual(labels(menuCtx("viewer").itemMenuEntries(item({ head_version_seq:null }))),
     ["Open details"], "an item without a version has nothing to preview or download");
+});
+
+test("a tool turned off in Settings › System leaves its menu entries out", () => {
+  // PdfCraft and Dutchman off: a PDF item offers no editor and no import.
+  const pdf = item({ mime_type: "application/pdf", filename: "a.pdf" });
+  const off = menuCtx("editor", {
+    TOOLS: { pdfcraft: { enabled: false }, dutchman: { enabled: false } },
+    PdmEditors: { forFile: () => ({ id: "pdfcraft", label: "PdfCraft", extension: "pdf" }) },
+    convertibleByName: () => true,
+  });
+  const ls = labels(off.itemMenuEntries(pdf));
+  assert.ok(!ls.some(l => l.includes("PdfCraft")), "no editor entry: " + ls);
+  assert.ok(!ls.includes("Import to SolidCraft (Dutchman)"), "no import entry: " + ls);
+  // With the tools on, the entries are back.
+  const onCtx = menuCtx("editor", {
+    TOOLS: { pdfcraft: { enabled: true }, dutchman: { enabled: true } },
+    PdmEditors: { forFile: () => ({ id: "pdfcraft", label: "PdfCraft", extension: "pdf" }) },
+    convertibleByName: () => true,
+  });
+  const ls2 = labels(onCtx.itemMenuEntries(pdf));
+  assert.ok(ls2.includes("Open in PdfCraft (web)"), "editor entry: " + ls2);
+  assert.ok(ls2.includes("Import to SolidCraft (Dutchman)"), "import entry: " + ls2);
 });
 
 test("editors get one list for both menus, with honest labels and the archived state", () => {

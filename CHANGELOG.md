@@ -31,6 +31,29 @@ Foundry PDM server. Dates are UTC.
   mesh's bounding box and triangle count, plus the volume/mass/body count `design.analyze`
   measured). A "Show rendered image" toggle keeps the PNG preview one click away, and a version
   without a model offers an **Export 3D model** button (or says an export is running).
+- **System settings: install, repository and version per bundled tool.** Each bundled tool (the
+  SolidCraft CAD CLI, the SolidCraft web editor, Dutchman, PdfCraft and CadCraft) now has a
+  server-wide record in Settings › System: an **Install** switch (off means the server never
+  downloads or updates the tool, and its features stop), the GitHub `owner/repo` its releases come
+  from (any repo, checked to exist with releases before saving; "Reset to upstream" brings the
+  default back), and the version to track (`latest`, `nightly` where the repo publishes one, or a
+  pinned tag). A change installs the tool right away instead of waiting for the hourly loop; the
+  installed build is only replaced once the new one has downloaded and checked out. The Dutchman
+  "Release channel" menu is this version menu, and migration 0061 moves the saved channel (and,
+  best effort, the tools whose auto-update switch was off, pinned to the build they have) into the
+  records. The env vars stay the deployment override: a set `PDM_DUTCHMAN_REPO` /
+  `PDM_DUTCHMAN_CHANNEL` locks its field in the panel, and `PDM_CLI_UPDATE` / `PDM_WEB_UPDATE` /
+  `PDM_DUTCHMAN_UPDATE` / `PDM_CRAFT_UPDATE` keep their tools from downloading at all. A tool the
+  settings turn off refuses its features with a clear message (Dutchman: the Onshape bundle import
+  and Convert to SolidCraft; the CAD CLI: flat patterns, previews and CAD analysis; the web
+  editors: their "Edit in …" buttons), `GET /capabilities` lists each tool's state, and each card
+  offers **Remove installed files**. The Docker image gains `WITH_DUTCHMAN=0`,
+  `WITH_WEB_EDITORS=0` and per-editor `WITH_PDFCRAFT` / `WITH_CADCRAFT` / `WITH_SOLIDCRAFT_WEB`
+  build args: a tool left out of the image starts off and can be turned on later. New routes:
+  `GET /settings/tools/{tool}/versions`, `PUT /settings/tools/{tool}` (host admin, audited),
+  `POST /settings/tools/{tool}/install` and `DELETE /settings/tools/{tool}/files`; the
+  `/settings/{tool}` answers gain `enabled`, `repo`, `version`, `locked_by_env`, `versions`,
+  `provenance` and `needs_install`.
 - **Quick preview in the vault browser.** An item's right-click and ⋮ menus (Items, Search and
   the project explorer) gain a **Preview** entry: it opens the stored file in a dialog without
   leaving the list. Images pan and zoom, PDFs open in the browser's viewer, DXFs draw in CADCraft
