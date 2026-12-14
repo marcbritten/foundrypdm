@@ -55,6 +55,9 @@ Legend: **[PDM]** = this repo; **[CAD]** = outer SolidCraft monorepo; deps in `(
 
 Tracked here so desired features are not lost. None of these are in the prioritized backlog above yet.
 
+Plans from the PDM requirements review (RFC 0022), with their issues and status, are in
+[`proposed-plans.md`](proposed-plans.md).
+
 - **~~Interactive 3D web viewer for models~~ — implemented** (card:29 / issue #88, 2026-12-13): the
   worker's `preview.model` job exports an OBJ mesh per version (`file_versions.model_*` columns,
   migration 0060), `GET/POST /versions/{id}/model` serves and re-queues it, and the Preview tab
