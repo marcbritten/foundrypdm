@@ -20,8 +20,8 @@ use pdm_agent_core::config::is_loopback_url;
 use pdm_agent_core::hash::sha256_bytes;
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::server::{
-    AgentJob, AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, ItemFields, Lease, Link, LinkKind, NestInfo, NestMount, Result, Server, ServerError,
-    Unresolved, Uses, Version, collapse_links, collapse_unresolved,
+    AgentJob, AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, ItemFields, Lease, Link, LinkKind, MAX_OCCURRENCES, NestInfo, NestMount, Result,
+    Server, ServerError, Unresolved, Uses, Version, collapse_links, collapse_unresolved,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -1455,9 +1455,6 @@ fn host_of_address(base: &str) -> Option<String> {
     };
     (!host.is_empty()).then_some(host)
 }
-
-/// The most occurrences the server takes for one reference.
-const MAX_OCCURRENCES: u32 = 1_000_000;
 
 /// Version references as the server takes them: each version once, with its occurrences and kind.
 fn references_json(links: &[(Link, u32)]) -> Value {

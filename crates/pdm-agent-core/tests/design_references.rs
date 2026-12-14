@@ -290,17 +290,24 @@ fn links_outside_the_root_or_missing_are_unresolved() {
 }
 
 #[test]
-fn a_name_too_long_is_not_sent() {
+fn unresolved_names_follow_the_servers_rule() {
     let lab = Lab::new();
     let mut ws = lab.ws();
-    let long = format!("{}far.lk", "../".repeat(400));
-    assert!(long.len() > 1024);
-    lab.write("Job/asm.lk", &lk(&[&long], &[], "asm"));
+    lab.write("Lib/bolt.lk", &lk(&[], &[], "bolt"));
+    ws.add_noting(&p("Lib/bolt.lk")).unwrap();
+    // 1201 bytes but 601 characters: the server takes it.
+    let longer_in_bytes = format!("{}.lk", "é".repeat(600));
+    assert!(longer_in_bytes.len() > 1024 && longer_in_bytes.chars().count() < 1024);
+    // More than 1024 characters: the server does not take it, so it is left out.
+    let too_long = format!("{}.lk", "x".repeat(1024));
+    lab.write("Job/asm.lk", &lk(&["../Lib/bolt.lk", &longer_in_bytes, &too_long], &[], "asm"));
 
     let added = ws.add_noting(&p("Job/asm.lk")).unwrap();
     let asm = lab.item("Job/asm.lk");
-    assert!(asm.current.unresolved.is_empty());
-    assert!(added.references.lines().iter().any(|l| l.contains("the name is too long or has a control character")));
+    assert_eq!(asm.current.links.len(), 1, "the linked file in the PDM is still sent");
+    assert_eq!(asm.current.unresolved.iter().map(|u| u.name.clone()).collect::<Vec<_>>(), vec![longer_in_bytes]);
+    let lines = added.references.lines();
+    assert_eq!(lines.iter().filter(|l| l.contains("longer than 1024 characters")).count(), 1, "{lines:?}");
 }
 
 #[test]
@@ -421,7 +428,7 @@ fn a_file_in_the_pdm_with_no_record_and_other_bytes_refuses() {
 }
 
 #[test]
-fn refused_references_still_make_the_version() {
+fn refused_references_make_no_version_and_drop_nothing() {
     let lab = Lab::new();
     let mut ws = lab.ws();
     lab.write("Lib/bolt.lk", &lk(&[], &[], "bolt"));
@@ -432,11 +439,36 @@ fn refused_references_still_make_the_version() {
     lab.write("Job/asm.lk", &lk(&["../Lib/bolt.lk"], &[], "a changed"));
 
     lab.server.refuse_references(true);
-    let out = check_in(&mut ws, "Job/asm.lk").unwrap();
+    let err = check_in(&mut ws, "Job/asm.lk").err().unwrap();
+    assert!(err.to_string().contains("refused"), "{err}");
+    let asm = lab.item("Job/asm.lk");
+    assert_eq!(lab.server.versions(&asm.id).unwrap().len(), 1, "no version is made");
+    assert!(asm.lease.is_some(), "the file is still checked out here");
+
     lab.server.refuse_references(false);
+    let out = check_in(&mut ws, "Job/asm.lk").unwrap();
     let CheckIn::NewVersion(version) = &out.result else { panic!("{:?}", out.result) };
-    assert!(version.links.is_empty());
-    assert!(out.references.lines().iter().any(|l| l.contains("refused the references")));
+    let bolt = lab.item("Lib/bolt.lk");
+    assert_eq!(version.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model }]);
+}
+
+#[test]
+fn a_refused_add_makes_no_item_and_a_new_add_works() {
+    let lab = Lab::new();
+    let mut ws = lab.ws();
+    lab.write("Lib/bolt.lk", &lk(&[], &[], "bolt"));
+    ws.add_noting(&p("Lib/bolt.lk")).unwrap();
+    lab.write("Job/asm.lk", &lk(&["../Lib/bolt.lk"], &[], "asm"));
+
+    lab.server.refuse_references(true);
+    assert!(ws.add_noting(&p("Job/asm.lk")).is_err());
+    assert!(lab.server.find(&p("Job/asm.lk")).unwrap().is_none());
+
+    lab.server.refuse_references(false);
+    ws.add_noting(&p("Job/asm.lk")).unwrap();
+    let asm = lab.item("Job/asm.lk");
+    let bolt = lab.item("Lib/bolt.lk");
+    assert_eq!(asm.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model }]);
 }
 
 #[test]

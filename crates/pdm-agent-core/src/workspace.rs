@@ -1005,7 +1005,7 @@ impl<'s> Workspace<'s> {
         adding.insert(path.key());
         let mut references = ReferenceNote::default();
         let uses = self.add_linked(link_plan, adding, &mut references);
-        let outcome = self.add_upload(path, &uses, &mut references);
+        let outcome = self.add_upload(path, &uses);
         adding.remove(&path.key());
         match outcome {
             Ok((item, properties)) => {
@@ -1018,13 +1018,13 @@ impl<'s> Workspace<'s> {
 
     /// The upload of an add, after its linked files are in the PDM: the design property path, or
     /// the plain one. A design is stamped first, so version 1 carries the stamp.
-    fn add_upload(&mut self, path: &ProjectPath, uses: &Uses, references: &mut ReferenceNote) -> Result<(Item, PropertyNote)> {
+    fn add_upload(&mut self, path: &ProjectPath, uses: &Uses) -> Result<(Item, PropertyNote)> {
         let mut note = PropertyNote::default();
         if let Some(p) = self.props_for(path) {
             // A design whose properties don't read is added as before, without them.
             let bytes = std::fs::read(self.local_path(path))?;
             match p.read(&bytes) {
-                Ok(_) => return self.add_copying(path, p, uses, references),
+                Ok(_) => return self.add_copying(path, p, uses),
                 Err(why) => note.notes.push(format!("The design properties don't read ({why}). The design was added without them.")),
             }
         }
@@ -1035,14 +1035,7 @@ impl<'s> Workspace<'s> {
         }
         let local = self.local_path(path);
         let bytes = std::fs::read(&local)?;
-        let mut refs = uses.clone();
-        let mut result = self.server.add_numbered(path, &self.holder, &refs, &ItemFields::default(), &mut |_: &str| Ok::<Vec<u8>, String>(bytes.clone()));
-        if let Some(why) = refused_why(&result) {
-            references.notes.push(format!("The server refused the references ({why}), so version 1 has none."));
-            refs = Uses::default();
-            result = self.server.add_numbered(path, &self.holder, &refs, &ItemFields::default(), &mut |_: &str| Ok::<Vec<u8>, String>(bytes.clone()));
-        }
-        let item = result?;
+        let item = self.server.add_numbered(path, &self.holder, uses, &ItemFields::default(), &mut |_: &str| Ok::<Vec<u8>, String>(bytes.clone()))?;
         self.record(path, &item.current, false);
         self.write_export_properties(path, &item.id, item.current.number, &bytes);
         set_read_only(&local, true)?;
@@ -1332,7 +1325,7 @@ impl<'s> Workspace<'s> {
     }
 
     /// The upload of a check-in and its record, after the linked files are in the PDM. A server
-    /// that refuses the references gets the version again with none, once.
+    /// that refuses the references makes no version, and the error is returned.
     #[allow(clippy::too_many_arguments)]
     fn upload_check_in(
         &mut self,
@@ -1345,14 +1338,7 @@ impl<'s> Workspace<'s> {
         references: &mut ReferenceNote,
     ) -> Result<(Version, PropertyNote)> {
         let note = self.export_note(path, bytes);
-        let mut refs = uses.clone();
-        let mut result = self.server.check_in_using(&lf.item, &lf.version, bytes, &self.holder, &refs, keep, note.as_deref());
-        if let Some(why) = refused_why(&result) {
-            references.notes.push(format!("The server refused the references ({why}), so the new version has none."));
-            refs = Uses::default();
-            result = self.server.check_in_using(&lf.item, &lf.version, bytes, &self.holder, &refs, keep, note.as_deref());
-        }
-        let version = result?;
+        let version = self.server.check_in_using(&lf.item, &lf.version, bytes, &self.holder, uses, keep, note.as_deref())?;
         references.sent = version.links.len();
         self.record(path, &version, keep);
         self.write_export_properties(path, &lf.item, version.number, bytes);
@@ -1493,14 +1479,6 @@ impl<'s> Workspace<'s> {
             self.fetch_links(&linked, seen)?;
         }
         Ok(())
-    }
-}
-
-/// The server's reason when it refused the references of a result, else none.
-fn refused_why<T>(result: &std::result::Result<T, ServerError>) -> Option<String> {
-    match result {
-        Err(ServerError::ReferencesRefused(why)) => Some(why.clone()),
-        _ => None,
     }
 }
 

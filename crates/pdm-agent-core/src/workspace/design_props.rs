@@ -1,7 +1,7 @@
 //! The design property step of the workspace flows ([`crate::props`]): which side changed, the
 //! writes into the design, and what the user sees.
 
-use super::{Chooser, Item, ReferenceNote, Result, Workspace, WorkspaceError};
+use super::{Chooser, Item, Result, Workspace, WorkspaceError};
 use crate::hash::sha256_bytes;
 use crate::paths::ProjectPath;
 use crate::props::{self, Agreed, Conflict, DESCRIPTION, DesignProperties, DesignValues, PART_NUMBER, SYNCED, Side, Step};
@@ -714,7 +714,6 @@ impl Workspace<'_> {
         path: &ProjectPath,
         p: Arc<dyn DesignProperties>,
         uses: &Uses,
-        references: &mut ReferenceNote,
     ) -> Result<(Item, PropertyNote)> {
         self.ensure_not_open(path)?;
         let local = self.local_path(path);
@@ -751,15 +750,7 @@ impl Workspace<'_> {
         }
         let mut failed: Option<String> = None;
         let mut sent = String::new();
-        let mut refs = uses.clone();
-        let mut result = self.add_once(path, &p, &refs, &fields, write_number, &mut failed, &mut sent);
-        if let Err(ServerError::ReferencesRefused(why)) = &result {
-            references.notes.push(format!("The server refused the references ({why}), so version 1 has none."));
-            // The first try may have written the number into the design: the retry writes it again.
-            failed = None;
-            refs = Uses::default();
-            result = self.add_once(path, &p, &refs, &fields, write_number, &mut failed, &mut sent);
-        }
+        let result = self.add_once(path, &p, uses, &fields, write_number, &mut failed, &mut sent);
         let item = match result {
             Ok(item) => item,
             Err(e) => {
@@ -776,7 +767,7 @@ impl Workspace<'_> {
                 fields.part_number = None;
                 // The retry writes its own number, so a failure of the first try no longer counts.
                 failed = None;
-                self.add_once(path, &p, &refs, &fields, true, &mut failed, &mut sent)?
+                self.add_once(path, &p, uses, &fields, true, &mut failed, &mut sent)?
             }
         };
         self.record(path, &item.current, false);

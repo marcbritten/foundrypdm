@@ -121,6 +121,32 @@ pub struct Unresolved {
     pub kind: LinkKind,
 }
 
+/// The most distinct versions and unresolved names that one version takes, together. The same
+/// value as `pdm_core::MAX_VERSION_REFERENCES`.
+pub const MAX_REFERENCES: usize = 5000;
+
+/// The most uses of one target. The same value as `pdm_core::MAX_REFERENCE_OCCURRENCES`.
+pub const MAX_OCCURRENCES: u32 = 1_000_000;
+
+/// The most characters (not bytes) in an unresolved name. The same value as
+/// `pdm_core::MAX_UNRESOLVED_REFERENCE_NAME`.
+pub const MAX_UNRESOLVED_NAME: usize = 1024;
+
+/// Why the server does not take an unresolved name, or none when it takes the name. It is the rule
+/// of `pdm_core::validate_unresolved_references` for one name. The test
+/// `crates/pdm-core/tests/agent_reference_rules.rs` keeps the two the same.
+pub fn unresolved_name_fault(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("the name is empty")
+    } else if name.chars().count() > MAX_UNRESOLVED_NAME {
+        Some("the name is longer than 1024 characters")
+    } else if name.chars().any(char::is_control) {
+        Some("the name has a control character")
+    } else {
+        None
+    }
+}
+
 /// What a new version uses: the versions in the PDM, and the files that are not.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Uses {
@@ -1024,8 +1050,8 @@ fn references_refused(inner: &Inner, uses: &Uses) -> Option<String> {
     }
     // The limit counts distinct targets, as the server counts them.
     let distinct = collapse_links(&uses.links).len() + collapse_unresolved(&uses.unresolved).len();
-    if distinct > 5000 {
-        return Some(format!("{distinct} references, more than the 5000 a version takes"));
+    if distinct > MAX_REFERENCES {
+        return Some(format!("{distinct} references, more than the {MAX_REFERENCES} a version takes"));
     }
     let known = |id: &str| inner.items.values().flat_map(|i| &i.versions).any(|v| v.id == id);
     uses.links.iter().find(|link| !known(&link.version)).map(|link| format!("version {} is not in the PDM", link.version))
@@ -1485,6 +1511,16 @@ impl Server for MemoryServer {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unresolved_name_fault_follows_the_servers_rule() {
+        assert_eq!(unresolved_name_fault(""), Some("the name is empty"));
+        assert_eq!(unresolved_name_fault("a"), None);
+        assert_eq!(unresolved_name_fault(&"é".repeat(1024)), None);
+        assert_eq!(unresolved_name_fault(&"é".repeat(1025)), Some("the name is longer than 1024 characters"));
+        assert_eq!(unresolved_name_fault("a\nb"), Some("the name has a control character"));
+        assert_eq!(unresolved_name_fault("a\u{7f}b"), Some("the name has a control character"));
+    }
 
     #[test]
     fn the_host_name_comes_from_the_system_when_the_environment_has_none() {

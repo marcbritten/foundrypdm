@@ -3,14 +3,12 @@
 use super::{Result, Workspace, WorkspaceError};
 use crate::links::{DesignLinks, LinkTarget, link_target};
 use crate::paths::ProjectPath;
-use crate::server::{Link, LinkKind, Unresolved, Uses, collapse_links, collapse_unresolved};
+use crate::server::{Link, LinkKind, MAX_REFERENCES, Unresolved, Uses, collapse_links, collapse_unresolved, unresolved_name_fault};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-/// The most references a version takes, versions and unresolved names together.
-const MAX_REFERENCES: usize = 5000;
-/// The longest unresolved name the server gets, in bytes.
-const MAX_UNRESOLVED_NAME: usize = 1024;
+/// The most characters of a name that a note shows. A longer name is cut and ends with "...".
+const NOTE_NAME_CHARS: usize = 80;
 
 /// What the reference step did for one file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -95,6 +93,18 @@ fn push_times<T: Clone>(list: &mut Vec<T>, item: T, n: usize) {
 
 /// The reason for a link that is not in the PDM and is not added.
 const MISSING_HERE: &str = "missing here";
+
+/// The note for an unresolved name that the server does not take. A name over 80 characters is
+/// cut and ends with "...". Control characters show as "?", so the note stays on one line.
+fn fault_note(name: &str, reason: &str) -> String {
+    if name.is_empty() {
+        return "A link with an empty name is not sent to the server.".into();
+    }
+    let cut: String = name.chars().take(NOTE_NAME_CHARS).collect();
+    let shown = if name.chars().count() > NOTE_NAME_CHARS { format!("{cut}...") } else { cut };
+    let shown: String = shown.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
+    format!("{shown}: {reason}, so the server does not get it.")
+}
 
 impl Workspace<'_> {
     /// Read the links of design files with these readers (from `Registry::design_links`). An empty list turns the step off.
@@ -275,16 +285,20 @@ impl Workspace<'_> {
                 }
             }
         }
-        // The raw uses go to the HTTP step, which counts them. Each name is said once to the user.
+        // The raw uses go to the HTTP step, which counts them. A name the server does not take is
+        // left out alone, and each distinct name is said once to the user.
         let mut names = Vec::new();
+        let mut refused_names: BTreeSet<String> = BTreeSet::new();
         for (entry, why) in unresolved {
             if !note.unresolved.iter().any(|(name, old)| *name == entry.name && *old == why) {
                 note.unresolved.push((entry.name.clone(), why));
             }
-            if entry.name.len() > MAX_UNRESOLVED_NAME || entry.name.chars().any(char::is_control) {
-                note.notes.push(format!("{}: the name is too long or has a control character, so the server does not get it.", entry.name));
-            } else {
+            let Some(reason) = unresolved_name_fault(&entry.name) else {
                 names.push(entry);
+                continue;
+            };
+            if refused_names.insert(entry.name.clone()) {
+                note.notes.push(fault_note(&entry.name, reason));
             }
         }
         let uses = Uses {
