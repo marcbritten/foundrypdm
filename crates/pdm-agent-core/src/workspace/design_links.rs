@@ -42,7 +42,7 @@ impl ReferenceNote {
             out.push(format!("The agent added {} to the PDM first, because the design links {them}.", list.join(", ")));
         }
         for (name, why) in &self.unresolved {
-            out.push(format!("{name} is not in the PDM ({why})."));
+            out.push(format!("{} is not in the PDM ({why}).", shown_name(name)));
         }
         out.extend(self.notes.iter().cloned());
         out
@@ -94,16 +94,23 @@ fn push_times<T: Clone>(list: &mut Vec<T>, item: T, n: usize) {
 /// The reason for a link that is not in the PDM and is not added.
 const MISSING_HERE: &str = "missing here";
 
-/// The note for an unresolved name that the server does not take. A name over 80 characters is
-/// cut and ends with "...". Control characters show as "?", so the note stays on one line.
+/// The form of a name in a note. An empty name is shown as a phrase. A name over 80 characters
+/// is cut and ends with "...". Control characters show as "?", so the note stays on one line.
+fn shown_name(name: &str) -> String {
+    if name.is_empty() {
+        return "(a link with an empty name)".into();
+    }
+    let cut: String = name.chars().take(NOTE_NAME_CHARS).collect();
+    let shown = if name.chars().count() > NOTE_NAME_CHARS { format!("{cut}...") } else { cut };
+    shown.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+/// The note for an unresolved name that the server does not take.
 fn fault_note(name: &str, reason: &str) -> String {
     if name.is_empty() {
         return "A link with an empty name is not sent to the server.".into();
     }
-    let cut: String = name.chars().take(NOTE_NAME_CHARS).collect();
-    let shown = if name.chars().count() > NOTE_NAME_CHARS { format!("{cut}...") } else { cut };
-    let shown: String = shown.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
-    format!("{shown}: {reason}, so the server does not get it.")
+    format!("{}: {reason}, so the server does not get it.", shown_name(name))
 }
 
 impl Workspace<'_> {
@@ -273,7 +280,7 @@ impl Workspace<'_> {
                     }
                     // What the linked file's own reference step found is said with its name.
                     for (name, why) in &added.references.unresolved {
-                        note.notes.push(format!("{child} links {name}, which is not in the PDM ({why})."));
+                        note.notes.push(format!("{child} links {}, which is not in the PDM ({why}).", shown_name(name)));
                     }
                     for line in &added.references.notes {
                         note.notes.push(format!("{child}: {line}"));
@@ -311,11 +318,35 @@ impl Workspace<'_> {
             links,
             unresolved: if self.server.keeps_unresolved() { names } else { Vec::new() },
         };
-        // The limit counts distinct targets: a file used twice is one reference.
-        if collapse_links(&uses.links).len() + collapse_unresolved(&uses.unresolved).len() > MAX_REFERENCES {
+        // The limit counts distinct targets: a file used twice is one reference. Over the limit by
+        // the links alone, the version has no references. Over it with the names, the links stay.
+        let distinct_links = collapse_links(&uses.links).len();
+        let distinct_names = collapse_unresolved(&uses.unresolved).len();
+        if distinct_links > MAX_REFERENCES {
             note.notes.push(format!("The design links more than {MAX_REFERENCES} files, so the new version has no references."));
             return Uses::default();
         }
+        if distinct_links + distinct_names > MAX_REFERENCES {
+            note.notes.push(format!(
+                "The design links more than {MAX_REFERENCES} files, so the new version keeps its {distinct_links} files in the PDM and leaves out the {distinct_names} names of files that are not in the PDM."
+            ));
+            return Uses { links: uses.links, unresolved: Vec::new() };
+        }
         uses
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shown_name_gives_one_form_for_every_note() {
+        assert_eq!(shown_name(""), "(a link with an empty name)");
+        assert_eq!(shown_name("a\nb"), "a?b");
+        let long = "x".repeat(100);
+        assert_eq!(shown_name(&long), format!("{}...", "x".repeat(80)));
+        let note = ReferenceNote { unresolved: vec![("a\nb".into(), "missing here".into())], ..Default::default() };
+        assert_eq!(note.lines(), vec!["a?b is not in the PDM (missing here).".to_string()]);
     }
 }

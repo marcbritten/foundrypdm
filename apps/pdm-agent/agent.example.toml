@@ -56,6 +56,8 @@ design_stamp_key = "org.example.pdm"
 # A linked file that is not in the PDM yet is added first. A linked file with changes that are not
 # checked in, or that is open in a program, stops the add or check-in. A linked file outside the
 # PDM folder, or missing, is sent as an unresolved name if the server keeps those.
+# A name that the server does not take (empty, longer than 1024 characters, or with a control
+# character) is left out, with a note.
 # Default: true. When false, the agent sends no references.
 # design_references = true
 

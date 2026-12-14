@@ -625,7 +625,7 @@ fn a_missing_file_used_two_times_is_one_name_with_two_uses() {
 
 #[cfg(unix)]
 #[test]
-fn a_symlink_that_points_outside_is_not_read_or_added() {
+fn a_symlink_that_points_outside_is_left_out_and_not_added() {
     let lab = Lab::new();
     let outside = tempfile::tempdir().unwrap();
     let far = outside.path().join("far.lk");
@@ -681,4 +681,43 @@ fn a_folder_symlink_that_points_outside_is_outside() {
     assert_eq!(asm.current.unresolved.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), vec!["ext/far.lk"]);
     assert!(lab.server.find(&p("Job/ext/far.lk")).unwrap().is_none());
     assert!(added.references.lines().iter().any(|l| l == "ext/far.lk is not in the PDM (outside the PDM folder)."));
+}
+
+#[test]
+fn over_the_limit_the_links_stay_and_the_names_go() {
+    let lab = Lab::new();
+    let mut ws = lab.ws();
+    lab.write("Lib/bolt.lk", &lk(&[], &[], "bolt"));
+    ws.add_noting(&p("Lib/bolt.lk")).unwrap();
+    let mut links = vec!["../Lib/bolt.lk".to_string()];
+    for i in 0..5000 {
+        links.push(format!("m{i}.lk"));
+    }
+    let refs: Vec<&str> = links.iter().map(String::as_str).collect();
+    lab.write("Job/asm.lk", &lk(&refs, &[], "asm"));
+
+    let added = ws.add_noting(&p("Job/asm.lk")).unwrap();
+    let bolt = lab.item("Lib/bolt.lk");
+    let asm = lab.item("Job/asm.lk");
+    assert_eq!(asm.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model }]);
+    assert!(asm.current.unresolved.is_empty());
+    let lines = added.references.lines();
+    assert!(lines.iter().any(|l| l.contains("leaves out the 5000 names")), "{lines:?}");
+}
+
+#[test]
+fn an_empty_link_name_is_left_out_alone() {
+    let lab = Lab::new();
+    let mut ws = lab.ws();
+    lab.write("Lib/bolt.lk", &lk(&[], &[], "bolt"));
+    ws.add_noting(&p("Lib/bolt.lk")).unwrap();
+    lab.write("Job/asm.lk", &lk(&["../Lib/bolt.lk", ""], &[], "asm"));
+
+    let added = ws.add_noting(&p("Job/asm.lk")).unwrap();
+    let bolt = lab.item("Lib/bolt.lk");
+    let asm = lab.item("Job/asm.lk");
+    assert_eq!(asm.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model }]);
+    assert!(asm.current.unresolved.is_empty());
+    let lines = added.references.lines();
+    assert!(lines.iter().any(|l| l == "A link with an empty name is not sent to the server."), "{lines:?}");
 }
