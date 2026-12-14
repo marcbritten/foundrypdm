@@ -150,15 +150,21 @@ impl Uses {
 /// uses it as a part.
 pub fn collapse_links(links: &[Link]) -> Vec<(Link, u32)> {
     let mut out: Vec<(Link, u32)> = Vec::new();
+    // Version id -> index in `out`, so a long list takes linear time.
+    let mut at: HashMap<&str, usize> = HashMap::new();
     for link in links {
-        match out.iter_mut().find(|(first, _)| first.version == link.version) {
-            Some((first, n)) => {
+        match at.get(link.version.as_str()) {
+            Some(&i) => {
+                let (first, n) = &mut out[i];
                 *n += 1;
                 if first.kind == LinkKind::Drawing {
                     first.kind = link.kind;
                 }
             }
-            None => out.push((link.clone(), 1)),
+            None => {
+                at.insert(link.version.as_str(), out.len());
+                out.push((link.clone(), 1));
+            }
         }
     }
     out
@@ -168,15 +174,21 @@ pub fn collapse_links(links: &[Link]) -> Vec<(Link, u32)> {
 /// kind follows the same rule as [`collapse_links`].
 pub fn collapse_unresolved(list: &[Unresolved]) -> Vec<(Unresolved, u32)> {
     let mut out: Vec<(Unresolved, u32)> = Vec::new();
+    // Name -> index in `out`, so a long list takes linear time.
+    let mut at: HashMap<&str, usize> = HashMap::new();
     for entry in list {
-        match out.iter_mut().find(|(first, _)| first.name == entry.name) {
-            Some((first, n)) => {
+        match at.get(entry.name.as_str()) {
+            Some(&i) => {
+                let (first, n) = &mut out[i];
                 *n += 1;
                 if first.kind == LinkKind::Drawing {
                     first.kind = entry.kind;
                 }
             }
-            None => out.push((entry.clone(), 1)),
+            None => {
+                at.insert(entry.name.as_str(), out.len());
+                out.push((entry.clone(), 1));
+            }
         }
     }
     out
@@ -702,6 +714,9 @@ struct Inner {
     /// The audit log: check-outs, undos and check-ins, oldest first. A row's id is its place + 1.
     #[serde(default)]
     audit: Vec<AuditRow>,
+    /// The uses, as sent, of the newest add or check-in that made a version (tests).
+    #[serde(skip)]
+    sent_uses: Option<Uses>,
     /// The account role this development server answers with (tests); none: no restriction.
     #[serde(skip)]
     role: Option<String>,
@@ -962,6 +977,12 @@ impl MemoryServer {
         self.lock().ok()?.notes.get(version).cloned()
     }
 
+    /// The uses, as sent, of the newest add or check-in that made a version. The versions keep
+    /// the collapsed links.
+    pub fn sent_uses(&self) -> Option<Uses> {
+        self.lock().ok()?.sent_uses.clone()
+    }
+
     fn persist(&self, inner: &Inner, new_blob: Option<(&str, &[u8])>) -> Result<()> {
         let Some(dir) = &self.dir else { return Ok(()) };
         let io = |e: std::io::Error| ServerError::Other(format!("development server folder: {e}"));
@@ -1001,8 +1022,10 @@ fn references_refused(inner: &Inner, uses: &Uses) -> Option<String> {
     if inner.refuse_references {
         return Some("the test server refuses references".into());
     }
-    if uses.len() > 5000 {
-        return Some(format!("{} references, more than the 5000 a version takes", uses.len()));
+    // The limit counts distinct targets, as the server counts them.
+    let distinct = collapse_links(&uses.links).len() + collapse_unresolved(&uses.unresolved).len();
+    if distinct > 5000 {
+        return Some(format!("{distinct} references, more than the 5000 a version takes"));
     }
     let known = |id: &str| inner.items.values().flat_map(|i| &i.versions).any(|v| v.id == id);
     uses.links.iter().find(|link| !known(&link.version)).map(|link| format!("version {} is not in the PDM", link.version))
@@ -1215,6 +1238,7 @@ impl Server for MemoryServer {
         inner.next_id += 1;
         let id = format!("i{}", inner.next_id);
         let v = MemoryServer::new_version(&mut inner, &id, 1, &bytes, by, uses);
+        inner.sent_uses = Some(uses.clone());
         let record = ItemRecord {
             id: id.clone(),
             path: path.clone(),
@@ -1425,6 +1449,7 @@ impl Server for MemoryServer {
             current
         } else {
             let v = MemoryServer::new_version(&mut inner, item, current.number + 1, bytes, holder, uses);
+            inner.sent_uses = Some(uses.clone());
             if let Some(r) = inner.items.get_mut(item) {
                 r.versions.push(v.clone());
             }

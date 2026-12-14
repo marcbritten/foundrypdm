@@ -56,8 +56,8 @@ impl ReferenceNote {
 pub struct LinkPlan {
     /// Links to versions that the agent knows (rules 1 and 3).
     pub(super) links: Vec<Link>,
-    /// Files to add first (rule 4), with the kind and the link text.
-    pub(super) to_add: Vec<(ProjectPath, LinkKind, String)>,
+    /// Files to add first (rule 4), once each, with one kind for each use the file has, and the link text.
+    pub(super) to_add: Vec<(ProjectPath, Vec<LinkKind>, String)>,
     /// Links that are not in the PDM, and why (rules 3 to 7).
     pub(super) unresolved: Vec<(Unresolved, String)>,
     /// Linked files with an edit of the user's (rule 2), or with other bytes than the server's (rule 3).
@@ -86,6 +86,11 @@ fn push_path(list: &mut Vec<ProjectPath>, path: ProjectPath) {
     if !list.iter().any(|p| p.key() == path.key()) {
         list.push(path);
     }
+}
+
+/// Adds `item` to `list` `n` times: one entry for each use of a link.
+fn push_times<T: Clone>(list: &mut Vec<T>, item: T, n: usize) {
+    list.extend(std::iter::repeat_n(item, n));
 }
 
 /// The reason for a link that is not in the PDM and is not added.
@@ -168,10 +173,12 @@ impl Workspace<'_> {
         };
         for link in found {
             let kind = if link.from_drawing { LinkKind::Drawing } else { LinkKind::Model };
+            // Each use of the link is one entry, so a part placed twice counts twice.
+            let n = link.count.max(1) as usize;
             let text = link.path;
             let child = match link_target(&self.root, path, &text) {
                 LinkTarget::Outside => {
-                    plan.unresolved.push((Unresolved { name: text, kind }, "outside the PDM folder".into()));
+                    push_times(&mut plan.unresolved, (Unresolved { name: text, kind }, "outside the PDM folder".into()), n);
                     continue;
                 }
                 LinkTarget::UnderRoot(child) => child,
@@ -181,42 +188,42 @@ impl Workspace<'_> {
                 continue;
             }
             if adding.contains(&child.key()) {
-                plan.unresolved.push((Unresolved { name: text, kind }, "links back to a file that is being added".into()));
+                push_times(&mut plan.unresolved, (Unresolved { name: text, kind }, "links back to a file that is being added".into()), n);
                 continue;
             }
             if let Some(lf) = self.state.get(&child) {
                 if self.has_local_edits(&child)? {
                     push_path(&mut plan.changed, child);
                 } else {
-                    plan.links.push(Link { item: lf.item.clone(), version: lf.version.clone(), kind });
+                    push_times(&mut plan.links, Link { item: lf.item.clone(), version: lf.version.clone(), kind }, n);
                 }
                 continue;
             }
             if let Some(item) = self.server.find(&child)? {
                 match self.local_sha(&child)? {
                     Some(sha) if sha == item.current.sha256 => {
-                        plan.links.push(Link { item: item.id.clone(), version: item.current.id.clone(), kind });
+                        push_times(&mut plan.links, Link { item: item.id.clone(), version: item.current.id.clone(), kind }, n);
                     }
                     Some(_) => push_path(&mut plan.changed, child),
-                    None => plan.unresolved.push((Unresolved { name: text, kind }, MISSING_HERE.into())),
+                    None => push_times(&mut plan.unresolved, (Unresolved { name: text, kind }, MISSING_HERE.into()), n),
                 }
                 continue;
             }
             if !self.local_path(&child).is_file() {
-                plan.unresolved.push((Unresolved { name: text, kind }, MISSING_HERE.into()));
+                push_times(&mut plan.unresolved, (Unresolved { name: text, kind }, MISSING_HERE.into()), n);
                 continue;
             }
             if self.ensure_not_open(&child).is_err() {
                 push_path(&mut plan.open, child.clone());
             }
-            // One file, one add: a drawing's link becomes a model's when another link names it as one.
+            // One file, one add, with one kind for each use. The kinds are sorted at the collapse.
             match plan.to_add.iter_mut().find(|(p, _, _)| p.key() == child.key()) {
-                Some((_, existing, _)) => {
-                    if *existing == LinkKind::Drawing {
-                        *existing = kind;
-                    }
+                Some((_, kinds, _)) => push_times(kinds, kind, n),
+                None => {
+                    let mut kinds = Vec::with_capacity(n);
+                    push_times(&mut kinds, kind, n);
+                    plan.to_add.push((child, kinds, text));
                 }
-                None => plan.to_add.push((child, kind, text)),
             }
         }
         Ok(plan)
@@ -236,14 +243,18 @@ impl Workspace<'_> {
         let mut links = plan.links;
         let mut unresolved = plan.unresolved;
         note.notes.extend(plan.notes);
-        for (child, kind, text) in plan.to_add {
+        for (child, kinds, text) in plan.to_add {
             if let Some(lf) = self.state.get(&child) {
-                links.push(Link { item: lf.item.clone(), version: lf.version.clone(), kind });
+                for kind in kinds {
+                    links.push(Link { item: lf.item.clone(), version: lf.version.clone(), kind });
+                }
                 continue;
             }
             match self.add_inner(&child, adding) {
                 Ok(added) => {
-                    links.push(Link { item: added.item.id.clone(), version: added.item.current.id.clone(), kind });
+                    for kind in kinds {
+                        links.push(Link { item: added.item.id.clone(), version: added.item.current.id.clone(), kind });
+                    }
                     // What the linked file's own reference step found is said with its name.
                     for (name, why) in &added.references.unresolved {
                         note.notes.push(format!("{child} links {name}, which is not in the PDM ({why})."));
@@ -258,13 +269,18 @@ impl Workspace<'_> {
                     if let WorkspaceError::AfterAdding { added, .. } = &e {
                         note.added.extend(added.iter().cloned());
                     }
-                    unresolved.push((Unresolved { name: text, kind }, format!("not added: {e}")));
+                    for kind in kinds {
+                        unresolved.push((Unresolved { name: text.clone(), kind }, format!("not added: {e}")));
+                    }
                 }
             }
         }
+        // The raw uses go to the HTTP step, which counts them. Each name is said once to the user.
         let mut names = Vec::new();
         for (entry, why) in unresolved {
-            note.unresolved.push((entry.name.clone(), why));
+            if !note.unresolved.iter().any(|(name, old)| *name == entry.name && *old == why) {
+                note.unresolved.push((entry.name.clone(), why));
+            }
             if entry.name.len() > MAX_UNRESOLVED_NAME || entry.name.chars().any(char::is_control) {
                 note.notes.push(format!("{}: the name is too long or has a control character, so the server does not get it.", entry.name));
             } else {
@@ -272,14 +288,11 @@ impl Workspace<'_> {
             }
         }
         let uses = Uses {
-            links: collapse_links(&links).into_iter().map(|(link, _)| link).collect(),
-            unresolved: if self.server.keeps_unresolved() {
-                collapse_unresolved(&names).into_iter().map(|(entry, _)| entry).collect()
-            } else {
-                Vec::new()
-            },
+            links,
+            unresolved: if self.server.keeps_unresolved() { names } else { Vec::new() },
         };
-        if uses.len() > MAX_REFERENCES {
+        // The limit counts distinct targets: a file used twice is one reference.
+        if collapse_links(&uses.links).len() + collapse_unresolved(&uses.unresolved).len() > MAX_REFERENCES {
             note.notes.push(format!("The design links more than {MAX_REFERENCES} files, so the new version has no references."));
             return Uses::default();
         }

@@ -1456,14 +1456,17 @@ fn host_of_address(base: &str) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
+/// The most occurrences the server takes for one reference.
+const MAX_OCCURRENCES: u32 = 1_000_000;
+
 /// Version references as the server takes them: each version once, with its occurrences and kind.
 fn references_json(links: &[(Link, u32)]) -> Value {
-    Value::Array(links.iter().map(|(l, n)| json!({ "version_id": l.version, "occurrences": n, "kind": l.kind.as_str() })).collect())
+    Value::Array(links.iter().map(|(l, n)| json!({ "version_id": l.version, "occurrences": (*n).min(MAX_OCCURRENCES), "kind": l.kind.as_str() })).collect())
 }
 
 /// Unresolved references as the server takes them: each name once, with its occurrences and kind.
 fn unresolved_json(list: &[(Unresolved, u32)]) -> Value {
-    Value::Array(list.iter().map(|(e, n)| json!({ "name": e.name, "occurrences": n, "kind": e.kind.as_str() })).collect())
+    Value::Array(list.iter().map(|(e, n)| json!({ "name": e.name, "occurrences": (*n).min(MAX_OCCURRENCES), "kind": e.kind.as_str() })).collect())
 }
 
 /// Upstream's limits for CAM records (FoundryPDM `pdm-db`): characters, not bytes.
@@ -1795,6 +1798,15 @@ mod tests {
             references_json(&collapse_links(&[l("a"), l("b"), l("a")])),
             json!([{ "version_id": "a", "occurrences": 2, "kind": "model" }, { "version_id": "b", "occurrences": 1, "kind": "model" }])
         );
+    }
+
+    #[test]
+    fn occurrences_stop_at_the_servers_limit() {
+        let l = Link { item: "i".into(), version: "a".into(), kind: LinkKind::Model };
+        let u = Unresolved { name: "x.dxf".into(), kind: LinkKind::Model };
+        assert_eq!(references_json(&[(l.clone(), 1_000_000)])[0]["occurrences"], json!(1_000_000));
+        assert_eq!(references_json(&[(l, 1_000_001)])[0]["occurrences"], json!(1_000_000));
+        assert_eq!(unresolved_json(&[(u, u32::MAX)])[0]["occurrences"], json!(1_000_000));
     }
 
     #[test]

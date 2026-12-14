@@ -13,7 +13,7 @@ use pdm_agent_core::lock::{LockConvention, LockInfo, LockState, now_secs};
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::props::{Conflict, Side};
 use pdm_agent_core::registry::Registry;
-use pdm_agent_core::server::{Holder, Link, LinkKind, MemoryServer, Server};
+use pdm_agent_core::server::{Holder, Link, LinkKind, MemoryServer, Server, Unresolved, collapse_links, collapse_unresolved};
 use pdm_agent_core::workspace::{CheckIn, CheckedIn, Workspace, WorkspaceError};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -31,11 +31,27 @@ impl DesignLinks for LkLinks {
 
     fn read(&self, bytes: &[u8]) -> Result<Vec<FileLink>, String> {
         let v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        let list = |key: &str| -> Vec<String> {
-            v.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+        // An entry is a path (one use), or an object with a path and a count.
+        let list = |key: &str| -> Vec<(String, u32)> {
+            v.get(key)
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| match x {
+                            Value::String(path) => Some((path.clone(), 1)),
+                            Value::Object(o) => {
+                                let path = o.get("path")?.as_str()?.to_string();
+                                let count = o.get("count").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
+                                Some((path, count))
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
         };
-        let mut out: Vec<FileLink> = list("links").into_iter().map(|path| FileLink { path, from_drawing: false }).collect();
-        out.extend(list("sources").into_iter().map(|path| FileLink { path, from_drawing: true }));
+        let mut out: Vec<FileLink> = list("links").into_iter().map(|(path, count)| FileLink { path, from_drawing: false, count }).collect();
+        out.extend(list("sources").into_iter().map(|(path, count)| FileLink { path, from_drawing: true, count }));
         Ok(out)
     }
 }
@@ -535,4 +551,42 @@ fn a_check_out_on_another_computer_brings_the_linked_files() {
     there.check_out(&p("Job/asm.lk")).unwrap();
     assert_eq!(std::fs::read(p("Job/plate.lk").to_local(other.path())).unwrap(), lk(&[], &[], "plate"));
     assert_eq!(std::fs::read(p("Lib/bolt.lk").to_local(other.path())).unwrap(), lk(&[], &[], "bolt"));
+}
+
+#[test]
+fn a_part_used_two_times_counts_two_and_a_drawing_adds_one() {
+    let lab = Lab::new();
+    let mut ws = lab.ws();
+    lab.write("Lib/bolt.lk", &lk(&[], &[], "bolt"));
+    lab.write("Job/asm.lk", &json!({ "links": [{ "path": "../Lib/bolt.lk", "count": 2 }], "sources": [], "body": "asm" }).to_string().into_bytes());
+    ws.add_noting(&p("Job/asm.lk")).unwrap();
+    let bolt = lab.item("Lib/bolt.lk");
+    let want = Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model };
+    let sent = lab.server.sent_uses().unwrap();
+    assert_eq!(sent.links.len(), 2);
+    assert_eq!(collapse_links(&sent.links), vec![(want.clone(), 2)]);
+
+    // Two string links and one drawing source of the bolt: three uses, and a part wins the kind.
+    lab.write("Job/asm2.lk", &lk(&["../Lib/bolt.lk", "../Lib/bolt.lk"], &["../Lib/bolt.lk"], "asm2"));
+    ws.add_noting(&p("Job/asm2.lk")).unwrap();
+    let sent = lab.server.sent_uses().unwrap();
+    assert_eq!(collapse_links(&sent.links), vec![(want.clone(), 3)]);
+
+    // A drawing alone: one use, and the drawing kind.
+    lab.write("Job/dwg.lk", &lk(&[], &["../Lib/bolt.lk"], "dwg"));
+    ws.add_noting(&p("Job/dwg.lk")).unwrap();
+    let sent = lab.server.sent_uses().unwrap();
+    assert_eq!(collapse_links(&sent.links), vec![(Link { kind: LinkKind::Drawing, ..want }, 1)]);
+}
+
+#[test]
+fn a_missing_file_used_two_times_is_one_name_with_two_uses() {
+    let lab = Lab::new();
+    let mut ws = lab.ws();
+    lab.write("Job/asm.lk", &json!({ "links": [{ "path": "none.lk", "count": 2 }], "sources": [], "body": "asm" }).to_string().into_bytes());
+    let added = ws.add_noting(&p("Job/asm.lk")).unwrap();
+    let sent = lab.server.sent_uses().unwrap();
+    assert_eq!(collapse_unresolved(&sent.unresolved), vec![(Unresolved { name: "none.lk".into(), kind: LinkKind::Model }, 2)]);
+    let lines = added.references.lines();
+    assert_eq!(lines.iter().filter(|l| l.contains("none.lk is not in the PDM")).count(), 1, "{lines:?}");
 }

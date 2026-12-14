@@ -3,12 +3,15 @@
 use crate::paths::ProjectPath;
 use std::path::{Component, Path, PathBuf};
 
-/// One link a file holds: the path as the file keeps it, and whether a drawing names it (a
-/// drawing's source) rather than a component.
+/// One link a file holds: the path as the file keeps it, whether a drawing names it (a
+/// drawing's source) rather than a component, and how many times the file uses it. A drawing's
+/// source counts once. A count of 0 counts as 1.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileLink {
     pub path: String,
     pub from_drawing: bool,
+    /// How many times the file uses the link (a component's placements). 0 counts as 1.
+    pub count: u32,
 }
 
 /// A connector that reads the links of its design files.

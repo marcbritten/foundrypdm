@@ -1,6 +1,11 @@
 //! The links in a SolidCraft design (`.sc`) and drawing (`.scdwg`): see `pdm_agent_core::links`.
 //!
-//! Checked against solidcraft-cli 0.58.0 and 0.59.0 (2026-12-11):
+//! The count of a link is the number of rows of the design's `occurrences` whose `component` is the
+//! link id: a part placed twice with "reuse" has one link and two rows. A linked design inside a
+//! local component counts once for each of its own rows. The placements of that component are not
+//! multiplied in.
+//!
+//! Checked against solidcraft-cli 0.58.0 and 0.59.0 (2026-12-11), and 0.62.0 (2026-12-14):
 //! - **Design:** `document.json` holds `links`, an object from a link id to a link with its `path`
 //!   (relative to the design's folder, `/`-separated). A design's drawings are `drawings/<id>.json`
 //!   entries of the ZIP, or the top-level `drawings` array of a plain JSON design. Each drawing
@@ -12,6 +17,7 @@
 use crate::stamp::{document_json, zip_entry, zip_names, MAX_DOCUMENT};
 use pdm_agent_core::links::{DesignLinks, FileLink};
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// The links a design or drawing file holds, from its bytes.
 pub fn read_file_links(bytes: &[u8]) -> Result<Vec<FileLink>, String> {
@@ -62,21 +68,39 @@ fn parse(name: &str, bytes: &[u8]) -> Result<Value, String> {
 }
 
 /// The component links of a design: the `links` object, in the order of its link ids as numbers.
-/// Ids that are not numbers come after the others, in text order.
+/// Ids that are not numbers come after the others, in text order. A link's count is the number of
+/// `occurrences` rows that place its component (the link id); with none, it is 1.
 fn links_of(v: &Value) -> Result<Vec<FileLink>, String> {
     let links = match v.get("links") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Object(m)) => m,
         Some(_) => return Err("its links isn't an object or null".into()),
     };
+    let placed = placements(v);
     let mut ids: Vec<(&String, &Value)> = links.iter().collect();
     ids.sort_by_key(|(id, _)| id_order(id));
     let mut out = Vec::with_capacity(ids.len());
     for (id, link) in ids {
         let path = link.get("path").and_then(Value::as_str).ok_or_else(|| format!("link {id} has no path text"))?;
-        out.push(FileLink { path: path.to_string(), from_drawing: false });
+        let count = id.parse::<u64>().ok().filter(|n| *n != 0).and_then(|n| placed.get(&n).copied()).unwrap_or(1);
+        out.push(FileLink { path: path.to_string(), from_drawing: false, count: count.max(1) });
     }
     Ok(out)
+}
+
+/// How many `occurrences` rows place each component number. A row with no number in `component`
+/// is left out, and so is a missing or non-array `occurrences`.
+fn placements(v: &Value) -> HashMap<u64, u32> {
+    let mut placed: HashMap<u64, u32> = HashMap::new();
+    if let Some(Value::Array(rows)) = v.get("occurrences") {
+        for row in rows {
+            if let Some(n) = row.get("component").and_then(Value::as_u64) {
+                let c = placed.entry(n).or_insert(0);
+                *c = c.saturating_add(1);
+            }
+        }
+    }
+    placed
 }
 
 /// Sorts link ids: numbers first, by value; then the rest, by text.
@@ -97,7 +121,7 @@ fn sources_of(v: &Value) -> Result<Vec<FileLink>, String> {
     Ok(sources
         .iter()
         .filter_map(|s| s.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()))
-        .map(|path| FileLink { path: path.to_string(), from_drawing: true })
+        .map(|path| FileLink { path: path.to_string(), from_drawing: true, count: 1 })
         .collect())
 }
 
@@ -136,7 +160,11 @@ mod tests {
     use crate::stamp::tests::zip;
 
     fn link(path: &str, from_drawing: bool) -> FileLink {
-        FileLink { path: path.into(), from_drawing }
+        FileLink { path: path.into(), from_drawing, count: 1 }
+    }
+
+    fn link_n(path: &str, count: u32) -> FileLink {
+        FileLink { path: path.into(), from_drawing: false, count }
     }
 
     fn assembly() -> Vec<u8> {
@@ -219,6 +247,46 @@ mod tests {
     fn the_extensions_are_lower_case_once_and_include_scdwg() {
         let links = SolidCraftLinks::new(vec!["SC".into(), "sc".into()]);
         assert_eq!(links.extensions(), vec!["sc".to_string(), "scdwg".to_string()]);
+    }
+
+    #[test]
+    fn a_part_placed_twice_with_reuse_counts_two() {
+        let doc = serde_json::json!({
+            "links": {"1": {"path": "bolt.sc"}},
+            "occurrences": [{"id": 2, "component": 1, "parent": 0}, {"id": 3, "component": 1, "parent": 0}],
+        });
+        assert_eq!(read_file_links(doc.to_string().as_bytes()).unwrap(), vec![link_n("bolt.sc", 2)]);
+    }
+
+    #[test]
+    fn two_links_to_one_part_give_two_entries_with_count_one() {
+        let doc = serde_json::json!({
+            "links": {"1": {"path": "bolt.sc"}, "4": {"path": "bolt.sc"}},
+            "occurrences": [{"id": 2, "component": 1}, {"id": 5, "component": 4}],
+        });
+        assert_eq!(read_file_links(doc.to_string().as_bytes()).unwrap(), vec![link_n("bolt.sc", 1), link_n("bolt.sc", 1)]);
+    }
+
+    #[test]
+    fn a_link_with_no_row_counts_one() {
+        let doc = serde_json::json!({"links": {"7": {"path": "nut.sc"}}, "occurrences": [{"id": 2, "component": 1}]});
+        assert_eq!(read_file_links(doc.to_string().as_bytes()).unwrap(), vec![link_n("nut.sc", 1)]);
+    }
+
+    #[test]
+    fn occurrences_that_are_not_an_array_count_one() {
+        let doc = serde_json::json!({"links": {"1": {"path": "bolt.sc"}}, "occurrences": {"component": 1}});
+        assert_eq!(read_file_links(doc.to_string().as_bytes()).unwrap(), vec![link_n("bolt.sc", 1)]);
+    }
+
+    #[test]
+    fn a_zip_design_with_reuse_counts_two() {
+        let doc = serde_json::json!({
+            "links": {"1": {"path": "bolt.sc"}},
+            "occurrences": [{"id": 2, "component": 1, "parent": 0}, {"id": 3, "component": 1, "parent": 0}],
+        });
+        let sc = zip(&[("document.json", doc.to_string().as_bytes(), true)]);
+        assert_eq!(read_file_links(&sc).unwrap(), vec![link_n("bolt.sc", 2)]);
     }
 
     /// Writes a small assembly with a drawing through the installed solidcraft-cli, and reads its

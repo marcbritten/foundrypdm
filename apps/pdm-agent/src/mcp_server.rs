@@ -1270,7 +1270,7 @@ mod tests {
         fn read(&self, bytes: &[u8]) -> Result<Vec<FileLink>, String> {
             let v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
             let links = v["links"].as_array().into_iter().flatten().filter_map(Value::as_str);
-            Ok(links.map(|path| FileLink { path: path.to_string(), from_drawing: false }).collect())
+            Ok(links.map(|path| FileLink { path: path.to_string(), from_drawing: false, count: 1 }).collect())
         }
     }
 
