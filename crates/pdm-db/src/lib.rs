@@ -13323,14 +13323,14 @@ mod tests {
         }
 
         // The migration keeps the current Dutchman channel: put a legacy
-        // channel row back, un-apply migration 60, and re-run the migrations.
+        // channel row back, un-apply migration 61, and re-run the migrations.
         sqlx::query(
             "INSERT INTO host_settings (key, value) VALUES ('dutchman_channel', to_jsonb('onshape-preview-2'::text))
              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
         )
         .execute(&pool)
         .await?;
-        sqlx::query("DELETE FROM schema_migrations WHERE version = 60")
+        sqlx::query("DELETE FROM schema_migrations WHERE version = 61")
             .execute(&pool)
             .await?;
         sqlx::query("DELETE FROM host_settings WHERE key LIKE 'tool.%'")
