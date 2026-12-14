@@ -274,6 +274,21 @@ async fn e2e_system_info_tool_settings() {
     let (s, v) = send(&c, Method::GET, "/settings/dutchman", &org_admin, None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["enabled"], json!(false), "everyone reads the new state: {v}");
+    // The old update-now endpoint refuses a tool that is off: it must not
+    // download it (the refusal happens before any download is attempted).
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        "/settings/dutchman/update",
+        &host,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "update with Install off: {v}");
+    assert!(
+        v.to_string().contains("turned off"),
+        "the refusal names why: {v}"
+    );
     let (s, v) = send(
         &c,
         Method::PUT,

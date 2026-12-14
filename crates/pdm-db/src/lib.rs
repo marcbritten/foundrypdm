@@ -1013,27 +1013,6 @@ pub async fn set_host_tool_setting(
     Ok(())
 }
 
-/// Pin a tool's version to the tag its installed build came from (best
-/// effort: the marker files the updaters write next to their installs, and
-/// the CAD CLI's `--version`). The legacy auto-update switch going off does
-/// this: the tool keeps the build it has instead of chasing a newer one.
-/// `None` when no installed tag could be read.
-pub async fn pin_tool_version_to_installed(
-    pool: &PgPool,
-    tool: ToolKey,
-) -> Result<Option<String>, PdmError> {
-    let Some(tag) = migrate::installed_tag_for(tool.key()).await else {
-        return Ok(None);
-    };
-    let mut setting = host_tool_setting(pool, tool).await?;
-    if setting.version == tag {
-        return Ok(Some(tag));
-    }
-    setting.version = tag;
-    set_host_tool_setting(pool, tool, &setting).await?;
-    Ok(Some(setting.version))
-}
-
 /// Apply the image's tool exclusions once per database: tools the image was
 /// built without start off. The image records them in `PDM_IMAGE_EXCLUDED_TOOLS`
 /// (a comma-separated list of API names) or in `/etc/pdm/excluded-tools` (one
@@ -13323,14 +13302,14 @@ mod tests {
         }
 
         // The migration keeps the current Dutchman channel: put a legacy
-        // channel row back, un-apply migration 61, and re-run the migrations.
+        // channel row back, un-apply migration 62, and re-run the migrations.
         sqlx::query(
             "INSERT INTO host_settings (key, value) VALUES ('dutchman_channel', to_jsonb('onshape-preview-2'::text))
              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
         )
         .execute(&pool)
         .await?;
-        sqlx::query("DELETE FROM schema_migrations WHERE version = 61")
+        sqlx::query("DELETE FROM schema_migrations WHERE version = 62")
             .execute(&pool)
             .await?;
         sqlx::query("DELETE FROM host_settings WHERE key LIKE 'tool.%'")
@@ -13349,10 +13328,38 @@ mod tests {
             assert!(!s.repo.is_empty(), "{}", tool.api_name());
         }
 
-        // Cleanup: the record goes back to its migrated state.
+        // A tool whose legacy auto-update switch was off starts with the
+        // Install switch off (so the upgrade cannot switch downloads back on):
+        // turn the Craft switch off, re-run the migration, and check both the
+        // Craft editors and the tools whose switch stayed on.
+        set_host_auto_update(&pool, AutoUpdateTarget::Craft, false).await?;
+        sqlx::query("DELETE FROM schema_migrations WHERE version = 62")
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM host_settings WHERE key LIKE 'tool.%'")
+            .execute(&pool)
+            .await?;
+        migrate(&pool).await?;
+        for tool in [ToolKey::Pdfcraft, ToolKey::Cadcraft] {
+            let s = host_tool_setting(&pool, tool).await?;
+            assert!(!s.enabled, "{}: off with its switch", tool.api_name());
+        }
+        for tool in [ToolKey::CadCli, ToolKey::SolidcraftWeb, ToolKey::Dutchman] {
+            let s = host_tool_setting(&pool, tool).await?;
+            assert!(s.enabled, "{}: stays on", tool.api_name());
+        }
+
+        // Cleanup: the records and the switch go back to their migrated state.
         sqlx::query("DELETE FROM host_settings WHERE key = 'dutchman_channel'")
             .execute(&pool)
             .await?;
+        sqlx::query("DELETE FROM host_settings WHERE key = 'auto_update_craft'")
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM host_settings WHERE key LIKE 'tool.%'")
+            .execute(&pool)
+            .await?;
+        migrate(&pool).await?;
         Ok(())
     }
 

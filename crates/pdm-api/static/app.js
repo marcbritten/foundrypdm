@@ -7511,15 +7511,16 @@ function viewSystem(v){
       const toolControls = (key, tool, o, offNote) => {
         const lock = o.locked_by_env || {};
         const envOff = !!o.auto_update_env_off;
+        const envVar = o.update_env || "env";
         const versions = (o.versions || o.channels || []).map(c =>
           "<option value='" + esc(c.value) + "'" +
           (c.value === o.version ? " selected" : "") +
           ">" + esc(c.label || c.value) + "</option>").join("");
         return "<div class='row'><label for='" + key + "-install'><input type='checkbox' id='" + key +
-          "-install'" + (o.enabled !== false && !envOff ? " checked" : "") +
+          "-install'" + (o.enabled !== false ? " checked" : "") +
           (hostDis || (envOff ? " disabled" : "")) + "> Install</label>" +
-          (envOff ? "<span class='dim'> " + esc(o.update_env || "env") +
-            " forces this off for this deployment</span>" : "") + "</div>" +
+          (envOff ? "<span class='dim'> " + esc(envVar) +
+            " keeps this deployment from downloading the tool</span>" : "") + "</div>" +
           "<p class='dim'>" + esc(offNote) + "</p>" +
           "<div class='row'><label for='" + key + "-repo'>Repository</label>" +
           "<input id='" + key + "-repo' class='mono' style='width:220px' spellcheck='false' " +
@@ -7533,13 +7534,20 @@ function viewSystem(v){
               "<button id='" + key + "-repo-save' class='primary'>Save repository</button>"
             : "") +
           (lock.repo ? envNote(lock.repo) : "") + "</div>" +
+          "<p class='dim' style='color:var(--warn)'>The server downloads and runs binaries " +
+          "from this repository.</p>" +
           "<div class='row'><label for='" + key + "-version'>Version</label>" +
           "<select id='" + key + "-version'" +
           (lock.version ? " disabled title='" + esc(lock.version) + " locks the version'>" : hostDis) +
           ">" + versions + "</select>" +
           (lock.version ? envNote(lock.version) : "") + "</div>" +
           "<div class='row'><button id='" + key + "-install-btn' class='primary'" +
-          (o.enabled === false ? " disabled title='The Install switch is off'" : hostDis) +
+          (o.enabled === false
+            ? " disabled title='The Install switch is off'"
+            : envOff
+              ? " disabled title='" + esc(envVar) +
+                " keeps this deployment from downloading the tool'"
+              : hostDis) +
           ">Install now</button> " +
           "<button id='" + key + "-remove-btn'" + hostDis + ">Remove installed files</button></div>";
       };
@@ -7739,7 +7747,8 @@ function viewSystem(v){
         const remove = $(key + "-remove-btn");
         if (remove && !remove.disabled) remove.onclick = async () => {
           if (!confirm("Remove the installed " + tool + " files from this server? " +
-            "The tool stays installed-off until you install it again.")) return;
+            "The Install switch turns off, so the server will not download the tool again " +
+            "until you turn Install back on.")) return;
           remove.disabled = true;
           try {
             const r = await api("DELETE", "/settings/tools/" + tool + "/files");

@@ -148,6 +148,12 @@ test("a host admin sees everything and no 'can see' notes", async () => {
   // The version menu carries the server's list, the current version selected.
   assert.match(html, /<option value='latest' selected>Latest stable \(1\.0\)<\/option>/);
   assert.match(html, /<option value='v0\.9'>Pinned 0\.9<\/option>/);
+  // Every tool card warns that the server runs binaries from its repository.
+  assert.equal(
+    (html.match(/The server downloads and runs binaries from this repository\./g) || []).length,
+    5,
+    "one warning per tool card"
+  );
 });
 
 test("the page follows the server's answer, not the browser's idea of the role", async () => {
@@ -177,6 +183,42 @@ test("an env var locks its field and the panel names the variable", async () => 
   assert.ok(!html.includes("id='dm-repo-reset'"), "no repo reset under the lock");
   // The other tools keep their controls.
   assert.ok(html.includes("id='cli-repo-save'"), "CLI repo still saveable");
+});
+
+test("an env opt-out keeps the saved Install state visible and blocks the download", async () => {
+  const v = { innerHTML:"" }, els = {};
+  const tools = toolAnswers("host", false);
+  // The deployment opts the CAD CLI's downloads out (PDM_CLI_UPDATE=0); the
+  // saved record stays on.
+  tools["/settings/cad-cli"] = Object.assign({}, tools["/settings/cad-cli"], {
+    auto_update_env_off: true, update_env: "PDM_CLI_UPDATE",
+  });
+  const ctx = loadFunctions(["viewSystem", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime"], {
+    ME:{ host_admin:true, user:{ role:"admin", active:true } }, esc, toast(){},
+    confirm: () => true,
+    $:id => (els[id] = els[id] || {}),
+    api: async (method, url) => {
+      if (url === "/system-info") return answers.host;
+      if (tools[url]) return tools[url];
+      if (/\/settings\/tools\/[^/]+\/versions$/.test(url)) {
+        return { versions: [{ value: "latest", label: "Latest stable" }] };
+      }
+      return {};
+    },
+  });
+  ctx.viewSystem(v);
+  for (let i = 0; i < 20 && !v.innerHTML.includes("Counts"); i++) await new Promise(r => setImmediate(r));
+  const html = v.innerHTML;
+  // The Install switch shows the saved record (on) and the env var locks it …
+  assert.match(html, /id='cli-install'[^>]* checked[^>]* disabled/, "saved state, locked");
+  assert.match(html, /PDM_CLI_UPDATE keeps this deployment from downloading the tool/);
+  // … and "Install now" is disabled with the variable's name, as the server refuses it.
+  assert.match(
+    html,
+    /id='cli-install-btn'[^>]* disabled title='PDM_CLI_UPDATE keeps this deployment from downloading the tool'/
+  );
+  // The other tools keep their Install now buttons.
+  assert.match(html, /id='dm-install-btn' class='primary'>/, "other tools unaffected");
 });
 
 test("saving the repository sends the typed value and reloads the version menu", async () => {

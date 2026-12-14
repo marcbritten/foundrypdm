@@ -1473,6 +1473,7 @@ pub async fn update_cad_cli(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_host_admin(&authed)?;
     let setting = pdm_db::host_tool_setting(&state.pool, pdm_db::ToolKey::CadCli).await?;
+    refuse_tool_off(pdm_db::ToolKey::CadCli, &setting)?;
     let repo = tool_repo_in_effect(pdm_db::ToolKey::CadCli, &setting);
     let version = tool_version_in_effect(pdm_db::ToolKey::CadCli, &setting);
     let dest = std::env::var("PDM_SOLVECRAFT_CLI")
@@ -1647,6 +1648,7 @@ pub async fn update_dutchman(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_host_admin(&authed)?;
     let setting = pdm_db::host_tool_setting(&state.pool, pdm_db::ToolKey::Dutchman).await?;
+    refuse_tool_off(pdm_db::ToolKey::Dutchman, &setting)?;
     let repo = tool_repo_in_effect(pdm_db::ToolKey::Dutchman, &setting);
     let channel = tool_version_in_effect(pdm_db::ToolKey::Dutchman, &setting);
     let dest = std::path::PathBuf::from(pdm_update::dutchman_cli_path());
@@ -1843,6 +1845,7 @@ pub async fn update_artcraft(
     })?;
     let mut installed = Vec::new();
     let mut failed = Vec::new();
+    let mut skipped = Vec::new();
     for (app, dir) in dirs {
         let tool = match pdm_db::ToolKey::parse(&app) {
             Some(tool) => tool,
@@ -1852,6 +1855,12 @@ pub async fn update_artcraft(
             }
         };
         let setting = pdm_db::host_tool_setting(&state.pool, tool).await?;
+        // A tool the settings turn off, or the deployment opts out of, is not
+        // downloaded — the same refusal the "Install now" button gets.
+        if let Err(e) = refuse_tool_off(tool, &setting) {
+            skipped.push(serde_json::json!({ "app": app, "error": e.0.to_string() }));
+            continue;
+        }
         let repo = tool_repo_in_effect(tool, &setting);
         let version = tool_version_in_effect(tool, &setting);
         match pdm_update::apply_craft_editor_for(&app, &dir, &repo, &version).await {
@@ -1860,19 +1869,44 @@ pub async fn update_artcraft(
         }
     }
     if installed.is_empty() {
-        return Err(AppError(PdmError::Internal(
-            "no ArtCraft editor updated".into(),
-        )));
+        let why = if skipped.is_empty() {
+            "no ArtCraft editor updated".to_string()
+        } else {
+            format!(
+                "no ArtCraft editor updated: {}",
+                skipped
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{}: {}",
+                            s["app"].as_str().unwrap_or("?"),
+                            s["error"].as_str().unwrap_or("?")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
+        return Err(AppError(PdmError::Internal(why)));
     }
-    Ok(serde_json::json!({ "ok": true, "installed": installed, "failed": failed }).into())
+    Ok(serde_json::json!({
+        "ok": true,
+        "installed": installed,
+        "failed": failed,
+        "skipped": skipped,
+    })
+    .into())
 }
 
 /// PUT /settings/auto-update — the host-admin auto-update switch for one
 /// product ("cad-cli" | "solidcraft-web" | "dutchman" | "artcraft"). The
 /// System panel replaced this switch with the per-tool Install switch and
 /// version menu (PUT /settings/tools/{tool}); the switch stays for old
-/// clients: off pins the tool's version to the build it has (it keeps working,
-/// it just stops chasing newer releases), on follows `latest` again.
+/// clients: off turns the tool's Install switch off (it keeps working with the
+/// build it has, the server just never downloads or updates it), on turns it
+/// back on. The repo and the version are never touched here: turning the
+/// switch back on resumes the version the tool tracks (a Dutchman `nightly`
+/// stays `nightly`).
 #[derive(serde::Deserialize)]
 pub struct AutoUpdateReq {
     target: String,
@@ -1896,7 +1930,9 @@ pub async fn save_auto_update(
             )));
         }
     };
-    // The new model's records, kept in step with the legacy switch.
+    // The new model's records, kept in step with the legacy switch: the switch
+    // is the Install switch of every tool the target covers. The repo and the
+    // version stay as they are.
     let tools: &[pdm_db::ToolKey] = match target {
         pdm_db::AutoUpdateTarget::CadCli => &[pdm_db::ToolKey::CadCli],
         pdm_db::AutoUpdateTarget::SolidcraftWeb => &[pdm_db::ToolKey::SolidcraftWeb],
@@ -1905,21 +1941,22 @@ pub async fn save_auto_update(
             &[pdm_db::ToolKey::Pdfcraft, pdm_db::ToolKey::Cadcraft]
         }
     };
-    let mut pinned = Vec::new();
     for tool in tools {
         let tool = *tool;
-        if body.enabled {
-            let mut setting = pdm_db::host_tool_setting(&state.pool, tool).await?;
-            if setting.version != "latest" {
-                setting.version = "latest".to_string();
-                pdm_db::set_host_tool_setting(&state.pool, tool, &setting).await?;
-            }
-        } else if let Some(tag) = pdm_db::pin_tool_version_to_installed(&state.pool, tool).await? {
-            pinned.push(tag);
+        let mut setting = pdm_db::host_tool_setting(&state.pool, tool).await?;
+        if setting.enabled != body.enabled {
+            setting.enabled = body.enabled;
+            pdm_db::set_host_tool_setting(&state.pool, tool, &setting).await?;
         }
     }
     pdm_db::set_host_auto_update(&state.pool, target, body.enabled).await?;
-    Ok(serde_json::json!({ "ok": true, "target": body.target, "enabled": body.enabled, "pinned": pinned }).into())
+    Ok(serde_json::json!({
+        "ok": true,
+        "target": body.target,
+        "enabled": body.enabled,
+        "pinned": [],
+    })
+    .into())
 }
 
 // ── Tool install settings (Settings › System) ────────────────────────────
@@ -2015,6 +2052,26 @@ fn tool_setting_json(
     map
 }
 
+/// The version menu with the current version included: a pin the repo's
+/// recent-tags list does not show (an older tag, or one written without the
+/// repo's leading `v`) stays visible and selected instead of the menu
+/// silently reading `latest`.
+fn ensure_current_version(
+    mut options: Vec<(String, String)>,
+    version: &str,
+) -> Vec<(String, String)> {
+    if !options.iter().any(|(value, _)| value == version) {
+        options.insert(
+            0,
+            (
+                version.to_string(),
+                format!("{version} (current)"),
+            ),
+        );
+    }
+    options
+}
+
 /// The version menu of a tool's repo for the answer: the host admin's pick
 /// list (`latest`, `nightly`, recent tags), or the current version alone for
 /// everyone else (the list goes to GitHub; only the picker needs it).
@@ -2035,7 +2092,7 @@ async fn tool_versions_json(
             ])
         },
         |opts| {
-            serde_json::json!(opts
+            serde_json::json!(ensure_current_version(opts, version)
                 .into_iter()
                 .map(|(value, label)| serde_json::json!({ "value": value, "label": label }))
                 .collect::<Vec<_>>())
@@ -2139,6 +2196,27 @@ fn update_env_gate(tool: pdm_db::ToolKey) -> Result<(), &'static str> {
     }
 }
 
+/// Refuse a download of a tool the settings turn off or the deployment's env
+/// var opts out of, with the same answer the "Install now" button gets: every
+/// endpoint that pulls a release checks this first, so a tool that is off is
+/// never downloaded — not by the loops, not by a settings change, and not by
+/// the old update-now endpoints.
+fn refuse_tool_off(tool: pdm_db::ToolKey, setting: &pdm_db::ToolSetting) -> Result<(), AppError> {
+    if !setting.enabled {
+        return Err(AppError(PdmError::BadRequest(format!(
+            "{} is turned off in Settings › System — turn Install on first",
+            tool.api_name()
+        ))));
+    }
+    if let Err(env) = update_env_gate(tool) {
+        return Err(AppError(PdmError::BadRequest(format!(
+            "{env}=0 keeps this deployment from downloading {}",
+            tool.api_name()
+        ))));
+    }
+    Ok(())
+}
+
 /// GET /settings/tools/{tool}/versions — the version menu for a tool's repo:
 /// `latest`, `nightly` where the repo publishes one, and the recent release
 /// tags, each checked to carry the asset the tool needs for this platform and
@@ -2154,8 +2232,10 @@ pub async fn tool_versions_menu(
         .ok_or_else(|| AppError(PdmError::BadRequest("unknown tool".into())))?;
     let setting = pdm_db::host_tool_setting(&state.pool, tool).await?;
     let repo = tool_repo_in_effect(tool, &setting);
+    let version = tool_version_in_effect(tool, &setting);
     let versions = pdm_update::tool_versions(tool.api_name(), &repo)
         .await
+        .map(|opts| ensure_current_version(opts, &version))
         .map_err(|e| AppError(PdmError::BadRequest(e.to_string())))?;
     Ok(serde_json::json!({
         "tool": tool.api_name(),
@@ -2276,18 +2356,7 @@ pub async fn install_tool_now(
     let tool = pdm_db::ToolKey::parse(&tool)
         .ok_or_else(|| AppError(PdmError::BadRequest("unknown tool".into())))?;
     let setting = pdm_db::host_tool_setting(&state.pool, tool).await?;
-    if !setting.enabled {
-        return Err(AppError(PdmError::BadRequest(format!(
-            "{} is turned off in Settings › System — turn Install on first",
-            tool.api_name()
-        ))));
-    }
-    if let Err(env) = update_env_gate(tool) {
-        return Err(AppError(PdmError::BadRequest(format!(
-            "{env}=0 keeps this deployment from downloading {}",
-            tool.api_name()
-        ))));
-    }
+    refuse_tool_off(tool, &setting)?;
     let dest = tool_install_dir(tool).ok_or_else(|| {
         AppError(PdmError::BadRequest(
             "no install directory for this tool on this server (PDM_PORTAL_DIR)".into(),
@@ -2312,8 +2381,9 @@ pub async fn install_tool_now(
 
 /// DELETE /settings/tools/{tool}/files — remove the tool's installed files
 /// from this host (host admin; the System panel's "Remove installed files",
-/// behind a confirm dialog). Turning the tool on again installs the chosen
-/// version. Writes an audit row.
+/// behind a confirm dialog). The tool's Install switch turns off with the
+/// removal, so the hourly loop does not reinstall it: turning Install back on
+/// installs the chosen version. Writes an audit row.
 pub async fn remove_tool_files(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -2368,6 +2438,12 @@ pub async fn remove_tool_files(
         }
     };
     result?;
+    // The removal turns the tool off: with the files gone the hourly loop
+    // would otherwise reinstall it at the next check, and the confirm dialog
+    // promises the tool stays off until it is installed again.
+    let mut setting = pdm_db::host_tool_setting(&state.pool, tool).await?;
+    setting.enabled = false;
+    pdm_db::set_host_tool_setting(&state.pool, tool, &setting).await?;
     pdm_db::record_audit(
         &state.pool,
         authed.org_id,
@@ -2376,10 +2452,20 @@ pub async fn remove_tool_files(
         "host.tool_files_removed",
         "server",
         None,
-        Some(serde_json::json!({ "tool": tool.api_name(), "removed": removed })),
+        Some(serde_json::json!({
+            "tool": tool.api_name(),
+            "removed": removed,
+            "enabled": false,
+        })),
     )
     .await?;
-    Ok(serde_json::json!({ "ok": true, "tool": tool.api_name(), "removed": removed }).into())
+    Ok(serde_json::json!({
+        "ok": true,
+        "tool": tool.api_name(),
+        "removed": removed,
+        "enabled": false,
+    })
+    .into())
 }
 
 /// POST /settings/solidcraft-web/update — download the web build the settings
@@ -2396,6 +2482,7 @@ pub async fn update_solidcraft_web(
     })?;
     let setting =
         pdm_db::host_tool_setting(&state.pool, pdm_db::ToolKey::SolidcraftWeb).await?;
+    refuse_tool_off(pdm_db::ToolKey::SolidcraftWeb, &setting)?;
     let repo = tool_repo_in_effect(pdm_db::ToolKey::SolidcraftWeb, &setting);
     let version = tool_version_in_effect(pdm_db::ToolKey::SolidcraftWeb, &setting);
     let tag = pdm_update::apply_solidcraft_web_for(&dir, &repo, &version)
