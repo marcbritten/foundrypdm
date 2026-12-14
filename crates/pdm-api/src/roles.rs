@@ -218,6 +218,11 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/settings/solidcraft-web/update", Admin),
     ("POST", "/settings/artcraft/update", Admin),
     ("PUT", "/settings/auto-update", Admin),
+    // Per-tool install settings (Settings › System): server-wide, host admins only.
+    ("GET", "/settings/tools/{tool}/versions", Admin),
+    ("PUT", "/settings/tools/{tool}", Admin),
+    ("POST", "/settings/tools/{tool}/install", Admin),
+    ("DELETE", "/settings/tools/{tool}/files", Admin),
     ("PUT", "/settings/mail", Admin),
     ("POST", "/settings/mail/test", Admin),
     ("DELETE", "/settings/mail/oauth", Admin),

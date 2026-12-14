@@ -239,7 +239,7 @@ async fn pin_auto_update_off_tools(pool: &PgPool) {
 
 /// The tag of the installed build of one tool, best effort: the marker files
 /// the updaters write next to their installs, and the CAD CLI's `--version`.
-async fn installed_tag_for(tool_key: &str) -> Option<String> {
+pub(crate) async fn installed_tag_for(tool_key: &str) -> Option<String> {
     match tool_key {
         "tool.cad_cli" => installed_cad_cli_tag().await,
         "tool.solidcraft_web" => installed_solidcraft_web_tag(),

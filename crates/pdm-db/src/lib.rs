@@ -694,7 +694,6 @@ pub async fn set_worker_limits(
 // ── Server-wide settings (host_settings) ────────────────────────────────
 
 const HOST_GPU_POLICY: &str = "gpu_policy";
-const HOST_DUTCHMAN_CHANNEL: &str = "dutchman_channel";
 const HOST_WORKER_MAX_TASKS: &str = "worker_max_tasks";
 const HOST_WORKER_CPU_CORES: &str = "worker_cpu_cores";
 
@@ -721,24 +720,25 @@ async fn set_host_setting_str(pool: &PgPool, key: &str, value: &str) -> Result<(
     Ok(())
 }
 
-/// The server-wide Dutchman release channel (`None` until a host admin picks one). Every
-/// conversion uses the one installed binary, so the channel is not per organization.
+/// The server-wide Dutchman release channel (`None` until a host admin picks
+/// one). Every conversion uses the one installed binary, so the channel is not
+/// per organization. The channel lives in the Dutchman tool's settings record
+/// (`tool.dutchman`); a value that does not validate (only possible through a
+/// manual edit) reads as unset.
 pub async fn host_dutchman_channel(pool: &PgPool) -> Result<Option<String>, PdmError> {
-    // A value that does not validate (only possible through a manual edit) reads as unset.
-    Ok(get_host_setting_str(pool, HOST_DUTCHMAN_CHANNEL)
-        .await?
-        .map(|c| c.trim().to_string())
-        .filter(|c| {
-            pdm_core::DutchmanSettings {
-                channel: c.clone(),
-                ..Default::default()
-            }
-            .validate()
-            .is_ok()
-        }))
+    let setting = host_tool_setting(pool, ToolKey::Dutchman).await?;
+    Ok(Some(setting.version).filter(|c| {
+        pdm_core::DutchmanSettings {
+            channel: c.clone(),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok()
+    }))
 }
 
-/// Set the server-wide Dutchman release channel (validated; callers check for a host admin).
+/// Set the server-wide Dutchman release channel (validated; callers check for
+/// a host admin). It is the `version` of the Dutchman tool's settings record.
 pub async fn set_host_dutchman_channel(pool: &PgPool, channel: &str) -> Result<(), PdmError> {
     let channel = channel.trim();
     pdm_core::DutchmanSettings {
@@ -746,7 +746,9 @@ pub async fn set_host_dutchman_channel(pool: &PgPool, channel: &str) -> Result<(
         ..Default::default()
     }
     .validate()?;
-    set_host_setting_str(pool, HOST_DUTCHMAN_CHANNEL, channel).await
+    let mut setting = host_tool_setting(pool, ToolKey::Dutchman).await?;
+    setting.version = channel.to_string();
+    set_host_tool_setting(pool, ToolKey::Dutchman, &setting).await
 }
 
 // ── Server-wide auto-update switches (host_settings) ────────────────────
@@ -997,6 +999,64 @@ pub async fn set_host_tool_setting(
     .await
     .map_err(PdmError::Db)?;
     Ok(())
+}
+
+/// Pin a tool's version to the tag its installed build came from (best
+/// effort: the marker files the updaters write next to their installs, and
+/// the CAD CLI's `--version`). The legacy auto-update switch going off does
+/// this: the tool keeps the build it has instead of chasing a newer one.
+/// `None` when no installed tag could be read.
+pub async fn pin_tool_version_to_installed(
+    pool: &PgPool,
+    tool: ToolKey,
+) -> Result<Option<String>, PdmError> {
+    let Some(tag) = migrate::installed_tag_for(tool.key()).await else {
+        return Ok(None);
+    };
+    let mut setting = host_tool_setting(pool, tool).await?;
+    if setting.version == tag {
+        return Ok(Some(tag));
+    }
+    setting.version = tag;
+    set_host_tool_setting(pool, tool, &setting).await?;
+    Ok(Some(setting.version))
+}
+
+/// Apply the image's tool exclusions once per database: tools the image was
+/// built without (`PDM_IMAGE_EXCLUDED_TOOLS`, a comma-separated list of API
+/// names the Dockerfile sets when `WITH_DUTCHMAN=0`, `WITH_WEB_EDITORS=0` and
+/// friends leave them out) start off. A host admin can turn one back on later
+/// — it then downloads at runtime — and the flag makes the exclusion apply
+/// once, so a later re-enable survives restarts and image rebuilds.
+pub async fn apply_image_tool_exclusions(pool: &PgPool) -> Result<(), PdmError> {
+    let excluded = std::env::var("PDM_IMAGE_EXCLUDED_TOOLS").unwrap_or_default();
+    if excluded.trim().is_empty() {
+        return Ok(());
+    }
+    let applied: Option<bool> =
+        sqlx::query_scalar("SELECT value = 'true'::jsonb FROM host_settings WHERE key = $1")
+            .bind("image_tool_exclusions_applied")
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    if applied == Some(true) {
+        return Ok(());
+    }
+    for name in excluded.split(',') {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(tool) = ToolKey::parse(name) {
+            let mut setting = host_tool_setting(pool, tool).await?;
+            setting.enabled = false;
+            set_host_tool_setting(pool, tool, &setting).await?;
+            tracing::info!(tool = tool.api_name(), "the image was built without this tool: it starts off");
+        } else {
+            tracing::debug!(name, "PDM_IMAGE_EXCLUDED_TOOLS names an unknown tool");
+        }
+    }
+    set_host_setting_bool(pool, "image_tool_exclusions_applied", true).await
 }
 
 /// Set a boolean flag in the org's `settings` JSONB. It is stored as a JSON boolean, which
@@ -13146,10 +13206,11 @@ mod tests {
                 .await
                 .is_err()
         );
+        // The channel is the Dutchman tool's settings record: put it back.
         match old_channel {
             Some(c) => set_host_dutchman_channel(&pool, &c).await?,
             None => {
-                sqlx::query("DELETE FROM host_settings WHERE key = 'dutchman_channel'")
+                sqlx::query("DELETE FROM host_settings WHERE key = 'tool.dutchman'")
                     .execute(&pool)
                     .await?;
             }
@@ -13158,6 +13219,117 @@ mod tests {
 
         sqlx::query("DELETE FROM organizations WHERE id = ANY($1)")
             .bind(vec![a.id, b.id])
+            .execute(&pool)
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn tool_settings_round_trip_validation_and_migration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+
+        // With no record: what the server did before the settings existed.
+        let setting = host_tool_setting(&pool, ToolKey::Dutchman).await?;
+        assert!(setting.enabled);
+        assert_eq!(setting.repo, "dutchman-cad/dutchman");
+        assert_eq!(setting.version, "latest");
+
+        // Round-trip through the record; the Dutchman channel reads the same one.
+        let want = ToolSetting {
+            enabled: false,
+            repo: "fork/dutchman".into(),
+            version: "nightly".into(),
+        };
+        set_host_tool_setting(&pool, ToolKey::Dutchman, &want).await?;
+        assert_eq!(host_tool_setting(&pool, ToolKey::Dutchman).await?, want);
+        assert_eq!(host_dutchman_channel(&pool).await?.as_deref(), Some("nightly"));
+
+        // A repo that is not an owner/repo, and a version that is not a tag,
+        // are refused — and the record keeps its last valid values.
+        assert!(
+            set_host_tool_setting(
+                &pool,
+                ToolKey::Dutchman,
+                &ToolSetting {
+                    enabled: true,
+                    repo: "https://github.com/fork/dutchman".into(),
+                    version: "latest".into(),
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            set_host_tool_setting(
+                &pool,
+                ToolKey::Dutchman,
+                &ToolSetting {
+                    enabled: true,
+                    repo: "fork/dutchman".into(),
+                    version: "latest has spaces".into(),
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(host_tool_setting(&pool, ToolKey::Dutchman).await?, want);
+
+        // The field validation on its own.
+        for ok in ["owner/repo", "a_b.c/d-e.f", "o/r"] {
+            assert!(valid_tool_repo(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "owner",
+            "owner/repo/extra",
+            "owner/../repo",
+            " https://x/y ",
+            "ow ner/repo",
+        ] {
+            assert!(!valid_tool_repo(bad), "{bad}");
+        }
+        assert!(valid_tool_version("latest"));
+        assert!(valid_tool_version("nightly"));
+        assert!(valid_tool_version("v0.2.9"));
+        for bad in ["", "   ", "has space", "tab\there"] {
+            assert!(!valid_tool_version(bad), "{bad}");
+        }
+
+        // The migration keeps the current Dutchman channel: put a legacy
+        // channel row back, un-apply migration 60, and re-run the migrations.
+        sqlx::query(
+            "INSERT INTO host_settings (key, value) VALUES ('dutchman_channel', to_jsonb('onshape-preview-2'::text))
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("DELETE FROM schema_migrations WHERE version = 60")
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM host_settings WHERE key LIKE 'tool.%'")
+            .execute(&pool)
+            .await?;
+        migrate(&pool).await?;
+        assert_eq!(
+            host_dutchman_channel(&pool).await?.as_deref(),
+            Some("onshape-preview-2"),
+            "the migration moved the channel into the tool record"
+        );
+        // Every tool has its record after the migration.
+        for tool in ToolKey::ALL {
+            let s = host_tool_setting(&pool, tool).await?;
+            assert!(s.enabled, "{}", tool.api_name());
+            assert!(!s.repo.is_empty(), "{}", tool.api_name());
+        }
+
+        // Cleanup: the record goes back to its migrated state.
+        sqlx::query("DELETE FROM host_settings WHERE key = 'dutchman_channel'")
             .execute(&pool)
             .await?;
         Ok(())

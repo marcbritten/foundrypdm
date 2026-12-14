@@ -835,6 +835,10 @@ pub const DUTCHMAN_GITHUB: &str = "dutchman-cad/dutchman";
 /// upstream): `PDM_DUTCHMAN_REPO=owner/repo`. The image build (install-dutchman.sh)
 /// and the runtime updater read the same variable.
 pub const DUTCHMAN_REPO_ENV: &str = "PDM_DUTCHMAN_REPO";
+/// Overrides the release channel a host admin picked in the System panel for
+/// this deployment: `PDM_DUTCHMAN_CHANNEL=nightly` (or a tag). Read at boot;
+/// the saved setting applies where the variable is unset.
+pub const DUTCHMAN_CHANNEL_ENV: &str = "PDM_DUTCHMAN_CHANNEL";
 
 /// The release repo in effect: `PDM_DUTCHMAN_REPO` or the upstream default.
 pub fn dutchman_repo() -> String {

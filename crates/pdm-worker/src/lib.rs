@@ -717,6 +717,21 @@ struct CommittedFile {
     ext: String,
 }
 
+/// Whether the SolidCraft CAD CLI may run jobs on this server: the tool must
+/// be turned on in Settings › System (a host admin's Install switch). Off,
+/// the CLI jobs skip with a message, as they do when the CLI is not
+/// configured. A database hiccup reads as on: the configured-CLI check still
+/// applies, and one unreadable setting must not stop the jobs.
+async fn cad_cli_tool_enabled(pool: &PgPool) -> bool {
+    match pdm_db::host_tool_setting(pool, pdm_db::ToolKey::CadCli).await {
+        Ok(setting) => setting.enabled,
+        Err(e) => {
+            debug!(%e, "could not read the CAD CLI settings; running as if it is on");
+            true
+        }
+    }
+}
+
 async fn committed_file(pool: &PgPool, job: &Job) -> Result<CommittedFile, PdmError> {
     let Some(item_id) = item_id_from_job(job) else {
         // Jobs enqueued before item ids were recorded: the blob was written
@@ -769,6 +784,12 @@ async fn analyze_design(
             serde_json::json!({ "skipped": true, "reason": "solvecraft-cli not configured" }),
         );
     };
+    if !cad_cli_tool_enabled(pool).await {
+        return Ok(serde_json::json!({
+            "skipped": true,
+            "reason": "SolidCraft CLI is turned off in Settings › System"
+        }));
+    }
 
     // Measurements come from the CLI opening the file: only formats it opens
     // directly (not the convert-then-read B-rep set, not documents at all).
@@ -850,6 +871,13 @@ async fn generate_flat_pattern(
         );
         return Ok(());
     };
+    if !cad_cli_tool_enabled(pool).await {
+        debug!(
+            version = %version_id,
+            "sheet.flat-pattern skipped: SolidCraft CLI is turned off in Settings › System"
+        );
+        return Ok(());
+    }
     let source = pdm_db::version_source(pool, job.org_id, version_id)
         .await?
         .ok_or_else(|| PdmError::NotFound("source version".into()))?;
@@ -1986,6 +2014,13 @@ async fn render_preview(
         debug!(version = %version_id, "preview.render skipped: solvecraft-cli not configured");
         return Ok(None);
     };
+    if !cad_cli_tool_enabled(pool).await {
+        debug!(
+            version = %version_id,
+            "preview.render skipped: SolidCraft CLI is turned off in Settings › System"
+        );
+        return Ok(None);
+    }
 
     let version = pdm_db::get_version(pool, version_id)
         .await?
@@ -2301,6 +2336,13 @@ async fn convert_cad(
         debug!(version = %version_id, "cad.convert skipped: solvecraft-cli not configured");
         return Ok(None);
     };
+    if !cad_cli_tool_enabled(pool).await {
+        debug!(
+            version = %version_id,
+            "cad.convert skipped: SolidCraft CLI is turned off in Settings › System"
+        );
+        return Ok(None);
+    }
 
     let version = pdm_db::get_version(pool, version_id)
         .await?
@@ -2410,23 +2452,39 @@ async fn convert_to_solidcraft(
                 .dutchman_cli
                 .clone()
                 .unwrap_or_else(pdm_update::dutchman_cli_path);
-            // No binary, or the wrong release channel: pull what the org's
-            // settings reference before converting. Updates are off when
-            // PDM_DUTCHMAN_UPDATE=0 or the System panel's host-admin switch is
-            // off (either keeps the fallback below).
-            let updates_enabled = !pdm_update::dutchman_update_disabled()
-                && pdm_db::host_auto_update_enabled(pool, pdm_db::AutoUpdateTarget::Dutchman)
-                    .await?;
+            // The server's settings name the release repo and version; a tool
+            // turned off in Settings › System refuses the conversion.
+            let tool = pdm_db::host_tool_setting(pool, pdm_db::ToolKey::Dutchman).await?;
+            if !tool.enabled {
+                return Err(PdmError::BadRequest(
+                    "Dutchman is turned off in Settings › System — the conversion needs it"
+                        .into(),
+                ));
+            }
+            let repo = pdm_update::repo_in_effect(
+                std::env::var(pdm_update::DUTCHMAN_REPO_ENV).ok().as_deref(),
+                &tool.repo,
+                pdm_update::DUTCHMAN_GITHUB,
+            );
+            let channel = pdm_update::version_in_effect(
+                std::env::var(pdm_update::DUTCHMAN_CHANNEL_ENV).ok().as_deref(),
+                &tool.version,
+            );
+            // No binary, or the wrong release: pull what the settings reference
+            // before converting. Pulling is off when PDM_DUTCHMAN_UPDATE=0
+            // (that keeps the fallback below).
+            let updates_enabled = !pdm_update::dutchman_update_disabled();
             let _ = pdm_db::set_job_progress(pool, job.id, 20, "Checking Dutchman release").await;
             if updates_enabled {
-                match pdm_update::ensure_dutchman_for(
+                match pdm_update::ensure_dutchman_for_repo(
                     std::path::Path::new(&dutchman),
-                    &settings.channel,
+                    &repo,
+                    &channel,
                 )
                 .await
                 {
                     Ok(Some(tag)) => {
-                        info!(channel = %settings.channel, tag = %tag, "pulled the referenced Dutchman release for conversion");
+                        info!(channel = %channel, tag = %tag, "pulled the referenced Dutchman release for conversion");
                     }
                     Ok(None) => {}
                     Err(e) => debug!(%e, "Dutchman release pull failed"),
@@ -2439,6 +2497,7 @@ async fn convert_to_solidcraft(
                 let _ = pdm_db::set_job_progress(pool, job.id, 30, "Decoding with Dutchman").await;
                 run_dutchman(cfg, &dutchman, &input, &output, &settings, cancel).await?;
             } else if let Some(cli) = cfg.solve_cli.as_deref()
+                && cad_cli_tool_enabled(pool).await
                 && pdm_core::CAD_CONVERT_EXTS.contains(&file.ext.as_str())
             {
                 warn!(
@@ -2605,20 +2664,35 @@ async fn onshape_import(
         .dutchman_cli
         .clone()
         .unwrap_or_else(pdm_update::dutchman_cli_path);
-    let updates_enabled = !pdm_update::dutchman_update_disabled()
-        && pdm_db::host_auto_update_enabled(pool, pdm_db::AutoUpdateTarget::Dutchman)
-            .await?;
+    // The server's settings name the release repo and version; a tool turned
+    // off in Settings › System refuses the import.
+    let tool = pdm_db::host_tool_setting(pool, pdm_db::ToolKey::Dutchman).await?;
+    if !tool.enabled {
+        return Err(PdmError::BadRequest(
+            "Dutchman is turned off in Settings › System — the Onshape bundle import needs it"
+                .into(),
+        ));
+    }
+    let repo = pdm_update::repo_in_effect(
+        std::env::var(pdm_update::DUTCHMAN_REPO_ENV).ok().as_deref(),
+        &tool.repo,
+        pdm_update::DUTCHMAN_GITHUB,
+    );
+    let channel = pdm_update::version_in_effect(
+        std::env::var(pdm_update::DUTCHMAN_CHANNEL_ENV).ok().as_deref(),
+        &tool.version,
+    );
+    let updates_enabled = !pdm_update::dutchman_update_disabled();
     if updates_enabled {
-        match pdm_update::ensure_dutchman_for(std::path::Path::new(&dutchman), &settings.channel).await
+        match pdm_update::ensure_dutchman_for_repo(std::path::Path::new(&dutchman), &repo, &channel).await
         {
             Ok(Some(tag)) => {
-                info!(channel = %settings.channel, tag = %tag, "pulled the referenced Dutchman release for the Onshape import");
+                info!(channel = %channel, tag = %tag, "pulled the referenced Dutchman release for the Onshape import");
             }
             Ok(None) => {}
             Err(e) => {
                 return Err(PdmError::Internal(format!(
-                    "pulling Dutchman for channel {channel} failed: {e}",
-                    channel = settings.channel
+                    "pulling Dutchman for {channel} failed: {e}",
                 )));
             }
         }
