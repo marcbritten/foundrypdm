@@ -1,7 +1,7 @@
 //! The files a design links, sent as the references of each new version at add and check-in.
 
 use super::{Result, Workspace, WorkspaceError};
-use crate::links::{DesignLinks, LinkTarget, link_target};
+use crate::links::{DesignLinks, LinkTarget, link_target, real_target};
 use crate::paths::ProjectPath;
 use crate::server::{Link, LinkKind, MAX_REFERENCES, Unresolved, Uses, collapse_links, collapse_unresolved, unresolved_name_fault};
 use std::collections::BTreeSet;
@@ -186,7 +186,13 @@ impl Workspace<'_> {
             // Each use of the link is one entry, so a part placed twice counts twice.
             let n = link.count.max(1) as usize;
             let text = link.path;
-            let child = match link_target(&self.root, path, &text) {
+            // A path under the root may be a symlink or junction to a file outside it. The real
+            // file is checked before anything reads it.
+            let target = match link_target(&self.root, path, &text) {
+                LinkTarget::UnderRoot(child) => real_target(&self.root, child),
+                outside => outside,
+            };
+            let child = match target {
                 LinkTarget::Outside => {
                     push_times(&mut plan.unresolved, (Unresolved { name: text, kind }, "outside the PDM folder".into()), n);
                     continue;

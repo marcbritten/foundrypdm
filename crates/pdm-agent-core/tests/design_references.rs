@@ -622,3 +622,63 @@ fn a_missing_file_used_two_times_is_one_name_with_two_uses() {
     let lines = added.references.lines();
     assert_eq!(lines.iter().filter(|l| l.contains("none.lk is not in the PDM")).count(), 1, "{lines:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_that_points_outside_is_not_read_or_added() {
+    let lab = Lab::new();
+    let outside = tempfile::tempdir().unwrap();
+    let far = outside.path().join("far.lk");
+    std::fs::write(&far, lk(&[], &[], "far")).unwrap();
+    let ext = p("Job/ext.lk").to_local(lab.root.path());
+    std::fs::create_dir_all(ext.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&far, &ext).unwrap();
+    lab.write("Job/asm.lk", &lk(&["ext.lk"], &[], "asm"));
+
+    let mut ws = lab.ws();
+    let added = ws.add_noting(&p("Job/asm.lk")).unwrap();
+    assert!(lab.server.find(&p("Job/ext.lk")).unwrap().is_none());
+    let asm = lab.item("Job/asm.lk");
+    assert_eq!(asm.current.unresolved.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), vec!["ext.lk"]);
+    assert!(added.references.lines().iter().any(|l| l == "ext.lk is not in the PDM (outside the PDM folder)."));
+    assert_eq!(std::fs::read(&far).unwrap(), lk(&[], &[], "far"));
+    assert!(!std::fs::metadata(&far).unwrap().permissions().readonly());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_inside_the_root_links_the_real_file() {
+    let lab = Lab::new();
+    let mut ws = lab.ws();
+    lab.write("Lib/bolt.lk", &lk(&[], &[], "bolt"));
+    ws.add_noting(&p("Lib/bolt.lk")).unwrap();
+    let alias = p("Job/alias.lk").to_local(lab.root.path());
+    std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(p("Lib/bolt.lk").to_local(lab.root.path()), &alias).unwrap();
+    lab.write("Job/asm.lk", &lk(&["alias.lk"], &[], "asm"));
+
+    ws.add_noting(&p("Job/asm.lk")).unwrap();
+    let bolt = lab.item("Lib/bolt.lk");
+    let asm = lab.item("Job/asm.lk");
+    assert_eq!(asm.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model }]);
+    assert!(lab.server.find(&p("Job/alias.lk")).unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_symlink_that_points_outside_is_outside() {
+    let lab = Lab::new();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("far.lk"), lk(&[], &[], "far")).unwrap();
+    let ext = p("Job/ext").to_local(lab.root.path());
+    std::fs::create_dir_all(ext.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &ext).unwrap();
+    lab.write("Job/asm.lk", &lk(&["ext/far.lk"], &[], "asm"));
+
+    let mut ws = lab.ws();
+    let added = ws.add_noting(&p("Job/asm.lk")).unwrap();
+    let asm = lab.item("Job/asm.lk");
+    assert_eq!(asm.current.unresolved.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), vec!["ext/far.lk"]);
+    assert!(lab.server.find(&p("Job/ext/far.lk")).unwrap().is_none());
+    assert!(added.references.lines().iter().any(|l| l == "ext/far.lk is not in the PDM (outside the PDM folder)."));
+}

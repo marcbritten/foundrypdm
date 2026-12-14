@@ -96,6 +96,28 @@ fn relative_target(file: &ProjectPath, text: &str) -> LinkTarget {
     }
 }
 
+/// Where the file that `child` names really is, after every symlink and junction on the way.
+/// `link_target` checks the path text only, so a symlink under the root that points outside
+/// passes it. This check follows the link on disk. A symlink to another file under the root is
+/// `UnderRoot` with the real file's path, so the link is a link to that file. A missing file,
+/// or a dangling symlink, is `UnderRoot(child)` unchanged, so the rules for a missing file apply.
+/// On Windows `canonicalize` resolves junctions and gives `\\?\` paths for both the root and the
+/// file. `ProjectPath::from_local` compares those paths without the prefix.
+pub fn real_target(root: &Path, child: ProjectPath) -> LinkTarget {
+    let real = match std::fs::canonicalize(child.to_local(root)) {
+        Ok(real) => real,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LinkTarget::UnderRoot(child),
+        Err(_) => return LinkTarget::Outside,
+    };
+    let Ok(canonical_root) = std::fs::canonicalize(root) else {
+        return LinkTarget::Outside;
+    };
+    match ProjectPath::from_local(&canonical_root, &real) {
+        Some(p) => LinkTarget::UnderRoot(p),
+        None => LinkTarget::Outside,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -107,6 +129,84 @@ mod tests {
 
     fn under(s: &str) -> LinkTarget {
         LinkTarget::UnderRoot(pp(s))
+    }
+
+    /// Writes `bytes` at `rel` under `root`, making its folder.
+    fn put(root: &Path, rel: &str, bytes: &[u8]) {
+        let file = pp(rel).to_local(root);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, bytes).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_file_under_the_root_is_under_the_root() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "Job/plain.lk", b"x");
+        assert_eq!(real_target(root.path(), pp("Job/plain.lk")), under("Job/plain.lk"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_under_the_root_to_a_file_outside_is_outside() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        put(outside.path(), "far.lk", b"x");
+        let ext = pp("Job/ext.lk").to_local(root.path());
+        std::fs::create_dir_all(ext.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("far.lk"), &ext).unwrap();
+        assert_eq!(real_target(root.path(), pp("Job/ext.lk")), LinkTarget::Outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_under_the_root_to_a_file_under_the_root_is_the_real_file() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "Lib/bolt.lk", b"x");
+        let alias = pp("Job/alias.lk").to_local(root.path());
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(pp("Lib/bolt.lk").to_local(root.path()), &alias).unwrap();
+        assert_eq!(real_target(root.path(), pp("Job/alias.lk")), under("Lib/bolt.lk"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_through_a_folder_symlink_to_a_folder_outside_is_outside() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        put(outside.path(), "far.lk", b"x");
+        let ext = pp("Job/ext").to_local(root.path());
+        std::fs::create_dir_all(ext.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &ext).unwrap();
+        assert_eq!(real_target(root.path(), pp("Job/ext/far.lk")), LinkTarget::Outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_file_under_the_root_is_under_the_root_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(real_target(root.path(), pp("Job/none.lk")), under("Job/none.lk"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_under_the_root_is_under_the_root_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let dangling = pp("Job/dangling.lk").to_local(root.path());
+        std::fs::create_dir_all(dangling.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(root.path().join("nowhere.lk"), &dangling).unwrap();
+        assert_eq!(real_target(root.path(), pp("Job/dangling.lk")), under("Job/dangling.lk"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_reached_through_a_symlink_gives_the_same_project_path() {
+        let real = tempfile::tempdir().unwrap();
+        put(real.path(), "Job/plain.lk", b"x");
+        let holder = tempfile::tempdir().unwrap();
+        let link_root = holder.path().join("pdm");
+        std::os::unix::fs::symlink(real.path(), &link_root).unwrap();
+        assert_eq!(real_target(&link_root, pp("Job/plain.lk")), under("Job/plain.lk"));
     }
 
     #[test]
