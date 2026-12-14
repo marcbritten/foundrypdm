@@ -343,7 +343,8 @@ mod tests {
         );
         let asm_links = read_file_links(&std::fs::read(&asm).unwrap()).unwrap();
         eprintln!("asm.sc links: {asm_links:?}");
-        assert_eq!(asm_links, vec![link("plate.sc", false), link("../Lib/bolt.sc", false), link("../Lib/bolt.sc", true)]);
+        // Bolt2 reuses Bolt1's link: one link with two placements.
+        assert_eq!(asm_links, vec![link("plate.sc", false), link_n("../Lib/bolt.sc", 2), link("../Lib/bolt.sc", true)]);
         let dwg_links = read_file_links(&std::fs::read(&dwg).unwrap()).unwrap();
         eprintln!("plate.scdwg links: {dwg_links:?}");
         assert_eq!(dwg_links, vec![link("../plate.sc", true)]);
