@@ -132,6 +132,7 @@ mod tests {
     }
 
     /// Writes `bytes` at `rel` under `root`, making its folder.
+    #[cfg(unix)]
     fn put(root: &Path, rel: &str, bytes: &[u8]) {
         let file = pp(rel).to_local(root);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
