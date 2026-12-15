@@ -359,6 +359,18 @@ The NC programs, nests and production jobs that use a version of an item. The as
 
 Not: usage, references, used in.
 
+### Impact
+
+What an item affects before a rename, a move or a new version: the assemblies and drawings that use it, the manufacturing records and document parts that pin or link it, and the links held by name that the PDM cannot match to a version. The impact view also names the links the planned operation breaks: a new version leaves the users of the old version pointing at an older version, a move can leave the links held by name unresolvable, and a part-number rename breaks nothing, because references name versions and never part numbers. The portal shows it before the check-in, rename and move dialogs.
+
+Not: where used (the list itself), impact assessment.
+
+### Re-link
+
+Pointing the users of an item at one of its versions after a new version exists: each picked user gets a new revision of its own — the same bytes — whose references point at the new version. Versions never change, so a re-link never edits an old version; it makes the next one. The portal offers it after a check-in that moved the head, all at once, one by one, or picked with checkboxes. Checked-out, released and archived items are skipped, each with its reason.
+
+Not: revision, update, migrate.
+
 ## People and access
 
 ### User

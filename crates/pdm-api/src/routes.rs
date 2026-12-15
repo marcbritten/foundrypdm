@@ -288,6 +288,8 @@ pub struct ApprovalCreateReq {
 #[derive(Deserialize)]
 pub struct UpdateItemReq {
     pub description: Option<String>,
+    /// The new part number (a rename). Omitted: unchanged. Trimmed; blank refused.
+    pub part_number: Option<String>,
     pub folder_id: Option<Option<Uuid>>,
     pub owner_id: Option<Option<Uuid>>,
 }
@@ -449,7 +451,9 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "agent_jobs",
         "device_sign_in",
         "events_stream",
+        "item_impact",
         "item_paths",
+        "item_relink",
         "laser_nests",
         "lease_holders",
         "nc_programs",
@@ -5119,10 +5123,13 @@ pub async fn upload_version_thumbnail(
 
 // ── Item metadata update ────────────────────────────────────────────────
 
-/// PUT /items/{item_id} — update mutable metadata (description, folder, owner).
+/// PUT /items/{item_id} — update mutable metadata (description, part number, folder, owner).
 ///
 /// Editors and admins only: the route had no role check, which went unnoticed while its SQL
 /// failed every change; once it works, viewers must not move or reassign items.
+///
+/// A `part_number` renames the item (issue #184). References point at versions, not at the part
+/// number, so a rename keeps them intact; the audit row carries the old and the new number.
 pub async fn update_item(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -5132,16 +5139,34 @@ pub async fn update_item(
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
     let desc = body.description.as_deref();
+    let part_number = body.part_number.as_deref().map(str::trim);
+    if matches!(part_number, Some("")) {
+        return Err(AppError(PdmError::Validation(
+            "the part number cannot be empty".into(),
+        )));
+    }
+    // The route reads the item first: the audit row carries the number it replaces.
+    let before = owned_item(&state, org, item_id).await?;
     let item = pdm_db::update_item(
         &state.pool,
         item_id,
         org,
         desc,
+        part_number,
         body.folder_id,
         body.owner_id,
     )
     .await?;
 
+    let mut detail = serde_json::json!({
+        "description": desc,
+        "folder_id": body.folder_id,
+        "owner_id": body.owner_id,
+    });
+    if let Some(pn) = part_number {
+        detail["part_number"] = serde_json::json!(pn);
+        detail["previous_part_number"] = serde_json::json!(before.part_number);
+    }
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -5150,11 +5175,7 @@ pub async fn update_item(
         "item.updated",
         "item",
         Some(item_id),
-        Some(serde_json::json!({
-            "description": desc,
-            "folder_id": body.folder_id,
-            "owner_id": body.owner_id,
-        })),
+        Some(detail),
     )
     .await?;
 
@@ -5300,6 +5321,100 @@ pub async fn item_where_used(
         used.nc_programs.retain(|p| p.released);
     }
     Ok(serde_json::json!({ "where_used": used, "limit": pdm_db::WHERE_USED_LIMIT }).into())
+}
+
+/// Query of `GET /items/{item_id}/impact`: the optional `op` the breaks are reported for.
+#[derive(Deserialize)]
+pub struct ImpactQuery {
+    /// `rename`, `move` or `revise`. Without it the view carries no breaks.
+    pub op: Option<String>,
+}
+
+/// GET /items/{item_id}/impact?op=rename|move|revise — what the item affects (issue #184): the
+/// assemblies and drawings that use its versions, the NC programs, nests, production jobs and
+/// document parts that pin or link it, and the links held by name that a rename or a move can
+/// leave unresolvable. Any member who can open the item can read it; below editor, unreleased
+/// NC programs are left out, as in the where-used list.
+///
+/// With `?op=`, the answer also carries `breaks`: the links the operation breaks. `revise` lists
+/// the assemblies, NC programs and nests that pin the head version; `rename` breaks nothing (a
+/// part number is not a name a link is held by); `move` lists the links held by name. An unknown
+/// `op` answers `400`.
+pub async fn item_impact(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+    Query(q): Query<ImpactQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    owned_item(&state, org, item_id).await?;
+    let mut impact = pdm_db::item_impact(&state.pool, org, item_id).await?;
+    if !sees_unreleased(&authed) {
+        impact.nc_programs.retain(|p| p.released);
+    }
+    let mut body =
+        serde_json::json!({ "impact": impact, "limit": pdm_db::WHERE_USED_LIMIT });
+    if let Some(op_text) = q.op.as_deref() {
+        let op = pdm_db::ImpactOp::parse(op_text).ok_or_else(|| {
+            AppError(PdmError::BadRequest(
+                "op must be rename, move or revise".to_string(),
+            ))
+        })?;
+        // A revise compares the pinned versions with the seq of the item's head version.
+        let head_seq = if op == pdm_db::ImpactOp::Revise {
+            match pdm_db::get_file(&state.pool, item_id).await? {
+                Some(file) => pdm_db::get_head_version(&state.pool, file.id)
+                    .await?
+                    .map(|v| v.seq),
+                None => None,
+            }
+        } else {
+            None
+        };
+        body["breaks"] = serde_json::json!(pdm_db::impact_breaks(&impact, op, head_seq));
+    }
+    Ok(Json(body).into())
+}
+
+/// Body of `POST /items/{item_id}/relink`.
+#[derive(Deserialize)]
+pub struct RelinkReq {
+    /// The version of the item to point the users at. Defaults to the head version.
+    pub to_version_id: Option<Uuid>,
+    /// The items to re-link. Omitted: every user that qualifies. Given: exactly these, each
+    /// must be a user of the item, else the request is refused before anything is written.
+    pub item_ids: Option<Vec<Uuid>>,
+}
+
+/// POST /items/{item_id}/relink — point the users of the item at one of its versions (issue
+/// #184). Every item whose head version uses an older version of the item gets a new revision of
+/// its own (the same bytes) whose references point at `to_version_id` (the head by default).
+/// Items that are checked out, released, already up to date or archived are skipped, each with
+/// its reason; the answer names what was re-linked and what was not. Editors only.
+pub async fn relink_item(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+    Json(body): Json<RelinkReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_role(&authed, "editor")?.clone();
+    owned_item(&state, org, item_id).await?;
+    let outcome = pdm_db::relink_item(
+        &state.pool,
+        org,
+        user.id,
+        item_id,
+        body.to_version_id,
+        body.item_ids.as_deref(),
+    )
+    .await?;
+    Ok(serde_json::json!({
+        "target": outcome.target,
+        "relinked": outcome.relinked,
+        "skipped": outcome.skipped,
+    })
+    .into())
 }
 
 // ── Versions ────────────────────────────────────────────────────────────
@@ -12090,6 +12205,8 @@ pub fn api_router() -> Router<AppState> {
             get(download_revision_blob),
         )
         .route("/items/{item_id}/where-used", get(item_where_used))
+        .route("/items/{item_id}/impact", get(item_impact))
+        .route("/items/{item_id}/relink", post(relink_item))
         .route(
             "/items/{item_id}/documents",
             get(list_item_documents).post(create_item_document),
@@ -12432,6 +12549,15 @@ mod tests {
     fn capability_features_lists_unresolved_references() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"unresolved_references"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_item_impact_and_item_relink() {
+        for company in [false, true] {
+            let features = super::capability_features(company);
+            assert!(features.contains(&"item_impact"), "{features:?}");
+            assert!(features.contains(&"item_relink"), "{features:?}");
         }
     }
 

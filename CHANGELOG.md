@@ -5,6 +5,23 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Added
+- **Where-used: the impact view and the re-link** (issue #184). Before a rename, a move or a new
+  version, `GET /items/{id}/impact?op=rename|move|revise` shows what the item affects: the assemblies
+  and drawings that use it (each with the version it pins, its kind, its occurrences, and whether the
+  using item is released or checked out), the NC programs, nests, production jobs and document parts
+  that pin or link it, and the links held by name that the PDM cannot match to a version. With `?op=`,
+  the answer also carries `breaks`: the links the operation breaks — a new version leaves the
+  assemblies, NC programs and nests that pin the head pointing at an older version; a move can leave
+  the links held by name unresolvable; a part-number rename breaks nothing, because references point
+  at versions, not at names. After a new version, `POST /items/{id}/relink` points the users at the
+  new version — all at once, one by one, or picked with checkboxes: each picked user gets a new
+  revision of its own (the same bytes) whose references point at the new version; versions never
+  change, so the re-link never edits an old version. Checked-out, released, archived and up-to-date
+  users are skipped, each with its reason, and a target older than a pinned version is refused a
+  re-link. `PUT /items/{id}` with `part_number` renames the item: the references stay intact, the
+  audit row carries the old and the new number, and a duplicate or a blank number is refused. The
+  portal shows the impact list before the check-in, rename and move dialogs, and offers the re-link
+  after a check-in that moved the head. The capabilities `item_impact` and `item_relink` are listed.
 - **Part documents: owned files and shared documents, pinned at release** (issue #83; migration 0061
   adds `items.document_of`, `document_links`, `release_documents` and
   `approval_requests.release_documents`). A part's documents come in two
