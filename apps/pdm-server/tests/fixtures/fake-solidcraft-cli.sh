@@ -8,7 +8,7 @@
 #
 # What it answers:
 # - `run <in> --save <out>` (the STEP restatement): placeholder design bytes.
-# - `eval <script> --in <design>` (the worker's probes): the sheet-metal probe
+# - `run <script> --in <design> --results` (the worker's probes): the sheet-metal probe
 #   fails like a restated design ("no sheet metal body"), while the measure and
 #   face probes name one body with a flat +Z top face.
 # - `run <script> --in <design>` (the export): writes the fixture flat pattern
@@ -27,23 +27,19 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$cmd" in
-  eval)
+  run)
     if [ -n "$script" ] && grep -q "sheet.flat_pattern" "$script" 2>/dev/null; then
       echo "error: there is no sheet metal body" >&2
       exit 1
     fi
     if [ -n "$script" ] && grep -q "inspect.measure" "$script" 2>/dev/null; then
-      echo '{"bodies":[{"name":"Panel","bbox":{"min":[0,0,0],"max":[150,100,19]}}],"body_count":1}'
+      echo '[{"bodies":[{"name":"Panel","bbox":{"min":[0,0,0],"max":[150,100,19]}}],"body_count":1}]'
       exit 0
     fi
     if [ -n "$script" ] && grep -q "model.faces" "$script" 2>/dev/null; then
       echo '[{"body":"Panel","faces":[{"surface_type":"plane","plane_normal":[0,0,1],"area":14242.9,"point":[10,10,19]}]}]'
       exit 0
     fi
-    echo '{}'
-    exit 0
-    ;;
-  run)
     if [ -n "$script" ] && grep -q "sheet.export_dxf" "$script" 2>/dev/null; then
       target=$(sed -n 's/.*"path":"\([^"]*\)".*/\1/p' "$script")
       [ -n "$target" ] || exit 2

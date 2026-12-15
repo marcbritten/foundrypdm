@@ -4487,7 +4487,7 @@ pub async fn request_solidcraft_conversion(
             "SolidCraft conversion is not configured (no CAD CLI, and Dutchman updates are disabled)".into(),
         )));
     }
-    pdm_db::queue_solidcraft_conversion(&state.pool, authed.org_id, version_id, &source, false)
+    pdm_db::queue_solidcraft_conversion(&state.pool, authed.org_id, version_id, &source)
         .await?;
     pdm_db::record_audit(
         &state.pool,
@@ -11062,31 +11062,40 @@ async fn resolve_part_source(
         .ok_or_else(|| AppError(PdmError::NotFound(format!("item {}", req.item_id))))?;
     let spec = pdm_db::get_item_sheet_metal(&state.pool, org, req.item_id).await?;
 
-    // 1. An explicit version, or the newest artifact, or the legacy pointer.
+    // Router parts follow the head by default even while its DXF is pending.
+    let selected_version = match req.file_version_id {
+        None if pdm_db::is_onshape_router_part(&state.pool, org, req.item_id).await? => {
+            let file = pdm_db::get_file(&state.pool, req.item_id).await?
+                .ok_or_else(|| AppError(PdmError::Validation("item has no file".into())))?;
+            let head = pdm_db::get_head_version(&state.pool, file.id).await?
+                .ok_or_else(|| AppError(PdmError::Validation("item has no version".into())))?;
+            Some(head.id)
+        }
+        explicit => explicit,
+    };
+    // An explicit version, the newest artifact, or the legacy pointer.
     let (version_id, dxf_sha, dxf_size, unit, artifact_id): (
         Uuid,
         String,
         i64,
         String,
         Option<Uuid>,
-    ) = if let Some(v) = req.file_version_id {
+    ) = if let Some(v) = selected_version {
         // The version must be one of this item's (and so this organization's).
-        if pdm_db::version_source(&state.pool, org, v)
+        let source = pdm_db::version_source(&state.pool, org, v)
             .await?
-            .is_none_or(|s| s.item_id != req.item_id)
-        {
-            return Err(AppError(PdmError::NotFound(format!("version {v}"))));
-        }
-        let version = pdm_db::get_version(&state.pool, v)
-            .await?
+            .filter(|source| source.item_id == req.item_id)
             .ok_or_else(|| AppError(PdmError::NotFound(format!("version {v}"))))?;
         // Prefer a revision-bound artifact for this version.
         if let Some(art) =
             pdm_db::latest_flat_pattern_artifact(&state.pool, org, req.item_id, v).await?
         {
             (v, art.sha256, art.size_bytes, art.unit, Some(art.id))
-        } else if is_dxf_filename(&item_filename(&state.pool, version.file_id).await) {
+        } else if is_dxf_filename(&source.filename) {
             // The version itself is a DXF.
+            let version = pdm_db::get_version(&state.pool, v)
+                .await?
+                .ok_or_else(|| AppError(PdmError::NotFound(format!("version {v}"))))?;
             let blob = pdm_db::get_blob_by_id(&state.pool, version.blob_id)
                 .await?
                 .ok_or_else(|| AppError(PdmError::Validation("version has no blob".into())))?;
@@ -11260,15 +11269,6 @@ fn corner_value(v: &Option<String>) -> String {
         Some("upper_right") | Some("top_right") => "upper_right".into(),
         _ => "lower_left".into(),
     }
-}
-
-async fn item_filename(pool: &sqlx::PgPool, file_id: Uuid) -> String {
-    pdm_db::get_file_by_id(pool, file_id)
-        .await
-        .ok()
-        .flatten()
-        .map(|f| f.filename)
-        .unwrap_or_default()
 }
 
 /// The item's head version, if its file is a DXF flat pattern.

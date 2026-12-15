@@ -95,9 +95,9 @@ Foundry PDM server. Dates are UTC.
   design. A restated design has no sheet-metal body, so the flat-pattern job now recognizes one
   first (`sheet.recognize`: the sheet's thickness from the geometry, the pockets and cut-outs
   from the model) before `sheet.export_dxf`; the DXF carries the router layers (`OUTLINE`,
-  `THROUGH`, `DEPTH_<mm>`) whatever the org's nest defaults say when the send asked for a router
-  part. The artifact records the generator and the Onshape document/element the DXF came from
-  (the version's commit message), and a newer Onshape send marks the nests that pinned the
+  `THROUGH`, `DEPTH_<mm>`) on router parts, including later flat-pattern regenerations. A router
+  send requires the SolidCraft CLI and always exports STEP. The artifact records its generator and source
+  Onshape document, workspace or version, and element. A newer send marks nests that pinned the
   superseded version stale. `POST /integrations/onshape/send` takes `router: true` and answers
   `flat_pattern_queued`.
 - **Quick preview in the vault browser.** An item's right-click and ⋮ menus (Items, Search and

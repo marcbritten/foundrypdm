@@ -7,16 +7,15 @@
 //!   PDM_E2E=1
 //!   PDM_E2E_BASE   (default http://127.0.0.1:8080)
 //!   PDM_E2E_ADMIN_TOKEN
-//!   The server started with PDM_SOLVECRAFT_CLI pointing at
-//!   `tests/fixtures/fake-solidcraft-cli.sh` (it answers the conversion and
-//!   the flat-pattern probes without a CAD kernel, writing a fixture flat
-//!   pattern with a 6.35 mm top pocket).
+//!   The server started with PDM_SOLVECRAFT_CLI pointing at SolidCraft CLI
+//!   (or tests/fixtures/fake-solidcraft-cli.sh for a kernel-free run)
+//!   and PDM_SPARROW_CLI pointing at a Sparrow executable.
 //!
 //! Run against a disposable server, never one people use: it creates a user,
 //! a project, an item and a nest.
 
-use axum::{Json, Router, routing::post};
 use axum::http::StatusCode as AxumStatusCode;
+use axum::{Json, Router, routing::post};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -82,9 +81,8 @@ async fn user_with_role(c: &Client, key: &str, role: &str) -> String {
     v["token"].as_str().expect("token").to_string()
 }
 
-/// Check in a minimal DXF so the item's head version is itself a flat pattern
-/// (the SolidCraft-style side of the mixed nest).
-async fn check_in_simple_dxf(c: &Client, token: &str, item: &str) {
+/// Check in a native 80 × 60 × 19 mm SolidCraft sheet-metal panel.
+async fn check_in_solidcraft_panel(c: &Client, token: &str, item: &str) {
     let (s, _) = send(
         c,
         Method::POST,
@@ -94,13 +92,12 @@ async fn check_in_simple_dxf(c: &Client, token: &str, item: &str) {
     )
     .await;
     assert!(s.is_success(), "checkout: {s}");
-    let dxf =
-        "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n0\nENDSEC\n0\nEOF\n";
+    let design = include_bytes!("fixtures/router-solidcraft-panel.sc");
     let r = c
         .put(format!("{}/blobs", base()))
         .bearer_auth(token)
         .header("Content-Type", "application/octet-stream")
-        .body(dxf.as_bytes().to_vec())
+        .body(design.as_slice())
         .send()
         .await
         .expect("PUT /blobs");
@@ -113,18 +110,25 @@ async fn check_in_simple_dxf(c: &Client, token: &str, item: &str) {
         token,
         Some(json!({
             "sha256": blob["blob"]["sha256"],
-            "filename": format!("part-{item}.dxf"),
+            "filename": format!("part-{item}.sc"),
         })),
     )
     .await;
     assert!(s.is_success(), "checkin: {s} {v}");
-    let _ = send(c, Method::DELETE, &format!("/items/{item}/checkout"), token, None).await;
+    let _ = send(
+        c,
+        Method::DELETE,
+        &format!("/items/{item}/checkout"),
+        token,
+        None,
+    )
+    .await;
 }
 
 /// The fake Onshape: one part, a STEP translation that is done at once, and
 /// the exported file. The translation request bodies are recorded for the test.
 async fn fake_onshape() -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
-    let step = b"ISO-10303-21; e2e router panel\nEND-ISO-10303-21;\n".to_vec();
+    let step = include_bytes!("fixtures/onshape-router-panel.step").as_slice();
     let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
 
     let app = Router::new().route(
@@ -151,10 +155,7 @@ async fn fake_onshape() -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<V
     // do not compete: axum matches the most specific path.
     let app = app.route(
         "/api/documents/d/{doc}/externaldata/{fid}",
-        axum::routing::get(move || {
-            let step = step.clone();
-            async move { (AxumStatusCode::OK, step) }
-        }),
+        axum::routing::get(move || async move { (AxumStatusCode::OK, step) }),
     );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -162,7 +163,9 @@ async fn fake_onshape() -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<V
         .expect("bind the fake Onshape");
     let address = listener.local_addr().expect("fake Onshape address");
     let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("fake Onshape server");
+        axum::serve(listener, app)
+            .await
+            .expect("fake Onshape server");
     });
     (format!("http://{address}"), server, seen)
 }
@@ -183,14 +186,7 @@ async fn wait_flat_pattern(c: &Client, token: &str, item: &str) -> String {
             return r.text().await.expect("flat pattern text");
         }
         if tokio::time::Instant::now() >= deadline {
-            let (s, v) = send(
-                c,
-                Method::GET,
-                "/jobs?limit=50",
-                &admin_token(),
-                None,
-            )
-            .await;
+            let (s, v) = send(c, Method::GET, "/jobs?limit=50", &admin_token(), None).await;
             let jobs = if s.is_success() {
                 v["jobs"]
                     .as_array()
@@ -220,6 +216,49 @@ async fn wait_flat_pattern(c: &Client, token: &str, item: &str) -> String {
             panic!("the flat pattern never arrived; background jobs: {jobs}");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+async fn check_router_sheet(c: &Client, token: &str, nest_id: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    loop {
+        let (status, body) = send(
+            c,
+            Method::GET,
+            &format!("/laser-nests/{nest_id}"),
+            token,
+            None,
+        )
+        .await;
+        assert!(status.is_success(), "nest detail: {status} {body}");
+        let nest = &body["detail"]["nest"];
+        match nest["status"].as_str() {
+            Some("completed") => break,
+            Some("failed" | "cancelled") => panic!("nest did not complete: {nest}"),
+            _ => assert!(
+                tokio::time::Instant::now() < deadline,
+                "nest timed out: {nest}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let response = c
+        .get(format!("{}/laser-nests/{nest_id}/sheets/0/dxf", base()))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("sheet DXF request");
+    assert!(
+        response.status().is_success(),
+        "sheet DXF: {}",
+        response.status()
+    );
+    let dxf = response.text().await.expect("sheet DXF text");
+    for layer in ["OUTLINE", "THROUGH", "DEPTH_6.35"] {
+        assert!(
+            dxf.lines().any(|line| line.trim() == layer),
+            "sheet missing {layer}"
+        );
     }
 }
 
@@ -273,10 +312,17 @@ async fn e2e_onshape_router_send_reaches_a_nest() {
         "workspace_id": ws_id,
         "element_id": el_id,
         "project_id": project,
-        "format": "STEP",
+        "format": "STL",
         "router": true
     });
-    let (s, v) = send(&c, Method::POST, "/integrations/onshape/send", &ed, Some(send_body)).await;
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        "/integrations/onshape/send",
+        &ed,
+        Some(send_body),
+    )
+    .await;
     assert!(s.is_success(), "router send: {s} {v}");
     assert_eq!(
         v["flat_pattern_queued"],
@@ -294,14 +340,47 @@ async fn e2e_onshape_router_send_reaches_a_nest() {
     // The chain finishes: a flat-pattern DXF with the router layers.
     let dxf = wait_flat_pattern(&c, &ed, &item).await;
     assert!(dxf.contains("OUTLINE"), "the outline layer: {dxf}");
-    assert!(dxf.contains("THROUGH"), "the cut-outs became THROUGH: {dxf}");
+    assert!(
+        dxf.contains("THROUGH"),
+        "the cut-outs became THROUGH: {dxf}"
+    );
     assert!(
         dxf.contains("DEPTH_6.35"),
         "the 19 − 12.65 pocket became DEPTH_6.35: {dxf}"
     );
-    assert!(!dxf.contains("POCKET_"), "no SolidCraft layer survives: {dxf}");
+    assert!(
+        !dxf.contains("POCKET_"),
+        "no SolidCraft layer survives: {dxf}"
+    );
 
-    // The nest panel's layer view agrees.
+    // Manual regeneration goes through a job without the send's router flag.
+    let (status, body) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{item}/flat-pattern/generate"),
+        &ed,
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "queue regeneration: {status} {body}");
+    let regeneration = body["job"]["id"].as_str().expect("regeneration job");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let (status, body) =
+            send(&c, Method::GET, &format!("/jobs/{regeneration}"), &ed, None).await;
+        assert!(status.is_success(), "regeneration job: {status} {body}");
+        match body["job"]["status"].as_str() {
+            Some("done") => break,
+            Some("failed" | "cancelled") => panic!("regeneration failed: {body}"),
+            _ => assert!(
+                tokio::time::Instant::now() < deadline,
+                "regeneration timed out: {body}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    // The regenerated DXF still uses router layers.
     let (s, v) = send(
         &c,
         Method::GET,
@@ -331,7 +410,14 @@ async fn e2e_onshape_router_send_reaches_a_nest() {
         "stock_width_mm": 500.0,
         "stock_height_mm": 500.0
     });
-    let (s, v) = send(&c, Method::POST, "/laser-nests/validate", &ed, Some(nest_body.clone())).await;
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        "/laser-nests/validate",
+        &ed,
+        Some(nest_body.clone()),
+    )
+    .await;
     assert!(s.is_success(), "validate nest: {s}");
     assert_eq!(v["ok"], json!(true), "the nest should accept the part: {v}");
     assert_eq!(v["parts"][0]["unit"], json!("mm"));
@@ -353,13 +439,26 @@ async fn e2e_onshape_router_send_reaches_a_nest() {
     .await;
     assert!(s.is_success(), "create second item: {s} {v}");
     let solidcraft_item = v["item"]["id"].as_str().expect("item").to_string();
-    check_in_simple_dxf(&c, &ed, &solidcraft_item).await;
+    check_in_solidcraft_panel(&c, &ed, &solidcraft_item).await;
+    let (status, body) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{solidcraft_item}/flat-pattern/generate"),
+        &ed,
+        None,
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "queue SolidCraft panel DXF: {status} {body}"
+    );
+    wait_flat_pattern(&c, &ed, &solidcraft_item).await;
     let (s, v) = send(
         &c,
         Method::POST,
         &format!("/items/{solidcraft_item}/sheet-metal"),
         &ed,
-        Some(json!({ "material": "Mild steel A36", "thickness_mm": 2.0 })),
+        Some(json!({ "material": "Mild steel A36", "thickness_mm": 19.0 })),
     )
     .await;
     assert!(s.is_success(), "sheet-metal spec: {s} {v}");
@@ -406,6 +505,8 @@ async fn e2e_onshape_router_send_reaches_a_nest() {
         "the mixed nest holds both parts: {v}"
     );
 
+    check_router_sheet(&c, &ed, &mixed_nest_id).await;
+
     // A newer Onshape version marks the nest stale: the new geometry supersedes
     // the version the nest pinned.
     let (s, v) = send(
@@ -418,12 +519,18 @@ async fn e2e_onshape_router_send_reaches_a_nest() {
             "workspace_id": ws_id,
             "element_id": el_id,
             "project_id": project,
-            "format": "STEP",
-            "router": true
+            "format": "STL",
+            "router": false
         })),
     )
     .await;
     assert!(s.is_success(), "re-send: {s} {v}");
+    assert_eq!(v["flat_pattern_queued"], json!(true));
+    assert_eq!(v["version"]["native_format"], "step");
+    assert_eq!(v["item_id"], item);
+    assert!(v["version"]["commit_message"].as_str().is_some_and(
+        |message| message.contains(&doc_id) && message.contains(&ws_id) && message.contains(&el_id)
+    ));
     let (s, v) = send(
         &c,
         Method::GET,

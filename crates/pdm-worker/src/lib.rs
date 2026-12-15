@@ -864,10 +864,10 @@ fn point3(v: &serde_json::Value) -> Option<[f64; 3]> {
     Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
 }
 
-/// `solidcraft-cli eval <script> --in <design>`: run a probe script against
-/// the design without saving it. On failure the error text is the CLI's own
+/// Run the probe without saving changes. `run --results` prints command results;
+/// `eval` prints a design measurement even for a face query. On failure the error text is the CLI's own
 /// (its stderr, else stdout) so the caller can branch on what the probe said.
-async fn cli_eval(
+async fn cli_results(
     cli: &str,
     design: &std::path::Path,
     script: &serde_json::Value,
@@ -882,15 +882,16 @@ async fn cli_eval(
     tokio::fs::write(&script_path, script.to_string())
         .await
         .map_err(|e| e.to_string())?;
-    let mut eval = limited_command(cli, cpu_cores);
-    eval.arg("eval")
+    let mut run = limited_command(cli, cpu_cores);
+    run.arg("run")
         .arg(&script_path)
         .arg("--in")
         .arg(design)
+        .arg("--results")
         .kill_on_drop(true);
-    let out = match run_process(&mut eval, None, cancel).await {
+    let out = match run_process(&mut run, None, cancel).await {
         Ok(ProcessRun::Output(out)) => out,
-        Ok(ProcessRun::TimedOut) => return Err("solidcraft-cli eval timed out".into()),
+        Ok(ProcessRun::TimedOut) => return Err("solidcraft-cli probe timed out".into()),
         Err(e) => return Err(e.to_string()),
     };
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -925,7 +926,7 @@ async fn sheet_recognize_params(
 ) -> Result<Option<(String, [f64; 3])>, String> {
     let probe =
         serde_json::json!({"commands": [{"command": "sheet.flat_pattern", "params": {}}]});
-    match cli_eval(cli, design, &probe, cpu_cores, cancel).await {
+    match cli_results(cli, design, &probe, cpu_cores, cancel).await {
         Ok(_) => return Ok(None),
         // The CLI's words for "this design has no sheet metal body".
         Err(text) if text.contains("no sheet metal body") => {}
@@ -934,11 +935,12 @@ async fn sheet_recognize_params(
     let measure = serde_json::json!({
         "commands": [{"command": "inspect.measure", "params": {"summary": true}}]
     });
-    let measured = cli_eval(cli, design, &measure, cpu_cores, cancel)
+    let measured = cli_results(cli, design, &measure, cpu_cores, cancel)
         .await
         .map_err(|e| format!("measuring the design failed: {e}"))?;
     let bodies = measured
-        .get("bodies")
+        .get(0)
+        .and_then(|result| result.get("bodies"))
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
@@ -955,7 +957,7 @@ async fn sheet_recognize_params(
     let faces = serde_json::json!({
         "commands": [{"command": "model.faces", "params": {"body": body}}]
     });
-    let face_report = cli_eval(cli, design, &faces, cpu_cores, cancel)
+    let face_report = cli_results(cli, design, &faces, cpu_cores, cancel)
         .await
         .map_err(|e| format!("reading the design's faces failed: {e}"))?;
     let mut best: Option<(f64, [f64; 3])> = None;
@@ -1004,29 +1006,30 @@ async fn generate_flat_pattern(
 ) -> Result<(), PdmError> {
     let version_id = version_id_from_job(job)
         .ok_or_else(|| PdmError::Validation("missing version_id".into()))?;
-    let Some(cli) = cfg.solve_cli.as_deref() else {
-        debug!(
-            version = %version_id,
-            "sheet.flat-pattern skipped: solvecraft-cli not configured"
-        );
-        return Ok(());
-    };
-    if !cad_cli_tool_enabled(pool).await {
-        debug!(
-            version = %version_id,
-            "sheet.flat-pattern skipped: SolidCraft CLI is turned off in Settings › System"
-        );
-        return Ok(());
-    }
     let source = pdm_db::version_source(pool, job.org_id, version_id)
         .await?
         .ok_or_else(|| PdmError::NotFound("source version".into()))?;
+    let router_item = pdm_db::is_onshape_router_part(pool, job.org_id, source.item_id).await?;
+    let onshape_router =
+        router_item || job.payload.get("router").and_then(|v| v.as_bool()) == Some(true);
+    let Some(cli) = cfg.solve_cli.as_deref().filter(|cli| !cli.trim().is_empty()) else {
+        if onshape_router {
+            return Err(PdmError::BadRequest("SolidCraft CLI is not configured".into()));
+        }
+        debug!(version = %version_id, "sheet.flat-pattern skipped: SolidCraft CLI not configured");
+        return Ok(());
+    };
+    if !cad_cli_tool_enabled(pool).await {
+        if onshape_router {
+            return Err(PdmError::BadRequest(
+                "SolidCraft CLI is turned off in Settings › System".into(),
+            ));
+        }
+        debug!(version = %version_id, "sheet.flat-pattern skipped: SolidCraft CLI is turned off");
+        return Ok(());
+    }
     let org_defaults = pdm_db::get_org_nest_defaults(pool, job.org_id).await?;
-    // A router send's flat pattern always gets the router layers, whatever
-    // the org's nest defaults say; otherwise the defaults (or the process
-    // env) decide.
-    let router_layers = job.payload.get("router").and_then(|v| v.as_bool()) == Some(true)
-        || router_layers_on(cfg.router_layers, org_defaults.as_ref());
+    let router_layers = onshape_router || router_layers_on(cfg.router_layers, org_defaults.as_ref());
     let file = committed_file(pool, job).await?;
     let version = pdm_db::get_version(pool, version_id)
         .await?
@@ -1076,7 +1079,12 @@ async fn generate_flat_pattern(
     // first — the sheet's thickness comes from the geometry, the pockets and
     // cut-outs from the model — so the export sees the flat pattern.
     let mut commands = Vec::new();
-    let recognized = match sheet_recognize_params(cli, &design, cfg.cpu_cores, cancel).await {
+    let recognition = if onshape_router {
+        sheet_recognize_params(cli, &design, cfg.cpu_cores, cancel).await
+    } else {
+        Ok(None)
+    };
+    let recognized = match recognition {
         Ok(Some((body, face))) => {
             commands.push(serde_json::json!({
                 "command": "sheet.recognize",
@@ -1148,7 +1156,6 @@ async fn generate_flat_pattern(
     let size_i64 =
         i64::try_from(size).map_err(|_| PdmError::Validation("flat pattern too large".into()))?;
     pdm_db::upload_blob(pool, job.org_id, &sha, size_i64, &sha).await?;
-    pdm_db::set_item_flat_pattern(pool, job.org_id, source.item_id, &sha).await?;
     // Record a revision-bound artifact so laser nests can pin this exact version.
     // Provenance: an Onshape export's version carries the document and element
     // it came from in its commit message; the artifact records it with the DXF.
@@ -1166,7 +1173,7 @@ async fn generate_flat_pattern(
     } else {
         "generated flat pattern".to_string()
     };
-    let _ = pdm_db::create_flat_pattern_artifact(
+    pdm_db::create_flat_pattern_artifact(
         pool,
         job.org_id,
         source.item_id,
@@ -1178,8 +1185,14 @@ async fn generate_flat_pattern(
         "mm",
         &notes,
     )
-    .await;
-    info!(item = %source.item_id, version = %version_id, "flat pattern generated and attached");
+    .await?;
+    if router_item {
+        pdm_db::attach_onshape_router_pattern(pool, job.org_id, source.item_id, version_id, &sha)
+            .await?;
+    } else {
+        pdm_db::set_item_flat_pattern(pool, job.org_id, source.item_id, &sha).await?;
+    }
+    info!(item = %source.item_id, version = %version_id, "flat pattern generated");
     Ok(())
 }
 
@@ -1204,7 +1217,8 @@ async fn run_laser_nest(
         .await?
         .ok_or_else(|| PdmError::NotFound("laser nest".into()))?;
     let org_defaults = pdm_db::get_org_nest_defaults(pool, org).await?;
-    let router_layers = router_layers_on(cfg.router_layers, org_defaults.as_ref());
+    let router_layers = router_layers_on(cfg.router_layers, org_defaults.as_ref())
+        || pdm_db::nest_includes_onshape_router_part(pool, org, nest_id).await?;
     // The sheet's mounting (hold-down) holes: the org's shop values, when it set them and the
     // nest keeps router layers. A nest with no complete set places no holes and says nothing.
     let mut mount_settings: Option<pdm_nesting::mount::MountHoleSettings> = None;
@@ -2609,7 +2623,13 @@ async fn convert_to_solidcraft(
         .await?
         .ok_or_else(|| PdmError::NotFound("source version".into()))?;
     let file = committed_file(pool, job).await?;
-    let Some(converter) = pdm_core::sc_converter(&file.filename) else {
+    let router = job.payload.get("router").and_then(|v| v.as_bool()) == Some(true);
+    let converter = if router && matches!(file.ext.as_str(), "step" | "stp") {
+        Some(pdm_core::ScConverter::SolidcraftCli)
+    } else {
+        pdm_core::sc_converter(&file.filename)
+    };
+    let Some(converter) = converter else {
         return Err(PdmError::Validation(
             "file type is not supported for SolidCraft conversion".into(),
         ));
@@ -2745,20 +2765,9 @@ async fn convert_to_solidcraft(
         .map_err(|e| PdmError::Storage(e.to_string()))?;
     let size = i64::try_from(size)
         .map_err(|_| PdmError::Validation("converted design is too large".into()))?;
-    pdm_db::store_solidcraft_artifact(pool, version_id, job.id, &sha, size).await?;
-    // A router conversion chains the flat pattern: the item's router DXF is
-    // generated from this exact design. The router flag carries through, so
-    // the flat pattern forces the router layers whatever the org defaults say.
-    if job.payload.get("router").and_then(|v| v.as_bool()) == Some(true) {
-        let follow_up = serde_json::json!({
-            "version_id": version_id,
-            "item_id": source.item_id,
-            "filename": source.filename,
-            "router": true,
-        });
-        pdm_db::enqueue_job(pool, job.org_id, "sheet.flat-pattern", &follow_up).await?;
-    }
-    Ok(())
+    // Router conversions publish the design and queue its DXF together.
+    pdm_db::store_solidcraft_artifact(pool, version_id, job, &sha, size, router.then_some(&source))
+        .await
 }
 
 /// `dutchman convert <in> <out.sc> --preset <org setting> --quiet --json`: decodes
@@ -3061,7 +3070,7 @@ async fn onshape_import(
         seq: version.seq,
         native_format: "onshape-bundle".into(),
     };
-    pdm_db::queue_solidcraft_conversion(pool, job.org_id, version.id, &source, false).await?;
+    pdm_db::queue_solidcraft_conversion(pool, job.org_id, version.id, &source).await?;
     info!(item = %item_id, version = %version.id, "Onshape import checked in as a bundle version");
     Ok(())
 }
@@ -3261,6 +3270,15 @@ exit 4
             requested_by: None,
             claimed_by: None,
             result: None,
+        }
+    }
+
+    /// A job with no pending end request.
+    fn cancel_unrequested() -> Cancel {
+        let (_tx, rx) = watch::channel(false);
+        Cancel {
+            rx,
+            flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -4401,23 +4419,19 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$cmd" in
-  eval)
+  run)
     if grep -q "sheet.flat_pattern" "$script"; then
       echo "error: there is no sheet metal body" >&2
       exit 1
     fi
     if grep -q "inspect.measure" "$script"; then
-      echo '{"bodies":[{"name":"Panel","bbox":{"min":[0,0,0],"max":[150,100,19]}}],"body_count":1}'
+      echo '[{"bodies":[{"name":"Panel","bbox":{"min":[0,0,0],"max":[150,100,19]}}],"body_count":1}]'
       exit 0
     fi
     if grep -q "model.faces" "$script"; then
       echo '[{"body":"Panel","faces":[{"surface_type":"plane","plane_normal":[0,0,1],"area":14242.9,"point":[10,10,19]}]}]'
       exit 0
     fi
-    echo '{}'
-    exit 0
-    ;;
-  run)
     target=$(sed -n 's/.*"path":"\([^"]*\)".*/\1/p' "$script")
     [ -n "$target" ] || exit 2
     cat > "$target" <<'DXF'
