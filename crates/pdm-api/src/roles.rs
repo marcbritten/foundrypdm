@@ -155,6 +155,13 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     // Approvals and integrations.
     ("POST", "/approvals", Editor),
     ("POST", "/integrations/onshape/send", Editor),
+    // Service accounts (issue #156): an org admin creates the account an outside system signs
+    // in with, issues and revokes its tokens. The token itself carries only the integration
+    // scopes (see `scopes`); these routes are user routes and need the admin role.
+    ("POST", "/service-accounts", Admin),
+    ("DELETE", "/service-accounts/{service_account_id}", Admin),
+    ("POST", "/service-accounts/{service_account_id}/tokens", Admin),
+    ("DELETE", "/service-accounts/{service_account_id}/tokens/{token_id}", Admin),
     // Shop and manufacturing data.
     ("POST", "/machines", Editor),
     ("POST", "/tools", Editor),

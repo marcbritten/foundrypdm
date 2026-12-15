@@ -1316,6 +1316,9 @@ pub struct FileRevision {
     /// "production" or "preliminary" (see `revision::ReleaseKind`). Releases made before preliminary
     /// releases are production releases.
     pub kind: String,
+    /// The approval request this release came from, when an approval made it. `None` for a direct
+    /// release that needed no approval.
+    pub approval_request_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

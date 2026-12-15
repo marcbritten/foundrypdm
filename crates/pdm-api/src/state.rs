@@ -52,4 +52,9 @@ pub struct AppState {
     pub mail_oauth: crate::mail_oauth::MailOAuthEnv,
     /// The provider handles of the mailbox connections, one per org (see `mail_oauth_routes`).
     pub mail_oauth_providers: Arc<crate::mail_oauth_routes::MailOAuthProviders>,
+    /// The release feed holds back releases newer than this many seconds
+    /// (`PDM_FEED_HOLD_BACK_SECS`, 0 to 3600, default 30), so a release that commits late can
+    /// never sort before a cursor a consumer already holds (see `releases` and
+    /// `pdm_db::list_release_feed`). Read once at start.
+    pub feed_hold_back_secs: i64,
 }

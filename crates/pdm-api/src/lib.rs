@@ -38,12 +38,14 @@ mod project_image;
 pub mod public_url;
 mod reading_font;
 mod release_approval;
+mod releases;
 mod roles;
 pub use roles::parse_hard_delete_role;
 mod routes;
 pub mod scim;
 pub mod secrets;
 mod security;
+mod scopes;
 mod session;
 mod state;
 
@@ -78,8 +80,13 @@ pub fn build_router(state: AppState) -> Router {
     // static files added below are outside it, and public.
     // Outside accounts reach only `outside::ALLOWED`, in their own projects. The gate is the outer
     // layer, so it runs first and sees the matched route and the caller.
+    // Tokens without the `full` scope reach only `scopes::SCOPED_ROUTES` (see `scopes`).
     let api = routes::api_router()
         .merge(branding::router())
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            scopes::scope_gate,
+        ))
         .route_layer(middleware::from_fn(roles::role_middleware))
         .route_layer(middleware::from_fn_with_state(state.clone(), outside::outside_gate));
 
