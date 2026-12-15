@@ -4,9 +4,13 @@
 //! `GET /releases` lists the organization's releases in release order, each entry carrying the
 //! item, the part number, the label, the version and its SHA-256, the release time, who
 //! released and who approved it, the note, the snapshot the release froze (#155), the state
-//! (current, superseded by a newer label, or obsolete) and the link to the released file. A
-//! consumer that misses a message reads the feed again from its last cursor (`?since=`), so it
-//! loses no release. `GET /releases/{id}` gives one entry.
+//! (current, superseded by a newer release of the same kind, or obsolete) and the link to the
+//! released file. A consumer that misses a message reads the feed again from its last cursor
+//! (`?since=`), so it loses no release: the list holds back releases newer than a short safety
+//! window (`PDM_FEED_HOLD_BACK_SECS`), because a release row is stamped when it is inserted but
+//! only becomes visible when its transaction commits, and a release that commits late would
+//! otherwise sort before a cursor the consumer already holds and be skipped for good.
+//! `GET /releases/{id}` gives one entry, and is never held back.
 //!
 //! Service accounts are the accounts outside systems sign in with. An org admin creates one,
 //! issues it a token, and the token carries only the integration scopes (see [`crate::scopes`]):
@@ -93,7 +97,8 @@ fn feed_json(r: &FeedRelease) -> Value {
 
 /// GET /releases?since=<cursor>&limit=<n> — the organization's releases in release order,
 /// oldest first. `next_cursor` is the cursor of the last entry of the page, or null when the
-/// feed has no more entries after this page. Reachable with the `releases.read` scope.
+/// feed has no more entries after this page. Releases newer than the safety window are held
+/// back (see the module docs). Reachable with the `releases.read` scope.
 pub async fn list_releases(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -108,7 +113,9 @@ pub async fn list_releases(
         None => None,
     };
     let limit = q.limit.unwrap_or(FEED_DEFAULT_LIMIT).clamp(1, FEED_MAX_LIMIT);
-    let mut rows = pdm_db::list_release_feed(&state.pool, org, since, limit).await?;
+    let mut rows =
+        pdm_db::list_release_feed(&state.pool, org, since, limit, state.feed_hold_back_secs)
+            .await?;
     // One row more than the page was read: it tells whether another page follows.
     let next_cursor = if (rows.len() as i64) > limit {
         rows.truncate(limit as usize);

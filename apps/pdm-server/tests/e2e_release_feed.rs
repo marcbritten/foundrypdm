@@ -8,6 +8,13 @@
 //!   PDM_E2E=1
 //!   PDM_E2E_BASE   (default http://127.0.0.1:8080)
 //!   PDM_E2E_ADMIN_TOKEN
+//!   PDM_E2E_OTHER_ORG_TOKEN  (optional: an editor of a second organization; the
+//!   cross-organization check is left out without it)
+//!
+//! The feed list holds back releases newer than the server's safety window
+//! (`PDM_FEED_HOLD_BACK_SECS`, 30 s by default), so a just-made release can take a moment to
+//! appear: the tests wait for the entries they expect (`feed_for`, `whole_feed_with`).
+//! Single-entry reads (`GET /releases/{id}`) are never held back.
 //!
 //! Run against a disposable server, never one people use: it turns the organization's release
 //! approval on and off (and back off) and creates users, a project, items and revisions.
@@ -74,17 +81,50 @@ async fn service_account(c: &Client, key: &str) -> (String, String) {
     (id, token)
 }
 
-/// The feed entries whose item is `item`, in feed order.
-async fn feed_for(c: &Client, token: &str, item: &str) -> Vec<Value> {
-    let (s, v) = send(c, Method::GET, "/releases?limit=500", token, None).await;
-    assert!(s.is_success(), "feed: {s} {v}");
-    v["releases"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| r["item_id"] == json!(item))
-        .collect()
+/// The feed entries whose item is `item`, in feed order, waiting until `expect` of them show:
+/// the list holds back releases newer than the safety window (`PDM_FEED_HOLD_BACK_SECS`), so a
+/// just-made release can take a moment to appear.
+async fn feed_for(c: &Client, token: &str, item: &str, expect: usize) -> Vec<Value> {
+    for _ in 0..60 {
+        let (s, v) = send(c, Method::GET, "/releases?limit=500", token, None).await;
+        assert!(s.is_success(), "feed: {s} {v}");
+        let entries: Vec<Value> = v["releases"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r["item_id"] == json!(item))
+            .collect();
+        if entries.len() >= expect {
+            return entries;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    panic!("fewer than {expect} feed entries for {item} after 60 s");
+}
+
+/// The whole feed (`limit=500`), waiting until `revision` shows in it: the list holds back
+/// releases newer than the safety window (`PDM_FEED_HOLD_BACK_SECS`), so a just-made release
+/// can take a moment to appear.
+async fn whole_feed_with(c: &Client, token: &str, revision: &str) -> Vec<Value> {
+    for _ in 0..60 {
+        let (s, v) = send(c, Method::GET, "/releases?limit=500", token, None).await;
+        assert!(s.is_success(), "feed: {s} {v}");
+        let entries = v["releases"].as_array().cloned().unwrap_or_default();
+        if entries.iter().any(|r| r["id"] == json!(revision)) {
+            return entries;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    panic!("the release {revision} is not in the feed after 60 s");
+}
+
+/// The token of a second organization's editor, for the cross-organization checks. `None` when
+/// `PDM_E2E_OTHER_ORG_TOKEN` is not set: those checks are then left out.
+fn other_org_token() -> Option<String> {
+    std::env::var("PDM_E2E_OTHER_ORG_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
 }
 
 /// The entry of one release in the feed.
@@ -179,10 +219,9 @@ async fn e2e_service_account_reads_the_feed_and_nothing_else() {
     assert_eq!(tokens[0]["scopes"], json!("releases.read files.read"));
     assert!(tokens[0].get("token_hash").is_none(), "no hash: {tokens:?}");
 
-    // The feed, with the service token: the release, in full.
-    let (s, v) = send(&c, Method::GET, "/releases", &token, None).await;
-    assert!(s.is_success(), "feed with the service token: {s} {v}");
-    let entries = v["releases"].as_array().cloned().unwrap_or_default();
+    // The feed, with the service token: the release, in full. The list waits for the release:
+    // it holds back releases newer than the safety window.
+    let entries = whole_feed_with(&c, &token, &revision).await;
     let entry = entries
         .iter()
         .find(|r| r["id"] == json!(revision))
@@ -214,7 +253,7 @@ async fn e2e_service_account_reads_the_feed_and_nothing_else() {
         "a direct release has no approver: {entry}"
     );
 
-    // The same entry on its own; a foreign id and a broken cursor are refused.
+    // The same entry on its own; an unknown id and a broken cursor are refused.
     let one = feed_entry(&c, &token, &revision).await;
     assert_eq!(one["id"], entry["id"]);
     assert_eq!(one["label"], entry["label"]);
@@ -226,9 +265,58 @@ async fn e2e_service_account_reads_the_feed_and_nothing_else() {
         None,
     )
     .await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "a foreign release id");
+    assert_eq!(s, StatusCode::NOT_FOUND, "an unknown release id");
     let (s, v) = send(&c, Method::GET, "/releases?since=not-a-cursor", &token, None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "a broken cursor: {s} {v}");
+
+    // Another organization's release is refused by its real id, and stays out of this feed.
+    if let Some(other) = other_org_token() {
+        let (s, v) = send(
+            &c,
+            Method::POST,
+            "/projects",
+            &other,
+            Some(json!({ "name": format!("feed-other-{key}") })),
+        )
+        .await;
+        assert!(s.is_success(), "other organization's project: {s} {v}");
+        let other_proj = v["project"]["id"].as_str().expect("project id").to_string();
+        let (other_item, _other_version) =
+            item_with_version(&c, &other, &other_proj, "Other organization panel").await;
+        let (s, v) = send(
+            &c,
+            Method::POST,
+            &format!("/items/{other_item}/release"),
+            &other,
+            Some(json!({ "note": "another organization" })),
+        )
+        .await;
+        assert!(s.is_success(), "other organization's release: {s} {v}");
+        let other_revision = v["revision"]["id"]
+            .as_str()
+            .expect("other revision id")
+            .to_string();
+        let (s, v) = send(
+            &c,
+            Method::GET,
+            &format!("/releases/{other_revision}"),
+            &token,
+            None,
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::NOT_FOUND,
+            "another organization's release by its real id: {s} {v}"
+        );
+        let all = whole_feed_with(&c, &token, &revision).await;
+        assert!(
+            all.iter().all(|r| r["id"] != json!(other_revision)),
+            "the other organization's release is not in this feed"
+        );
+    } else {
+        eprintln!("PDM_E2E_OTHER_ORG_TOKEN not set; the cross-organization check is left out");
+    }
 
     // The released file downloads with the service token, the bytes and all.
     let r = c
@@ -403,7 +491,7 @@ async fn e2e_feed_states_and_paging() {
     assert_ne!(first, second);
 
     // The newest release is current, the older one superseded by its label.
-    let entries = feed_for(&c, &admin, &item).await;
+    let entries = feed_for(&c, &admin, &item, 2).await;
     assert_eq!(entries.len(), 2, "{entries:?}");
     let by_id = |id: &Value| {
         entries
@@ -471,10 +559,114 @@ async fn e2e_feed_states_and_paging() {
     )
     .await;
     assert!(s.is_success(), "obsolete: {s}");
-    let entries = feed_for(&c, &admin, &item).await;
+    let entries = feed_for(&c, &admin, &item, 2).await;
     assert!(
         entries.iter().all(|r| r["state"] == json!("obsolete")),
         "obsolete item: {entries:?}"
+    );
+}
+
+// ── A preliminary release does not supersede a production release ───────────
+
+#[tokio::test]
+#[ignore]
+async fn e2e_feed_preliminary_does_not_supersede_production() {
+    if !enabled() {
+        eprintln!("PDM_E2E not set; skipping");
+        return;
+    }
+    let c = client();
+    let admin = admin_token();
+    let key = Uuid::new_v4().to_string();
+    set_gate(&c, false).await;
+    let proj = project(&c, &admin, &key).await;
+    let (item, _v1) = item_with_version(&c, &admin, &proj, "Kinds panel").await;
+    let (_, ed) = user_with_role(&c, &key, "editor").await;
+
+    // The production release of v1 (label A), then a new version and its preliminary release
+    // (label P1).
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{item}/release"),
+        &ed,
+        Some(json!({})),
+    )
+    .await;
+    assert!(s.is_success(), "production release: {s} {v}");
+    let prod = v["revision"]["id"].as_str().expect("revision id").to_string();
+    assert_eq!(v["revision"]["label"], json!("A"), "the first production label");
+    let (s, _) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{item}/checkout"),
+        &ed,
+        Some(json!({ "workstation": "e2e" })),
+    )
+    .await;
+    assert!(s.is_success(), "checkout v2: {s}");
+    let (s, blob) = common::upload(&c, &ed, b"second version".to_vec()).await;
+    assert!(s.is_success(), "upload v2: {s} {blob}");
+    let (_, detail) = send(&c, Method::GET, &format!("/items/{item}"), &ed, None).await;
+    let v1_seq = detail["versions"][0]["seq"].clone();
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{item}/checkin"),
+        &ed,
+        Some(json!({
+            "sha256": blob["blob"]["sha256"],
+            "filename": format!("part-{item}-2.step"),
+            "base_version": v1_seq,
+        })),
+    )
+    .await;
+    assert!(s.is_success(), "checkin v2: {s} {v}");
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{item}/release"),
+        &ed,
+        Some(json!({ "kind": "preliminary" })),
+    )
+    .await;
+    assert!(s.is_success(), "preliminary release: {s} {v}");
+    let pre = v["revision"]["id"].as_str().expect("revision id").to_string();
+    assert_eq!(v["revision"]["label"], json!("P1"), "the first preliminary label");
+
+    // The preliminary release does not supersede the production release: each release is
+    // current within its own kind. The single-entry reads never wait for the safety window.
+    let prod_entry = feed_entry(&c, &admin, &prod).await;
+    assert_eq!(
+        prod_entry["state"],
+        json!("current"),
+        "A is still the current production release: {prod_entry}"
+    );
+    let pre_entry = feed_entry(&c, &admin, &pre).await;
+    assert_eq!(pre_entry["state"], json!("current"));
+
+    // A newer production release supersedes the first one, within its kind; the preliminary
+    // release keeps its own state.
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{item}/release"),
+        &ed,
+        Some(json!({ "kind": "production" })),
+    )
+    .await;
+    assert!(s.is_success(), "second production release: {s} {v}");
+    let prod2 = v["revision"]["id"].as_str().expect("revision id").to_string();
+    assert_eq!(v["revision"]["label"], json!("B"), "the second production label");
+    let prod_entry = feed_entry(&c, &admin, &prod).await;
+    assert_eq!(prod_entry["state"], json!("superseded"));
+    let prod2_entry = feed_entry(&c, &admin, &prod2).await;
+    assert_eq!(prod2_entry["state"], json!("current"));
+    let pre_entry = feed_entry(&c, &admin, &pre).await;
+    assert_eq!(
+        pre_entry["state"],
+        json!("current"),
+        "B does not supersede P1: {pre_entry}"
     );
 }
 

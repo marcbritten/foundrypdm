@@ -7194,15 +7194,17 @@ pub struct FeedRelease {
     pub size_bytes: i64,
     pub filename: String,
     pub mime_type: String,
-    /// "current" (the item's latest release), "superseded" (a newer label exists) or
-    /// "obsolete" (the item is obsolete).
+    /// "current" (the item's latest release of the same kind), "superseded" (a newer release of
+    /// the same kind exists) or "obsolete" (the item is obsolete). A preliminary release never
+    /// supersedes a production release, nor the other way round.
     pub state: String,
 }
 
 /// The feed query: the organization's releases in release order, each with its item, version,
 /// blob, releaser, approver and state. `since` is the keyset cursor (the last row the consumer
 /// saw, as `(released_at, id)`); `None` starts from the beginning. `revision_id`, when given,
-/// picks the one release. The state compares the revision with the item's latest release.
+/// picks the one release. The state compares the revision with the item's latest release of the
+/// same kind: a preliminary release does not supersede a production release, nor the reverse.
 fn feed_sql() -> String {
     "SELECT r.id AS revision_id, r.item_id, r.label, r.kind, r.released_at, r.release_note,
             r.snapshot,
@@ -7217,6 +7219,7 @@ fn feed_sql() -> String {
             CASE WHEN i.lifecycle_state = 'obsolete' THEN 'obsolete'
                  WHEN r.id = (SELECT r2.id FROM file_revisions r2
                                WHERE r2.item_id = r.item_id
+                                 AND r2.kind = r.kind
                                ORDER BY r2.released_at DESC, r2.id DESC LIMIT 1)
                  THEN 'current'
                  ELSE 'superseded' END AS state
@@ -7237,14 +7240,24 @@ fn feed_sql() -> String {
 
 /// The organization's releases in release order (`released_at`, then id), oldest first.
 /// `limit + 1` rows are read so the caller can tell whether another page follows.
+///
+/// A release whose `released_at` is newer than `clock_timestamp() - hold_back_secs` seconds is
+/// held back. `released_at` is assigned when the release row is inserted, but the row only
+/// becomes visible when its transaction commits, so a release that commits late would sort
+/// before a cursor a consumer already holds and be skipped for good. Holding back recent rows
+/// closes that gap: to be skipped, a release would have to commit more than `hold_back_secs`
+/// after its insert, and a release transaction never runs that long. `0` holds nothing back.
+/// The single-release read ([`get_release_feed`]) is never held back: it looks one row up by id.
 pub async fn list_release_feed(
     pool: &PgPool,
     org_id: Uuid,
     since: Option<(DateTime<Utc>, Uuid)>,
     limit: i64,
+    hold_back_secs: i64,
 ) -> Result<Vec<FeedRelease>, PdmError> {
     let sql = format!(
         "{} AND ($2::timestamptz IS NULL OR (r.released_at, r.id) > ($2, $3))
+          AND r.released_at <= clock_timestamp() - ($5::int * interval '1 second')
       ORDER BY r.released_at, r.id
       LIMIT $4",
         feed_sql()
@@ -7255,6 +7268,7 @@ pub async fn list_release_feed(
         .bind(since_at)
         .bind(since_id)
         .bind(limit + 1)
+        .bind(hold_back_secs as i32)
         .fetch_all(pool)
         .await
         .map_err(PdmError::Db)
@@ -12959,6 +12973,114 @@ mod tests {
             "a plain request stores its item's values"
         );
         decide_approval_request(&pool, org.id, plain.id, editor.id, true, "reject", "").await?;
+
+        for sql in [
+            "DELETE FROM items WHERE org_id = $1",
+            "DELETE FROM file_blobs WHERE org_id = $1",
+            "DELETE FROM organizations WHERE id = $1",
+        ] {
+            sqlx::query(sql).bind(org.id).execute(&pool).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn release_feed_holds_back_recent_releases_and_state_is_per_kind()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("feed-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "f@test.invalid", "F", "editor", None).await?;
+        let project = create_project(&pool, org.id, "F", "").await?;
+        let item = create_item(&pool, org.id, project.id, None, "FD-1", "Feed", "BE", None).await?;
+        let file = ensure_file(&pool, item.id, "f.scdesign", "application/octet-stream").await?;
+        // Each version needs its own blob, with a 64-digit hex sha.
+        let version = |n: u32| {
+            let pool = pool.clone();
+            let file_id = file.id;
+            let sha = format!("{}{:032}", stamp.simple(), n);
+            async move {
+                let blob = upload_blob(&pool, org.id, &sha, 1, &sha).await?;
+                create_version(&pool, file_id, blob.id, editor.id, "", None, "", n > 1).await
+            }
+        };
+        let v1 = version(1).await?;
+        let first = release_revision(
+            &pool,
+            org.id,
+            item.id,
+            None,
+            v1.id,
+            Some(editor.id),
+            "",
+            "alpha",
+            ReleaseKind::Production,
+        )
+        .await?;
+
+        // The feed holds a release back while it is newer than the safety window: a release
+        // that commits late can then never sort before a cursor the consumer already holds.
+        let held = list_release_feed(&pool, org.id, None, 500, 3600).await?;
+        assert!(held.is_empty(), "a just-made release is held back: {held:?}");
+        let open = list_release_feed(&pool, org.id, None, 500, 0).await?;
+        assert_eq!(open.len(), 1, "with no hold-back the release shows: {open:?}");
+        assert_eq!(open[0].revision_id, first.id);
+        assert_eq!(open[0].state, "current");
+
+        // A preliminary release of a newer version does not supersede the production release:
+        // the state compares within a kind. A newer production release still supersedes it.
+        let v2 = version(2).await?;
+        let pre = release_revision(
+            &pool,
+            org.id,
+            item.id,
+            None,
+            v2.id,
+            Some(editor.id),
+            "",
+            "alpha",
+            ReleaseKind::Preliminary,
+        )
+        .await?;
+        let both = list_release_feed(&pool, org.id, None, 500, 0).await?;
+        assert_eq!(both.len(), 2, "{both:?}");
+        let state_of = |id: Uuid| {
+            both.iter()
+                .find(|r| r.revision_id == id)
+                .map(|r| r.state.clone())
+                .ok_or(format!("{id} is in the feed"))
+        };
+        assert_eq!(state_of(first.id)?, "current", "P1 does not supersede A");
+        assert_eq!(state_of(pre.id)?, "current");
+        let second = release_revision(
+            &pool,
+            org.id,
+            item.id,
+            None,
+            v2.id,
+            Some(editor.id),
+            "",
+            "alpha",
+            ReleaseKind::Production,
+        )
+        .await?;
+        let three = list_release_feed(&pool, org.id, None, 500, 0).await?;
+        assert_eq!(three.len(), 3, "{three:?}");
+        let state_of = |id: Uuid| {
+            three
+                .iter()
+                .find(|r| r.revision_id == id)
+                .map(|r| r.state.clone())
+                .ok_or(format!("{id} is in the feed"))
+        };
+        assert_eq!(state_of(first.id)?, "superseded");
+        assert_eq!(state_of(second.id)?, "current");
+        assert_eq!(state_of(pre.id)?, "current", "B does not supersede P1");
 
         for sql in [
             "DELETE FROM items WHERE org_id = $1",
