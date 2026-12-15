@@ -38,7 +38,10 @@ Foundry PDM server. Dates are UTC.
   share the load, and a kind no online worker lists stays queued instead of falling back silently.
   Migration 0064 adds the `workers` registry — every worker beats into it — and the
   System panel's new Workers card (host admins) shows each worker's name, kinds, build, host,
-  online state and running job count. The tool routing is documented in `docs/remote-workers.md`
+  online state and running job count. The panel's task limit is per worker, so a remote worker
+  adds capacity instead of eating the server box's slots, and the jobs of a worker that stops
+  beating go back to the queue after a minute instead of holding slots forever. The tool routing
+  is documented in `docs/remote-workers.md`
   (Dutchman → `cad.solidcraft`, `onshape.import`; the SolidCraft CAD CLI → analysis, previews,
   model export, conversion and flat patterns; nesting → `laser.nest`; CamCraft jobs already run on
   the desktop agents' pools; the ArtCraft and SolidCraft web editors run in the browser). Leases,

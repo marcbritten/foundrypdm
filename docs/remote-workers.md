@@ -23,7 +23,7 @@ or the in-process worker of an API process):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PDM_WORKER_NAME` | the `HOSTNAME` environment variable, else `worker` | The worker's registry name. Give every worker its own; ephemeral names (a container id) leave stale rows behind. |
+| `PDM_WORKER_NAME` | the `HOSTNAME` environment variable, else the machine's hostname, else `worker` | The worker's registry name. Give every worker its own; ephemeral names (a container id) leave stale rows behind. |
 | `PDM_WORKER_KINDS` | unset — every job kind | Comma-separated list of the job kinds this worker claims. |
 
 Routing is then a matter of the two sides' lists:
@@ -133,11 +133,29 @@ Things the remote worker does that are worth knowing:
 - Its Onshape folder sync does not run there — folder sync belongs to the API
   process that receives the request.
 
+## Task limits and dead workers
+
+The System panel's **Tasks at once** setting is **per worker**: every worker —
+on the server box or on another machine — runs up to that many jobs at once,
+so a worker on another server or container adds capacity instead of eating the
+server box's slots. A worker with no saved setting uses `PDM_WORKER_CONCURRENCY`
+(built-in 2). The host's setting applies to each worker on its next poll.
+
+A worker beats into the registry every 20 s. When a worker stops beating for a
+minute — it died, or lost its network — the workers put its `running` jobs back
+in the queue on their next poll (each counts as one attempt; a job fails once
+its attempts run out), and the System panel marks the worker offline. A job
+whose worker is merely slow is left alone; a job of a worker the registry does
+not know (an older build, a worker that died before its first beat) is not
+requeued blindly, since something still has to settle it. Leases, cancel,
+progress, retries and the audit trail work unchanged.
+
 ## Watching the workers
 
 **System › System › Workers** (host admins) lists every registered worker: its
 name, the job kinds it claims (an empty list reads as *every job kind*), its
 build and host, whether it is online (a beat within the last minute — workers
-beat on every poll) and how many jobs it holds. Rows a worker has not beaten
-for 30 days are pruned. The Jobs view shows what is queued behind them: a job
-whose kind no online worker lists waits there, not on the server box.
+beat every 20 s) and how many jobs it holds. A heartbeat prunes the rows a
+worker has not beaten for 30 days. The Jobs view shows what is queued behind
+them: a job whose kind no online worker lists waits there, not on the server
+box.

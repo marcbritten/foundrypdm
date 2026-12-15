@@ -173,14 +173,15 @@ async fn e2e_worker_registry_and_kind_filter() {
         .expect("registry cleanup");
 
     // The claim filter: a job of a kind the claiming worker does not list stays
-    // queued; the worker that lists it claims it. The server's own worker
-    // claims every kind when it has no filter and settles unknown kinds at
-    // once, so it can race for the test job — retry with a fresh job until
-    // this test's claim wins.
+    // queued; the worker that lists it claims it. The task cap counts per
+    // worker, so these claims are never short of slots by the stack's load.
+    // The server's own worker claims every kind when it has no filter and
+    // settles unknown kinds at once, so it can race for the test job — retry
+    // with a fresh job until this test's claim wins.
     let other_kinds = vec!["e2e.test.other".to_string()];
     let my_kinds = vec!["e2e.test.kind".to_string()];
     let mut won = false;
-    for attempt in 0..6 {
+    for attempt in 0..12 {
         let job = enqueue_job(&pool, org_id, "e2e.test.kind", &json!({}))
             .await
             .expect("enqueue_job");

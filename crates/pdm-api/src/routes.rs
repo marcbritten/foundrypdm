@@ -669,8 +669,9 @@ pub async fn system_info(
 
     // The worker registry (issue #135): which worker processes claim jobs —
     // including ones on another server or container — what kinds each claims
-    // and how many jobs it holds. A worker beats on every poll, so a beat
-    // older than a minute means it is not running.
+    // and how many jobs it holds. A worker beats every 20 s, so a beat older
+    // than a minute means it is not running (the same minute after which the
+    // workers put its jobs back in the queue).
     let workers = match pdm_db::list_workers(&state.pool).await {
         Ok(list) => {
             let running =
@@ -684,7 +685,8 @@ pub async fn system_info(
                         "build": w.build,
                         "host": w.host,
                         "last_seen": w.last_seen.to_rfc3339(),
-                        "online": (now - w.last_seen).num_seconds() < 60,
+                        "online": (now - w.last_seen).num_seconds()
+                            < pdm_db::STALE_WORKER_AFTER_SECS.into(),
                         "running": running.get(&w.name).copied().unwrap_or(0),
                     })
                 })
@@ -4954,7 +4956,7 @@ pub async fn claim_agent_job_handler(
     let lease = check_agent_lease(body.lease_seconds)?;
     let settled = pdm_db::settle_expired_agent_leases(&state.pool, Some(org)).await?;
     for job in &settled {
-        pdm_db::record_lease_settle_event(&state.pool, job, Some(user.id)).await;
+        pdm_db::record_settle_event(&state.pool, job, Some(user.id), "lease_expired").await;
     }
     let job = pdm_db::claim_agent_job(&state.pool, org, user.id, &body.pool, &body.kinds, lease)
         .await?;
@@ -5030,7 +5032,7 @@ pub async fn finish_agent_job_handler(
             pdm_db::record_agent_job_event(&state.pool, &job, Some(user.id), "job.cancelled", serde_json::json!({}))
                 .await
         }
-        _ => pdm_db::record_lease_settle_event(&state.pool, &job, Some(user.id)).await,
+        _ => pdm_db::record_settle_event(&state.pool, &job, Some(user.id), "lease_expired").await,
     }
     Ok(Json(serde_json::json!({"job": job})))
 }

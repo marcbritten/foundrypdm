@@ -8344,12 +8344,12 @@ async function viewSettings(v){
     gpuPickerHTML(gpuPolicy, isHostAdmin()) + hostOnlyNote() + "</div>" +
     "<h2 class='sec'>Background tasks</h2>" +
     "<div class='card' data-section='tasks'><p class='dim'>Nests, previews, conversions and imports run in the background. " +
-    "Only this many run at once; the rest wait in the queue, in the order they were added. " +
+    "Each worker runs only this many at once; the rest wait in the queue, in the order they were added. " +
     "Each running task is asked to use at most this many CPU cores.</p>" +
     "<div class='grid2'>" +
       setInput("task-max", "Tasks at once", taskLim.max_tasks == null ? "" : taskLim.max_tasks,
         Object.assign({ inputmode:"numeric", placeholder:"2",
-          hint:"From 1 to 64. Blank saves 2. Until you save, the worker uses PDM_WORKER_CONCURRENCY (built-in 2)." },
+          hint:"From 1 to 64, per worker. Blank saves 2. Until you save, each worker uses PDM_WORKER_CONCURRENCY (built-in 2)." },
           { canEdit: isHostAdmin() })) +
       setInput("task-cores", "CPU cores per task", taskLim.cpu_cores == null ? "" : taskLim.cpu_cores,
         Object.assign({ inputmode:"numeric", placeholder:"0",
