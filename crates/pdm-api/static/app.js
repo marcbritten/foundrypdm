@@ -9787,7 +9787,7 @@ async function viewDetail(v){
       CUR_RELOAD && CUR_RELOAD();
       // Re-link (issue #184): the users of the version this replaces can be pointed at the new
       // one — all at once, one by one, or picked.
-      if (base != null) await offerRelink(id, r.version.seq);
+      if (base != null) await offerRelink(id, r.version.seq, r.version.id);
     } catch(err){
       row.fail(err.conflict ? "Not checked in: v" + err.conflict.seq + " is newer. See the item page." : "Not checked in: " + err.message);
       if (err.conflict){ DETAIL.conflict = { itemId: id, text: err.message, seq: err.conflict.seq }; CUR_RELOAD && CUR_RELOAD(); }
@@ -10073,7 +10073,7 @@ function relinkResultHtml(result){
 // "Re-link all" relinks every eligible user at once, a row's "Re-link" button relinks that one,
 // and "Re-link picked" relinks the ticked ones. The list refreshes after each call, so
 // re-linked items leave it, and the report of each call stays until the next one.
-function openRelinkModal(itemId, rows, targetSeq){
+function openRelinkModal(itemId, rows, targetSeq, targetId){
   return new Promise(resolve => {
     const wrap = document.createElement("dialog");
     wrap.className = "modal-backdrop";
@@ -10139,7 +10139,10 @@ function openRelinkModal(itemId, rows, targetSeq){
       resultEl.innerHTML = "<div class='dim'>Re-linking…</div>";
       render();
       try {
-        const result = await api("POST", "/items/" + itemId + "/relink", ids ? { item_ids: ids } : {});
+        // The version the title names, not whatever the head is by the time the user clicks.
+        const body = ids ? { item_ids: ids } : {};
+        if (targetId) body.to_version_id = targetId;
+        const result = await api("POST", "/items/" + itemId + "/relink", body);
         resultEl.innerHTML = relinkResultHtml(result);
         const impact = await fetchImpact(itemId).catch(() => null);
         current = impact ? relinkCandidates(impact, targetSeq) : [];
@@ -10162,13 +10165,13 @@ function openRelinkModal(itemId, rows, targetSeq){
 
 // After a check-in that moved the head: offer to re-link the users of the version it replaced.
 // A failed impact load offers nothing; so does an item nobody uses any more.
-async function offerRelink(itemId, newHeadSeq){
+async function offerRelink(itemId, newHeadSeq, newHeadId){
   if (newHeadSeq == null) return;
   let impact;
   try { impact = await fetchImpact(itemId); } catch(e){ return; }
   const rows = relinkCandidates(impact, newHeadSeq);
   if (!rows.length) return;
-  await openRelinkModal(itemId, rows, newHeadSeq);
+  await openRelinkModal(itemId, rows, newHeadSeq, newHeadId);
   CUR_RELOAD && CUR_RELOAD();
 }
 

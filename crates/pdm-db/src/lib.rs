@@ -7632,8 +7632,10 @@ pub async fn update_item(
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     let res = q.execute(&mut *tx).await.map_err(|e| {
         // The part number is unique per organization (as at create): a rename onto one another
-        // item holds is the caller's conflict, not a server error.
-        if e.to_string().contains("duplicate key") {
+        // item holds is the caller's conflict, not a server error. Only that constraint: a move
+        // onto a name the folder already holds (`items_path_key_unique`) keeps its own message.
+        let constraint = e.as_database_error().and_then(|d| d.constraint());
+        if bind_part_number.is_some() && constraint == Some("items_org_id_part_number_key") {
             return PdmError::Conflict(format!(
                 "part number {} already exists",
                 bind_part_number.as_deref().unwrap_or("")
@@ -9644,7 +9646,7 @@ pub async fn item_impact(
               WHERE i.org_id = $2
                 AND hv.seq = (SELECT MAX(x.seq) FROM file_versions x WHERE x.file_id = f.id)
                 AND (lower(replace(u.name, '\', '/')) = lower($3)
-                     OR reverse(split_part(reverse(replace(u.name, '\', '/')), '/', 1)) = lower($4))
+                     OR lower(reverse(split_part(reverse(replace(u.name, '\', '/')), '/', 1))) = lower($4))
               ORDER BY i.part_number, i.id, u.name
               LIMIT $5",
         )
@@ -17497,7 +17499,7 @@ mod impact_relink_db_tests {
             .bind(av3_1.id).bind(pv1.id).execute(&pool).await?;
         // Links held by name: one ends in the part's file name, one is its whole path, and one
         // belongs to another file.
-        sqlx::query("INSERT INTO version_unresolved_references (from_version_id, name, kind, occurrences) VALUES ($1, 'Parts/pin.sc', 'model', 1)")
+        sqlx::query("INSERT INTO version_unresolved_references (from_version_id, name, kind, occurrences) VALUES ($1, 'Parts/PIN.SC', 'model', 1)")
             .bind(av1.id).execute(&pool).await?;
         sqlx::query("INSERT INTO version_unresolved_references (from_version_id, name, kind, occurrences) VALUES ($1, 'IR/pin.sc', 'model', 1)")
             .bind(av1.id).execute(&pool).await?;
