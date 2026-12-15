@@ -57,7 +57,7 @@ On Windows, run these steps in PowerShell in the `solidcraft-plugin` folder:
 1. Run `cargo build --release --target wasm32-unknown-unknown`.
 2. Run `$t = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }`.
 3. Run `wasm-tools component new "$t\wasm32-unknown-unknown\release\foundrypdm_panel.wasm" -o foundrypdm-panel\foundrypdm-panel.wasm`.
-4. Run `Compress-Archive -Path foundrypdm-panel\* -DestinationPath foundrypdm-panel.zip -Force`.
+4. Run `tar -a -c -f foundrypdm-panel.zip -C foundrypdm-panel plugin.json foundrypdm-panel.wasm tests`. Windows 10 and later include `tar`. Do not use `Compress-Archive` of Windows PowerShell 5.1, because it can write `\` in the names of the files in `tests`.
 5. Run `Get-FileHash foundrypdm-panel.zip -Algorithm SHA256`.
 
 ## Check and test
@@ -110,8 +110,9 @@ $client.Close()
 - The agent reads the setting `solidcraft_panel` in its configuration file (TOML). The default is `true`. Set `solidcraft_panel = false` to turn the watch off.
 - The watch runs only in the always-running agent (`pdm-agent serve`). One-shot commands do not run the watch.
 - The agent keeps the last request id that it handled in `solidcraft-panel.json` in its data folder. The data folder is `PDM_AGENT_DATA_DIR`. When that is not set, it is `%LOCALAPPDATA%\pdm-agent` on Windows.
-- At its first start, the agent takes the newest id in the file as handled. So it runs no older request.
-- A request made while no agent runs is handled at the next start.
+- At its very first start, the agent takes the newest id in the file as handled. So it runs no request that was made before it was set up.
+- After that, a request made while the agent is stopped is handled at its next start.
+- The agent saves the last id before it runs a request. So a request runs at most once. If the agent cannot save the id, it does not run the request and shows why.
 - A missing settings file means that the plugin is not installed. The agent reports no error.
 
 The agent refuses a request in these cases:

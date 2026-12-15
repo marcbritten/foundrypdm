@@ -420,7 +420,20 @@ fn read_panel_file(file: &Path, seen: &mut Option<Stamp>, log: &Log) -> Option<V
 /// reads the plugin's file. Its last handled id is kept in `state`.
 fn panel_watch(panel: PanelWatch, state: PathBuf, root: PathBuf, jobs: Sender<Job>, stopping: Arc<AtomicBool>, status: Shared, log: Log) {
     let mut seen: Option<Stamp> = None;
-    let at_start = read_panel_file(&panel.file, &mut seen, &log).unwrap_or_default();
+    // The first read must succeed or find no file. A file that does not read is tried again when
+    // it changes, so a failed read never counts as "no request yet".
+    let at_start = loop {
+        if stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        if !panel.file.exists() {
+            break Vec::new();
+        }
+        if let Some(list) = read_panel_file(&panel.file, &mut seen, &log) {
+            break list;
+        }
+        std::thread::sleep(PANEL_POLL);
+    };
     let stored = panel::load_last_id(&state);
     let mut last = panel::start_id(stored, &at_start);
     if stored.is_none()
@@ -428,7 +441,8 @@ fn panel_watch(panel: PanelWatch, state: PathBuf, root: PathBuf, jobs: Sender<Jo
     {
         log.line(&format!("the SolidCraft panel watch could not save its last id: {e}"));
     }
-    // A press made while no agent ran is in the file already: the first pass handles it.
+    // A press made while the agent was stopped is in the file already: the first pass handles it.
+    // At the very first start, `start_id` takes every request in the file as handled.
     let mut first = Some(at_start);
     while !stopping.load(Ordering::SeqCst) {
         let requests = match first.take() {
@@ -454,10 +468,14 @@ fn panel_watch(panel: PanelWatch, state: PathBuf, root: PathBuf, jobs: Sender<Jo
             if stopping.load(Ordering::SeqCst) {
                 return;
             }
-            // Saved first, so that a request runs at most once.
+            // Saved first, so that a request runs at most once. A request whose id cannot be saved
+            // does not run, because a restart would run it again.
             last = req.id;
             if let Err(e) = panel::save_last_id(&state, last) {
-                log.line(&format!("panel request {}: could not save the last id: {e}", req.id));
+                log.line(&format!("panel request {}: could not save the last id, so it did not run: {e}", req.id));
+                let text = format!("The PDM agent could not save its record of the requests, so it did not run this request. {e}");
+                notify(&status, Note { warning: true, title: "PDM request: not done".into(), text });
+                continue;
             }
             log.line(&format!("panel request {}: {} {}", req.id, req.op, req.path.as_deref().unwrap_or("(not saved)")));
             let (ok, title, text) = match panel::check(&req, &root) {

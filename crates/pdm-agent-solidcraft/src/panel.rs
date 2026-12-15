@@ -19,6 +19,8 @@ use crate::channel::Connection;
 pub const PLUGIN_ID: &str = "foundrypdm-panel";
 /// The plugin's tool that shows a status line in its panel.
 pub const SHOW_STATUS: &str = "foundrypdm-panel.show-status";
+/// How long each control channel call of [`show_in_solidcraft`] waits for its reply.
+pub const SHOW_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The largest settings file the agent reads. SolidCraft caps the map at 64 KiB.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 
@@ -245,6 +247,8 @@ pub fn show_in_solidcraft(path: &str, text: &str) -> bool {
     let Ok(mut conn) = Connection::connect(&ep) else {
         return false;
     };
+    // A short wait: a busy window must not hold the agent's watch, or its stop, for minutes.
+    conn.set_reply_wait(SHOW_WAIT);
     show_status(&mut conn, path, text, cfg!(windows)).unwrap_or(false)
 }
 

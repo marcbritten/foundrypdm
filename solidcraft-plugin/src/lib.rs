@@ -48,8 +48,11 @@ impl exports::craft::plugin::entry::Guest for Plugin {
 /// Record one button press: the design it was made on, then the panel shows it.
 fn request(op: &str) -> Result<String, PluginError> {
     let info = doc_info()?;
-    let id = last_id()? + 1;
     let mut requests = stored_requests(user_storage::get("requests")?)?;
+    // The next id is above the stored last id and above every id in the list, so an id is never
+    // used twice, even when the two keys do not agree.
+    let highest = requests.iter().filter_map(|r| r["id"].as_u64()).max().unwrap_or(0);
+    let id = last_id()?.max(highest) + 1;
     requests.push(json!({
         "id": id,
         "op": op,
