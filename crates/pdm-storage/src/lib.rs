@@ -147,12 +147,12 @@ impl BlobStore {
         if let Ok(mut held) = self.block_reason.lock() {
             *held = Some(reason);
         }
-        self.writes_blocked.store(true, Ordering::Relaxed);
+        self.writes_blocked.store(true, Ordering::SeqCst);
     }
 
     /// Lift a [`BlobStore::block_writes`] block (the folder passed re-validation).
     pub fn allow_writes(&self) {
-        self.writes_blocked.store(false, Ordering::Relaxed);
+        self.writes_blocked.store(false, Ordering::SeqCst);
         if let Ok(mut held) = self.block_reason.lock() {
             *held = None;
         }
@@ -160,7 +160,7 @@ impl BlobStore {
 
     /// The reason writes are blocked, when they are.
     pub fn writes_blocked_reason(&self) -> Option<String> {
-        if !self.writes_blocked.load(Ordering::Relaxed) {
+        if !self.writes_blocked.load(Ordering::SeqCst) {
             return None;
         }
         self.block_reason

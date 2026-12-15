@@ -697,12 +697,23 @@ pub async fn system_info(
     .into())
 }
 
+/// How long a vault-folder re-check may run before the request gives up on it. The probes
+/// are blocking fs I/O; a hung NFS or SMB mount must not hold the request (or a runtime
+/// thread) forever. The abandoned blocking task is not cancelable: it finishes on its own
+/// and removes its probe files, and a later re-check simply runs the probes again.
+const VAULT_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// POST /host/vault-check — re-run the validation of the admin-provided vault folder.
 ///
 /// The folder is the one the server stores blobs in (`PDM_STORAGE_LOCAL`). The report replaces
 /// the one from the start (System › Infrastructure shows it); a report without failures lifts
 /// the write block a failed check put on the store, a report with failures puts it back. The
 /// probes write and remove their own files, so the check is safe to run at any time.
+///
+/// Re-checks run one at a time (the second waits for the first), off the async runtime via
+/// `spawn_blocking`, and the request gives up after [`VAULT_CHECK_TIMEOUT`]: a folder that
+/// does not answer (a hung mount) answers `502` and leaves the stored report and any write
+/// block untouched.
 pub async fn host_vault_check(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -713,7 +724,37 @@ pub async fn host_vault_check(
             "no local vault folder is configured (PDM_STORAGE_LOCAL); storage is S3/MinIO".into(),
         )));
     };
-    let report = pdm_storage::vault_check::validate_vault_dir(std::path::Path::new(&dir));
+    // One check at a time: a second click waits for the first instead of interleaving its
+    // probes and reports. The lock covers the timeout too, so a timed-out check does not
+    // let a second one start beside it.
+    let _serialized = state.vault_check_lock.lock().await;
+    let dir_for_check = dir.clone();
+    let checked = tokio::time::timeout(
+        VAULT_CHECK_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            pdm_storage::vault_check::validate_vault_dir(std::path::Path::new(&dir_for_check))
+        }),
+    )
+    .await;
+    let report = match checked {
+        Err(_elapsed) => {
+            tracing::error!(
+                path = %dir,
+                timeout_secs = VAULT_CHECK_TIMEOUT.as_secs(),
+                "vault folder check timed out; the folder may be on an unresponsive mount"
+            );
+            return Err(AppError(PdmError::Storage(format!(
+                "the vault folder check timed out after {} s — the folder may be on an unresponsive mount; fix the mount and re-check (a write block from an earlier check stays until a check completes)",
+                VAULT_CHECK_TIMEOUT.as_secs()
+            ))));
+        }
+        Ok(Err(e)) => {
+            return Err(AppError(PdmError::Internal(format!(
+                "the vault folder check could not be run: {e}"
+            ))));
+        }
+        Ok(Ok(report)) => report,
+    };
     if report.ok {
         state.store.allow_writes();
         tracing::info!(path = %dir, "vault folder re-check passed");

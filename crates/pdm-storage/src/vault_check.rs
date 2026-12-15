@@ -9,7 +9,10 @@
 //! - **atomic_replace** — a file in the folder can be renamed over another file, replacing it
 //!   (how the store replaces blobs and how interrupted writes stay invisible);
 //! - **locking** — an exclusive non-blocking advisory lock (`flock(2)`) is held by one opener
-//!   and refused by the next, so two processes never write the same file at once;
+//!   and refused by the next; a failure here is a warning, never a hard failure: the store
+//!   replaces blobs by atomic rename and never takes advisory locks, so a filesystem that
+//!   cannot provide them must not block uploads over a capability nothing uses. An NFS mount
+//!   with `local_lock=flock|posix|all` keeps the locks on the node, which the check reports;
 //! - **filesystem** — which filesystem backs the folder (from `/proc/self/mountinfo`), with a
 //!   warning for network shares;
 //! - **sync_compat** — cloud-sync compatibility: provider markers in the path, conflict copies
@@ -228,6 +231,13 @@ fn check_atomic_replace(path: &Path) -> CheckResult {
 }
 
 /// An exclusive non-blocking advisory lock is held by one opener and refused by the next.
+///
+/// A failure is a warning, not a hard failure: the store replaces blobs by atomic rename and
+/// never takes advisory locks, so a filesystem that cannot provide them (ENOLCK without a
+/// lock daemon, a filesystem without locking) must not block uploads over a capability
+/// nothing uses. On success, an NFS mount that keeps the locks on the node
+/// (`local_lock=flock|posix|all`) warns as well: the probe proves exclusion between processes
+/// on this host, not between hosts sharing the folder.
 #[cfg(unix)]
 fn check_locking(path: &Path) -> CheckResult {
     use std::os::unix::io::AsRawFd;
@@ -272,12 +282,42 @@ fn check_locking(path: &Path) -> CheckResult {
     })();
     let _ = std::fs::remove_file(&lock);
     match result {
-        Ok(()) => pass(
+        Ok(()) => {
+            #[cfg(target_os = "linux")]
+            if let Some(entry) = find_mount_entry(path)
+                && let Some(mode) = local_lock_mode(&entry)
+            {
+                return warn(
+                    NAME,
+                    format!(
+                        "an exclusive advisory lock (flock) is held by one opener and refused by the next on this host, but the mount uses local_lock={mode}: advisory locks stay on this node, so hosts sharing the folder are not excluded by them"
+                    ),
+                );
+            }
+            pass(
+                NAME,
+                "an exclusive advisory lock (flock) is held by one opener and refused by the next",
+            )
+        }
+        Err(e) => warn(
             NAME,
-            "an exclusive advisory lock (flock) is held by one opener and refused by the next",
+            format!(
+                "advisory file locking is unavailable: {e} — the store replaces blobs by atomic rename and never takes advisory locks, so this does not block uploads; concurrent writers get no lock-based exclusion"
+            ),
         ),
-        Err(e) => fail(NAME, format!("advisory file locking failed: {e}")),
     }
+}
+
+/// NFS's `local_lock=flock|posix|all` keeps advisory locks on the node: they exclude
+/// processes on this host but not hosts sharing the folder. `none` or no option leaves the
+/// locks to the server; the value is reported as written.
+#[cfg(target_os = "linux")]
+fn local_lock_mode(entry: &MountEntry) -> Option<&str> {
+    entry
+        .options
+        .split(',')
+        .filter_map(|opt| opt.strip_prefix("local_lock="))
+        .find(|value| matches!(*value, "flock" | "posix" | "all"))
 }
 
 /// Advisory locking cannot be checked on this platform.
@@ -294,14 +334,15 @@ fn check_filesystem(path: &Path) -> CheckResult {
     const NAME: &str = "filesystem";
     #[cfg(target_os = "linux")]
     {
-        let Some((mount_point, fstype)) = find_mount(path) else {
+        let Some(entry) = find_mount_entry(path) else {
             return warn(
                 NAME,
                 "the folder's filesystem could not be identified from /proc/self/mountinfo",
             );
         };
-        let detail = format!("backed by {fstype} (mounted at {})", mount_point.display());
-        if is_network_fs(&fstype) {
+        let detail =
+            format!("backed by {} (mounted at {})", entry.fstype, entry.mount_point.display());
+        if is_network_fs(&entry.fstype) {
             warn(
                 NAME,
                 format!(
@@ -338,32 +379,59 @@ fn is_network_fs(fstype: &str) -> bool {
         || fstype == "sshfs"
 }
 
+/// One entry of `/proc/self/mountinfo` that matches a path.
+#[cfg(target_os = "linux")]
+struct MountEntry {
+    mount_point: PathBuf,
+    fstype: String,
+    /// The mount's own options and the filesystem's super options, joined with a comma, for
+    /// reading options like NFS's `local_lock` (which of the two carries them depends on the
+    /// filesystem; checking both covers either).
+    options: String,
+}
+
 /// The mount whose point is the longest prefix of `path`, from `/proc/self/mountinfo`.
 ///
 /// Mount points hold escaped spaces (`\040`); the mount point is field 5 and the filesystem
 /// type the field after the optional `-` separator.
 #[cfg(target_os = "linux")]
-fn find_mount(path: &Path) -> Option<(PathBuf, String)> {
+fn find_mount_entry(path: &Path) -> Option<MountEntry> {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let mut best: Option<(usize, PathBuf, String)> = None;
+    let mut best: Option<(usize, MountEntry)> = None;
     for line in table.lines() {
         let mut parts = line.split_whitespace();
         let mount_point = parts.nth(4)?;
         let rest: Vec<&str> = parts.collect();
-        // Fields after the mount point: super-opts, then the optional "master:..." tag, then
-        // the separator "-", then the filesystem type and the mount source.
+        // Fields after the mount point: the mount's own options, then the optional
+        // "master:..." tag, then the separator "-", then the filesystem type, the mount
+        // source and the filesystem's super options.
         let sep = rest.iter().position(|f| *f == "-")?;
         let fstype = rest.get(sep + 1)?;
         let mount_point = unescape_mount_field(mount_point);
         let depth = mount_point.components().count();
         if is_prefix_of(&mount_point, &canonical)
-            && best.as_ref().is_none_or(|(d, _, _)| depth >= *d)
+            && best.as_ref().is_none_or(|(d, _)| depth >= *d)
         {
-            best = Some((depth, mount_point, fstype.to_string()));
+            let mut options = String::new();
+            if let Some(mount_opts) = rest.first() {
+                options.push_str(mount_opts);
+                options.push(',');
+            }
+            if let Some(super_opts) = rest.get(sep + 3) {
+                options.push_str(super_opts);
+            }
+            best = Some((
+                depth,
+                MountEntry {
+                    mount_point,
+                    fstype: fstype.to_string(),
+                    options,
+                },
+            ));
         }
     }
-    best.map(|(_, mp, fs)| (mp, fs))
+    best.map(|(_, entry)| entry)
 }
 
 /// `/proc/self/mountinfo` escapes spaces, tabs, newlines and backslashes in field values.
@@ -443,6 +511,7 @@ fn check_sync_compat(path: &Path) -> CheckResult {
                 || lower.starts_with(".syncthing");
             let is_leftover = name.starts_with(".~")
                 || name.starts_with("~$")
+                || is_staged_upload(&name)
                 || matches!(
                     Path::new(&name).extension().and_then(|e| e.to_str()),
                     Some("tmp") | Some("part") | Some("partial")
@@ -500,6 +569,20 @@ fn leftover_note(count: usize) -> String {
     } else {
         format!("{count} interrupted-write leftovers")
     }
+}
+
+/// object_store's `LocalFileSystem` stages multipart uploads as `<key>#<part>` files beside
+/// the blob and concatenates them on completion; an interrupted upload leaves them behind.
+/// A vault key is the 64-hex SHA-256 of the content, so `<hex>#<digits>` is such a staging
+/// file, never vault data.
+fn is_staged_upload(name: &str) -> bool {
+    let Some((base, part)) = name.split_once('#') else {
+        return false;
+    };
+    base.len() == 64
+        && base.bytes().all(|b| b.is_ascii_hexdigit())
+        && !part.is_empty()
+        && part.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Path components that name a known cloud-sync provider, case-insensitively.
@@ -682,9 +765,48 @@ mod tests {
     #[test]
     fn mountinfo_parsing_finds_a_mount_for_root() {
         // Every Linux process runs under some mount; "/" matches at least the root mount.
-        let (mount_point, fstype) = find_mount(Path::new("/")).expect("a mount for /");
-        assert!(!fstype.is_empty());
-        assert!(mount_point == Path::new("/") || Path::new("/").starts_with(&mount_point));
+        let entry = find_mount_entry(Path::new("/")).expect("a mount for /");
+        assert!(!entry.fstype.is_empty());
+        assert!(
+            entry.mount_point == Path::new("/") || Path::new("/").starts_with(&entry.mount_point)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn node_local_lock_options_are_found() {
+        let entry = |options: &str| MountEntry {
+            mount_point: PathBuf::from("/mnt/share"),
+            fstype: "nfs4".into(),
+            options: options.into(),
+        };
+        assert_eq!(
+            local_lock_mode(&entry("rw,vers=4.2,local_lock=flock,proto=tcp")),
+            Some("flock")
+        );
+        assert_eq!(local_lock_mode(&entry("rw,local_lock=all,vers=3")), Some("all"));
+        assert_eq!(local_lock_mode(&entry("local_lock=posix")), Some("posix"));
+        // none or no option: the server arbitrates the locks; nothing to report.
+        assert_eq!(local_lock_mode(&entry("rw,local_lock=none")), None);
+        assert_eq!(local_lock_mode(&entry("rw,relatime,vers=4.2")), None);
+    }
+
+    #[test]
+    fn staged_upload_files_count_as_interrupted_write_leftovers() {
+        let dir = temp_dir("staged");
+        // object_store stages multipart parts as "<key>#<part>" next to the blob; a vault
+        // key is 64 hex characters, so these are leftovers of an interrupted upload.
+        let key = "ab".repeat(32); // 64 hex characters
+        std::fs::write(dir.join(format!("{key}#1")), b"part one").expect("write");
+        std::fs::write(dir.join(format!("{key}#2")), b"part two").expect("write");
+        // A complete blob and a name that is not a staging file are not leftovers.
+        std::fs::write(dir.join(format!("{}", "b".repeat(64))), b"blob").expect("write");
+        std::fs::write(dir.join("notes#1.txt"), b"x").expect("write");
+        let report = validate_vault_dir(&dir);
+        remove_dir(&dir);
+        let sync = find_check(&report, "sync_compat");
+        assert_eq!(sync.status, CheckStatus::Warn, "{}", sync.detail);
+        assert!(sync.detail.contains("2 interrupted-write leftovers"), "{}", sync.detail);
     }
 
     #[cfg(target_os = "linux")]

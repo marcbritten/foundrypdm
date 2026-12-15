@@ -142,11 +142,17 @@ Foundry PDM server. Dates are UTC.
   written: permissions, a write/fsync/read-back probe, atomic replacement (rename over an
   existing file), exclusive interprocess locking (`flock`), the backing filesystem (network
   shares warn) and cloud-sync compatibility (provider markers, conflict copies,
-  interrupted-write leftovers warn). A failed check blocks blob writes — uploads, check-ins and
+  interrupted-write leftovers — object_store's `<key>#<part>` staging files included — warn).
+  Locking problems warn instead of failing: the store replaces blobs by atomic rename and never
+  takes advisory locks, so a missing lock capability must not block uploads; an NFS mount that
+  keeps the locks on the node (`local_lock=flock`) is reported as such. A failed check blocks
+  blob writes — uploads, check-ins and
   jobs answer with the reason, reads keep working — until a host admin re-checks from the
   System panel (Infrastructure now shows the folder, its report and a **Check vault folder**
   button; `GET /system-info` carries `storage.local_path` and `storage.vault_check`, and
-  `POST /host/vault-check` re-runs the check). The same checks run before a deployment with
+  `POST /host/vault-check` re-runs the check). Re-checks run one at a time, off the async
+  runtime, and give up after 30 s on a folder that does not answer, leaving the stored report
+  and any write block in place. The same checks run before a deployment with
   `pdm-cli vault-check [FOLDER] [--json]`. The probes clean up after themselves.
 - **Quick preview in the vault browser.** An item's right-click and ⋮ menus (Items, Search and
   the project explorer) gain a **Preview** entry: it opens the stored file in a dialog without

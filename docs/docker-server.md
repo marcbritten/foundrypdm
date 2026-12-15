@@ -138,11 +138,16 @@ that an exclusive advisory lock (`flock`) is held by one process and refused by 
 filesystem backs the folder (a network share warns), and what a cloud-sync client may have left
 in it (provider markers in the path, conflict copies, interrupted-write leftovers — warnings).
 
-A check that fails (permissions, writes, atomic replacement or locking) blocks blob writes:
-uploads, check-ins and jobs answer with the reason, while reads keep working. The start log
+A check that fails (permissions, writes or atomic replacement) blocks blob writes:
+uploads, check-ins and jobs answer with the reason, while reads keep working. The locking check
+warns instead of failing when locks are unavailable or kept on the node (an NFS mount with
+`local_lock=flock`): the store replaces blobs by atomic rename and never takes advisory locks,
+so a missing lock capability must not block uploads over something nothing uses. The start log
 names every failed check, and the System panel (host admins) shows the folder, its report and a
 **Check vault folder** button that re-runs the check; a report without failures lifts the block.
-The probes write and remove their own files, so re-checking is safe at any time. Every process
+The probes write and remove their own files, so re-checking is safe at any time. Re-checks run
+one at a time and give up after 30 s: a folder that does not answer (a hung mount) leaves the
+stored report and any write block in place. Every process
 with the folder mounted (each API process and the worker) validates at its own start and gates
 its own writes; re-checking lifts the block on the process that received the request, so after
 fixing a folder, restart the stack (or re-check each process) to bring them all back.

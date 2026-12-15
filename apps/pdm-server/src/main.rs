@@ -255,6 +255,7 @@ async fn main() -> Result<(), MainError> {
         None => None,
     };
     let vault_check = Arc::new(tokio::sync::RwLock::new(vault_report.clone()));
+    let vault_check_lock = Arc::new(tokio::sync::Mutex::new(()));
     if let Some(report) = &vault_report
         && !report.ok
     {
@@ -322,6 +323,7 @@ async fn main() -> Result<(), MainError> {
         mail_oauth_providers: std::sync::Arc::new(pdm_api::MailOAuthProviders::default()),
         feed_hold_back_secs,
         vault_check,
+        vault_check_lock,
     };
     // Live updates: pass audit hints (also from a separate worker process) to open streams.
     pdm_api::spawn_event_listener(pool.clone(), state.events.clone());
