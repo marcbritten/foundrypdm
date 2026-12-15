@@ -4694,7 +4694,18 @@ pub async fn checkin_version(
     .bind(lease.workstation)
     .fetch_one(&mut *tx)
     .await
-    .map_err(PdmError::Db)?;
+    .map_err(|e| {
+        // A version landed between the head read and this insert — a re-link of a user of this
+        // item (issue #184), or a writer that raced past the lease lock. The seq is taken, so
+        // the base is stale: the check-in is refused as one, not as a server error.
+        if e.to_string().contains("duplicate key") {
+            return PdmError::conflict_because(
+                "stale_base",
+                "the version moved while this check-in ran; reload the item and try again",
+            );
+        }
+        PdmError::Db(e)
+    })?;
     // The references are written with the version, in the same transaction. Their versions were
     // checked to exist before this call.
     if !references.is_empty() {
@@ -7050,6 +7061,7 @@ pub async fn list_comments(pool: &PgPool, item_id: Uuid) -> Result<Vec<ItemComme
 /// organization's id: a move wrote it into `folder_id` and every change failed.)
 fn item_update_sets(
     description: bool,
+    part_number: bool,
     folder_id: Option<Option<Uuid>>,
     owner_id: Option<Option<Uuid>>,
 ) -> Vec<String> {
@@ -7057,6 +7069,10 @@ fn item_update_sets(
     let mut param = 3usize;
     if description {
         sets.push(format!("description = ${param}"));
+        param += 1;
+    }
+    if part_number {
+        sets.push(format!("part_number = ${param}"));
         param += 1;
     }
     match folder_id {
@@ -7083,6 +7099,7 @@ pub async fn update_item(
     item_id: Uuid,
     org_id: Uuid,
     description: Option<&str>,
+    part_number: Option<&str>,
     folder_id: Option<Option<Uuid>>,
     owner_id: Option<Option<Uuid>>,
 ) -> Result<ItemSummary, PdmError> {
@@ -7119,8 +7136,17 @@ pub async fn update_item(
             ));
         }
     }
-    let sets = item_update_sets(description.is_some(), folder_id, owner_id);
+    if let Some(pn) = part_number
+        && pn.trim().is_empty()
+    {
+        return Err(PdmError::Validation(
+            "the part number cannot be empty".into(),
+        ));
+    }
+    let sets =
+        item_update_sets(description.is_some(), part_number.is_some(), folder_id, owner_id);
     let bind_description: Option<String> = description.map(str::to_string);
+    let bind_part_number: Option<String> = part_number.map(str::to_string);
     let bind_folder: Option<Uuid> = folder_id.flatten();
     let bind_owner: Option<Uuid> = owner_id.flatten();
     if sets.len() == 1 {
@@ -7136,6 +7162,9 @@ pub async fn update_item(
     if let Some(d) = bind_description {
         q = q.bind(d);
     }
+    if let Some(p) = bind_part_number.clone() {
+        q = q.bind(p);
+    }
     if let Some(f) = bind_folder {
         q = q.bind(f);
     }
@@ -7144,7 +7173,17 @@ pub async fn update_item(
     }
     // The item and its owned documents move together, or not at all.
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
-    let res = q.execute(&mut *tx).await.map_err(PdmError::Db)?;
+    let res = q.execute(&mut *tx).await.map_err(|e| {
+        // The part number is unique per organization (as at create): a rename onto one another
+        // item holds is the caller's conflict, not a server error.
+        if e.to_string().contains("duplicate key") {
+            return PdmError::Conflict(format!(
+                "part number {} already exists",
+                bind_part_number.as_deref().unwrap_or("")
+            ));
+        }
+        PdmError::Db(e)
+    })?;
     if res.rows_affected() == 0 {
         return Err(PdmError::NotFound(format!("item {item_id}")));
     }
@@ -7174,7 +7213,7 @@ mod item_update_tests {
     fn values_are_numbered_after_the_item_and_the_organization() {
         let f = Some(Uuid::nil());
         assert_eq!(
-            item_update_sets(true, Some(f), Some(f)),
+            item_update_sets(true, false, Some(f), Some(f)),
             vec![
                 "updated_at = now()",
                 "description = $3",
@@ -7183,19 +7222,37 @@ mod item_update_tests {
             ]
         );
         assert_eq!(
-            item_update_sets(false, Some(f), None),
+            item_update_sets(false, true, Some(f), Some(f)),
+            vec![
+                "updated_at = now()",
+                "part_number = $3",
+                "folder_id = $4",
+                "owner_id = $5"
+            ]
+        );
+        assert_eq!(
+            item_update_sets(true, true, Some(None), None),
+            vec![
+                "updated_at = now()",
+                "description = $3",
+                "part_number = $4",
+                "folder_id = NULL"
+            ]
+        );
+        assert_eq!(
+            item_update_sets(false, false, Some(f), None),
             vec!["updated_at = now()", "folder_id = $3"]
         );
         assert_eq!(
-            item_update_sets(false, Some(None), Some(f)),
+            item_update_sets(false, false, Some(None), Some(f)),
             vec!["updated_at = now()", "folder_id = NULL", "owner_id = $3"]
         );
         assert_eq!(
-            item_update_sets(true, None, Some(None)),
+            item_update_sets(true, false, None, Some(None)),
             vec!["updated_at = now()", "description = $3", "owner_id = NULL"]
         );
         assert_eq!(
-            item_update_sets(false, None, None),
+            item_update_sets(false, false, None, None),
             vec!["updated_at = now()"]
         );
     }
@@ -8987,6 +9044,654 @@ pub async fn document_where_used(
     .fetch_all(pool)
     .await
     .map_err(PdmError::Db)
+}
+
+// ── Impact view and re-link (issue #184) ─────────────────────────────────
+//
+// Before a rename, a move or a new revision, the portal shows what the item affects: the
+// assemblies and drawings that use it, the linked manufacturing records and document parts, and
+// the links that will break. After a new version, the users of the old version can be re-linked
+// to it: each picked user gets a new revision of its own whose references point at the new
+// version. Versions never change, so a re-link never edits an old version: it makes the next one.
+
+/// The operation an impact view reports breaks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImpactOp {
+    /// Renaming the item's part number. References point at versions and paths, not at the part
+    /// number, so nothing breaks.
+    Rename,
+    /// Moving the item to another folder. Its path changes, so links held by name may not
+    /// resolve any more.
+    Move,
+    /// Checking in a new version of the item. Users of the old version then point at an older
+    /// version, and can be re-linked to the new one.
+    Revise,
+}
+
+impl ImpactOp {
+    /// The operation a `?op=` query names, or `None` for an unknown one.
+    pub fn parse(s: &str) -> Option<ImpactOp> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rename" => Some(ImpactOp::Rename),
+            "move" => Some(ImpactOp::Move),
+            "revise" => Some(ImpactOp::Revise),
+            _ => None,
+        }
+    }
+}
+
+/// What an item affects (issue #184): the users of its versions and the links that a planned
+/// operation breaks. The manufacturing lists are the rows of [`where_used`]; the assembly rows
+/// are richer: each names the version of the item the using head pins, and whether the using
+/// item is released or checked out.
+#[derive(Debug, Clone, Serialize)]
+pub struct ItemImpact {
+    /// The items whose head version uses a version of this item, one row per version it uses.
+    pub assemblies: Vec<ImpactAssembly>,
+    pub nc_programs: Vec<WhereUsedNcProgram>,
+    pub nests: Vec<WhereUsedNest>,
+    pub production_jobs: Vec<WhereUsedJob>,
+    pub document_parts: Vec<WhereUsedDocument>,
+    /// The head versions of the using items that hold a link to this item by name (its file
+    /// name or its path), which the PDM cannot match to a version. A rename or a move can leave
+    /// these unresolvable.
+    pub unresolved_references: Vec<ImpactUnresolved>,
+}
+
+/// One version of one item that uses a version of the impacted item. `version_id`/`version` are
+/// the using item's head version; `uses_version_id`/`uses_version` are the version of the
+/// impacted item it pins. `released` says the using head has a production release, `locked` that
+/// the using item has a live lease.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ImpactAssembly {
+    pub item_id: Uuid,
+    pub part_number: String,
+    pub description: String,
+    pub version_id: Uuid,
+    pub version: i32,
+    /// How the using head uses the impacted item: `model`, `assembly` or `drawing`.
+    pub kind: String,
+    pub occurrences: i32,
+    pub uses_version_id: Uuid,
+    pub uses_version: i32,
+    pub released: bool,
+    pub locked: bool,
+}
+
+/// One held link to the impacted item that the PDM holds by name only, as the head version of a
+/// using item recorded it.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ImpactUnresolved {
+    pub name: String,
+    pub kind: String,
+    pub occurrences: i32,
+    pub item_id: Uuid,
+    pub part_number: String,
+    pub version_id: Uuid,
+    pub version: i32,
+}
+
+/// The impact view of one item of the organization: its users, and the held links that name it.
+/// The lists hold `WHERE_USED_LIMIT` rows each. An item with no file has no path and no held
+/// links, so its unresolved list is empty.
+pub async fn item_impact(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+) -> Result<ItemImpact, PdmError> {
+    let used = where_used(pool, org_id, item_id).await?;
+    // One row per version of the item that a using head pins. The using version is the head of
+    // its file, so history stays out of the view.
+    let assemblies = sqlx::query_as::<_, ImpactAssembly>(
+        "SELECT i.id AS item_id, i.part_number, i.description,
+                hv.id AS version_id, hv.seq AS version,
+                r.kind, r.occurrences,
+                r.to_version_id AS uses_version_id, used.seq AS uses_version,
+                EXISTS (SELECT 1 FROM file_revisions fr
+                         WHERE fr.version_id = hv.id AND fr.kind = 'production') AS released,
+                EXISTS (SELECT 1 FROM file_locks l
+                         WHERE l.item_id = i.id AND l.lease_expires_at > now()) AS locked
+           FROM version_references r
+           JOIN file_versions used ON used.id = r.to_version_id
+           JOIN files uf ON uf.id = used.file_id
+           JOIN file_versions hv ON hv.id = r.from_version_id
+           JOIN files f ON f.id = hv.file_id
+           JOIN items i ON i.id = f.item_id
+          WHERE uf.item_id = $1 AND i.org_id = $2
+            AND hv.seq = (SELECT MAX(x.seq) FROM file_versions x WHERE x.file_id = f.id)
+          ORDER BY i.part_number, i.id, used.seq
+          LIMIT $3",
+    )
+    .bind(item_id)
+    .bind(org_id)
+    .bind(WHERE_USED_LIMIT)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    // The links held by name: a reference whose name is the item's path, or whose last segment
+    // is the item's file name (both without case, and with `\` read as `/`). This is a report,
+    // not a match: two items in different folders with the same file name both show up.
+    let mut unresolved_references = Vec::new();
+    if let Some(file) = get_file(pool, item_id).await? {
+        let path = item_path(pool, org_id, item_id).await?;
+        let whole = path.unwrap_or_else(|| file.filename.clone());
+        unresolved_references = sqlx::query_as::<_, ImpactUnresolved>(
+            "SELECT u.name, u.kind, u.occurrences,
+                    i.id AS item_id, i.part_number,
+                    hv.id AS version_id, hv.seq AS version
+               FROM version_unresolved_references u
+               JOIN file_versions hv ON hv.id = u.from_version_id
+               JOIN files f ON f.id = hv.file_id
+               JOIN items i ON i.id = f.item_id
+              WHERE i.org_id = $2
+                AND hv.seq = (SELECT MAX(x.seq) FROM file_versions x WHERE x.file_id = f.id)
+                AND (lower(replace(u.name, '\', '/')) = lower($3)
+                     OR reverse(split_part(reverse(replace(u.name, '\', '/')), '/', 1)) = lower($4))
+              ORDER BY i.part_number, i.id, u.name
+              LIMIT $5",
+        )
+        .bind(item_id)
+        .bind(org_id)
+        .bind(&whole)
+        .bind(&file.filename)
+        .bind(WHERE_USED_LIMIT)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    }
+    Ok(ItemImpact {
+        assemblies,
+        nc_programs: used.nc_programs,
+        nests: used.nests,
+        production_jobs: used.production_jobs,
+        document_parts: used.document_parts,
+        unresolved_references,
+    })
+}
+
+/// One link that breaks under a planned operation (issue #184). `kind` is `assembly` (the
+/// reference points at an older version after a new revision), `nc_program` or `nest` (flagged
+/// outdated or stale when a design change is checked in), or `unresolved_reference` (the link is
+/// held by name and a rename or a move can leave it unresolvable). The id fields name what they
+/// can: the using item, the record itself, the version pinned, and the name held.
+#[derive(Debug, Clone, Serialize)]
+pub struct ImpactBreak {
+    pub kind: &'static str,
+    pub item_id: Option<Uuid>,
+    pub part_number: Option<String>,
+    pub record_id: Option<Uuid>,
+    pub uses_version_id: Option<Uuid>,
+    pub uses_version: Option<i32>,
+    pub name: Option<String>,
+    /// What the break is, in one sentence for the portal.
+    pub detail: String,
+}
+
+/// The links that break under `op`, from the impact view itself. `head_seq` is the seq of the
+/// item's head version, which a revise compares the pinned versions with; `None` (an item with
+/// no version yet) breaks nothing.
+///
+/// - `revise`: the assemblies that pin the head version, and the NC programs and nests that pin
+///   it (the last two only when a design change is checked in — a minor update leaves them).
+/// - `rename`: nothing. A part number is not a name a link is held by.
+/// - `move`: the links held by name, which the move can leave unresolvable.
+pub fn impact_breaks(
+    impact: &ItemImpact,
+    op: ImpactOp,
+    head_seq: Option<i32>,
+) -> Vec<ImpactBreak> {
+    let mut breaks = Vec::new();
+    match op {
+        ImpactOp::Rename => {}
+        ImpactOp::Move => {
+            for u in &impact.unresolved_references {
+                breaks.push(ImpactBreak {
+                    kind: "unresolved_reference",
+                    item_id: Some(u.item_id),
+                    part_number: Some(u.part_number.clone()),
+                    record_id: None,
+                    uses_version_id: None,
+                    uses_version: None,
+                    name: Some(u.name.clone()),
+                    detail: format!(
+                        "holds the link as “{}”, which the move can leave unresolvable",
+                        u.name
+                    ),
+                });
+            }
+        }
+        ImpactOp::Revise => {
+            if let Some(head) = head_seq {
+                for a in impact.assemblies.iter().filter(|a| a.uses_version == head) {
+                    breaks.push(ImpactBreak {
+                        kind: "assembly",
+                        item_id: Some(a.item_id),
+                        part_number: Some(a.part_number.clone()),
+                        record_id: None,
+                        uses_version_id: Some(a.uses_version_id),
+                        uses_version: Some(a.uses_version),
+                        name: None,
+                        detail: format!("pins v{head}; after the new version it points at an older version"),
+                    });
+                }
+                for p in impact.nc_programs.iter().filter(|p| p.version_seq == Some(head)) {
+                    breaks.push(ImpactBreak {
+                        kind: "nc_program",
+                        item_id: None,
+                        part_number: None,
+                        record_id: Some(p.id),
+                        uses_version_id: None,
+                        uses_version: None,
+                        name: None,
+                        detail: format!("pins v{head}; a design change flags it outdated"),
+                    });
+                }
+                for n in impact.nests.iter().filter(|n| n.version_seq == Some(head)) {
+                    breaks.push(ImpactBreak {
+                        kind: "nest",
+                        item_id: None,
+                        part_number: None,
+                        record_id: Some(n.id),
+                        uses_version_id: None,
+                        uses_version: None,
+                        name: None,
+                        detail: format!("pins v{head}; a design change marks it stale"),
+                    });
+                }
+            }
+        }
+    }
+    breaks
+}
+
+/// What a re-link was asked to point at: one version of the impacted item.
+#[derive(Debug, Clone, Serialize)]
+pub struct RelinkTarget {
+    pub item_id: Uuid,
+    pub part_number: String,
+    pub version_id: Uuid,
+    pub seq: i32,
+    pub version: i32,
+    pub revision: i32,
+}
+
+/// One item that was re-linked: its new version, and the version it replaces.
+#[derive(Debug, Clone, Serialize)]
+pub struct RelinkedUser {
+    pub item_id: Uuid,
+    pub part_number: String,
+    pub from_version_id: Uuid,
+    pub from_seq: i32,
+    pub version_id: Uuid,
+    pub seq: i32,
+}
+
+/// One item that was not re-linked, and why: `archived`, `checked_out` (a live lease — the
+/// holder's base would go stale), `released` (the head has a production release; a released
+/// parent moves only through a change action), `newer_pinned` (the head already pins a newer
+/// version than the target), `up_to_date` (the head already pins the target), or `changed` (the
+/// head moved or stopped using the item while the request ran).
+#[derive(Debug, Clone, Serialize)]
+pub struct RelinkSkipped {
+    pub item_id: Uuid,
+    pub part_number: String,
+    pub reason: &'static str,
+}
+
+/// What [`relink_item`] did: the target, the items re-linked and the items skipped.
+#[derive(Debug, Clone, Serialize)]
+pub struct RelinkOutcome {
+    pub target: RelinkTarget,
+    pub relinked: Vec<RelinkedUser>,
+    pub skipped: Vec<RelinkSkipped>,
+}
+
+/// The head of one item, with the facts a re-link verdict needs: the live lease, the production
+/// release of the head, whether the head uses the impacted item, whether it pins the target
+/// version, and the newest version of the impacted item it pins.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct RelinkCandidate {
+    item_id: Uuid,
+    part_number: String,
+    archived: bool,
+    head_version_id: Uuid,
+    head_seq: i32,
+    uses_item: bool,
+    pins_target: bool,
+    max_pinned_seq: Option<i32>,
+    locked: bool,
+    released: bool,
+}
+
+/// The SELECT of [`relink_item`]'s verdict query: the head of an item with its re-link facts.
+/// `$1` is the organization, `$2` the impacted item and `$3` the target version. The list form
+/// adds `WHERE i.org_id = $1 AND <uses_item>`; the per-item form adds `WHERE i.id = $4 AND
+/// i.org_id = $1`.
+const RELINK_CANDIDATE_BODY: &str = "SELECT i.id AS item_id, i.part_number,
+               i.archived_at IS NOT NULL AS archived,
+               hv.id AS head_version_id, hv.seq AS head_seq,
+               EXISTS (SELECT 1 FROM version_references r
+                        JOIN file_versions used ON used.id = r.to_version_id
+                        JOIN files uf ON uf.id = used.file_id
+                       WHERE r.from_version_id = hv.id AND uf.item_id = $2) AS uses_item,
+               EXISTS (SELECT 1 FROM version_references r
+                        JOIN file_versions used ON used.id = r.to_version_id
+                       WHERE r.from_version_id = hv.id AND r.to_version_id = $3) AS pins_target,
+               (SELECT MAX(used.seq) FROM version_references r
+                 JOIN file_versions used ON used.id = r.to_version_id
+                 JOIN files uf ON uf.id = used.file_id
+                WHERE r.from_version_id = hv.id AND uf.item_id = $2) AS max_pinned_seq,
+               EXISTS (SELECT 1 FROM file_locks l
+                        WHERE l.item_id = i.id AND l.lease_expires_at > now()) AS locked,
+               EXISTS (SELECT 1 FROM file_revisions fr
+                        WHERE fr.version_id = hv.id AND fr.kind = 'production') AS released
+          FROM items i
+          JOIN files f ON f.item_id = i.id
+          JOIN file_versions hv ON hv.id = (SELECT x.id FROM file_versions x
+                                             WHERE x.file_id = f.id ORDER BY x.seq DESC LIMIT 1)";
+
+/// The verdict query for every user of the impacted item, by part number.
+fn relink_candidates_sql() -> String {
+    format!(
+        "{RELINK_CANDIDATE_BODY}
+         WHERE i.org_id = $1
+           AND EXISTS (SELECT 1 FROM version_references r
+                        JOIN file_versions used ON used.id = r.to_version_id
+                        JOIN files uf ON uf.id = used.file_id
+                       WHERE r.from_version_id = hv.id AND uf.item_id = $2)
+         ORDER BY i.part_number, i.id"
+    )
+}
+
+/// The verdict query for one item: its head may have moved since the list was read.
+fn relink_candidate_sql() -> String {
+    format!("{RELINK_CANDIDATE_BODY} WHERE i.id = $4 AND i.org_id = $1")
+}
+
+/// The reason an item is not re-linked, in the order the checks run. `None` re-links it.
+fn relink_skip_reason(c: &RelinkCandidate, target_seq: i32) -> Option<&'static str> {
+    if c.archived {
+        return Some("archived");
+    }
+    if !c.uses_item {
+        return Some("changed");
+    }
+    if c.locked {
+        return Some("checked_out");
+    }
+    if c.released {
+        return Some("released");
+    }
+    if c.max_pinned_seq.is_some_and(|seq| seq > target_seq) {
+        return Some("newer_pinned");
+    }
+    if c.pins_target {
+        return Some("up_to_date");
+    }
+    None
+}
+
+/// Re-link the users of one item to one of its versions (issue #184).
+///
+/// Every item whose head version uses a version of `item_id` and does not already pin
+/// `to_version_id` gets a new version of its own: the next revision of its head (the same bytes,
+/// the same major version), whose references are the head's references with every reference to
+/// `item_id` replaced by `to_version_id` (merged per version: one row per referenced version,
+/// the kind of the strongest use — drawing over assembly over model — and the counts summed).
+/// The unresolved references, the measurements, the thumbnail and the derived exports carry over
+/// as they are: the bytes do not change. Each item is one transaction, and its row is locked
+/// first, so a head that moves meanwhile is re-checked and the item skipped as `changed` when it
+/// no longer qualifies.
+///
+/// `to_version_id` names the version to point at; `None` takes the head of `item_id`.
+/// `item_ids`, when given, restricts the request to those items (each must be a user of
+/// `item_id`, else the request is refused before anything is written); `None` re-links every
+/// user that qualifies. The audit row is `item.relinked`, one per re-linked item.
+pub async fn relink_item(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    item_id: Uuid,
+    to_version_id: Option<Uuid>,
+    item_ids: Option<&[Uuid]>,
+) -> Result<RelinkOutcome, PdmError> {
+    // The impacted item and its target version.
+    let target_item = get_item(pool, item_id, org_id)
+        .await?
+        .ok_or_else(|| PdmError::NotFound(format!("item {item_id}")))?;
+    let target = match to_version_id {
+        Some(vid) => {
+            let row: Option<(Uuid, i32, i32, i32)> = sqlx::query_as(
+                "SELECT v.id, v.seq, v.version, v.revision
+                   FROM file_versions v
+                   JOIN files f ON f.id = v.file_id
+                  WHERE v.id = $1 AND f.item_id = $2",
+            )
+            .bind(vid)
+            .bind(item_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+            let (id, seq, version, revision) = row.ok_or_else(|| {
+                PdmError::Validation(format!("version {vid} is not a version of this item"))
+            })?;
+            RelinkTarget { item_id, part_number: target_item.part_number.clone(), version_id: id, seq, version, revision }
+        }
+        None => {
+            let file = get_file(pool, item_id)
+                .await?
+                .ok_or_else(|| PdmError::Validation("the item has no version to re-link to".into()))?;
+            let head = get_head_version(pool, file.id)
+                .await?
+                .ok_or_else(|| PdmError::Validation("the item has no version to re-link to".into()))?;
+            RelinkTarget {
+                item_id,
+                part_number: target_item.part_number.clone(),
+                version_id: head.id,
+                seq: head.seq,
+                version: head.version,
+                revision: head.revision,
+            }
+        }
+    };
+    // The users: the items of the organization whose head uses a version of the item.
+    let list = sqlx::query_as::<_, RelinkCandidate>(&relink_candidates_sql())
+        .bind(org_id)
+        .bind(item_id)
+        .bind(target.version_id)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    // A named list is checked before anything is written: every id must be a user of the item.
+    let wanted: Vec<RelinkCandidate> = match item_ids {
+        Some(ids) => {
+            if ids.is_empty() {
+                return Err(PdmError::Validation("item_ids is empty".into()));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for id in ids {
+                if !seen.insert(*id) {
+                    continue; // the same item twice in one request: it is handled once
+                }
+                if !list.iter().any(|c| c.item_id == *id) {
+                    return Err(PdmError::Validation(format!(
+                        "item {id} is not a user of this item"
+                    )));
+                }
+            }
+            list.iter()
+                .filter(|c| seen.contains(&c.item_id))
+                .cloned()
+                .collect()
+        }
+        None => list,
+    };
+    let mut outcome = RelinkOutcome {
+        target,
+        relinked: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for want in wanted {
+        match relink_one(pool, org_id, user_id, &outcome.target, &want).await? {
+            Ok(done) => outcome.relinked.push(done),
+            Err(reason) => outcome.skipped.push(RelinkSkipped {
+                item_id: want.item_id,
+                part_number: want.part_number,
+                reason,
+            }),
+        }
+    }
+    Ok(outcome)
+}
+
+/// Re-link one item: its row is locked, its head re-read and the verdict run again, then the new
+/// version, its references and its audit row are written in one transaction. `Err(reason)` is a
+/// skip, not a failure: the head moved, or the item no longer qualifies.
+async fn relink_one(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    target: &RelinkTarget,
+    want: &RelinkCandidate,
+) -> Result<Result<RelinkedUser, &'static str>, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    // The item row, so two re-links of one item (or a re-link and a delete) run one at a time.
+    let gone: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM items WHERE id = $1 AND org_id = $2 FOR UPDATE")
+            .bind(want.item_id)
+            .bind(org_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+    if gone.is_none() {
+        tx.rollback().await.map_err(PdmError::Db)?;
+        return Ok(Err("changed"));
+    }
+    // The head may have moved since the list was read: the verdict runs again on what is there.
+    let head: Option<RelinkCandidate> =
+        sqlx::query_as(&relink_candidate_sql())
+            .bind(org_id)
+            .bind(target.item_id)
+            .bind(target.version_id)
+            .bind(want.item_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+    let Some(head) = head else {
+        tx.rollback().await.map_err(PdmError::Db)?;
+        return Ok(Err("changed"));
+    };
+    if let Some(reason) = relink_skip_reason(&head, target.seq) {
+        tx.rollback().await.map_err(PdmError::Db)?;
+        return Ok(Err(reason));
+    }
+    let commit_message =
+        format!("Re-linked to v{} of {}", target.seq, target.part_number);
+    // The new version: the next revision of the head, the same bytes. The byte-derived results
+    // (measurements, thumbnail, model, derived exports) carry over; the SolidCraft job id does
+    // not, it names the job that made the old version's artifact.
+    let new = sqlx::query_as::<_, (Uuid, i32)>(
+        "INSERT INTO file_versions (file_id, seq, version, revision, blob_id, author_id,
+                commit_message, base_version_id, native_format, workstation,
+                measurements, thumbnail_sha256, thumbnail_size_bytes, thumbnail_error,
+                model_sha256, model_size_bytes, model_format, model_error,
+                derived_step_sha256, derived_step_size_bytes,
+                derived_solidcraft_sha256, derived_solidcraft_size_bytes, derived_solidcraft_error)
+         SELECT h.file_id, h.seq + 1, h.version, h.revision + 1, h.blob_id, $2, $3, h.id,
+                h.native_format, NULL,
+                h.measurements, h.thumbnail_sha256, h.thumbnail_size_bytes, h.thumbnail_error,
+                h.model_sha256, h.model_size_bytes, h.model_format, h.model_error,
+                h.derived_step_sha256, h.derived_step_size_bytes,
+                h.derived_solidcraft_sha256, h.derived_solidcraft_size_bytes, h.derived_solidcraft_error
+           FROM file_versions h
+          WHERE h.id = $1
+         RETURNING id, seq",
+    )
+    .bind(head.head_version_id)
+    .bind(user_id)
+    .bind(&commit_message)
+    .fetch_optional(&mut *tx)
+    .await;
+    // A check-in landed between the verdict and this insert: the seq is taken.
+    let new = match new {
+        Ok(v) => v,
+        Err(e) if e.to_string().contains("duplicate key") => {
+            tx.rollback().await.map_err(PdmError::Db)?;
+            return Ok(Err("changed"));
+        }
+        Err(e) => return Err(PdmError::Db(e)),
+    };
+    let Some((new_version_id, new_seq)) = new else {
+        tx.rollback().await.map_err(PdmError::Db)?;
+        return Ok(Err("changed"));
+    };
+    // The references: every reference to the impacted item points at the target version, merged
+    // per version (one row per referenced version, the strongest kind and the summed counts).
+    // Every other reference carries over as it was.
+    sqlx::query(
+        "INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences)
+         SELECT $1, t.to_id,
+                CASE WHEN t.to_id = $3 THEN
+                        CASE WHEN bool_or(t.kind = 'drawing') THEN 'drawing'
+                             WHEN bool_or(t.kind = 'assembly') THEN 'assembly'
+                             ELSE 'model' END
+                     ELSE max(t.kind) END,
+                SUM(t.occ)::int
+           FROM (SELECT CASE WHEN uf.item_id = $4 THEN $3 ELSE r.to_version_id END AS to_id,
+                        r.kind, r.occurrences AS occ
+                   FROM version_references r
+                   JOIN file_versions used ON used.id = r.to_version_id
+                   JOIN files uf ON uf.id = used.file_id
+                  WHERE r.from_version_id = $2) t
+          GROUP BY t.to_id",
+    )
+    .bind(new_version_id)
+    .bind(head.head_version_id)
+    .bind(target.version_id)
+    .bind(target.item_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    // The unresolved references carry over as they are: the bytes do not change.
+    sqlx::query(
+        "INSERT INTO version_unresolved_references (from_version_id, name, kind, occurrences)
+         SELECT $1, name, kind, occurrences
+           FROM version_unresolved_references
+          WHERE from_version_id = $2",
+    )
+    .bind(new_version_id)
+    .bind(head.head_version_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    record_audit_in(
+        &mut tx,
+        org_id,
+        Some(user_id),
+        "",
+        "item.relinked",
+        "item",
+        Some(want.item_id),
+        Some(serde_json::json!({
+            "from_version_id": head.head_version_id,
+            "from_seq": head.head_seq,
+            "to_item_id": target.item_id,
+            "to_version_id": target.version_id,
+            "to_version_seq": target.seq,
+            "new_version_id": new_version_id,
+            "new_version_seq": new_seq,
+        })),
+    )
+    .await?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(Ok(RelinkedUser {
+        item_id: want.item_id,
+        part_number: want.part_number.clone(),
+        from_version_id: head.head_version_id,
+        from_seq: head.head_seq,
+        version_id: new_version_id,
+        seq: new_seq,
+    }))
 }
 
 // ── Part documents (issue #83) ───────────────────────────────────────────
@@ -12895,7 +13600,7 @@ mod tests {
         );
 
         // A move takes the part's owned documents with it.
-        update_item(&pool, part.id, org.id, None, Some(Some(elsewhere.id)), None).await?;
+        update_item(&pool, part.id, org.id, None, None, Some(Some(elsewhere.id)), None).await?;
         let moved = get_item(&pool, doc.document_id, org.id).await?.ok_or("the document")?;
         assert_eq!(
             moved.folder_id,
@@ -16022,4 +16727,318 @@ pub async fn add_item_at_path(
 
     tx.commit().await.map_err(PdmError::Db)?;
     Ok(item)
+}
+
+// ── Impact and re-link unit tests (issue #184) ──────────────────────────
+
+#[cfg(test)]
+mod impact_relink_tests {
+    use super::*;
+
+    fn assembly(uses_version: i32, released: bool, locked: bool) -> ImpactAssembly {
+        ImpactAssembly {
+            item_id: Uuid::new_v4(),
+            part_number: "ASM-1".into(),
+            description: String::new(),
+            version_id: Uuid::new_v4(),
+            version: 3,
+            kind: "model".into(),
+            occurrences: 1,
+            uses_version_id: Uuid::new_v4(),
+            uses_version,
+            released,
+            locked,
+        }
+    }
+
+    fn impact(assemblies: Vec<ImpactAssembly>) -> ItemImpact {
+        ItemImpact {
+            assemblies,
+            nc_programs: vec![],
+            nests: vec![],
+            production_jobs: vec![],
+            document_parts: vec![],
+            unresolved_references: vec![],
+        }
+    }
+
+    #[test]
+    fn op_parsing_takes_the_three_operations_and_nothing_else() {
+        assert_eq!(ImpactOp::parse("rename"), Some(ImpactOp::Rename));
+        assert_eq!(ImpactOp::parse("Move"), Some(ImpactOp::Move));
+        assert_eq!(ImpactOp::parse("  revise "), Some(ImpactOp::Revise));
+        assert_eq!(ImpactOp::parse("delete"), None);
+        assert_eq!(ImpactOp::parse(""), None);
+    }
+
+    #[test]
+    fn a_rename_breaks_nothing() {
+        let impact = impact(vec![assembly(1, false, false)]);
+        assert!(impact_breaks(&impact, ImpactOp::Rename, Some(2)).is_empty());
+    }
+
+    #[test]
+    fn a_revise_breaks_the_assemblies_that_pin_the_head() {
+        let impact = impact(vec![assembly(2, false, false), assembly(1, false, false)]);
+        let breaks = impact_breaks(&impact, ImpactOp::Revise, Some(2));
+        assert_eq!(breaks.len(), 1);
+        assert_eq!(breaks[0].kind, "assembly");
+        assert_eq!(breaks[0].uses_version, Some(2));
+        assert!(breaks[0].detail.contains("v2"));
+    }
+
+    #[test]
+    fn a_revise_without_a_head_breaks_nothing() {
+        let impact = impact(vec![assembly(1, false, false)]);
+        assert!(impact_breaks(&impact, ImpactOp::Revise, None).is_empty());
+    }
+
+    #[test]
+    fn a_move_breaks_the_links_held_by_name() {
+        let mut impact = impact(vec![]);
+        impact.unresolved_references.push(ImpactUnresolved {
+            name: "Parts/Pin.sc".into(),
+            kind: "model".into(),
+            occurrences: 1,
+            item_id: Uuid::new_v4(),
+            part_number: "ASM-1".into(),
+            version_id: Uuid::new_v4(),
+            version: 2,
+        });
+        let breaks = impact_breaks(&impact, ImpactOp::Move, None);
+        assert_eq!(breaks.len(), 1);
+        assert_eq!(breaks[0].kind, "unresolved_reference");
+        assert_eq!(breaks[0].name.as_deref(), Some("Parts/Pin.sc"));
+        // A rename does not touch the held links: the file name does not change.
+        assert!(impact_breaks(&impact, ImpactOp::Rename, None).is_empty());
+    }
+
+    fn candidate(
+        archived: bool,
+        uses_item: bool,
+        locked: bool,
+        released: bool,
+        pins_target: bool,
+        max_pinned_seq: Option<i32>,
+    ) -> RelinkCandidate {
+        RelinkCandidate {
+            item_id: Uuid::new_v4(),
+            part_number: "ASM-1".into(),
+            archived,
+            head_version_id: Uuid::new_v4(),
+            head_seq: 3,
+            uses_item,
+            pins_target,
+            max_pinned_seq,
+            locked,
+            released,
+        }
+    }
+
+    #[test]
+    fn the_relink_verdict_runs_in_order() {
+        // A plain forward user re-links.
+        assert_eq!(
+            relink_skip_reason(&candidate(false, true, false, false, false, Some(1)), 2),
+            None
+        );
+        assert_eq!(
+            relink_skip_reason(&candidate(true, true, false, false, false, Some(1)), 2),
+            Some("archived")
+        );
+        assert_eq!(
+            relink_skip_reason(&candidate(false, false, false, false, false, None), 2),
+            Some("changed")
+        );
+        assert_eq!(
+            relink_skip_reason(&candidate(false, true, true, false, false, Some(1)), 2),
+            Some("checked_out")
+        );
+        assert_eq!(
+            relink_skip_reason(&candidate(false, true, false, true, false, Some(1)), 2),
+            Some("released")
+        );
+        // The head pins a version newer than the target.
+        assert_eq!(
+            relink_skip_reason(&candidate(false, true, false, false, false, Some(3)), 2),
+            Some("newer_pinned")
+        );
+        // The head already pins the target.
+        assert_eq!(
+            relink_skip_reason(&candidate(false, true, false, false, true, Some(2)), 2),
+            Some("up_to_date")
+        );
+    }
+}
+
+// ── Impact and re-link DB tests (issue #184) ────────────────────────────
+
+#[cfg(test)]
+mod impact_relink_db_tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    /// The whole flow on a real database: the impact view, the re-link (all at once, one by one,
+    /// picked, and the skips), and the rename that keeps the references.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn impact_relink_and_rename_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("impact-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "ir@test.invalid", "IR", "editor", None).await?;
+        let project = create_project(&pool, org.id, "IR", "").await?;
+        let part = create_item(&pool, org.id, project.id, None, "IR-PIN-1", "Pin", "BE", None).await?;
+        let asm = create_item(&pool, org.id, project.id, None, "IR-ASM-1", "Assembly", "BE", None).await?;
+        let asm2 = create_item(&pool, org.id, project.id, None, "IR-ASM-2", "Assembly 2", "BE", None).await?;
+        let asm3 = create_item(&pool, org.id, project.id, None, "IR-ASM-3", "Assembly 3", "BE", None).await?;
+
+        // The part's file and the assemblies' files. Each assembly has one version that uses the
+        // part's first version.
+        let part_file = ensure_file(&pool, part.id, "pin.sc", "application/octet-stream").await?;
+        let asm_file = ensure_file(&pool, asm.id, "asm.sc", "application/octet-stream").await?;
+        let asm2_file = ensure_file(&pool, asm2.id, "asm2.sc", "application/octet-stream").await?;
+        let asm3_file = ensure_file(&pool, asm3.id, "asm3.sc", "application/octet-stream").await?;
+        let blob = |n: u32| {
+            let pool = pool.clone();
+            let sha = format!("{}{:032}", stamp.simple(), n);
+            async move { upload_blob(&pool, org.id, &sha, 1, &sha).await.map(|b| b.id) }
+        };
+        let pv1 = create_version(&pool, part_file.id, blob(1).await?, editor.id, "", None, "", false).await?;
+        let av1 = create_version(&pool, asm_file.id, blob(2).await?, editor.id, "", None, "", false).await?;
+        let av2_1 = create_version(&pool, asm2_file.id, blob(3).await?, editor.id, "", None, "", false).await?;
+        let av3_1 = create_version(&pool, asm3_file.id, blob(4).await?, editor.id, "", None, "", false).await?;
+        // The first assembly uses the part's v1 twice as a model; the others once, as drawings.
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'model', 2)")
+            .bind(av1.id).bind(pv1.id).execute(&pool).await?;
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'drawing', 1)")
+            .bind(av2_1.id).bind(pv1.id).execute(&pool).await?;
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'drawing', 1)")
+            .bind(av3_1.id).bind(pv1.id).execute(&pool).await?;
+        // Links held by name: one ends in the part's file name, one is its whole path, and one
+        // belongs to another file.
+        sqlx::query("INSERT INTO version_unresolved_references (from_version_id, name, kind, occurrences) VALUES ($1, 'Parts/pin.sc', 'model', 1)")
+            .bind(av1.id).execute(&pool).await?;
+        sqlx::query("INSERT INTO version_unresolved_references (from_version_id, name, kind, occurrences) VALUES ($1, 'IR/pin.sc', 'model', 1)")
+            .bind(av1.id).execute(&pool).await?;
+        sqlx::query("INSERT INTO version_unresolved_references (from_version_id, name, kind, occurrences) VALUES ($1, 'Parts/other.sc', 'model', 1)")
+            .bind(av1.id).execute(&pool).await?;
+
+        // 1. The impact view: the three assemblies, the versions they pin, and the two held
+        // links that name the part.
+        let impact = item_impact(&pool, org.id, part.id).await?;
+        assert_eq!(impact.assemblies.len(), 3, "{:?}", impact.assemblies);
+        let row = impact.assemblies.iter().find(|a| a.item_id == asm.id).ok_or("the first assembly")?;
+        assert_eq!(row.uses_version, pv1.seq);
+        assert_eq!(row.kind, "model");
+        assert_eq!(row.occurrences, 2);
+        assert!(!row.released && !row.locked);
+        assert_eq!(impact.unresolved_references.len(), 2, "{:?}", impact.unresolved_references);
+        assert!(impact.unresolved_references.iter().all(|u| u.item_id == asm.id));
+        // The breaks: a revise breaks the three assemblies (they pin the head), a move breaks
+        // the two held links, a rename breaks nothing.
+        let head_seq = get_head_version(&pool, part_file.id).await?.map(|v| v.seq).ok_or("head")?;
+        assert_eq!(impact_breaks(&impact, ImpactOp::Revise, Some(head_seq)).len(), 3);
+        assert_eq!(impact_breaks(&impact, ImpactOp::Move, Some(head_seq)).len(), 2);
+        assert!(impact_breaks(&impact, ImpactOp::Rename, Some(head_seq)).is_empty());
+
+        // 2. A new major version of the part, then re-link every user at once.
+        let pv2 = create_version(&pool, part_file.id, blob(5).await?, editor.id, "", Some(pv1.id), "", true).await?;
+        let outcome = relink_item(&pool, org.id, editor.id, part.id, None, None).await?;
+        assert_eq!(outcome.target.version_id, pv2.id);
+        assert_eq!(outcome.relinked.len(), 3, "{:?}", outcome.skipped);
+        assert!(outcome.skipped.is_empty());
+        // The first assembly has a new revision: the same bytes, the references point at v2,
+        // and the old version is untouched.
+        let new_head = get_head_version(&pool, asm_file.id).await?.ok_or("new head")?;
+        assert_eq!(new_head.seq, av1.seq + 1);
+        assert_eq!(new_head.version, 1, "still major version 1");
+        assert_eq!(new_head.revision, 2);
+        assert_eq!(new_head.blob_id, av1.blob_id, "the same bytes");
+        let refs = version_reference_page(&pool, org.id, new_head.id, true, 0, 10).await?;
+        assert_eq!(refs.0.len(), 1);
+        assert_eq!(refs.0[0].version_id, pv2.id);
+        assert_eq!(refs.0[0].occurrences, 2);
+        assert_eq!(refs.0[0].kind, "model");
+        let old_refs = version_reference_page(&pool, org.id, av1.id, true, 0, 10).await?;
+        assert_eq!(old_refs.0[0].version_id, pv1.id, "the old version keeps its reference");
+        // The unresolved references carry over as they are: all three, the two that name the
+        // part and the one that names another file.
+        let carried: i64 = sqlx::query_scalar("SELECT count(*) FROM version_unresolved_references WHERE from_version_id = $1")
+            .bind(new_head.id).fetch_one(&pool).await?;
+        assert_eq!(carried, 3);
+        // The audit row names the change.
+        let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE org_id = $1 AND action = 'item.relinked' AND object_id = $2")
+            .bind(org.id).bind(asm.id).fetch_one(&pool).await?;
+        assert_eq!(audited, 1);
+
+        // 3. A second call skips what is up to date. A named list re-links one item at a time;
+        // an unknown id is refused before anything is written.
+        let again = relink_item(&pool, org.id, editor.id, part.id, None, None).await?;
+        assert!(again.relinked.is_empty(), "{:?}", again.relinked);
+        assert_eq!(again.skipped.len(), 3);
+        assert!(again.skipped.iter().all(|s| s.reason == "up_to_date"));
+        let pv3 = create_version(&pool, part_file.id, blob(6).await?, editor.id, "", Some(pv2.id), "", true).await?;
+        let one = relink_item(&pool, org.id, editor.id, part.id, None, Some(&[asm.id])).await?;
+        assert_eq!(one.relinked.len(), 1, "{:?}", one.skipped);
+        assert_eq!(one.relinked[0].item_id, asm.id);
+        assert_eq!(one.relinked[0].from_version_id, new_head.id);
+        // The picked call leaves the others alone: they still pin v2 and are not skipped rows.
+        let left = item_impact(&pool, org.id, part.id).await?;
+        let row2 = left.assemblies.iter().find(|a| a.item_id == asm2.id).ok_or("the second assembly")?;
+        assert_eq!(row2.uses_version, pv2.seq);
+        let unknown = relink_item(&pool, org.id, editor.id, part.id, None, Some(&[Uuid::new_v4()])).await;
+        assert!(matches!(unknown, Err(PdmError::Validation(_))), "{unknown:?}");
+        let empty = relink_item(&pool, org.id, editor.id, part.id, None, Some(&[])).await;
+        assert!(matches!(empty, Err(PdmError::Validation(_))), "{empty:?}");
+
+        // 4. The skips: checked out, a downgrade, released and archived.
+        sqlx::query("INSERT INTO file_locks (item_id, user_id, workstation, lease_expires_at) VALUES ($1, $2, 'ws', now() + interval '1 hour')")
+            .bind(asm.id).bind(editor.id).execute(&pool).await?;
+        let pv4 = create_version(&pool, part_file.id, blob(7).await?, editor.id, "", Some(pv3.id), "", true).await?;
+        let locked = relink_item(&pool, org.id, editor.id, part.id, None, None).await?;
+        // asm pins v3 and is checked out; the other two pin v2 and re-link to v4.
+        let skipped = locked.skipped.iter().find(|s| s.item_id == asm.id).ok_or("the checked-out assembly")?;
+        assert_eq!(skipped.reason, "checked_out");
+        assert!(locked.relinked.iter().any(|r| r.item_id == asm2.id));
+        sqlx::query("DELETE FROM file_locks WHERE item_id = $1").bind(asm.id).execute(&pool).await?;
+        // A target older than a pinned version would be a downgrade: skipped.
+        let down = relink_item(&pool, org.id, editor.id, part.id, Some(pv1.id), Some(&[asm2.id])).await?;
+        assert!(down.relinked.is_empty());
+        assert_eq!(down.skipped[0].reason, "newer_pinned");
+        // A released user is skipped: released parents move only through a change action.
+        release_revision(&pool, org.id, asm2.id, None,
+            get_head_version(&pool, asm2_file.id).await?.ok_or("head")?.id,
+            Some(editor.id), "", "alpha", ReleaseKind::Production).await?;
+        let pv5 = create_version(&pool, part_file.id, blob(8).await?, editor.id, "", Some(pv4.id), "", true).await?;
+        let released = relink_item(&pool, org.id, editor.id, part.id, None, None).await?;
+        // asm and asm3 re-link to v5; asm2 is released and stays.
+        let skipped = released.skipped.iter().find(|s| s.item_id == asm2.id).ok_or("the released assembly")?;
+        assert_eq!(skipped.reason, "released");
+        assert!(released.relinked.iter().any(|r| r.item_id == asm.id));
+        assert!(released.relinked.iter().any(|r| r.item_id == asm3.id));
+        // An archived user is skipped.
+        archive_item(&pool, org.id, asm.id).await?;
+        let archived = relink_item(&pool, org.id, editor.id, part.id, None, None).await?;
+        let skipped = archived.skipped.iter().find(|s| s.item_id == asm.id).ok_or("the archived assembly")?;
+        assert_eq!(skipped.reason, "archived");
+
+        // 5. The rename keeps the references: they name versions, not the part number.
+        let renamed = update_item(&pool, part.id, org.id, None, Some("IR-PIN-2"), None, None).await?;
+        assert_eq!(renamed.part_number, "IR-PIN-2");
+        let refs = version_reference_page(&pool, org.id,
+            get_head_version(&pool, asm_file.id).await?.ok_or("head")?.id, true, 0, 10).await?;
+        assert_eq!(refs.0[0].version_id, pv5.id, "the reference is intact");
+        assert_eq!(refs.0[0].item_number, "IR-PIN-2", "and it names the part");
+        // A number another item holds is a conflict; a blank one is refused.
+        let clash = update_item(&pool, asm2.id, org.id, None, Some("IR-PIN-2"), None, None).await;
+        assert!(matches!(clash, Err(PdmError::Conflict(_))), "{clash:?}");
+        let blank = update_item(&pool, asm2.id, org.id, None, Some("  "), None, None).await;
+        assert!(matches!(blank, Err(PdmError::Validation(_))), "{blank:?}");
+        Ok(())
+    }
 }

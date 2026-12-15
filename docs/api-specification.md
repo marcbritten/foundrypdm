@@ -18,7 +18,8 @@ Base URL in the dev image: `http://<host>:8080`.
 - `GET /capabilities`: public. `{ api, version, features, tools }`. `api` is the API version, an integer (now `1`).
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
   that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
-  `events_stream`, `item_paths`, `laser_nests`, `lease_holders`, `nc_programs`, `preliminary_release`, `preview_model`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list. `tools` maps each bundled tool's API name (`cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`) to `{ enabled, installed }`: the Install switch from Settings › System and whether its files are on this host.
+  `events_stream`, `item_impact`, `item_paths`, `item_relink`, `laser_nests`, `lease_holders`,
+  `nc_programs`, `part_documents`, `preliminary_release`, `preview_model`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list. `tools` maps each bundled tool's API name (`cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`) to `{ enabled, installed }`: the Install switch from Settings › System and whether its files are on this host.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org, password_min_length }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -191,6 +192,49 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
   `assemblies` lists the items whose newest version uses a version of this item, by part number, at most
   `limit` rows. Each row has `item_id`, `item_number`, `version_id` and `version` (the `seq` of the
   using version). An item is listed once, even when it uses two versions of this item.
+- `GET /items/{id}/impact?op=rename|move|revise` (any signed-in member) → `{ impact, limit }`: what the
+  item affects, the view the portal shows before a rename, a move or a new version (issue #184).
+  `impact.assemblies` lists the items whose head version uses a version of this item, one row per
+  version it uses, by part number: `item_id`, `part_number`, `description`, `version_id` and `version`
+  (the using head), `kind` and `occurrences` (how the head uses this item), `uses_version_id` and
+  `uses_version` (the version of this item it pins), `released` (the using head has a production
+  release) and `locked` (the using item has a live lease). `impact.nc_programs`, `impact.nests`,
+  `impact.production_jobs` and `impact.document_parts` are the rows of the where-used list; below
+  editor, unreleased NC programs are left out. `impact.unresolved_references` lists the head versions
+  of the using items that hold a link to this item by name — the reference name is the item's path, or
+  its last segment is the item's file name (both without case, and `\` read as `/`) — each with `name`,
+  `kind`, `occurrences` and the using item and version. It is a report, not a match: two items in
+  different folders with the same file name both show up. Each list holds at most `limit` rows.
+  With `?op=`, the answer also carries `breaks`, the links the operation breaks: `revise` lists the
+  assemblies, NC programs and nests that pin the head version (`kind` `assembly`, `nc_program` or
+  `nest`, each with `detail`; the NC programs and nests only break when a design change is checked
+  in), `rename` breaks nothing (a part number is not a name a link is held by), and `move` lists the
+  links held by name (`kind` `unresolved_reference`). An unknown `op` answers `400`. The capabilities
+  `item_impact` and `item_relink` are listed.
+- `POST /items/{id}/relink` (editor) `{ to_version_id?, item_ids? }` → `{ target, relinked, skipped }`:
+  point the users of the item at one of its versions (issue #184). `to_version_id` defaults to the
+  head version and must be a version of this item, else `422`. Every item whose head version uses an
+  older version of the item gets a new version of its own: the next revision of its head (the same
+  bytes, the same major version), whose references are the head's references with every reference to
+  this item replaced by `to_version_id` — merged per version, one row per referenced version, the
+  kind of the strongest use (drawing over assembly over model) and the counts summed. The unresolved
+  references, the measurements, the thumbnail and the derived exports carry over: the bytes do not
+  change. Versions never change, so a re-link never edits an old version; it makes the next one.
+  `item_ids`, when given, restricts the request to those items — each must be a user of the item,
+  else `422` and nothing is written; omitted, every user that qualifies is re-linked (the portal
+  offers all at once, one by one, and picked with checkboxes). Each item is one transaction. Items
+  that do not qualify are skipped with a reason: `checked_out` (a live lease — the holder's base
+  would go stale), `released` (the head has a production release; a released parent moves only
+  through a change action), `newer_pinned` (the head already pins a newer version than the target),
+  `up_to_date` (the head already pins the target), `archived`, or `changed` (the head moved or
+  stopped using the item while the request ran). Each row of `relinked` has `item_id`,
+  `part_number`, `from_version_id`, `from_seq`, `version_id` and `seq` (the new version); each row
+  of `skipped` has `item_id`, `part_number` and `reason`. `target` names the version pointed at.
+  Each re-linked item adds an `item.relinked` audit row with the old and new version ids and seqs.
+- `PUT /items/{id}` with `part_number` renames the item (issue #184). The number is trimmed; a blank
+  one answers `422`, and a number another item of the organization holds answers `409`. References
+  point at versions, not at the part number, so a rename keeps them intact; the `item.updated` audit
+  row carries the new number and `previous_part_number`.
 - `GET /nc-programs/{id}` (any signed-in user) → `{ nc_program }`. The same object as a row of `GET /nc-programs`. Below editor, an unreleased program answers `404`. `404` for an unknown program or one of another organization. Outside accounts are refused.
 - `POST /nc-programs/{id}/release` `{ note?, acknowledge? }` (editor, body optional) → `{ nc_program }`. Releases the program and adds a `released` row to its release log. A second release of a released program answers `409` with reason `already_released`. Before this change a second release reset `released_at`. An outdated program answers `409` with reason `needs_acknowledge` unless `acknowledge` is `true`. So does a program with warnings, and a program with a failed check. The message names each cause. The release audit event holds `failed_checks` next to `warnings`.
 - `POST /nc-programs/{id}/withdraw` `{ note? }` (editor, body optional) → `{ nc_program }`. Sets `released` to `false` and adds a `withdrawn` row. A program that is not released answers `409` with reason `not_released`. `released_at` keeps the time of the last release.
