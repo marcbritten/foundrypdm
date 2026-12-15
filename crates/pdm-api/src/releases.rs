@@ -96,8 +96,10 @@ fn feed_json(r: &FeedRelease) -> Value {
 }
 
 /// GET /releases?since=<cursor>&limit=<n> — the organization's releases in release order,
-/// oldest first. `next_cursor` is the cursor of the last entry of the page, or null when the
-/// feed has no more entries after this page. Releases newer than the safety window are held
+/// oldest first. `next_cursor` is the cursor to store and pass as `since` next time: the
+/// cursor of the page's last entry, or the `since` it was given when the page is empty (null
+/// only when the feed has no entry at all yet). `has_more` says whether another page follows
+/// at once. Releases newer than the safety window are held
 /// back (see the module docs). Reachable with the `releases.read` scope.
 pub async fn list_releases(
     State(state): State<AppState>,
@@ -117,15 +119,16 @@ pub async fn list_releases(
         pdm_db::list_release_feed(&state.pool, org, since, limit, state.feed_hold_back_secs)
             .await?;
     // One row more than the page was read: it tells whether another page follows.
-    let next_cursor = if (rows.len() as i64) > limit {
-        rows.truncate(limit as usize);
-        rows.last()
-            .map(|last| encode_cursor(last.released_at, last.revision_id))
-    } else {
-        None
+    let has_more = (rows.len() as i64) > limit;
+    rows.truncate(limit as usize);
+    // A polling consumer always gets a cursor to resume from, the last page included: a null
+    // there would make it read the whole feed again at every poll.
+    let next_cursor = match rows.last() {
+        Some(last) => Some(encode_cursor(last.released_at, last.revision_id)),
+        None => since.map(|(at, id)| encode_cursor(at, id)),
     };
     let releases: Vec<Value> = rows.iter().map(feed_json).collect();
-    Ok(Json(json!({ "releases": releases, "next_cursor": next_cursor })))
+    Ok(Json(json!({ "releases": releases, "next_cursor": next_cursor, "has_more": has_more })))
 }
 
 /// GET /releases/{revision_id} — one feed entry. 404 for another organization's release.

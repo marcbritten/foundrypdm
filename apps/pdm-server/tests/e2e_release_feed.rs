@@ -512,7 +512,15 @@ async fn e2e_feed_states_and_paging() {
     let (s, full) = send(&c, Method::GET, "/releases?limit=500", &admin, None).await;
     assert!(s.is_success(), "full feed: {s}");
     let all = full["releases"].as_array().cloned().unwrap_or_default();
-    assert!(full["next_cursor"].is_null(), "the whole feed fits one page");
+    assert_eq!(full["has_more"], json!(false), "the whole feed fits one page");
+    let end = full["next_cursor"].as_str().expect("the last page still gives a cursor").to_string();
+    // Resuming from the end gives an empty page that keeps the same cursor.
+    let (s, tail) =
+        send(&c, Method::GET, &format!("/releases?since={end}"), &admin, None).await;
+    assert!(s.is_success(), "tail page: {s} {tail}");
+    assert_eq!(tail["releases"], json!([]), "nothing after the end: {tail}");
+    assert_eq!(tail["next_cursor"].as_str(), Some(end.as_str()), "an empty page keeps the cursor");
+    assert_eq!(tail["has_more"], json!(false));
     let mut cursor: Option<String> = None;
     let mut paged: Vec<Value> = Vec::new();
     for _ in 0..100 {
@@ -523,9 +531,9 @@ async fn e2e_feed_states_and_paging() {
         let (s, v) = send(&c, Method::GET, &path, &admin, None).await;
         assert!(s.is_success(), "page: {s} {v}");
         paged.extend(v["releases"].as_array().cloned().unwrap_or_default());
-        match v["next_cursor"].as_str() {
-            Some(next) => cursor = Some(next.to_string()),
-            None => break,
+        cursor = v["next_cursor"].as_str().map(str::to_string);
+        if v["has_more"] != json!(true) {
+            break;
         }
     }
     assert_eq!(
