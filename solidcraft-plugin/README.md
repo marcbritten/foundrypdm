@@ -128,6 +128,7 @@ The agent runs the same actions, with the same questions, as its tray and Explor
 
 - A check-in needs to know that the design is saved. With the control channel on, the agent asks SolidCraft. Without the channel, the agent asks the user to confirm, as for a check-in from the tray. An agent with no tray (`--no-tray` on a system with no desktop) cannot ask, so it refuses the check-in.
 - An undo check-out of a changed design asks the user before it discards the changes.
+- Get latest of a newer version, and an undo check-out that discards changes, replace the file. The agent refuses both while a program has the design open, as it does for the tray. Close the design in SolidCraft first, then use the tray or the Explorer menu.
 
 ## Test with a development server
 
@@ -148,7 +149,7 @@ This test needs no network and no sign-in. It uses these folders and files:
    kind = "solidcraft"
    ```
 
-2. Start the agent: `pdm-agent --config <C> --root <R> --dev-server <D> serve`. Add `--no-tray` for no tray icon. Start the agent in a shell with the same `APPDATA` (or `SOLIDCRAFT_SETTINGS_DIR`) and `LOCALAPPDATA` as the SolidCraft window. The agent then reads the settings file and the control folder of that window.
+2. Start the agent: `pdm-agent --config <C> --root <R> --dev-server <D> serve`. Add `--no-tray` for no tray icon. Start the agent in a shell with every one of these variables that the SolidCraft window has: `SOLIDCRAFT_SETTINGS_DIR`, `APPDATA` and `LOCALAPPDATA` (on Linux: `SOLIDCRAFT_SETTINGS_DIR` and `XDG_DATA_HOME`). The agent then reads the settings file and the control folder of that window. The agent's log has the line "the SolidCraft panel watch reads <file>". Check that `<file>` is the settings file of the window.
 3. While the agent runs, the command line cannot open `<R>`, because the agent holds it. Add a design through the running agent: `pdm-agent action add <R>\Job\box.sc`. Other actions are `pdm-agent action checkout|checkin|undo-checkout|get <file>`. Run `action`, `agent-status` and `stop` with the same `LOCALAPPDATA` (or `PDM_AGENT_DATA_DIR`) as the agent, because they find the agent through its data folder.
    - The agent adds a SolidCraft design only when no program has it open, because it writes the design properties into the file. Close the design in SolidCraft, add it, then open it again. With `design_properties = false` in `<C>`, the agent adds an open design.
 4. List the items and their check-outs: `pdm-agent --config <C> --root <O> --dev-server <D> items`. This command reads the development server only. `<O>` is a separate folder, because the agent holds `<R>`.

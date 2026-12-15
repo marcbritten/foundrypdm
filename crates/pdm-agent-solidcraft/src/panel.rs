@@ -263,6 +263,11 @@ mod tests {
         move |k: &str| map.get(k).cloned()
     }
 
+    /// An absolute path on this system: `/x` on Unix, `C:/x` on Windows.
+    fn abs(p: &str) -> String {
+        if cfg!(windows) { format!("C:{p}") } else { p.to_string() }
+    }
+
     fn req(id: u64, op: &str, path: Option<&str>) -> Request {
         Request { id, op: op.into(), document_id: None, path: path.map(str::to_string), read_only: false, unsaved: false, at: None }
     }
@@ -283,8 +288,8 @@ mod tests {
 
     #[test]
     fn the_other_settings_folder_uses_xdg_data_home_or_the_home_folder() {
-        let abs = env(&[("XDG_DATA_HOME", "/x/data")]);
-        assert_eq!(settings_dir_for(Os::Other, &abs, Some("/h/u".into())), Some(PathBuf::from("/x/data/solidcraft")));
+        let xdg = env(&[("XDG_DATA_HOME", abs("/x/data").as_str())]);
+        assert_eq!(settings_dir_for(Os::Other, &xdg, Some("/h/u".into())), Some(PathBuf::from(abs("/x/data")).join("solidcraft")));
         let rel = env(&[("XDG_DATA_HOME", "data")]);
         assert_eq!(settings_dir_for(Os::Other, &rel, Some("/h/u".into())), Some(PathBuf::from("/h/u/.local/share/solidcraft")));
         assert_eq!(settings_dir_for(Os::Other, &env(&[]), None), None);
@@ -292,8 +297,8 @@ mod tests {
 
     #[test]
     fn the_override_wins_when_absolute_and_gives_none_otherwise() {
-        let abs = env(&[("SOLIDCRAFT_SETTINGS_DIR", "/o/sc"), ("XDG_DATA_HOME", "/x")]);
-        assert_eq!(settings_dir_for(Os::Other, &abs, Some("/h".into())), Some(PathBuf::from("/o/sc")));
+        let over = env(&[("SOLIDCRAFT_SETTINGS_DIR", abs("/o/sc").as_str()), ("XDG_DATA_HOME", "/x")]);
+        assert_eq!(settings_dir_for(Os::Other, &over, Some("/h".into())), Some(PathBuf::from(abs("/o/sc"))));
         let rel = env(&[("SOLIDCRAFT_SETTINGS_DIR", "sc"), ("XDG_DATA_HOME", "/x")]);
         assert_eq!(settings_dir_for(Os::Other, &rel, Some("/h".into())), None);
         let empty = env(&[("SOLIDCRAFT_SETTINGS_DIR", ""), ("APPDATA", "/r")]);
@@ -403,12 +408,14 @@ mod tests {
 
     #[test]
     fn a_path_outside_the_pdm_folder_is_refused() {
-        let root = Path::new("/pdm");
-        let outside = check(&req(1, "checkout", Some("/elsewhere/a.sc")), root);
-        assert_eq!(outside, Verdict::Refuse { title: "Check out: not done".into(), text: "/elsewhere/a.sc is not in the PDM folder /pdm.".into() });
+        let (root, elsewhere) = (abs("/pdm"), abs("/elsewhere/a.sc"));
+        let root = Path::new(&root);
+        let outside = check(&req(1, "checkout", Some(&elsewhere)), root);
+        let text = format!("{elsewhere} is not in the PDM folder {}.", root.display());
+        assert_eq!(outside, Verdict::Refuse { title: "Check out: not done".into(), text });
         let relative = check(&req(1, "checkout", Some("Job/a.sc")), root);
         assert!(matches!(relative, Verdict::Refuse { title, .. } if title == "Check out: not done"));
-        let same_folder = check(&req(1, "checkout", Some("/pdm")), root);
+        let same_folder = check(&req(1, "checkout", Some(&abs("/pdm"))), root);
         assert!(matches!(same_folder, Verdict::Refuse { .. }));
     }
 
@@ -422,10 +429,10 @@ mod tests {
 
     #[test]
     fn each_known_op_runs_its_action() {
-        let root = Path::new("/pdm");
+        let (root, file) = (abs("/pdm"), abs("/pdm/Job/a.sc"));
         let cases = [("checkout", "checkout"), ("checkin", "checkin"), ("undo-checkout", "undo-checkout"), ("get-latest", "get")];
         for (op, action) in cases {
-            assert_eq!(check(&req(1, op, Some("/pdm/Job/a.sc")), root), Verdict::Run { action, path: PathBuf::from("/pdm/Job/a.sc") }, "{op}");
+            assert_eq!(check(&req(1, op, Some(&file)), Path::new(&root)), Verdict::Run { action, path: PathBuf::from(&file) }, "{op}");
         }
     }
 
