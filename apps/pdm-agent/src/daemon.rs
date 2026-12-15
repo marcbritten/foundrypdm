@@ -91,10 +91,11 @@ pub struct Options {
 }
 
 /// The plugin settings file that the panel watch reads, and how it shows a result in SolidCraft:
-/// `show(path, text)` is true when the panel showed it.
+/// `show(request, text)` is true when the panel showed it. The request's path, or its `document_id`
+/// when it has no path, finds the design.
 pub struct PanelWatch {
     pub file: PathBuf,
-    pub show: fn(&str, &str) -> bool,
+    pub show: fn(&Request, &str) -> bool,
 }
 
 /// Something the tray shows once, as a notification.
@@ -478,7 +479,8 @@ fn panel_watch(panel: PanelWatch, state: PathBuf, root: PathBuf, jobs: Sender<Jo
                 continue;
             }
             log.line(&format!("panel request {}: {} {}", req.id, req.op, req.path.as_deref().unwrap_or("(not saved)")));
-            let (ok, title, text) = match panel::check(&req, &root) {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            let (ok, title, text) = match panel::check(&req, &root, now) {
                 Verdict::Refuse { title, text } => (false, title, text),
                 Verdict::Run { action, path } => {
                     let (reply, answer) = mpsc::channel();
@@ -501,10 +503,7 @@ fn panel_watch(panel: PanelWatch, state: PathBuf, root: PathBuf, jobs: Sender<Jo
                     }
                 }
             };
-            let shown = match req.path.as_deref() {
-                Some(path) => (panel.show)(path, &panel::panel_text(&title, &text)),
-                None => false,
-            };
+            let shown = (panel.show)(&req, &panel::panel_text(&title, &text));
             if shown {
                 log.line(&format!("panel request {}: shown in the SolidCraft panel", req.id));
             } else {
@@ -2572,7 +2571,8 @@ mod tests {
         };
         let state_file = ep.data_dir.join("solidcraft-panel.json");
         let a = root.path().join("a.txt").display().to_string();
-        let req = |id: u64, op: &str, path: Value| json!({"id": id, "op": op, "document_id": "d-1", "path": path, "read_only": false, "unsaved": false, "at": id});
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let req = |id: u64, op: &str, path: Value| json!({"id": id, "op": op, "document_id": "d-1", "path": path, "read_only": false, "unsaved": false, "at": now});
 
         std::fs::write(root.path().join("a.txt"), b"plain text").unwrap();
         let h = start(&ep, panel_opts());
@@ -2597,17 +2597,22 @@ mod tests {
         // the last id, so no old request runs again.
         write_panel(
             &file,
-            json!({"last_id": 4, "requests": [req(1, "checkout", json!(a)), req(2, "nonsense", json!(a)), req(3, "checkin", Value::Null), req(4, "undo-checkout", json!(a))]}),
+            json!({"last_id": 5, "requests": [
+                req(1, "checkout", json!(a)), req(2, "nonsense", json!(a)), req(3, "checkin", Value::Null), req(4, "undo-checkout", json!(a)),
+                {"id": 5, "op": "get-latest", "document_id": "d-1", "path": a, "read_only": false, "unsaved": false, "at": now - 600}
+            ]}),
         );
         let h = start(&ep, panel_opts());
         state_becomes(&ep, |s| s == "ready");
         let undone = wait_for_notice(&ep, "Check-out undone");
         assert_eq!(undone.len(), 1, "{undone:?}");
+        // Request 5 is 600 s old, so it is refused.
+        wait_for_notice(&ep, "Get latest: not done");
         std::thread::sleep(Duration::from_millis(1000));
         assert!(notices_titled(&ep, "Checked out").is_empty(), "a restart runs no old request");
         assert!(notices_titled(&ep, "PDM request: not done").is_empty(), "a restart runs no old request");
         let state: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
-        assert_eq!(state["last_id"], 4, "{state}");
+        assert_eq!(state["last_id"], 5, "{state}");
         stop_and_wait(&ep, h);
     }
 

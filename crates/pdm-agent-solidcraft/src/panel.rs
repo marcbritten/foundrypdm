@@ -23,6 +23,8 @@ pub const SHOW_STATUS: &str = "foundrypdm-panel.show-status";
 pub const SHOW_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The largest settings file the agent reads. SolidCraft caps the map at 64 KiB.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
+/// A press older than this when the agent reads it does not run. The user may no longer expect it.
+pub const MAX_AGE_SECS: i64 = 120;
 
 /// The operating system that decides where SolidCraft keeps its settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,8 +162,21 @@ pub enum Verdict {
     Refuse { title: String, text: String },
 }
 
-/// Check one request before the agent runs it. `root` is the PDM folder.
-pub fn check(req: &Request, root: &Path) -> Verdict {
+/// Why a request is too old to run, or `None` when it may run. `at` is the time the plugin wrote
+/// the press, and `now` is the current time, both in Unix seconds.
+pub fn age_refusal(at: Option<i64>, now: i64) -> Option<String> {
+    let Some(at) = at else {
+        return Some("The request has no time, so the PDM agent did not run it. Press the button again.".into());
+    };
+    let age = now.saturating_sub(at);
+    (age > MAX_AGE_SECS).then(|| {
+        format!("The request is {age} s old, so the PDM agent did not run it. It runs only requests up to {MAX_AGE_SECS} s old. Press the button again.")
+    })
+}
+
+/// Check one request before the agent runs it. `root` is the PDM folder and `now` is the current
+/// time in Unix seconds.
+pub fn check(req: &Request, root: &Path, now: i64) -> Verdict {
     let (action, label) = match req.op.as_str() {
         "checkout" => ("checkout", "Check out"),
         "checkin" => ("checkin", "Check in"),
@@ -175,6 +190,9 @@ pub fn check(req: &Request, root: &Path) -> Verdict {
         }
     };
     let refuse = |text: String| Verdict::Refuse { title: format!("{label}: not done"), text };
+    if let Some(text) = age_refusal(req.at, now) {
+        return refuse(text);
+    }
     let Some(path) = req.path.as_deref().filter(|p| !p.trim().is_empty()) else {
         return refuse("The design is not saved. Save it in the PDM folder first.".into());
     };
@@ -210,24 +228,31 @@ pub fn same_path(a: &str, b: &str, ignore_case: bool) -> bool {
     norm(a) == norm(b)
 }
 
-/// Whether the design at `path` is the active design, from SolidCraft's `document.list` reply.
+/// Whether the request's design is the active design, from SolidCraft's `document.list` reply.
 /// The active design is the one with `active_document_id`. Without a match, it is the one marked
-/// `active`.
-pub fn is_active(list: &Value, path: &str, ignore_case: bool) -> bool {
+/// `active`. With a `path`, the path decides. Without one, the `document_id` decides, so a design
+/// that was never saved still matches.
+pub fn is_active(list: &Value, path: Option<&str>, document_id: Option<&str>, ignore_case: bool) -> bool {
     let docs: &[Value] = list["documents"].as_array().map_or(&[], |v| v.as_slice());
     let by_id = list["active_document_id"].as_str().and_then(|id| docs.iter().find(|d| d["document_id"].as_str() == Some(id)));
     let doc = by_id.or_else(|| docs.iter().find(|d| d["active"] == true));
-    match doc.and_then(|d| d["path"].as_str()) {
-        Some(p) => same_path(p, path, ignore_case),
-        None => false,
+    match path.filter(|p| !p.trim().is_empty()) {
+        Some(path) => match doc.and_then(|d| d["path"].as_str()) {
+            Some(p) => same_path(p, path, ignore_case),
+            None => false,
+        },
+        None => match document_id {
+            Some(id) => doc.is_some_and(|d| d["document_id"].as_str() == Some(id)),
+            None => false,
+        },
     }
 }
 
-/// Show `text` in the plugin's panel, when `path` is the active design. `Ok(false)` when the
-/// design is not active or the plugin is not installed or is off.
-pub fn show_status(conn: &mut Connection, path: &str, text: &str, ignore_case: bool) -> crate::channel::Result<bool> {
+/// Show `text` in the plugin's panel, when the request's design is the active design. `Ok(false)`
+/// when the design is not active or the plugin is not installed or is off.
+pub fn show_status(conn: &mut Connection, req: &Request, text: &str, ignore_case: bool) -> crate::channel::Result<bool> {
     let list = conn.execute("document.list", json!({}))?;
-    if !is_active(&list, path, ignore_case) {
+    if !is_active(&list, req.path.as_deref(), req.document_id.as_deref(), ignore_case) {
         return Ok(false);
     }
     let tools = conn.execute("plugin.tools", json!({ "name": SHOW_STATUS }))?;
@@ -239,8 +264,9 @@ pub fn show_status(conn: &mut Connection, path: &str, text: &str, ignore_case: b
 }
 
 /// Show a status line in SolidCraft's panel. `false` on any error, or when the design is not
-/// shown there.
-pub fn show_in_solidcraft(path: &str, text: &str) -> bool {
+/// shown there. The design is found by the request's path, or by its `document_id` when the
+/// request has no path.
+pub fn show_in_solidcraft(req: &Request, text: &str) -> bool {
     let Ok(ep) = crate::channel::discover() else {
         return false;
     };
@@ -249,7 +275,7 @@ pub fn show_in_solidcraft(path: &str, text: &str) -> bool {
     };
     // A short wait: a busy window must not hold the agent's watch, or its stop, for minutes.
     conn.set_reply_wait(SHOW_WAIT);
-    show_status(&mut conn, path, text, cfg!(windows)).unwrap_or(false)
+    show_status(&mut conn, req, text, cfg!(windows)).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -268,8 +294,36 @@ mod tests {
         if cfg!(windows) { format!("C:{p}") } else { p.to_string() }
     }
 
+    /// A fixed "now" in Unix seconds, so the age tests do not depend on the clock.
+    const NOW: i64 = 1_765_400_000;
+
     fn req(id: u64, op: &str, path: Option<&str>) -> Request {
-        Request { id, op: op.into(), document_id: None, path: path.map(str::to_string), read_only: false, unsaved: false, at: None }
+        Request { id, op: op.into(), document_id: None, path: path.map(str::to_string), read_only: false, unsaved: false, at: Some(NOW) }
+    }
+
+    #[test]
+    fn the_age_limit_refuses_a_missing_or_old_time_and_runs_the_rest() {
+        assert_eq!(MAX_AGE_SECS, 120);
+        assert_eq!(
+            age_refusal(None, NOW),
+            Some("The request has no time, so the PDM agent did not run it. Press the button again.".into())
+        );
+        assert!(age_refusal(Some(NOW - 121), NOW).is_some_and(|t| t.starts_with("The request is 121 s old")));
+        assert_eq!(age_refusal(Some(NOW - 120), NOW), None);
+        assert_eq!(age_refusal(Some(NOW + 30), NOW), None);
+    }
+
+    #[test]
+    fn an_old_request_is_refused_with_its_age() {
+        let mut r = req(1, "checkout", Some(&abs("/pdm/Job/a.sc")));
+        r.at = Some(NOW - 600);
+        assert_eq!(
+            check(&r, Path::new(&abs("/pdm")), NOW),
+            Verdict::Refuse {
+                title: "Check out: not done".into(),
+                text: "The request is 600 s old, so the PDM agent did not run it. It runs only requests up to 120 s old. Press the button again.".into(),
+            }
+        );
     }
 
     #[test]
@@ -390,10 +444,10 @@ mod tests {
     fn a_request_that_is_not_saved_is_refused_by_name() {
         let root = Path::new("/pdm");
         assert_eq!(
-            check(&req(1, "checkout", None), root),
+            check(&req(1, "checkout", None), root, NOW),
             Verdict::Refuse { title: "Check out: not done".into(), text: "The design is not saved. Save it in the PDM folder first.".into() }
         );
-        assert!(matches!(check(&req(1, "get-latest", Some("  ")), root), Verdict::Refuse { title, .. } if title == "Get latest: not done"));
+        assert!(matches!(check(&req(1, "get-latest", Some("  ")), root, NOW), Verdict::Refuse { title, .. } if title == "Get latest: not done"));
     }
 
     #[test]
@@ -401,7 +455,7 @@ mod tests {
         let mut r = req(1, "checkin", Some("/pdm/Job/box.sc"));
         r.unsaved = true;
         assert_eq!(
-            check(&r, Path::new("/pdm")),
+            check(&r, Path::new("/pdm"), NOW),
             Verdict::Refuse { title: "Check in: not done".into(), text: "box.sc has changes that are not saved. Save the design first.".into() }
         );
     }
@@ -410,19 +464,19 @@ mod tests {
     fn a_path_outside_the_pdm_folder_is_refused() {
         let (root, elsewhere) = (abs("/pdm"), abs("/elsewhere/a.sc"));
         let root = Path::new(&root);
-        let outside = check(&req(1, "checkout", Some(&elsewhere)), root);
+        let outside = check(&req(1, "checkout", Some(&elsewhere)), root, NOW);
         let text = format!("{elsewhere} is not in the PDM folder {}.", root.display());
         assert_eq!(outside, Verdict::Refuse { title: "Check out: not done".into(), text });
-        let relative = check(&req(1, "checkout", Some("Job/a.sc")), root);
+        let relative = check(&req(1, "checkout", Some("Job/a.sc")), root, NOW);
         assert!(matches!(relative, Verdict::Refuse { title, .. } if title == "Check out: not done"));
-        let same_folder = check(&req(1, "checkout", Some(&abs("/pdm"))), root);
+        let same_folder = check(&req(1, "checkout", Some(&abs("/pdm"))), root, NOW);
         assert!(matches!(same_folder, Verdict::Refuse { .. }));
     }
 
     #[test]
     fn an_unknown_op_is_refused() {
         assert_eq!(
-            check(&req(1, "nonsense", Some("/pdm/a.sc")), Path::new("/pdm")),
+            check(&req(1, "nonsense", Some("/pdm/a.sc")), Path::new("/pdm"), NOW),
             Verdict::Refuse { title: "PDM request: not done".into(), text: "The PDM agent does not know the request nonsense.".into() }
         );
     }
@@ -432,7 +486,7 @@ mod tests {
         let (root, file) = (abs("/pdm"), abs("/pdm/Job/a.sc"));
         let cases = [("checkout", "checkout"), ("checkin", "checkin"), ("undo-checkout", "undo-checkout"), ("get-latest", "get")];
         for (op, action) in cases {
-            assert_eq!(check(&req(1, op, Some(&file)), Path::new(&root)), Verdict::Run { action, path: PathBuf::from(&file) }, "{op}");
+            assert_eq!(check(&req(1, op, Some(&file)), Path::new(&root), NOW), Verdict::Run { action, path: PathBuf::from(&file) }, "{op}");
         }
     }
 
@@ -460,21 +514,34 @@ mod tests {
             {"document_id": "d-1", "name": "a", "path": "/pdm/a.sc", "active": false, "dirty": false},
             {"document_id": "d-2", "name": "b", "path": "/pdm/b.sc", "active": true, "dirty": false}
         ]);
-        assert!(is_active(&listing(Some("d-1"), docs.clone()), "/pdm/a.sc", false));
-        assert!(!is_active(&listing(Some("d-1"), docs.clone()), "/pdm/b.sc", false));
-        assert!(is_active(&listing(None, docs.clone()), "/pdm/b.sc", false));
+        assert!(is_active(&listing(Some("d-1"), docs.clone()), Some("/pdm/a.sc"), None, false));
+        assert!(!is_active(&listing(Some("d-1"), docs.clone()), Some("/pdm/b.sc"), None, false));
+        assert!(is_active(&listing(None, docs.clone()), Some("/pdm/b.sc"), None, false));
     }
 
     #[test]
     fn an_active_design_with_no_path_is_not_the_request() {
         let docs = json!([{"document_id": "d-1", "name": "new", "path": null, "active": true, "dirty": true}]);
-        assert!(!is_active(&listing(Some("d-1"), docs), "/pdm/new.sc", false));
+        assert!(!is_active(&listing(Some("d-1"), docs), Some("/pdm/new.sc"), None, false));
     }
 
     #[test]
     fn the_case_rule_applies_to_the_active_path() {
         let docs = json!([{"document_id": "d-1", "name": "a", "path": "/PDM/A.sc", "active": true, "dirty": false}]);
-        assert!(!is_active(&listing(Some("d-1"), docs.clone()), "/pdm/a.sc", false));
-        assert!(is_active(&listing(Some("d-1"), docs), "/pdm/a.sc", true));
+        assert!(!is_active(&listing(Some("d-1"), docs.clone()), Some("/pdm/a.sc"), None, false));
+        assert!(is_active(&listing(Some("d-1"), docs), Some("/pdm/a.sc"), None, true));
     }
+
+    #[test]
+    fn an_unsaved_design_is_found_by_its_document_id_when_there_is_no_path() {
+        let docs = json!([{"document_id": "d-7", "name": "new", "path": null, "active": true, "dirty": true}]);
+        assert!(is_active(&listing(Some("d-7"), docs.clone()), None, Some("d-7"), false));
+        assert!(!is_active(&listing(Some("d-7"), docs.clone()), None, Some("d-8"), false));
+        assert!(!is_active(&listing(Some("d-7"), docs.clone()), None, None, false));
+        assert!(!is_active(&listing(Some("d-7"), docs.clone()), Some("  "), None, false));
+        // The path decides when there is one, even when the document_id matches.
+        let saved = json!([{"document_id": "d-7", "name": "a", "path": "/pdm/a.sc", "active": true, "dirty": false}]);
+        assert!(!is_active(&listing(Some("d-7"), saved), Some("/pdm/other.sc"), Some("d-7"), false));
+    }
+
 }

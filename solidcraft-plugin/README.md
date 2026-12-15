@@ -12,7 +12,7 @@ The list keeps the last 20 requests. The ids increase by one for each request.
 
 A settings write does not change the design. It adds no undo step.
 
-The FoundryPDM agent (`apps/pdm-agent`) watches the settings file. It runs the same actions as its tray and Explorer menu: check-out, check-in, undo check-out and get-latest. When SolidCraft's control channel is on and the design is the active design, the agent shows the result in the panel. It uses the entry `show-status` for this. Otherwise, the agent shows the result in its tray notices and its log.
+The FoundryPDM agent (`apps/pdm-agent`) watches the settings file. It runs the same actions as its tray and Explorer menu: check-out, check-in, undo check-out and get-latest. When SolidCraft's control channel is on and the design is the active design, the agent shows the result in the panel. It uses the entry `show-status` for this. Otherwise, the agent shows the result in its tray notices and its log. For a design that was never saved, the agent finds the active design by its `document_id`, so the refusal shows in the panel too.
 
 The plugin is optional. The agent works without it. The plugin has no network and no file access.
 
@@ -101,9 +101,19 @@ $writer = [IO.StreamWriter]::new($stream); $reader = [IO.StreamReader]::new($str
 $zip = (Resolve-Path foundrypdm-panel.zip).Path
 $req = @{id = 1; token = $token; method = "engine.execute"; params = @{command = "plugin.install"; params = @{path = $zip; dry_run = $true}}}
 $writer.WriteLine(($req | ConvertTo-Json -Depth 10 -Compress)); $writer.Flush()
-$reader.ReadLine()
+$reply = $reader.ReadLine()
+$reply
 $client.Close()
 ```
+
+Windows PowerShell 5.1 cannot read this reply with `ConvertFrom-Json`, because the reply has an empty key. Take `approval` and `archive` from the text:
+
+```powershell
+$approval = [regex]::Match($reply, '"approval"\s*:\s*"([0-9a-f]{64})"').Groups[1].Value
+$archive = [regex]::Match($reply, '"archive"\s*:\s*"([0-9a-f]{64})"').Groups[1].Value
+```
+
+Compare both values with the reply text before you send the install.
 
 ## The agent
 
@@ -111,13 +121,14 @@ $client.Close()
 - The watch runs only in the always-running agent (`pdm-agent serve`). One-shot commands do not run the watch.
 - The agent keeps the last request id that it handled in `solidcraft-panel.json` in its data folder. The data folder is `PDM_AGENT_DATA_DIR`. When that is not set, it is `%LOCALAPPDATA%\pdm-agent` on Windows.
 - At its very first start, the agent takes the newest id in the file as handled. So it runs no request that was made before it was set up.
-- After that, a request made while the agent is stopped is handled at its next start.
+- After that, a request made while the agent is stopped is handled at its next start, if it is at most 120 s old. The agent does not run an older request. It shows why, so that the user can press the button again.
 - The agent saves the last id before it runs a request. So a request runs at most once. If the agent cannot save the id, it does not run the request and shows why.
 - A missing settings file means that the plugin is not installed. The agent reports no error.
 
 The agent refuses a request in these cases:
 
 - The design was never saved. It has no path.
+- The request is more than 120 s old, or it has no time.
 - The request is a check-in, and the design has changes that are not saved.
 - The design is outside the PDM folder.
 - The request is unknown.
