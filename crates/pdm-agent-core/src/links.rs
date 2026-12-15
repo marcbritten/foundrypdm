@@ -138,7 +138,6 @@ mod tests {
         std::fs::write(file, bytes).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_plain_file_under_the_root_is_under_the_root() {
         let root = tempfile::tempdir().unwrap();
@@ -181,7 +180,6 @@ mod tests {
         assert_eq!(real_target(root.path(), pp("Job/ext/far.lk")), LinkTarget::Outside);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_missing_file_under_the_root_is_under_the_root_unchanged() {
         let root = tempfile::tempdir().unwrap();
@@ -206,6 +204,51 @@ mod tests {
         let holder = tempfile::tempdir().unwrap();
         let link_root = holder.path().join("pdm");
         std::os::unix::fs::symlink(real.path(), &link_root).unwrap();
+        assert_eq!(real_target(&link_root, pp("Job/plain.lk")), under("Job/plain.lk"));
+    }
+
+    /// Makes a junction at `link` to the folder `target` with `mklink /J`, which needs no admin
+    /// rights. The paths go to cmd as they are, in quotes.
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt;
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .raw_arg(format!("mklink /J \"{}\" \"{}\"", link.display(), target.display()))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J {} {}: {status}", link.display(), target.display());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_child_through_a_junction_to_a_folder_outside_is_outside() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        put(outside.path(), "far.lk", b"x");
+        junction(&pp("Job/ext").to_local(root.path()), outside.path());
+        assert_eq!(real_target(root.path(), pp("Job/ext/far.lk")), LinkTarget::Outside);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_child_through_a_junction_to_a_folder_under_the_root_is_the_real_file() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "Lib/bolt.lk", b"x");
+        junction(&pp("Job/lib").to_local(root.path()), &root.path().join("Lib"));
+        assert_eq!(real_target(root.path(), pp("Job/lib/bolt.lk")), under("Lib/bolt.lk"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_root_reached_through_a_junction_gives_the_same_project_path() {
+        let real = tempfile::tempdir().unwrap();
+        put(real.path(), "Job/plain.lk", b"x");
+        let holder = tempfile::tempdir().unwrap();
+        let link_root = holder.path().join("pdm");
+        junction(&link_root, real.path());
         assert_eq!(real_target(&link_root, pp("Job/plain.lk")), under("Job/plain.lk"));
     }
 

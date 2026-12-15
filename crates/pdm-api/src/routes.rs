@@ -14,6 +14,7 @@ use crate::auth::{Authed, require_user};
 use crate::design_link;
 use crate::error::AppError;
 use crate::oidc_routes;
+use crate::releases;
 use crate::state::AppState;
 
 // ── Request body types ──────────────────────────────────────────────────
@@ -288,6 +289,8 @@ pub struct ApprovalCreateReq {
 #[derive(Deserialize)]
 pub struct UpdateItemReq {
     pub description: Option<String>,
+    /// The new part number (a rename). Omitted: unchanged. Trimmed; blank refused.
+    pub part_number: Option<String>,
     pub folder_id: Option<Option<Uuid>>,
     pub owner_id: Option<Option<Uuid>>,
 }
@@ -449,7 +452,9 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "agent_jobs",
         "device_sign_in",
         "events_stream",
+        "item_impact",
         "item_paths",
+        "item_relink",
         "laser_nests",
         "lease_holders",
         "nc_programs",
@@ -1146,6 +1151,9 @@ pub struct OnshapeSendReq {
     pub source_workspace_id: Option<String>,
     pub source_workspace_type: Option<String>,
     pub source_configuration: Option<String>,
+    /// "Send as router part": also queue the SolidCraft conversion → flat-pattern
+    /// DXF chain (see [`crate::onshape::SendReq::router`]).
+    pub router: Option<bool>,
 }
 
 /// POST /integrations/onshape/send — export the Onshape element and check it into PDM.
@@ -1186,6 +1194,7 @@ pub async fn onshape_send(
             source_workspace_id: body.source_workspace_id,
             source_workspace_type: body.source_workspace_type,
             source_configuration: body.source_configuration,
+            router: body.router.unwrap_or(false),
         },
     )
     .await?;
@@ -4483,7 +4492,8 @@ pub async fn request_solidcraft_conversion(
             "SolidCraft conversion is not configured (no CAD CLI, and Dutchman updates are disabled)".into(),
         )));
     }
-    pdm_db::queue_solidcraft_conversion(&state.pool, authed.org_id, version_id, &source).await?;
+    pdm_db::queue_solidcraft_conversion(&state.pool, authed.org_id, version_id, &source)
+        .await?;
     pdm_db::record_audit(
         &state.pool,
         authed.org_id,
@@ -5119,10 +5129,13 @@ pub async fn upload_version_thumbnail(
 
 // ── Item metadata update ────────────────────────────────────────────────
 
-/// PUT /items/{item_id} — update mutable metadata (description, folder, owner).
+/// PUT /items/{item_id} — update mutable metadata (description, part number, folder, owner).
 ///
 /// Editors and admins only: the route had no role check, which went unnoticed while its SQL
 /// failed every change; once it works, viewers must not move or reassign items.
+///
+/// A `part_number` renames the item (issue #184). References point at versions, not at the part
+/// number, so a rename keeps them intact; the audit row carries the old and the new number.
 pub async fn update_item(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -5132,16 +5145,34 @@ pub async fn update_item(
     let org = require_org(&authed);
     let user = require_role(&authed, "editor")?.clone();
     let desc = body.description.as_deref();
+    let part_number = body.part_number.as_deref().map(str::trim);
+    if matches!(part_number, Some("")) {
+        return Err(AppError(PdmError::Validation(
+            "the part number cannot be empty".into(),
+        )));
+    }
+    // The route reads the item first: the audit row carries the number it replaces.
+    let before = owned_item(&state, org, item_id).await?;
     let item = pdm_db::update_item(
         &state.pool,
         item_id,
         org,
         desc,
+        part_number,
         body.folder_id,
         body.owner_id,
     )
     .await?;
 
+    let mut detail = serde_json::json!({
+        "description": desc,
+        "folder_id": body.folder_id,
+        "owner_id": body.owner_id,
+    });
+    if let Some(pn) = part_number {
+        detail["part_number"] = serde_json::json!(pn);
+        detail["previous_part_number"] = serde_json::json!(before.part_number);
+    }
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -5150,11 +5181,7 @@ pub async fn update_item(
         "item.updated",
         "item",
         Some(item_id),
-        Some(serde_json::json!({
-            "description": desc,
-            "folder_id": body.folder_id,
-            "owner_id": body.owner_id,
-        })),
+        Some(detail),
     )
     .await?;
 
@@ -5300,6 +5327,100 @@ pub async fn item_where_used(
         used.nc_programs.retain(|p| p.released);
     }
     Ok(serde_json::json!({ "where_used": used, "limit": pdm_db::WHERE_USED_LIMIT }).into())
+}
+
+/// Query of `GET /items/{item_id}/impact`: the optional `op` the breaks are reported for.
+#[derive(Deserialize)]
+pub struct ImpactQuery {
+    /// `rename`, `move` or `revise`. Without it the view carries no breaks.
+    pub op: Option<String>,
+}
+
+/// GET /items/{item_id}/impact?op=rename|move|revise — what the item affects (issue #184): the
+/// assemblies and drawings that use its versions, the NC programs, nests, production jobs and
+/// document parts that pin or link it, and the links held by name that a rename or a move can
+/// leave unresolvable. Any member who can open the item can read it; below editor, unreleased
+/// NC programs are left out, as in the where-used list.
+///
+/// With `?op=`, the answer also carries `breaks`: the links the operation breaks. `revise` lists
+/// the assemblies, NC programs and nests that pin the head version; `rename` breaks nothing (a
+/// part number is not a name a link is held by); `move` lists the links held by name. An unknown
+/// `op` answers `400`.
+pub async fn item_impact(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+    Query(q): Query<ImpactQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    owned_item(&state, org, item_id).await?;
+    let mut impact = pdm_db::item_impact(&state.pool, org, item_id).await?;
+    if !sees_unreleased(&authed) {
+        impact.nc_programs.retain(|p| p.released);
+    }
+    let mut body =
+        serde_json::json!({ "impact": impact, "limit": pdm_db::WHERE_USED_LIMIT });
+    if let Some(op_text) = q.op.as_deref() {
+        let op = pdm_db::ImpactOp::parse(op_text).ok_or_else(|| {
+            AppError(PdmError::BadRequest(
+                "op must be rename, move or revise".to_string(),
+            ))
+        })?;
+        // A revise compares the pinned versions with the seq of the item's head version.
+        let head_seq = if op == pdm_db::ImpactOp::Revise {
+            match pdm_db::get_file(&state.pool, item_id).await? {
+                Some(file) => pdm_db::get_head_version(&state.pool, file.id)
+                    .await?
+                    .map(|v| v.seq),
+                None => None,
+            }
+        } else {
+            None
+        };
+        body["breaks"] = serde_json::json!(pdm_db::impact_breaks(&impact, op, head_seq));
+    }
+    Ok(Json(body).into())
+}
+
+/// Body of `POST /items/{item_id}/relink`.
+#[derive(Deserialize)]
+pub struct RelinkReq {
+    /// The version of the item to point the users at. Defaults to the head version.
+    pub to_version_id: Option<Uuid>,
+    /// The items to re-link. Omitted: every user that qualifies. Given: exactly these, each
+    /// must be a user of the item, else the request is refused before anything is written.
+    pub item_ids: Option<Vec<Uuid>>,
+}
+
+/// POST /items/{item_id}/relink — point the users of the item at one of its versions (issue
+/// #184). Every item whose head version uses an older version of the item gets a new revision of
+/// its own (the same bytes) whose references point at `to_version_id` (the head by default).
+/// Items that are checked out, released, already up to date or archived are skipped, each with
+/// its reason; the answer names what was re-linked and what was not. Editors only.
+pub async fn relink_item(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+    Json(body): Json<RelinkReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_role(&authed, "editor")?.clone();
+    owned_item(&state, org, item_id).await?;
+    let outcome = pdm_db::relink_item(
+        &state.pool,
+        org,
+        user.id,
+        item_id,
+        body.to_version_id,
+        body.item_ids.as_deref(),
+    )
+    .await?;
+    Ok(serde_json::json!({
+        "target": outcome.target,
+        "relinked": outcome.relinked,
+        "skipped": outcome.skipped,
+    })
+    .into())
 }
 
 // ── Versions ────────────────────────────────────────────────────────────
@@ -11057,31 +11178,40 @@ async fn resolve_part_source(
         .ok_or_else(|| AppError(PdmError::NotFound(format!("item {}", req.item_id))))?;
     let spec = pdm_db::get_item_sheet_metal(&state.pool, org, req.item_id).await?;
 
-    // 1. An explicit version, or the newest artifact, or the legacy pointer.
+    // Router parts follow the head by default even while its DXF is pending.
+    let selected_version = match req.file_version_id {
+        None if pdm_db::is_onshape_router_part(&state.pool, org, req.item_id).await? => {
+            let file = pdm_db::get_file(&state.pool, req.item_id).await?
+                .ok_or_else(|| AppError(PdmError::Validation("item has no file".into())))?;
+            let head = pdm_db::get_head_version(&state.pool, file.id).await?
+                .ok_or_else(|| AppError(PdmError::Validation("item has no version".into())))?;
+            Some(head.id)
+        }
+        explicit => explicit,
+    };
+    // An explicit version, the newest artifact, or the legacy pointer.
     let (version_id, dxf_sha, dxf_size, unit, artifact_id): (
         Uuid,
         String,
         i64,
         String,
         Option<Uuid>,
-    ) = if let Some(v) = req.file_version_id {
+    ) = if let Some(v) = selected_version {
         // The version must be one of this item's (and so this organization's).
-        if pdm_db::version_source(&state.pool, org, v)
+        let source = pdm_db::version_source(&state.pool, org, v)
             .await?
-            .is_none_or(|s| s.item_id != req.item_id)
-        {
-            return Err(AppError(PdmError::NotFound(format!("version {v}"))));
-        }
-        let version = pdm_db::get_version(&state.pool, v)
-            .await?
+            .filter(|source| source.item_id == req.item_id)
             .ok_or_else(|| AppError(PdmError::NotFound(format!("version {v}"))))?;
         // Prefer a revision-bound artifact for this version.
         if let Some(art) =
             pdm_db::latest_flat_pattern_artifact(&state.pool, org, req.item_id, v).await?
         {
             (v, art.sha256, art.size_bytes, art.unit, Some(art.id))
-        } else if is_dxf_filename(&item_filename(&state.pool, version.file_id).await) {
+        } else if is_dxf_filename(&source.filename) {
             // The version itself is a DXF.
+            let version = pdm_db::get_version(&state.pool, v)
+                .await?
+                .ok_or_else(|| AppError(PdmError::NotFound(format!("version {v}"))))?;
             let blob = pdm_db::get_blob_by_id(&state.pool, version.blob_id)
                 .await?
                 .ok_or_else(|| AppError(PdmError::Validation("version has no blob".into())))?;
@@ -11255,15 +11385,6 @@ fn corner_value(v: &Option<String>) -> String {
         Some("upper_right") | Some("top_right") => "upper_right".into(),
         _ => "lower_left".into(),
     }
-}
-
-async fn item_filename(pool: &sqlx::PgPool, file_id: Uuid) -> String {
-    pdm_db::get_file_by_id(pool, file_id)
-        .await
-        .ok()
-        .flatten()
-        .map(|f| f.filename)
-        .unwrap_or_default()
 }
 
 /// The item's head version, if its file is a DXF flat pattern.
@@ -12034,6 +12155,9 @@ pub fn api_router() -> Router<AppState> {
             "/projects/{project_id}/releases",
             get(list_project_releases_handler),
         )
+        // The ERP feed (issue #156): the organization's releases, oldest first, and one entry.
+        .route("/releases", get(releases::list_releases))
+        .route("/releases/{revision_id}", get(releases::get_release))
         .route(
             "/projects/{project_id}/jobs",
             get(list_project_jobs_handler),
@@ -12090,6 +12214,8 @@ pub fn api_router() -> Router<AppState> {
             get(download_revision_blob),
         )
         .route("/items/{item_id}/where-used", get(item_where_used))
+        .route("/items/{item_id}/impact", get(item_impact))
+        .route("/items/{item_id}/relink", post(relink_item))
         .route(
             "/items/{item_id}/documents",
             get(list_item_documents).post(create_item_document),
@@ -12156,6 +12282,23 @@ pub fn api_router() -> Router<AppState> {
         .route("/users/{user_id}/password-link", post(create_password_link_handler))
         .route("/users/{user_id}/sign-in-lock", delete(clear_sign_in_lock_handler))
         .route("/users/{user_id}/tokens", post(create_token_handler))
+        // Service accounts: the accounts outside systems sign in with (issue #156 part 4).
+        .route(
+            "/service-accounts",
+            get(releases::list_service_accounts).post(releases::create_service_account),
+        )
+        .route(
+            "/service-accounts/{service_account_id}",
+            delete(releases::delete_service_account),
+        )
+        .route(
+            "/service-accounts/{service_account_id}/tokens",
+            get(releases::list_service_tokens).post(releases::create_service_token),
+        )
+        .route(
+            "/service-accounts/{service_account_id}/tokens/{token_id}",
+            delete(releases::delete_service_token),
+        )
         .route("/users/{user_id}/kind", put(set_user_kind_handler))
         .route("/users/{user_id}/sign-in", put(set_sign_in_handler))
         .route("/users/{user_id}/sso-link", delete(remove_sso_link_handler))
@@ -12432,6 +12575,15 @@ mod tests {
     fn capability_features_lists_unresolved_references() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"unresolved_references"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_item_impact_and_item_relink() {
+        for company in [false, true] {
+            let features = super::capability_features(company);
+            assert!(features.contains(&"item_impact"), "{features:?}");
+            assert!(features.contains(&"item_relink"), "{features:?}");
         }
     }
 

@@ -2353,6 +2353,8 @@ function feedIcon(action){
     "project.archived":"ic-project", "project.unarchived":"ic-project", "project.deleted":"ic-project",
     "project.external_id_set":"ic-project", "project.external_id_removed":"ic-project",
     "user.created":"ic-settings", "user.login":"ic-settings", "user.token_created":"ic-settings",
+    "service_account.created":"ic-settings", "service_account.deleted":"ic-settings",
+    "service_account.token_created":"ic-settings", "service_account.token_deleted":"ic-settings",
     "item.created":"ic-plus", "item.updated":"ic-plus", "item.archived":"ic-warning",
     "item.unarchived":"ic-warning", "item.deleted":"ic-warning",
     "item.property_set":"ic-plus", "item.property_deleted":"ic-warning",
@@ -2406,6 +2408,10 @@ const EVENT_LABELS = {
   "project.member_added":"gave an outside account access to {t}",
   "project.member_removed":"removed an outside account's access to {t}",
   "user.token_created":"created an access token for {t}",
+  "service_account.created":"created the service account {t}",
+  "service_account.deleted":"deleted the service account {t}",
+  "service_account.token_created":"created a token for the service account {t}",
+  "service_account.token_deleted":"revoked a token of the service account {t}",
   "version.convert_solidcraft":"queued a design conversion of {t}",
   "version.regenerate_preview":"queued a new preview of {t}",
   "version.export_model":"queued a 3D model export of {t}",
@@ -2946,6 +2952,7 @@ function itemMenuEntries(it){
   if (ed && !onPage && !it.archived_at) entries.push({ label:"Open to check in a new version", act: () => openDetail(it.id) });
   if (!ed) return entries;
   entries.push("sep");
+  entries.push({ label:"Rename…", act: () => doRenameItem(it.id, it) });
   entries.push({ label:"Move to folder…", act: () => moveItems(pid, [it.id], [it]) });
   entries.push({ label:"Assign owner…", act: () => assignOwner([it.id], [it]) });
   if (pid){
@@ -4938,13 +4945,21 @@ function itemCountLabel(ids, known){
 async function moveItems(pid, ids, known, out){
   const folders = ROUTE._folders ||
     await api("GET", "/projects/" + pid + "/folders").then(d => d.folders).catch(() => []);
+  // The impact list comes first for a single item (issue #184): what the move affects and
+  // which links held by name it can leave unresolvable. A bulk move shows none: the list is
+  // per item. A failed load says so and the move goes on.
+  let impactHtml = "";
+  if (ids.length === 1){
+    try { impactHtml = impactSummaryHtml(await fetchImpact(ids[0], "move"), "move"); }
+    catch(e){ impactHtml = "<div class='modal-note dim' style='margin-bottom:10px'>The impact list did not load (" + esc(e.message) + ").</div>"; }
+  }
   let failed = null;
   const f = await openModal("Move " + itemCountLabel(ids, known) + " to a folder", [
     { id:"folder", label:"Folder", type:"select",
       options:[{value:"",label:"(project root)"}].concat(folders.map(x=>({value:x.id,label:x.name}))) }
   ], { label:"Move", busyLabel:"Moving…", onSubmit: async v => {
     failed = await bulkRun(ids, id => api("PUT", "/items/" + id, { folder_id: v.folder || null }));
-  } });
+  } }, impactHtml || null);
   if (!f) return null;
   ALLITEMS = [];
   CUR_RELOAD && CUR_RELOAD();
@@ -9750,9 +9765,15 @@ async function viewDetail(v){
     // The new version goes on top of the version this page shows; if someone checked in a
     // newer one meanwhile, the check-in is refused instead of silently replacing theirs.
     const base = head ? head.seq : null;
+    // The impact list comes first (issue #184): what this check-in affects and which links
+    // break. An item nobody uses has an empty list; a failed load says so and goes on.
+    let impact = null, impactNote = "";
+    try { impact = await fetchImpact(id, "revise"); }
+    catch(e){ impactNote = "<div class='modal-note dim' style='margin-bottom:10px'>The impact list did not load (" + esc(e.message) + ").</div>"; }
     const f = await openModal("Check in new version", [
       { id:"msg", label:"Check-in note", placeholder:"e.g. moved the mounting holes" }
     ].concat(head ? [changeKindField(head)] : []), "Check in v" + ((base || 0) + 1),
+      impactNote + impactSummaryHtml(impact, "revise") +
       "<div class='modal-note' style='margin-bottom:10px'>" + esc(file.name) + " (" + bytes(file.size) + ")" +
       (head ? " · goes on top of v" + base + ", the version shown on this page.<br>A design change flags the NC programs " +
         "and nests made from this item for review. A minor update (a drawing or property change, with no change to the geometry) does not." : "") +
@@ -9764,6 +9785,9 @@ async function viewDetail(v){
       row.done("Checked in as v" + r.version.seq + (versionChangeTag(r.version) ? " (" + versionChangeTag(r.version) + ")" : ""));
       DETAIL.conflict = null;
       CUR_RELOAD && CUR_RELOAD();
+      // Re-link (issue #184): the users of the version this replaces can be pointed at the new
+      // one — all at once, one by one, or picked.
+      if (base != null) await offerRelink(id, r.version.seq, r.version.id);
     } catch(err){
       row.fail(err.conflict ? "Not checked in: v" + err.conflict.seq + " is newer. See the item page." : "Not checked in: " + err.message);
       if (err.conflict){ DETAIL.conflict = { itemId: id, text: err.message, seq: err.conflict.seq }; CUR_RELOAD && CUR_RELOAD(); }
@@ -9913,6 +9937,262 @@ async function unresolvedWarningHTML(version){
     (n === 1 ? " file that is not in the PDM." : " files that are not in the PDM.") +
     (names.length ? "<br>First names: " + names.map(esc).join(", ") + (n > names.length ? ", and more." : ".") : "") +
     "</div>";
+}
+
+// ── impact and re-link (issue #184) ──────────────────────────────────────
+//
+// Before a rename, a move or a new revision, the item shows what it affects: the assemblies and
+// drawings that use it, the manufacturing records and document parts that pin or link it, and
+// the links held by name. After a new version, the users of the version it replaced can be
+// re-linked to the new one — all at once, one by one, or picked with checkboxes.
+
+// The impact view of an item. `op` is "rename", "move" or "revise" (left out: the view without
+// breaks). It throws when the load fails.
+function fetchImpact(id, op){
+  return api("GET", "/items/" + id + "/impact" + (op ? "?op=" + encodeURIComponent(op) : ""));
+}
+
+// The impact list for a dialog: who uses the item, and what the operation breaks. Empty when the
+// item has no users and the operation breaks nothing. `op` names the operation, or is left out
+// for the plain view.
+function impactSummaryHtml(impact, op){
+  const w = impact && impact.impact;
+  if (!w) return "";
+  const asm = w.assemblies || [];
+  const nc = (w.nc_programs || []).length, nests = (w.nests || []).length;
+  const jobs = (w.production_jobs || []).length, docs = (w.document_parts || []).length;
+  const unresolved = w.unresolved_references || [];
+  if (!asm.length && !nc && !nests && !jobs && !docs && !unresolved.length) return "";
+  const lines = [];
+  if (asm.length){
+    const shown = asm.slice(0, 8).map(a =>
+      "<a href='#/items/" + esc(a.item_id) + "'>" + esc(a.part_number || "the item") + "</a> " +
+      "(v" + esc(a.version) + " uses v" + esc(a.uses_version) + ", " + esc(a.kind) +
+      (a.occurrences > 1 ? " ×" + esc(a.occurrences) : "") + ")").join(" · ");
+    lines.push("<li>" + asm.length + (asm.length === 1 ? " item uses" : " items use") +
+      " this item: " + shown + (asm.length > 8 ? ", and " + (asm.length - 8) + " more." : ".") + "</li>");
+  }
+  const mfg = [];
+  if (nc) mfg.push(nc + (nc === 1 ? " NC program" : " NC programs"));
+  if (nests) mfg.push(nests + (nests === 1 ? " nest" : " nests"));
+  if (jobs) mfg.push(jobs + (jobs === 1 ? " production job" : " production jobs"));
+  if (mfg.length) lines.push("<li>" + mfg.join(", ") + " use or run a version of it.</li>");
+  if (docs) lines.push("<li>" + docs + (docs === 1 ? " part links" : " parts link") + " to it as a document.</li>");
+  if (unresolved.length) lines.push("<li>" + unresolved.length +
+    (unresolved.length === 1 ? " file holds" : " files hold") + " a link to it by name: " +
+    unresolved.slice(0, 5).map(u => "“" + esc(u.name) + "”").join(", ") +
+    (unresolved.length > 5 ? ", and more." : ".") + "</li>");
+  let html = "<div class='modal-note' style='margin-bottom:10px'><b>What this affects</b>" +
+    "<ul style='margin:6px 0 0 18px;padding:0'>" + lines.join("") + "</ul>";
+  if (op === "rename"){
+    html += "<div style='margin-top:6px'>The references stay intact: they point at versions, " +
+      "not at the part number.</div>";
+  } else if (op === "move"){
+    html += "<div style='margin-top:6px'>The references stay intact: they point at versions, not " +
+      "at paths. Links held by name may not resolve after the move.</div>";
+  } else if (op === "revise"){
+    const pins = (impact.breaks || []).filter(b => b.kind === "assembly");
+    const flags = (impact.breaks || []).filter(b => b.kind !== "assembly");
+    if (pins.length) html += "<div style='margin-top:6px'>" + pins.length +
+      (pins.length === 1 ? " item pins" : " items pin") + " the version this check-in replaces. " +
+      "After the check-in you can re-link " + (pins.length === 1 ? "it" : "them") + " to the new version.</div>";
+    if (flags.length){
+      const ncN = flags.filter(b => b.kind === "nc_program").length;
+      const nestN = flags.filter(b => b.kind === "nest").length;
+      const what = [ncN ? ncN + (ncN === 1 ? " NC program" : " NC programs") : "",
+        nestN ? nestN + (nestN === 1 ? " nest" : " nests") : ""].filter(Boolean).join(" and ");
+      html += "<div style='margin-top:6px;color:var(--warn)'>A design change also flags " + what +
+        " made from this item for review.</div>";
+    }
+  }
+  return html + "</div>";
+}
+
+// The re-link candidates of an item: the users that pin a version older than `targetSeq` (the
+// new head). A row the server would skip — a released head or a checked-out item — carries its
+// reason and cannot be picked.
+function relinkCandidates(impact, targetSeq){
+  const w = impact && impact.impact;
+  if (!w || targetSeq == null) return [];
+  return (w.assemblies || [])
+    .filter(a => a.uses_version < targetSeq)
+    .map(a => ({
+      item_id: a.item_id, part_number: a.part_number, description: a.description,
+      version: a.version, uses_version: a.uses_version, kind: a.kind, occurrences: a.occurrences,
+      skip: a.released ? "released" : a.locked ? "checked_out" : null,
+    }))
+    .sort((x, y) => String(x.part_number).localeCompare(String(y.part_number)));
+}
+
+// The re-link table: one row per candidate, with its checkbox. Released and checked-out rows
+// carry their reason and cannot be picked; every other row starts ticked.
+function relinkTableHtml(rows){
+  if (!rows.length) return "<div class='dim'>Nothing to re-link.</div>";
+  return "<table><thead><tr><th></th><th>Item</th><th>Uses</th><th></th></tr></thead><tbody>" +
+    rows.map(r => "<tr>" +
+      "<td><input type='checkbox' class='rl-pick' value='" + esc(r.item_id) +
+        "' aria-label='Re-link " + esc(r.part_number) + "'" + (r.skip ? " disabled" : " checked") + "></td>" +
+      "<td><a href='#/items/" + esc(r.item_id) + "'>" + esc(r.part_number || "Open the item") + "</a>" +
+        (r.description ? " <span class='dim'>" + esc(r.description) + "</span>" : "") + "</td>" +
+      "<td>v" + esc(r.uses_version) + (r.occurrences > 1 ? " ×" + esc(r.occurrences) : "") +
+        " <span class='dim'>" + esc(r.kind) + "</span></td>" +
+      "<td>" + (r.skip
+        ? "<span class='dim' title='The server skips this item'>" +
+          (r.skip === "released" ? "Released" : "Checked out") + "</span>"
+        : "<button type='button' class='small rl-one' data-id='" + esc(r.item_id) + "'>Re-link</button>") +
+      "</td></tr>").join("") +
+    "</tbody></table>";
+}
+
+// The plain words for a skip reason, as the server sends it.
+function relinkSkipText(reason){
+  return ({
+    archived: "archived",
+    checked_out: "checked out by someone",
+    released: "released",
+    newer_pinned: "already uses a newer version",
+    up_to_date: "already uses this version",
+    changed: "changed while the request ran",
+  })[reason] || String(reason || "unknown reason");
+}
+
+// The report of one re-link call: what was re-linked and what was skipped, with reasons.
+function relinkResultHtml(result){
+  const done = (result && result.relinked) || [], skipped = (result && result.skipped) || [];
+  if (!done.length && !skipped.length) return "<div class='dim'>Nothing was re-linked.</div>";
+  let html = "";
+  if (done.length) html += "<div class='modal-note' style='margin-top:8px'>Re-linked " + done.length +
+    (done.length === 1 ? " item." : " items.") + "</div>";
+  if (skipped.length) html += "<div class='modal-note' style='margin-top:8px;color:var(--warn)'>Not re-linked: " +
+    skipped.slice(0, 5).map(s => esc(s.part_number) + " (" + esc(relinkSkipText(s.reason)) + ")").join(", ") +
+    (skipped.length > 5 ? ", and " + (skipped.length - 5) + " more" : "") + ".</div>";
+  return html;
+}
+
+// The re-link dialog: the items that use an older version of the item. Each has a checkbox.
+// "Re-link all" relinks every eligible user at once, a row's "Re-link" button relinks that one,
+// and "Re-link picked" relinks the ticked ones. The list refreshes after each call, so
+// re-linked items leave it, and the report of each call stays until the next one.
+function openRelinkModal(itemId, rows, targetSeq, targetId){
+  return new Promise(resolve => {
+    const wrap = document.createElement("dialog");
+    wrap.className = "modal-backdrop";
+    const win = document.createElement("div");
+    win.className = "modal";
+    const head = document.createElement("div");
+    head.className = "modal-head";
+    const ht = document.createElement("h3");
+    ht.textContent = "Re-link to v" + targetSeq;
+    head.appendChild(ht);
+    const x = document.createElement("button");
+    x.type = "button"; x.className = "modal-x"; x.textContent = "✕";
+    x.setAttribute("aria-label", "Close"); x.title = "Close";
+    head.appendChild(x);
+    const body = document.createElement("div");
+    body.className = "modal-body";
+    body.innerHTML = "<div class='modal-note' style='margin-bottom:10px'>These items use an older " +
+      "version of this item. Re-linking gives each of them a new revision whose references point " +
+      "at v" + targetSeq + ". Their bytes do not change.</div>" +
+      "<div data-rllist></div><div data-rlresult></div>";
+    const foot = document.createElement("div");
+    foot.className = "modal-foot";
+    const all = document.createElement("button");
+    all.type = "button"; all.textContent = "Re-link all";
+    const picked = document.createElement("button");
+    picked.type = "button"; picked.className = "primary"; picked.textContent = "Re-link picked";
+    const done = document.createElement("button");
+    done.type = "button"; done.textContent = "Done";
+    foot.appendChild(all); foot.appendChild(picked); foot.appendChild(done);
+    win.appendChild(head); win.appendChild(body); win.appendChild(foot);
+    wrap.appendChild(win);
+    document.body.appendChild(wrap);
+    const opener = document.activeElement;
+    if (typeof wrap.showModal === "function") wrap.showModal();
+    let current = rows, busy = false, settled = false;
+    const listEl = body.querySelector("[data-rllist]");
+    const resultEl = body.querySelector("[data-rlresult]");
+    const close = () => {
+      if (settled) return;
+      settled = true;
+      if (wrap.open && wrap.close) wrap.close();
+      wrap.remove();
+      // K5: focus returns to what opened the dialog.
+      if (opener && opener.isConnected && opener.focus) opener.focus();
+      resolve(current);
+    };
+    x.onclick = close;
+    done.onclick = close;
+    wrap.addEventListener("cancel", e => { e.preventDefault(); close(); });
+    const render = () => {
+      listEl.innerHTML = relinkTableHtml(current);
+      listEl.querySelectorAll("button.rl-one").forEach(b => { b.onclick = () => call([b.dataset.id]); });
+      const n = listEl.querySelectorAll(".rl-pick:checked").length;
+      picked.textContent = n ? "Re-link picked (" + n + ")" : "Re-link picked";
+      picked.disabled = !n || busy;
+      all.disabled = !current.some(r => !r.skip) || busy;
+      done.disabled = busy;
+      x.disabled = busy;
+    };
+    const call = async ids => {
+      if (busy) return;
+      busy = true;
+      resultEl.innerHTML = "<div class='dim'>Re-linking…</div>";
+      render();
+      try {
+        // The version the title names, not whatever the head is by the time the user clicks.
+        const body = ids ? { item_ids: ids } : {};
+        if (targetId) body.to_version_id = targetId;
+        const result = await api("POST", "/items/" + itemId + "/relink", body);
+        resultEl.innerHTML = relinkResultHtml(result);
+        const impact = await fetchImpact(itemId).catch(() => null);
+        current = impact ? relinkCandidates(impact, targetSeq) : [];
+        if (!current.length) resultEl.innerHTML +=
+          "<div class='modal-note' style='margin-top:6px'>Everything that could be re-linked is.</div>";
+      } catch(e){
+        resultEl.innerHTML = "<div class='modal-err' role='alert'>" + esc(e.message) + "</div>";
+      }
+      busy = false;
+      render();
+    };
+    all.onclick = () => call(null);
+    picked.onclick = () => {
+      const ids = [...listEl.querySelectorAll(".rl-pick:checked")].map(c => c.value);
+      if (ids.length) call(ids);
+    };
+    render();
+  });
+}
+
+// After a check-in that moved the head: offer to re-link the users of the version it replaced.
+// A failed impact load offers nothing; so does an item nobody uses any more.
+async function offerRelink(itemId, newHeadSeq, newHeadId){
+  if (newHeadSeq == null) return;
+  let impact;
+  try { impact = await fetchImpact(itemId); } catch(e){ return; }
+  const rows = relinkCandidates(impact, newHeadSeq);
+  if (!rows.length) return;
+  await openRelinkModal(itemId, rows, newHeadSeq, newHeadId);
+  CUR_RELOAD && CUR_RELOAD();
+}
+
+// Rename (issue #184): the impact list comes first. A part number is not a name a link is held
+// by, so the references stay intact; the dialog says so. The audit row carries both numbers.
+async function doRenameItem(id, it){
+  const old = (it && it.part_number) || "";
+  let impact = null, impactNote = "";
+  try { impact = await fetchImpact(id, "rename"); }
+  catch(e){ impactNote = "<div class='modal-note dim' style='margin-bottom:10px'>The impact list did not load (" + esc(e.message) + ").</div>"; }
+  const f = await openModal("Rename " + (old || "this item"), [
+    { id:"part_number", label:"Part number", value: old, required:true }
+  ], { label:"Rename", busyLabel:"Renaming…", onSubmit: async v => {
+      const pn = (v.part_number || "").trim();
+      if (!pn) throw Object.assign(new Error("Enter the new part number."), { field:"part_number" });
+      await api("PUT", "/items/" + id, { part_number: pn });
+  } }, impactNote + impactSummaryHtml(impact, "rename"));
+  if (!f) return;
+  ALLITEMS = [];
+  toast("Renamed " + (old || "the item") + " to " + ((f.part_number || "").trim()), "ok");
+  CUR_RELOAD && CUR_RELOAD();
 }
 
 // ── sheet metal tab (MFG): spec + flat-pattern DXF attach/download ─────

@@ -329,7 +329,7 @@ test("a tool turned off in Settings › System leaves its menu entries out", () 
 test("editors get one list for both menus, with honest labels and the archived state", () => {
   const ed = menuCtx("editor");
   assert.deepEqual(labels(ed.itemMenuEntries(item())), ["Open details", "Preview", "Download latest", "Check out",
-    "Open to check in a new version", "Move to folder…", "Assign owner…", "Set as main assembly",
+    "Open to check in a new version", "Rename…", "Move to folder…", "Assign owner…", "Set as main assembly",
     "Open to release", "Mark obsolete…", "Archive", "Delete…"]);
   const archived = labels(ed.itemMenuEntries(item({ archived_at:"2026-01-01" })));
   assert(archived.includes("Unarchive") && !archived.includes("Archive"));
@@ -500,7 +500,7 @@ test("a menu's item names the bulk report when the list keeps no rows", async ()
     ROUTE:{ name:"items", _folders:[] }, ALLITEMS:[], DETAIL:{},
     openModal: async (title, fields, opt) => { assert.equal(title, "Move BE-9 to a folder"); await opt.onSubmit({ folder:"" }); return true; },
     api: async () => { throw new Error("checked out by Sam"); },
-    toast: (m, k) => notes.push(m), CUR_RELOAD:null, String,
+    toast: (m, k) => notes.push(m), CUR_RELOAD:null, String, esc: String,
   });
   await ctx.moveItems("p1", ["i9"], [item({ id:"i9", part_number:"BE-9" })]);
   assert.deepEqual(notes, ["Moved 0 of 1 item. Not moved: BE-9 (checked out by Sam)."]);

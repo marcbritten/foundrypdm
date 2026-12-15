@@ -70,6 +70,18 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
 - **file_references** — cross-document refs (`pdm://`), where-used.
 - **file_locks** — exclusive checkout: `item_id`, `user_id`, `workstation`, `lease_expires_at`.
 
+## Impact and re-link (issue #184)
+The impact view and the re-link add no tables: they read and write the tables above.
+`GET /items/{id}/impact` reads `version_references` (the using head's rows: which version of the
+item it pins, its kind and count), `version_unresolved_references` (the links held by name that
+match the item's file name or path), and the manufacturing and document tables behind
+`where_used`. `POST /items/{id}/relink` never edits an old version: for each user that qualifies it
+writes the next `file_versions` row (the same `blob_id`, the next `seq`), its `version_references`
+(the head's, with every reference to the item merged onto the target version) and its
+`version_unresolved_references` (carried over), plus an `item.relinked` audit row. A rename
+(`PUT /items/{id}` with `part_number`) touches `items.part_number` only, so the references, which
+name versions and never part numbers, stay intact.
+
 ## Part documents (issue #83)
 A part's documents come in two kinds, and a release pins their exact versions.
 - **items.document_of** (`0061_part_documents.sql`) — the part an item is a document of. An owned

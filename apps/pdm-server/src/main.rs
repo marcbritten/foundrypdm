@@ -240,6 +240,13 @@ async fn main() -> Result<(), MainError> {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(90)
         .clamp(1, 3650);
+    // The release feed holds back releases newer than this many seconds, so a release that
+    // commits late can never sort before a cursor a consumer already holds (0 = no hold-back).
+    let feed_hold_back_secs: i64 = std::env::var("PDM_FEED_HOLD_BACK_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(30)
+        .clamp(0, 3600);
     let sessions = pdm_api::SessionLimits::from_env();
     info!(
         idle_minutes = sessions.idle_minutes,
@@ -272,6 +279,7 @@ async fn main() -> Result<(), MainError> {
         scim,
         mail_oauth,
         mail_oauth_providers: std::sync::Arc::new(pdm_api::MailOAuthProviders::default()),
+        feed_hold_back_secs,
     };
     // Live updates: pass audit hints (also from a separate worker process) to open streams.
     pdm_api::spawn_event_listener(pool.clone(), state.events.clone());

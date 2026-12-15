@@ -18,7 +18,8 @@ Base URL in the dev image: `http://<host>:8080`.
 - `GET /capabilities`: public. `{ api, version, features, tools }`. `api` is the API version, an integer (now `1`).
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
   that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
-  `events_stream`, `item_paths`, `laser_nests`, `lease_holders`, `nc_programs`, `preliminary_release`, `preview_model`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list. `tools` maps each bundled tool's API name (`cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`) to `{ enabled, installed }`: the Install switch from Settings › System and whether its files are on this host.
+  `events_stream`, `item_impact`, `item_paths`, `item_relink`, `laser_nests`, `lease_holders`,
+  `nc_programs`, `part_documents`, `preliminary_release`, `preview_model`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list. `tools` maps each bundled tool's API name (`cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`) to `{ enabled, installed }`: the Install switch from Settings › System and whether its files are on this host.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org, password_min_length }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -191,6 +192,49 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
   `assemblies` lists the items whose newest version uses a version of this item, by part number, at most
   `limit` rows. Each row has `item_id`, `item_number`, `version_id` and `version` (the `seq` of the
   using version). An item is listed once, even when it uses two versions of this item.
+- `GET /items/{id}/impact?op=rename|move|revise` (any signed-in member) → `{ impact, limit }`: what the
+  item affects, the view the portal shows before a rename, a move or a new version (issue #184).
+  `impact.assemblies` lists the items whose head version uses a version of this item, one row per
+  version it uses, by part number: `item_id`, `part_number`, `description`, `version_id` and `version`
+  (the using head), `kind` and `occurrences` (how the head uses this item), `uses_version_id` and
+  `uses_version` (the version of this item it pins), `released` (the using head has a production
+  release) and `locked` (the using item has a live lease). `impact.nc_programs`, `impact.nests`,
+  `impact.production_jobs` and `impact.document_parts` are the rows of the where-used list; below
+  editor, unreleased NC programs are left out. `impact.unresolved_references` lists the head versions
+  of the using items that hold a link to this item by name — the reference name is the item's path, or
+  its last segment is the item's file name (both without case, and `\` read as `/`) — each with `name`,
+  `kind`, `occurrences` and the using item and version. It is a report, not a match: two items in
+  different folders with the same file name both show up. Each list holds at most `limit` rows.
+  With `?op=`, the answer also carries `breaks`, the links the operation breaks: `revise` lists the
+  assemblies, NC programs and nests that pin the head version (`kind` `assembly`, `nc_program` or
+  `nest`, each with `detail`; the NC programs and nests only break when a design change is checked
+  in), `rename` breaks nothing (a part number is not a name a link is held by), and `move` lists the
+  links held by name (`kind` `unresolved_reference`). An unknown `op` answers `400`. The capabilities
+  `item_impact` and `item_relink` are listed.
+- `POST /items/{id}/relink` (editor) `{ to_version_id?, item_ids? }` → `{ target, relinked, skipped }`:
+  point the users of the item at one of its versions (issue #184). `to_version_id` defaults to the
+  head version and must be a version of this item, else `422`. Every item whose head version uses an
+  older version of the item gets a new version of its own: the next revision of its head (the same
+  bytes, the same major version), whose references are the head's references with every reference to
+  this item replaced by `to_version_id` — merged per version, one row per referenced version, the
+  kind of the strongest use (drawing over assembly over model) and the counts summed. The unresolved
+  references, the measurements, the thumbnail and the derived exports carry over: the bytes do not
+  change. Versions never change, so a re-link never edits an old version; it makes the next one.
+  `item_ids`, when given, restricts the request to those items — each must be a user of the item,
+  else `422` and nothing is written; omitted, every user that qualifies is re-linked (the portal
+  offers all at once, one by one, and picked with checkboxes). Each item is one transaction. Items
+  that do not qualify are skipped with a reason: `checked_out` (a live lease — the holder's base
+  would go stale), `released` (the head has a production release; a released parent moves only
+  through a change action), `newer_pinned` (the head already pins a newer version than the target),
+  `up_to_date` (the head already pins the target), `archived`, or `changed` (the head moved or
+  stopped using the item while the request ran). Each row of `relinked` has `item_id`,
+  `part_number`, `from_version_id`, `from_seq`, `version_id` and `seq` (the new version); each row
+  of `skipped` has `item_id`, `part_number` and `reason`. `target` names the version pointed at.
+  Each re-linked item adds an `item.relinked` audit row with the old and new version ids and seqs.
+- `PUT /items/{id}` with `part_number` renames the item (issue #184). The number is trimmed; a blank
+  one answers `422`, and a number another item of the organization holds answers `409`. References
+  point at versions, not at the part number, so a rename keeps them intact; the `item.updated` audit
+  row carries the new number and `previous_part_number`.
 - `GET /nc-programs/{id}` (any signed-in user) → `{ nc_program }`. The same object as a row of `GET /nc-programs`. Below editor, an unreleased program answers `404`. `404` for an unknown program or one of another organization. Outside accounts are refused.
 - `POST /nc-programs/{id}/release` `{ note?, acknowledge? }` (editor, body optional) → `{ nc_program }`. Releases the program and adds a `released` row to its release log. A second release of a released program answers `409` with reason `already_released`. Before this change a second release reset `released_at`. An outdated program answers `409` with reason `needs_acknowledge` unless `acknowledge` is `true`. So does a program with warnings, and a program with a failed check. The message names each cause. The release audit event holds `failed_checks` next to `warnings`.
 - `POST /nc-programs/{id}/withdraw` `{ note? }` (editor, body optional) → `{ nc_program }`. Sets `released` to `false` and adds a `withdrawn` row. A program that is not released answers `409` with reason `not_released`. `released_at` keeps the time of the last release.
@@ -299,6 +343,31 @@ Changes to projects and jobs are recorded in the audit trail. Production jobs an
 An audit row about a project, an item, a production job, a print job or a laser nest carries `project_id` in its `detail` when the server finds the project. Production job and print job rows also carry `item_id`. Background-job rows carry neither. Rows recorded before this version have no `project_id`.
 
 To follow one project's changes, poll `GET /audit?since=<id>&project=<uuid>` and continue from `next`. Live hints from `GET /events/stream` carry `project_id`, so a client checks that field to find the project's changes.
+
+### ERP release feed and service accounts (`crates/pdm-api/src/releases.rs`)
+
+An ERP sees releases only: work in progress never leaves the PDM. The PDM owns the part identity, the revisions, the released files and the EBOM; the ERP owns stock, purchasing, prices and manufacturing. The feed is the record of the releases: a consumer that misses a message reads the feed again from its last cursor, so it loses no release.
+
+- `GET /releases?since=<cursor>&limit=` → `{ releases, next_cursor, has_more }`. Any member. The organization's releases in release order, oldest first, production and preliminary alike. `limit` defaults to 200 and is kept between 1 and 500. `since` is the opaque cursor of the last entry the consumer saw (the `next_cursor` of its previous page); a cursor that is not one of the server's answers `400`. `next_cursor` is the cursor to store and send as `since` next time: the cursor of the page's last entry, or the `since` sent when the page is empty, so a consumer that has read everything keeps a cursor to poll from (`null` only when the feed has no entry yet and no `since` was sent). `has_more` is `true` when another page follows at once. A release becomes visible in the list only once it is older than a short safety window (30 seconds by default, `PDM_FEED_HOLD_BACK_SECS`): a release row is stamped when it is inserted but only becomes visible when its transaction commits, and holding back recent releases keeps a release that commits late from sorting before a cursor the consumer already holds. `GET /releases/{id}` is never held back. Each entry has:
+  - `id` — the release id (the revision id). `item_id`, `part_number` (the part number at the release), `label` and `kind` (`production` or `preliminary`).
+  - `state` — `current` (the item's latest release of the same kind), `superseded` (a newer release of the same kind exists) or `obsolete` (the item is obsolete). A preliminary release never supersedes a production release, nor the other way round.
+  - `released_at`, `note`, `released_by` (`{ id, name }`, null when the release records no user) and `approved_by` (`{ id, name }`, null when no approval made the release; when an approval made it, the approver is the one who released it).
+  - `snapshot` — the part number, description and properties frozen at the release. Null for a release made before snapshots.
+  - `version` — `id`, `seq`, `sha256`, `size_bytes`, `filename`, `mime_type` — and `download_url`, `/versions/{version_id}/blob`, which returns the released bytes.
+- `GET /releases/{id}` → one entry, in the same shape. `404` for an unknown release or one of another organization.
+
+Service accounts are the accounts outside systems sign in with, not people. An org admin creates one, issues it a token, and gives the token to the system. The token carries only the integration scopes (`releases.read`, `files.read`): it reads the feed and downloads the released files, and it cannot check out, check in, release or write anything. The token value is shown once, at creation; the server stores only its hash.
+
+A token carries a space-separated list of scopes. `full` — what every user token carries — grants everything. A token without `full` reaches only the feed and the released-file download; every other route answers `403`, so a route added later is closed to scoped tokens until it is listed in `crates/pdm-api/src/scopes.rs`.
+
+- `GET /service-accounts` → `{ service_accounts }`. Org admin. Each has `id`, `name`, `created_at` and `token_count`.
+- `POST /service-accounts` `{ name }` → `{ service_account }`. Org admin. The name is trimmed, 1 to 100 characters, and one per organization: a name in use answers `409`. Audited as `service_account.created`.
+- `DELETE /service-accounts/{id}` → `{ ok: true }`. Org admin. Deletes the account and, with it, its tokens. `404` for an unknown account. Audited as `service_account.deleted`.
+- `POST /service-accounts/{id}/tokens` `{ name?, expires_in_days? }` → `{ token, account_token }`. Org admin. The token value is shown once, here. `name` defaults to `integration-token`. `expires_in_days` is 1 to 3650; without it the token does not expire on its own. Audited as `service_account.token_created`.
+- `GET /service-accounts/{id}/tokens` → `{ tokens }`. Org admin. Each has `id`, `name`, `scopes`, `created_at`, `last_used_at` and `expires_at` — never the hash or the value.
+- `DELETE /service-accounts/{id}/tokens/{token_id}` → `{ ok: true }`. Org admin. Revokes one token; it stops working at once. `404` for an unknown or already revoked token. Audited as `service_account.token_deleted`.
+
+A scoped token downloads released files only: `GET /versions/{version_id}/blob` answers `404` unless the version is one a release of the organization released, so ids cannot be probed.
 
 ### Files / versions
 - `PUT /blobs` — raw body → `{ blob: { sha256, size_bytes, ... } }` (content-addressed, org-scoped).
