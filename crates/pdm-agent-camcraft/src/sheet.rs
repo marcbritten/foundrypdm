@@ -92,6 +92,9 @@ pub struct HoldSettings {
     /// `None` when the shop set no `hold.screw`: the check is not run, and the parts are held by
     /// the `hold` settings instead, named in the answer and the setup sheet.
     pub screw: Option<ScrewSettings>,
+    /// A `hold.screw` table was given, even if incomplete or invalid: tells the setup sheet the
+    /// check is off because the table has problems, not because the shop set none.
+    pub screw_named: bool,
 }
 
 impl HoldSettings {
@@ -115,10 +118,12 @@ pub struct ScrewSettings {
     /// a hole wider than the head plus clearance has no material around it for the head to bear
     /// on, so the check does not take it as a screw position.
     pub screw_diameter: f64,
-    /// The screw head's diameter plus clearance, mm: an inside cut-out no smaller than this
-    /// (its shorter side) takes the head, and its radius is how far a screw keeps from the
-    /// part outline. A round hole at most this wide still leaves the head material to bear on
-    /// around it; wider, it is a cut-out, not a screw hole.
+    /// The screw head's diameter plus clearance, mm: a non-round inside cut-out no smaller than
+    /// this (its shorter side), whose box centre lies inside it with the whole head clear of its
+    /// wall, takes the head; a round hole within the screw's sizes takes it at its centre. Its
+    /// radius is how far a screw keeps from the part outline. A round hole at most this wide
+    /// still leaves the head material to bear on around it; wider, it is a cut-out, not a screw
+    /// hole.
     pub head_diameter: f64,
     /// The least screw positions a part needs to be screwed down: with one alone it can turn.
     /// A part matching [`large_when`](Self::large_when) may be screwed with one position, the
@@ -707,6 +712,7 @@ impl SheetSettings {
                         None => {}
                     }
                     if let Some(sc) = hm.get("screw") {
+                        s.hold.screw_named = true;
                         match sc.as_object() {
                             None => problems.push("sheet `hold.screw` must be a table: { screw_diameter, head_diameter, min_positions, large_when, safety_margin }".into()),
                             Some(sm) => s.hold.screw = parse_screw(sm, unit, &mut problems),
@@ -1741,7 +1747,9 @@ fn contour_owner<'a>(c: &'a Chain, rings: &'a BTreeMap<String, Ring>, outlines: 
 /// the outside cut. Its screw positions are its own THROUGH contours — the innermost outline
 /// holding each decides whose it is, so a part nested in this one's cut-out, or one beside it,
 /// never contributes its cuts — that take a screw (a round hole from the screw's diameter to
-/// the head's, a cut-out at least the head plus clearance across), that hold no other part
+/// the head's; a non-round cut-out at least the head across whose box centre lies inside the
+/// cut-out with the whole head clear of its wall, so a diagonal slot or an L, C or ring-shaped
+/// cut-out can't put the screw over solid material), that hold no other part
 /// themselves, and that keep the shop's clearance to the part's real outline: the outline read
 /// from the sheet DXF ([`Features::match_dxf_contours`]), not the contour's box, so a round
 /// part's corner box can't overstate the clearance. The part is screwed when it has enough
@@ -1815,10 +1823,17 @@ fn part_screw(part: &Chain, features: &Features, screw: &ScrewSettings, outside_
         }
         // A round hole within the screw system's sizes takes the screw with the head bearing on
         // the material around it; wider than the head plus clearance it is a cut-out, not a
-        // screw hole. A cut-out takes the head plus its clearance with a washer or cleat.
+        // screw hole. A non-round cut-out takes the screw only when the whole head fits in it at
+        // its box centre: the box size alone would let a diagonal slot, or a concave/L/C/ring
+        // shape whose box centre lies over solid material (or too close to its wall), pass.
         let takes_screw = match c.circle() {
             Some(d) => d + TOL >= screw.screw_diameter && d <= screw.head_diameter + TOL,
-            None => shorter_side(c) + TOL >= screw.head_diameter,
+            None => {
+                let centre = ((c.min[0] + c.max[0]) / 2.0, (c.min[1] + c.max[1]) / 2.0);
+                shorter_side(c) + TOL >= screw.head_diameter
+                    && cr.contains_point(centre)
+                    && cr.distance(centre) >= screw.head_diameter / 2.0
+            }
         };
         if takes_screw {
             sized.push(*c);
@@ -1921,12 +1936,12 @@ fn why_not_screwed(sized: &[&Chain], positions: &[&Chain], held: usize, keep: f6
     if sized.is_empty() {
         if held > 0 {
             format!(
-                "the {held} inside cut{} that would take a screw hold{} another part, and no other inside cut does: no round hole from {sd:.3} to {hd:.3} mm, no cut-out at least {hd:.3} mm across",
+                "the {held} inside cut{} that would take a screw hold{} another part, and no other inside cut does: no round hole from {sd:.3} to {hd:.3} mm, no cut-out at least {hd:.3} mm across holding the head at its centre",
                 if held == 1 { "" } else { "s" },
                 if held == 1 { "s" } else { "" },
             )
         } else {
-            format!("no inside cut takes the screw: no round hole from {sd:.3} to {hd:.3} mm, no cut-out at least {hd:.3} mm across")
+            format!("no inside cut takes the screw: no round hole from {sd:.3} to {hd:.3} mm, no cut-out at least {hd:.3} mm across holding the head at its centre")
         }
     } else if positions.is_empty() {
         format!("no screw position keeps the {keep:.3} mm clearance from the outside cut")
@@ -2163,8 +2178,14 @@ pub fn router_setup_sheet(features: &Features, programs: &[(usize, std::path::Pa
     }
     if has(1) {
         text.push_str(&say(format!("Run program {} — {}.", number(1), name(1))));
+    }
+    // The per-part hold-down listing belongs to the outside cut (where the parts are cut free),
+    // whatever stages the nest has: a nest of plain parts has no inside program, and its parts
+    // still need their hold — or the warning that it wasn't verified — named before they're cut free.
+    if has(2) || !screws.is_empty() {
         if !screws.is_empty() {
-            text.push_str(&say("Clear any retained inside slugs, then screw each part down where it is checked below; the parts that are not are held as marked.".to_string()));
+            let lead = if has(1) { "Clear any retained inside slugs, then screw" } else { "Screw" };
+            text.push_str(&say(format!("{lead} each part down where it is checked below; the parts that are not are held as marked.")));
             for p in screws {
                 if p.screwed {
                     let at = if p.positions.is_empty() { "its inside cuts".to_string() } else { p.positions.join(", ") };
@@ -2183,10 +2204,13 @@ pub fn router_setup_sheet(features: &Features, programs: &[(usize, std::path::Pa
         } else {
             let why = if settings.hold.screw.is_some() {
                 "the plan says how the parts are held (its cut-out's `hold`), so the per-part screw check did not run"
+            } else if settings.hold.screw_named {
+                "not verified: the sheet.hold.screw table is incomplete or invalid (its problems are named in the agent's configuration errors)"
             } else {
                 "not verified: the agent's configuration sets no sheet.hold.screw thresholds"
             };
-            text.push_str(&say(format!("Clear any retained inside slugs and screw each part down through its inside cuts — {why}. Verify each screw and clamp clears the outside toolpath.")));
+            let lead = if has(1) { "Clear any retained inside slugs and screw each part down through its inside cuts" } else { "Screw each part down through its inside cuts" };
+            text.push_str(&say(format!("{lead} — {why}. Verify each screw and clamp clears the outside toolpath.")));
             // Each part's candidate inside cuts: the ones the part owns on the DXF's real outlines
             // when every contour's geometry is there, else by bounding box (the read alone, which a
             // nested or neighbouring part's cuts can fool).
@@ -3573,7 +3597,7 @@ mod tests {
         let sheet = router_setup_sheet(&f, &setup_programs(), &screws, &settings(hold));
         assert!(sheet.contains("Outline sketch_chain:a — screwed down through sketch_chain:ah1, sketch_chain:ah2."), "{sheet}");
         assert!(sheet.contains("Outline sketch_chain:b — not screwed down (only one screw position clears the outside cut, and the part isn't large enough for the vacuum; the shop needs 2); held by tabs (4 tabs)."), "{sheet}");
-        assert!(sheet.contains("Outline sketch_chain:c — not screwed down (no inside cut takes the screw: no round hole from 8.000 to 20.000 mm, no cut-out at least 20.000 mm across); held by tabs (4 tabs)."), "{sheet}");
+        assert!(sheet.contains("Outline sketch_chain:c — not screwed down (no inside cut takes the screw: no round hole from 8.000 to 20.000 mm, no cut-out at least 20.000 mm across holding the head at its centre); held by tabs (4 tabs)."), "{sheet}");
         assert!(sheet.contains("Outline sketch_chain:d — not screwed down (no screw position keeps the 14.175 mm clearance from the outside cut); held by tabs (4 tabs)."), "{sheet}");
         // The steps keep the shop's holds: tabs on the fallback, nothing on the screwed one.
         let cut1 = outside.steps.iter().find(|s| s["args"]["name"] == "Cut out 1").unwrap();
@@ -3607,7 +3631,7 @@ mod tests {
         // The check is usable, but the shop has set no hold to hold a part the check can't screw by.
         let hold = HoldSettings { screw: Some(screw_settings()), ..HoldSettings::default() };
         let err = router_programs(&p, &f, &settings(hold), PocketRoute::Pocket).unwrap_err().join("\n");
-        assert!(err.contains("program 3: operation 1 (Cut out): part sketch_chain:c can't be screwed down through its inside cuts (no inside cut takes the screw: no round hole from 8.000 to 20.000 mm, no cut-out at least 20.000 mm across) and the shop's hold settings hold it by nothing"), "{err}");
+        assert!(err.contains("program 3: operation 1 (Cut out): part sketch_chain:c can't be screwed down through its inside cuts (no inside cut takes the screw: no round hole from 8.000 to 20.000 mm, no cut-out at least 20.000 mm across holding the head at its centre) and the shop's hold settings hold it by nothing"), "{err}");
         assert!(err.contains("part sketch_chain:b can't be screwed down") && err.contains("part sketch_chain:d can't be screwed down"), "{err}");
         assert!(!err.contains("part sketch_chain:a can't be screwed") && !err.contains("part sketch_chain:e can't be screwed"), "the parts that are screwed down are not refused: {err}");
     }
@@ -3626,6 +3650,15 @@ mod tests {
         assert!(sheet.contains("Outline sketch_chain:a — sketch_chain:ah1, sketch_chain:ah2"), "{sheet}");
         assert!(sheet.contains("Outline sketch_chain:b — sketch_chain:bh1"), "{sheet}");
         assert!(sheet.contains("Outline sketch_chain:c — confirm hold-down on this part"), "{sheet}");
+        // A partly filled hold.screw table is not the same as no table: the setup sheet names
+        // the incomplete table instead of claiming the shop set no thresholds.
+        let (partial, problems) = SheetSettings::parse(Some(&json!({"hold": {"screw": {"screw_diameter": 8}}})));
+        assert!(!problems.is_empty());
+        assert_eq!(partial.hold.screw, None);
+        assert!(partial.hold.screw_named);
+        let sheet = router_setup_sheet(&f, &setup_programs(), &[], &partial);
+        assert!(sheet.contains("not verified: the sheet.hold.screw table is incomplete or invalid"), "{sheet}");
+        assert!(!sheet.contains("sets no sheet.hold.screw thresholds"), "{sheet}");
     }
 
     /// A router plan in the nest's form: every contour covered, one op per stage.
@@ -3844,6 +3877,150 @@ mod tests {
         let s = screws.iter().find(|ps| ps.part == "sketch_chain:s").unwrap();
         assert!(!s.screwed);
         assert!(s.why.as_deref().unwrap().starts_with("all 2 screw positions clear the outside cut, but the shop needs 3"), "{:?}", s.why);
+    }
+
+    #[test]
+    fn a_non_round_cutout_takes_a_screw_only_inside_its_shape_and_clear_of_its_wall() {
+        // Each 300 x 200 part has two cut-outs whose boxes are wider than the 20 mm head:
+        // R's are 40 x 40 rectangles, so the whole head fits inside them at their centres;
+        // S's are 100 x 5 slots turned 45° — their boxes are ~74 mm across (the old box rule
+        // passed them), but a screw at the box centre is only 2.5 mm from the slot wall;
+        // L's are L-shaped with a 60 x 60 box whose centre lies over solid material, not the
+        // cut-out (the old box rule passed them too).
+        let rot = |x: f64, y: f64| ((x - y) / 2.0_f64.sqrt(), (x + y) / 2.0_f64.sqrt());
+        let slot = |cx: f64, cy: f64| -> Vec<(f64, f64)> {
+            [(50.0, -2.5), (50.0, 2.5), (-50.0, 2.5), (-50.0, -2.5)]
+                .iter()
+                .map(|(x, y)| {
+                    let (px, py) = rot(*x, *y);
+                    (cx + px, cy + py)
+                })
+                .collect()
+        };
+        let bounds = |pts: &[(f64, f64)]| {
+            let min = [pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min), pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min)];
+            let max = [pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max), pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max)];
+            (min, max)
+        };
+        let r1 = (55.0, 80.0, 95.0, 120.0);
+        let r2 = (205.0, 80.0, 245.0, 120.0);
+        let s1_pts = slot(475.0, 100.0);
+        let s2_pts = slot(625.0, 100.0);
+        let l1_pts = [(845.0, 70.0), (905.0, 70.0), (905.0, 90.0), (865.0, 90.0), (865.0, 130.0), (845.0, 130.0)];
+        let l2_pts = [(995.0, 70.0), (1055.0, 70.0), (1055.0, 90.0), (1015.0, 90.0), (1015.0, 130.0), (995.0, 130.0)];
+        let poly = |id: &str, layer: &str, pts: &[(f64, f64)]| {
+            let (min, max) = bounds(pts);
+            chain(id, layer, min, max, pts.len() as u64, 0.0)
+        };
+        let rect = |id: &str, layer: &str, (x0, y0, x1, y1): (f64, f64, f64, f64)| {
+            chain(id, layer, [x0, y0], [x1, y1], 4, 2.0 * ((x1 - x0) + (y1 - y0)))
+        };
+        let chains = vec![
+            chain("sketch_chain:stock", "STOCK", [-1219.2, -609.6], [1219.2, 609.6], 4, 7315.2),
+            rect("sketch_chain:r", "OUTLINE", (0.0, 0.0, 300.0, 200.0)),
+            rect("sketch_chain:r1", "THROUGH", r1),
+            rect("sketch_chain:r2", "THROUGH", r2),
+            rect("sketch_chain:s", "OUTLINE", (400.0, 0.0, 700.0, 200.0)),
+            poly("sketch_chain:s1", "THROUGH", &s1_pts),
+            poly("sketch_chain:s2", "THROUGH", &s2_pts),
+            rect("sketch_chain:l", "OUTLINE", (800.0, 0.0, 1100.0, 200.0)),
+            poly("sketch_chain:l1", "THROUGH", &l1_pts),
+            poly("sketch_chain:l2", "THROUGH", &l2_pts),
+            circle("mount1", "MOUNT", 0.0, 10.0, 10.0),
+        ];
+        let answer = json!({
+            "tools": [{"name": "1/4 Compression", "definition": {"diameter": 6.35, "cutting_data": [{"material": "unknown", "feed": 5080, "stepdown": 6.35}]}}],
+            "chains": chains,
+        });
+        let mut f = Features::from_answer(&answer, &SHEET).unwrap();
+        f.match_dxf_contours(&dxf_doc(&[
+            dxf_lwpolyline("OUTLINE", &[(0.0, 0.0), (300.0, 0.0), (300.0, 200.0), (0.0, 200.0)]),
+            dxf_lwpolyline("THROUGH", &[(r1.0, r1.1), (r1.2, r1.1), (r1.2, r1.3), (r1.0, r1.3)]),
+            dxf_lwpolyline("THROUGH", &[(r2.0, r2.1), (r2.2, r2.1), (r2.2, r2.3), (r2.0, r2.3)]),
+            dxf_lwpolyline("OUTLINE", &[(400.0, 0.0), (700.0, 0.0), (700.0, 200.0), (400.0, 200.0)]),
+            dxf_lwpolyline("THROUGH", &s1_pts),
+            dxf_lwpolyline("THROUGH", &s2_pts),
+            dxf_lwpolyline("OUTLINE", &[(800.0, 0.0), (1100.0, 0.0), (1100.0, 200.0), (800.0, 200.0)]),
+            dxf_lwpolyline("THROUGH", &l1_pts),
+            dxf_lwpolyline("THROUGH", &l2_pts),
+        ]));
+        // The old box-only rule would have taken the slot and L boxes.
+        for id in ["sketch_chain:s1", "sketch_chain:s2", "sketch_chain:l1", "sketch_chain:l2"] {
+            let c = f.chains.iter().find(|c| c.id == id).unwrap();
+            assert!(shorter_side(c) + TOL >= screw_settings().head_diameter, "{id} box would have passed the box rule");
+        }
+        let p = router_screw_plan(
+            &["sketch_chain:r", "sketch_chain:s", "sketch_chain:l"],
+            &["sketch_chain:r1", "sketch_chain:r2", "sketch_chain:s1", "sketch_chain:s2", "sketch_chain:l1", "sketch_chain:l2"],
+        );
+        let hold = HoldSettings { default: Some(HoldKind::Tabs), tab_count: Some(4), tab_size: Some((8.0, 3.0)), screw: Some(screw_settings()), ..HoldSettings::default() };
+        let programs = router_programs(&p, &f, &settings(hold), PocketRoute::Pocket).unwrap();
+        let outside = &programs[2];
+        let screws: Vec<&PartScrew> = outside.operations.iter().flat_map(|o| &o.screws).collect();
+        let r = screws.iter().find(|ps| ps.part == "sketch_chain:r").unwrap();
+        assert!(r.screwed, "{:?}", r.why);
+        assert_eq!(r.positions, vec!["sketch_chain:r1", "sketch_chain:r2"]);
+        for id in ["sketch_chain:s", "sketch_chain:l"] {
+            let ps = screws.iter().find(|ps| ps.part == id).unwrap();
+            assert!(!ps.screwed, "{id} must not take the screw");
+            assert!(ps.why.as_deref().unwrap().starts_with("no inside cut takes the screw"), "{id}: {:?}", ps.why);
+        }
+    }
+
+    #[test]
+    fn the_hold_list_is_printed_when_the_nest_has_no_inside_program() {
+        // A nest of plain parts: no THROUGH contour, so the inside stage is empty and skipped.
+        // The outside cut still names each part's hold, and warns when the screw check didn't run.
+        let answer = json!({
+            "tools": [{"name": "1/4 Compression", "definition": {"diameter": 6.35, "cutting_data": [{"material": "unknown", "feed": 5080, "stepdown": 6.35}]}}],
+            "chains": [
+                chain("sketch_chain:stock", "STOCK", [-1219.2, -609.6], [1219.2, 609.6], 4, 7315.2),
+                chain("sketch_chain:p", "OUTLINE", [100.0, 0.0], [400.0, 200.0], 4, 1000.0),
+                circle("mount1", "MOUNT", 0.0, 10.0, 10.0),
+            ],
+        });
+        let mut f = Features::from_answer(&answer, &SHEET).unwrap();
+        f.match_dxf_contours(&dxf_doc(&[dxf_lwpolyline("OUTLINE", &[(100.0, 0.0), (400.0, 0.0), (400.0, 200.0), (100.0, 200.0)])]));
+        let mut p = plan(vec![
+            op(OpKind::CutOut, "1/4 Compression", &["sketch_chain:p"], None),
+            op(OpKind::MountHoles, "1/4 Compression", &["mount1"], None),
+        ]);
+        p.mode = SheetMode::Router3Stage;
+        let all = [
+            std::path::PathBuf::from("Sheet 1-1-mount.camproj"),
+            std::path::PathBuf::from("Sheet 1-2-inside.camproj"),
+            std::path::PathBuf::from("Sheet 1-3-outside.camproj"),
+        ];
+        // With the screw check on: the part can't be screwed (no inside cut), and the hold it
+        // falls back to is named before the outside program cuts it free.
+        let hold = HoldSettings { default: Some(HoldKind::Tabs), tab_count: Some(4), tab_size: Some((8.0, 3.0)), screw: Some(screw_settings()), ..HoldSettings::default() };
+        let programs = router_programs(&p, &f, &settings(hold.clone()), PocketRoute::Pocket).unwrap();
+        assert_eq!(programs.iter().map(|pr| pr.stage).collect::<Vec<_>>(), vec![0, 2]);
+        let outside = programs.iter().find(|pr| pr.stage == 2).unwrap();
+        let screws: Vec<PartScrew> = outside.operations.iter().flat_map(|o| o.screws.clone()).collect();
+        assert_eq!(screws.len(), 1);
+        assert!(!screws[0].screwed);
+        let built: Vec<(usize, std::path::PathBuf)> = programs.iter().map(|pr| (pr.stage, all[pr.stage].clone())).collect();
+        let sheet = router_setup_sheet(&f, &built, &screws, &settings(hold));
+        assert!(sheet.contains("Screw each part down where it is checked below; the parts that are not are held as marked."), "{sheet}");
+        assert!(!sheet.contains("Clear any retained inside slugs"), "{sheet}");
+        assert!(sheet.contains("Outline sketch_chain:p — not screwed down (no inside cut takes the screw"), "{sheet}");
+        assert!(sheet.contains("held by tabs (4 tabs)."), "{sheet}");
+        let hold_at = sheet.find("Outline sketch_chain:p — not screwed down").unwrap();
+        let outside_at = sheet.find("Run program 2 — Sheet 1-3-outside.").unwrap();
+        assert!(hold_at < outside_at, "the hold is named before the outside program cuts the part free: {sheet}");
+        // With no hold.screw table: the parts are still listed, with the warning that they were
+        // not verified — not cut free on vacuum with no mention at all.
+        let vacuum = HoldSettings { default: Some(HoldKind::Vacuum), ..HoldSettings::default() };
+        let programs = router_programs(&p, &f, &settings(vacuum.clone()), PocketRoute::Pocket).unwrap();
+        let outside = programs.iter().find(|pr| pr.stage == 2).unwrap();
+        assert!(outside.operations.iter().all(|o| o.screws.is_empty()));
+        let built: Vec<(usize, std::path::PathBuf)> = programs.iter().map(|pr| (pr.stage, all[pr.stage].clone())).collect();
+        let sheet = router_setup_sheet(&f, &built, &[], &settings(vacuum));
+        assert!(sheet.contains("Screw each part down through its inside cuts — not verified: the agent's configuration sets no sheet.hold.screw thresholds. Verify each screw and clamp clears the outside toolpath."), "{sheet}");
+        assert!(sheet.contains("Outline sketch_chain:p — confirm hold-down on this part"), "{sheet}");
+        assert!(sheet.find("Outline sketch_chain:p — confirm hold-down on this part").unwrap() < sheet.find("Run program 2 — Sheet 1-3-outside.").unwrap(), "{sheet}");
+        assert!(!sheet.contains("program 3"), "the skipped stage leaves no step: {sheet}");
     }
 
     #[test]
