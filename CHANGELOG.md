@@ -125,6 +125,18 @@ Foundry PDM server. Dates are UTC.
   without the `full` scope reaches only the feed and the released-file download
   (`crates/pdm-api/src/scopes.rs`), and a scoped download answers `404` unless the version is
   one a release of the organization released. User tokens carry `full` and are unchanged.
+- **Onshape parts can be sent as router parts.** The Onshape send panel gains a *Router part*
+  flag: a send with it marks the item a sheet part and chains the work the router nest needs —
+  the SolidCraft conversion (`cad.solidcraft`) runs on the checked-in STEP, and when its design
+  is stored the worker generates the flat-pattern DXF (`sheet.flat-pattern`) from that exact
+  design. A restated design has no sheet-metal body, so the flat-pattern job now recognizes one
+  first (`sheet.recognize`: the sheet's thickness from the geometry, the pockets and cut-outs
+  from the model) before `sheet.export_dxf`; the DXF carries the router layers (`OUTLINE`,
+  `THROUGH`, `DEPTH_<mm>`) on router parts, including later flat-pattern regenerations. A router
+  send requires the SolidCraft CLI and always exports STEP. The artifact records its generator and source
+  Onshape document, workspace or version, and element. A newer send marks nests that pinned the
+  superseded version stale. `POST /integrations/onshape/send` takes `router: true` and answers
+  `flat_pattern_queued`.
 - **Quick preview in the vault browser.** An item's right-click and ⋮ menus (Items, Search and
   the project explorer) gain a **Preview** entry: it opens the stored file in a dialog without
   leaving the list. Images pan and zoom, PDFs open in the browser's viewer, DXFs draw in CADCraft

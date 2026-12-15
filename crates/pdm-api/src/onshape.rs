@@ -85,6 +85,10 @@ pub struct SendReq {
     pub source_workspace_id: Option<String>,
     pub source_workspace_type: Option<String>,
     pub source_configuration: Option<String>,
+    /// "Send as router part": mark the item a sheet part and chain the
+    /// SolidCraft conversion into a flat-pattern DXF (router layers) the
+    /// router nest accepts.
+    pub router: bool,
 }
 
 fn http_err(e: reqwest::Error) -> PdmError {
@@ -335,12 +339,19 @@ pub async fn preview(state: &AppState, org: Uuid, query: &PreviewQuery) -> Resul
     Ok(json!({"image": image}))
 }
 
+struct OnshapeExport {
+    bytes: Vec<u8>,
+    extension: &'static str,
+    translation_id: Option<String>,
+    version_id: Option<String>,
+}
+
 async fn export_bytes(
     client: &OnshapeClient<'_>,
     settings: &OnshapeSettings,
     req: &SendReq,
     format: &str,
-) -> Result<(Vec<u8>, String), PdmError> {
+) -> Result<OnshapeExport, PdmError> {
     let format_name = format.to_ascii_uppercase();
     let part_id = req
         .part_id
@@ -441,7 +452,13 @@ async fn export_bytes(
         "PDF" => "pdf",
         _ => "step",
     };
-    Ok((bytes.to_vec(), ext.into()))
+    Ok(OnshapeExport {
+        bytes: bytes.to_vec(),
+        extension: ext,
+        translation_id: tid,
+        version_id: result.get("versionId").and_then(Value::as_str)
+            .filter(|id| !id.is_empty()).map(str::to_owned),
+    })
 }
 
 /// Picker payload: the document's tabs plus each Part Studio's bodies and each
@@ -836,6 +853,7 @@ pub(crate) async fn sync_folder(
                     source_workspace_id: None,
                     source_workspace_type: None,
                     source_configuration: None,
+                    router: false,
                 };
                 let kind = if part.is_some() { "part" } else { "assembly" };
                 folder_sync_progress(
@@ -931,34 +949,51 @@ async fn import_to_pdm(
             "Onshape API keys are not configured — set them in Settings".into(),
         ));
     }
-    let format = if req.format.trim().is_empty() {
+    let (lookup_doc, lookup_ws, lookup_ws_seg, lookup_element) = export_target(&req);
+    let existing_item_id = match req.item_id {
+        Some(id) => Some(id),
+        None => pdm_db::find_item_by_onshape(
+            &state.pool,
+            org,
+            &lookup_doc,
+            &lookup_element,
+            req.part_id.as_deref(),
+        )
+        .await?
+        .map(|item| item.id),
+    };
+    let router = req.router
+        || match existing_item_id {
+            Some(id) => pdm_db::is_onshape_router_part(&state.pool, org, id).await?,
+            None => false,
+        };
+    if router
+        && (!std::env::var("PDM_SOLVECRAFT_CLI").is_ok_and(|p| !p.trim().is_empty())
+            || !pdm_db::host_tool_setting(&state.pool, pdm_db::ToolKey::CadCli)
+                .await?
+                .enabled)
+    {
+        return Err(PdmError::BadRequest(
+            "Sending a router part requires the SolidCraft CLI to be configured and enabled in Settings › System".into(),
+        ));
+    }
+    let format = if router || req.format.trim().is_empty() {
         "STEP"
     } else {
         req.format.trim()
     };
-    let (bytes, ext) = export_bytes(client, settings, &req, format).await?;
-    if bytes.is_empty() {
+    let export = export_bytes(client, settings, &req, format).await?;
+    let ext = export.extension;
+    if export.bytes.is_empty() {
         return Err(PdmError::Internal("onshape export was empty".into()));
     }
-
     let classification = if req.element_type.to_ascii_lowercase().contains("assembl") {
         "ASM"
     } else {
         "BE"
     };
-    let (lookup_doc, _lookup_ws, _lookup_ws_seg, lookup_element) = export_target(&req);
-    let item_id = if let Some(id) = req.item_id {
+    let item_id = if let Some(id) = existing_item_id {
         id
-    } else if let Some(existing) = pdm_db::find_item_by_onshape(
-        &state.pool,
-        org,
-        &lookup_doc,
-        &lookup_element,
-        req.part_id.as_deref(),
-    )
-    .await?
-    {
-        existing.id
     } else {
         let project_id = req.project_id.ok_or_else(|| {
             PdmError::BadRequest(
@@ -1009,7 +1044,7 @@ async fn import_to_pdm(
 
     let (sha, size) = state
         .store
-        .put_content_addressed(&bytes)
+        .put_content_addressed(&export.bytes)
         .await
         .map_err(|e| PdmError::Storage(e.to_string()))?;
     let blob = pdm_db::upload_blob(
@@ -1026,7 +1061,7 @@ async fn import_to_pdm(
         .ok_or_else(|| PdmError::NotFound(format!("item {item_id}")))?;
     let filename = format!("{}.{}", item.part_number, ext);
     pdm_core::check_name("File", &filename)?;
-    let mime = match ext.as_str() {
+    let mime = match ext {
         "stl" => "model/stl",
         "pdf" => "application/pdf",
         _ => "application/step",
@@ -1043,32 +1078,69 @@ async fn import_to_pdm(
     )
     .await?
     .ok_or_else(|| {
-        PdmError::conflict_because("held_elsewhere", "item is locked by another user or workstation")
+        PdmError::conflict_because(
+            "held_elsewhere",
+            "item is locked by another user or workstation",
+        )
     })?;
-    let file = pdm_db::ensure_file(&state.pool, item_id, &filename, mime).await?;
-    let head = pdm_db::get_head_version(&state.pool, file.id).await?;
-    let version = pdm_db::create_version(
-        &state.pool,
-        file.id,
-        blob.id,
-        user_id,
-        &format!("Onshape {} {}/{}", format, req.document_id, req.element_id),
-        head.as_ref().map(|v| v.id),
-        "",
-        false,
-    )
-    .await?;
-    let job_payload = json!({ "version_id": version.id, "item_id": item_id });
+    let mut commit_message = format!(
+        "Onshape {format} document {lookup_doc} / {lookup_ws_seg} {lookup_ws} / element {lookup_element}{}",
+        req.part_id
+            .as_ref()
+            .map(|id| format!(" / part {id}"))
+            .unwrap_or_default()
+    );
+    if let Some(version) = export.version_id
+        && (lookup_ws_seg != "v" || version != lookup_ws)
+    {
+        commit_message.push_str(&format!(" / version {version}"));
+    }
+    if let Some(translation) = export.translation_id {
+        commit_message.push_str(&format!(" / translation {translation}"));
+    }
+    let checked_in = async {
+        let file = pdm_db::ensure_file(&state.pool, item_id, &filename, mime).await?;
+        if router {
+            pdm_db::checkin_onshape_router(
+                &state.pool,
+                org,
+                &file,
+                blob.id,
+                user_id,
+                &commit_message,
+                &filename,
+            )
+            .await
+        } else {
+            let head = pdm_db::get_head_version(&state.pool, file.id).await?;
+            pdm_db::create_version(
+                &state.pool,
+                file.id,
+                blob.id,
+                user_id,
+                &commit_message,
+                head.as_ref().map(|v| v.id),
+                ext,
+                false,
+            )
+            .await
+        }
+    }
+    .await;
+    if checked_in.is_err() {
+        let _ = pdm_db::delete_lock(&state.pool, lease.id).await;
+    }
+    let version = checked_in?;
+    let job_payload = json!({ "version_id": version.id, "item_id": item_id, "filename": filename });
     let _ = pdm_db::enqueue_job(&state.pool, org, "design.analyze", &job_payload).await;
     let _ = pdm_db::enqueue_job(&state.pool, org, "preview.render", &job_payload).await;
     let _ = pdm_db::enqueue_job(&state.pool, org, "preview.model", &job_payload).await;
-    let _ = pdm_db::delete_lock(&state.pool, lease.id).await;
 
     for (k, v) in [
         ("source", json!("onshape")),
         ("onshape.document_id", json!(lookup_doc)),
-        ("onshape.workspace_id", json!(_lookup_ws)),
-        ("onshape.workspace_type", json!(_lookup_ws_seg)),
+        ("onshape.workspace_id", json!(lookup_ws)),
+        ("onshape.workspace_type", json!(lookup_ws_seg)),
         ("onshape.element_id", json!(lookup_element)),
         ("onshape.format", json!(format)),
         (
@@ -1083,6 +1155,8 @@ async fn import_to_pdm(
         let _ = pdm_db::upsert_property(&state.pool, org, item_id, k, "string", &v).await;
     }
 
+    let _ = pdm_db::delete_lock(&state.pool, lease.id).await;
+
     Ok(json!({
         "item_id": item_id,
         "part_number": item.part_number,
@@ -1090,14 +1164,18 @@ async fn import_to_pdm(
         "filename": filename,
         "size_bytes": size,
         "sha256": sha,
+        "flat_pattern_queued": router,
     }))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{OnshapeClient, is_direct_folder_document, translation_url};
-    use serde_json::json;
+    use super::{
+        OnshapeClient, OnshapeSettings, SendReq, export_bytes, is_direct_folder_document,
+        translation_url,
+    };
+    use serde_json::{Value, json};
 
     #[tokio::test]
     async fn retries_rejected_translation_request_with_the_same_body() {
@@ -1188,5 +1266,128 @@ mod tests {
             ),
             "https://cad.onshape.com/api/assemblies/d/doc/v/version/e/element/translations"
         );
+    }
+
+    /// The send's `router` flag reaches the export: absent reads as false,
+    /// set reads as set (the route passes it to [`SendReq`]).
+    #[test]
+    fn send_requests_carry_the_router_flag() {
+        let plain: crate::routes::OnshapeSendReq = serde_json::from_value(json!({
+            "document_id": "d", "workspace_id": "w", "element_id": "e"
+        }))
+        .unwrap();
+        assert_eq!(plain.router, None);
+        let router: crate::routes::OnshapeSendReq = serde_json::from_value(json!({
+            "document_id": "d", "workspace_id": "w", "element_id": "e", "router": true
+        }))
+        .unwrap();
+        assert_eq!(router.router, Some(true));
+    }
+
+    /// A full export against a fake Onshape: the translation request names the
+    /// format and the picked part/configuration, the poll is followed to DONE,
+    /// and the translated file is downloaded from the source document — the
+    /// BOM sub-assembly pick's document, not the panel's.
+    #[tokio::test]
+    async fn export_bytes_requests_the_translation_and_downloads_its_file() {
+        use axum::{
+            Json, Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use std::sync::Arc;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let step = b"ISO-10303-21; fake router panel".to_vec();
+        let seen = Arc::new(Mutex::new(None::<Value>));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let served = step.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/partstudios/d/source-doc/w/source-ws/e/source-el/translations",
+                post({
+                    let seen = seen.clone();
+                    move |body: Json<Value>| {
+                        let seen = seen.clone();
+                        async move {
+                            *seen.lock().unwrap() = Some(body.0.clone());
+                            (
+                                StatusCode::ACCEPTED,
+                                Json(json!({"id": "t1", "requestState": "IN_PROGRESS"})),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/translations/t1",
+                get({
+                    let polls = polls.clone();
+                    move || {
+                        let polls = polls.clone();
+                        async move {
+                            polls.fetch_add(1, Ordering::SeqCst);
+                            Json(json!({
+                                "requestState": "DONE",
+                                "versionId": "version-from-onshape",
+                                "resultExternalDataIds": ["f1"]
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/documents/d/source-doc/externaldata/f1",
+                get(move || {
+                    let step = served.clone();
+                    async move { (StatusCode::OK, step) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let settings = OnshapeSettings {
+            base_url: format!("http://{address}"),
+            access_key: "key".into(),
+            secret: "secret".into(),
+            default_project_id: None,
+            folder_sync_enabled: false,
+        };
+        let req = SendReq {
+            document_id: "panel-doc".into(),
+            workspace_id: "panel-ws".into(),
+            element_id: "panel-el".into(),
+            element_type: "partstudio".into(),
+            project_id: None,
+            item_id: None,
+            part_number: None,
+            description: None,
+            format: "STEP".into(),
+            part_id: Some("part-1".into()),
+            part_name: None,
+            source_element_id: Some("source-el".into()),
+            source_document_id: Some("source-doc".into()),
+            source_workspace_id: Some("source-ws".into()),
+            source_workspace_type: Some("w".into()),
+            source_configuration: Some("cfg-1".into()),
+            router: true,
+        };
+        let client = OnshapeClient::new(10).unwrap();
+        let export = export_bytes(&client, &settings, &req, "STEP").await.unwrap();
+
+        let body = seen.lock().unwrap().clone().expect("translation request");
+        assert_eq!(body["formatName"], json!("STEP"));
+        assert_eq!(body["storeInDocument"], json!(false));
+        assert_eq!(body["partIds"], json!("part-1"));
+        assert_eq!(body["configuration"], json!("cfg-1"));
+        assert!(polls.load(Ordering::SeqCst) >= 1, "the poll was followed");
+        assert_eq!(export.bytes, step);
+        assert_eq!(export.extension, "step");
+        assert_eq!(export.translation_id.as_deref(), Some("t1"));
+        assert_eq!(export.version_id.as_deref(), Some("version-from-onshape"));
+        server.abort();
     }
 }

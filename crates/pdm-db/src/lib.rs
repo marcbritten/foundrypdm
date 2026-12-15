@@ -4693,11 +4693,30 @@ pub async fn create_version(
     native_format: &str,
     new_version: bool,
 ) -> Result<FileVersion, PdmError> {
+    let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
+    insert_version(
+        &mut conn, file_id, blob_id, author_id, commit_message, base_version_id,
+        native_format, new_version,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_version(
+    conn: &mut sqlx::PgConnection,
+    file_id: Uuid,
+    blob_id: Uuid,
+    author_id: Uuid,
+    commit_message: &str,
+    base_version_id: Option<Uuid>,
+    native_format: &str,
+    new_version: bool,
+) -> Result<FileVersion, PdmError> {
     let head: Option<(i32, i32, i32)> = sqlx::query_as(
         "SELECT seq, version, revision FROM file_versions WHERE file_id = $1 ORDER BY seq DESC LIMIT 1",
     )
     .bind(file_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(PdmError::Db)?;
 
@@ -4726,7 +4745,7 @@ pub async fn create_version(
     .bind(commit_message)
     .bind(base_version_id)
     .bind(native_format)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await
     .map_err(PdmError::Db)
 }
@@ -5264,43 +5283,172 @@ pub async fn queue_solidcraft_conversion(
     source: &VersionSource,
 ) -> Result<(), PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    enqueue_solidcraft_conversion(&mut tx, org, version_id, source, false).await?;
+    tx.commit().await.map_err(PdmError::Db)
+}
+
+async fn enqueue_solidcraft_conversion(
+    conn: &mut sqlx::PgConnection,
+    org: Uuid,
+    version_id: Uuid,
+    source: &VersionSource,
+    router: bool,
+) -> Result<(), PdmError> {
     let ready: Option<String> = sqlx::query_scalar(
         "SELECT derived_solidcraft_sha256 FROM file_versions WHERE id = $1 FOR UPDATE",
     )
     .bind(version_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await
     .map_err(PdmError::Db)?;
     let active: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM jobs WHERE org_id = $1 AND kind = 'cad.solidcraft' AND payload->>'version_id' = $2 AND status IN ('queued', 'running'))")
-        .bind(org).bind(version_id.to_string()).fetch_one(&mut *tx).await.map_err(PdmError::Db)?;
+        .bind(org).bind(version_id.to_string()).fetch_one(&mut *conn).await.map_err(PdmError::Db)?;
     if ready.is_none() && !active {
         // The converter is recorded so the Tasks menu can name a Dutchman run as such.
-        let converter = match pdm_core::sc_converter(&source.filename) {
+        let converter = match pdm_core::sc_converter(&source.filename).filter(|_| !router) {
             Some(pdm_core::ScConverter::Dutchman) => "dutchman",
             _ => "solidcraft-cli",
         };
-        let payload = serde_json::json!({"version_id":version_id,"item_id":source.item_id,"filename":source.filename,"converter":converter});
+        let payload = serde_json::json!({"version_id":version_id,"item_id":source.item_id,"filename":source.filename,"converter":converter,"router":router});
         let job_id: Uuid = sqlx::query_scalar("INSERT INTO jobs (org_id, kind, payload, max_attempts) VALUES ($1, 'cad.solidcraft', $2, 2) RETURNING id")
-            .bind(org).bind(payload).fetch_one(&mut *tx).await.map_err(PdmError::Db)?;
+            .bind(org).bind(payload).fetch_one(&mut *conn).await.map_err(PdmError::Db)?;
         sqlx::query("UPDATE file_versions SET derived_solidcraft_job_id = $2, derived_solidcraft_error = NULL WHERE id = $1")
-            .bind(version_id).bind(job_id).execute(&mut *tx).await.map_err(PdmError::Db)?;
+            .bind(version_id).bind(job_id).execute(&mut *conn).await.map_err(PdmError::Db)?;
     }
+    Ok(())
+}
+
+/// Check in the STEP and enqueue the first router job together, so a queue
+/// failure cannot leave a committed revision that the caller would retry.
+#[allow(clippy::too_many_arguments)]
+pub async fn checkin_onshape_router(
+    pool: &PgPool,
+    org: Uuid,
+    file: &FileRecord,
+    blob_id: Uuid,
+    author_id: Uuid,
+    commit_message: &str,
+    filename: &str,
+) -> Result<FileVersion, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let changed = sqlx::query("UPDATE items SET onshape_router_part = true WHERE id = $1 AND org_id = $2")
+        .bind(file.item_id).bind(org).execute(&mut *tx).await.map_err(PdmError::Db)?;
+    if changed.rows_affected() == 0 {
+        return Err(PdmError::NotFound(format!("item {}", file.item_id)));
+    }
+    let previous_head: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM file_versions WHERE file_id = $1 ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(file.id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let version = insert_version(
+        &mut tx, file.id, blob_id, author_id, commit_message, previous_head, "step", false,
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO sheet_metal_specs (org_id, item_id)
+         SELECT $1, $2 WHERE NOT EXISTS (
+             SELECT 1 FROM sheet_metal_specs WHERE org_id = $1 AND item_id = $2
+         )",
+    )
+    .bind(org).bind(file.item_id).execute(&mut *tx).await.map_err(PdmError::Db)?;
+    sqlx::query(
+        "UPDATE sheet_metal_specs SET flat_pattern_sha = NULL, updated_at = now()
+         WHERE org_id = $1 AND item_id = $2 AND flat_pattern_sha IS NOT NULL",
+    )
+    .bind(org).bind(file.item_id).execute(&mut *tx).await.map_err(PdmError::Db)?;
+    if let Some(old_head) = previous_head {
+        stale_nests_for_version(&mut tx, org, old_head, "a new Onshape version was checked in").await?;
+    }
+    let source = VersionSource {
+        item_id: file.item_id,
+        filename: filename.to_owned(),
+        seq: version.seq,
+        native_format: version.native_format.clone(),
+    };
+    enqueue_solidcraft_conversion(&mut tx, org, version.id, &source, true).await?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(version)
+}
+
+/// Router jobs can finish out of order. Keep the item attachment on the head
+/// while each version retains its own artifact.
+pub async fn attach_onshape_router_pattern(
+    pool: &PgPool,
+    org: Uuid,
+    item: Uuid,
+    version: Uuid,
+    sha: &str,
+) -> Result<(), PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    sqlx::query("SELECT id FROM items WHERE id = $1 AND org_id = $2 FOR UPDATE")
+        .bind(item).bind(org).fetch_one(&mut *tx).await.map_err(PdmError::Db)?;
+    sqlx::query(
+        "UPDATE sheet_metal_specs SET flat_pattern_sha = $4, updated_at = now()
+         WHERE id = (
+             SELECT id FROM sheet_metal_specs WHERE org_id = $1 AND item_id = $2
+             ORDER BY created_at DESC LIMIT 1
+         ) AND $3 = (
+             SELECT v.id FROM file_versions v JOIN files f ON f.id = v.file_id
+             WHERE f.item_id = $2 ORDER BY v.seq DESC LIMIT 1
+         )",
+    )
+    .bind(org).bind(item).bind(version).bind(sha)
+    .execute(&mut *tx).await.map_err(PdmError::Db)?;
     tx.commit().await.map_err(PdmError::Db)
+}
+
+pub async fn is_onshape_router_part(pool: &PgPool, org: Uuid, item_id: Uuid) -> Result<bool, PdmError> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM items WHERE id = $1 AND org_id = $2 AND onshape_router_part)")
+        .bind(item_id).bind(org).fetch_one(pool).await.map_err(PdmError::Db)
+}
+
+pub async fn nest_includes_onshape_router_part(pool: &PgPool, org: Uuid, nest_id: Uuid) -> Result<bool, PdmError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM laser_nest_parts p JOIN items i ON i.id = p.item_id AND i.org_id = p.org_id
+            WHERE p.nest_id = $1 AND p.org_id = $2 AND i.onshape_router_part
+        )",
+    )
+    .bind(nest_id).bind(org).fetch_one(pool).await.map_err(PdmError::Db)
 }
 
 pub async fn store_solidcraft_artifact(
     pool: &PgPool,
     version_id: Uuid,
-    job_id: Uuid,
+    job: &Job,
     sha: &str,
     size: i64,
+    router_source: Option<&VersionSource>,
 ) -> Result<(), PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     let changed = sqlx::query("UPDATE file_versions SET derived_solidcraft_sha256 = $3, derived_solidcraft_size_bytes = $4, derived_solidcraft_error = NULL WHERE id = $1 AND derived_solidcraft_job_id = $2")
-        .bind(version_id).bind(job_id).bind(sha).bind(size).execute(pool).await.map_err(PdmError::Db)?;
+        .bind(version_id).bind(job.id).bind(sha).bind(size).execute(&mut *tx).await.map_err(PdmError::Db)?;
     if changed.rows_affected() != 1 {
         return Err(PdmError::Conflict("conversion was superseded".into()));
     }
-    Ok(())
+    if let Some(source) = router_source {
+        let follow_up = serde_json::json!({
+            "version_id": version_id,
+            "item_id": source.item_id,
+            "filename": source.filename,
+            "router": true,
+            "conversion_job_id": job.id,
+        });
+        // The version row above serializes retries of the same conversion.
+        sqlx::query(
+            "INSERT INTO jobs (org_id, kind, payload)
+             SELECT $1, 'sheet.flat-pattern', $2 WHERE NOT EXISTS (
+                 SELECT 1 FROM jobs WHERE org_id = $1 AND kind = 'sheet.flat-pattern'
+                 AND payload->>'conversion_job_id' = $3
+             )",
+        )
+        .bind(job.org_id).bind(follow_up).bind(job.id.to_string())
+        .execute(&mut *tx).await.map_err(PdmError::Db)?;
+    }
+    tx.commit().await.map_err(PdmError::Db)
 }
 
 pub async fn queue_preview_render(
@@ -12489,6 +12637,16 @@ pub async fn mark_laser_nests_stale_for_version(
     version_id: Uuid,
     reason: &str,
 ) -> Result<u64, PdmError> {
+    let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
+    stale_nests_for_version(&mut conn, org_id, version_id, reason).await
+}
+
+async fn stale_nests_for_version(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    version_id: Uuid,
+    reason: &str,
+) -> Result<u64, PdmError> {
     let res = sqlx::query(
         r#"UPDATE laser_nests SET stale = TRUE, stale_reason = $3
           WHERE org_id = $1 AND status NOT IN ('cancelled')
@@ -12500,7 +12658,7 @@ pub async fn mark_laser_nests_stale_for_version(
     .bind(org_id)
     .bind(version_id)
     .bind(reason)
-    .execute(pool)
+    .execute(conn)
     .await
     .map_err(PdmError::Db)?;
     Ok(res.rows_affected())
