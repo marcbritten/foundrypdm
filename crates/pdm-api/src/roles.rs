@@ -229,8 +229,9 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/settings/solidcraft-web/update", Admin),
     ("POST", "/settings/artcraft/update", Admin),
     ("PUT", "/settings/auto-update", Admin),
-    // Per-tool install settings (Settings › System): server-wide, host admins only.
-    ("GET", "/settings/tools/{tool}/versions", Admin),
+    // Per-tool install settings (Settings › System): server-wide, host admins only. The version
+    // menu (GET /settings/tools/{tool}/versions) has no POLICY row: its handler checks the host
+    // admin itself, like the other handler-checked reads.
     ("PUT", "/settings/tools/{tool}", Admin),
     ("POST", "/settings/tools/{tool}/install", Admin),
     ("DELETE", "/settings/tools/{tool}/files", Admin),
