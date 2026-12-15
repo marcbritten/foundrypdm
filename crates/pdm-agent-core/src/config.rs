@@ -131,6 +131,11 @@ pub struct AgentConfig {
     /// Send the files each design links as the version's references at add and check-in (default true).
     #[serde(default = "design_references_by_default")]
     pub design_references: bool,
+    /// The always-running agent watches the user settings file of the FoundryPDM panel plugin for
+    /// SolidCraft (`solidcraft-plugin/`) and runs each button press. Default on: the plugin install is
+    /// the opt-in, and without the plugin the watch only finds no file. Off: the agent does not read the file.
+    #[serde(default = "solidcraft_panel_by_default")]
+    pub solidcraft_panel: bool,
 }
 
 /// The job kinds a CAM runner may claim.
@@ -201,6 +206,10 @@ fn design_references_by_default() -> bool {
     true
 }
 
+fn solidcraft_panel_by_default() -> bool {
+    true
+}
+
 impl Default for AgentConfig {
     /// The same as an empty configuration file: the lease watch is on.
     fn default() -> Self {
@@ -219,6 +228,7 @@ impl Default for AgentConfig {
             lease_watch: true,
             design_properties: true,
             design_references: true,
+            solidcraft_panel: true,
         }
     }
 }
@@ -420,6 +430,7 @@ impl AgentConfig {
             lease_watch: true,
             design_properties: true,
             design_references: true,
+            solidcraft_panel: true,
             connectors: vec![ConnectorConfig {
                 id: "solidcraft".into(),
                 kind: ConnectorKind::Solidcraft,
@@ -1038,6 +1049,15 @@ sha256_field = "sha256"
         assert!(AgentConfig::from_toml("").unwrap().design_references);
         assert!(!AgentConfig::from_toml("design_references = false").unwrap().design_references);
         assert!(AgentConfig::from_toml("design_references = \"no\"").is_err());
+    }
+
+    #[test]
+    fn the_solidcraft_panel_is_on_unless_the_configuration_turns_it_off() {
+        assert!(AgentConfig::default().solidcraft_panel);
+        assert!(AgentConfig::default_config().solidcraft_panel);
+        assert!(AgentConfig::from_toml("").unwrap().solidcraft_panel);
+        assert!(!AgentConfig::from_toml("solidcraft_panel = false").unwrap().solidcraft_panel);
+        assert!(AgentConfig::from_toml("solidcraft_panel = \"no\"").is_err());
     }
 
     #[test]

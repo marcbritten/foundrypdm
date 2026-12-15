@@ -1,0 +1,7 @@
+{
+  "entry": "checkin",
+  "params": {},
+  "expect": {
+    "reply": {"result": {"id": 1, "op": "checkin"}}
+  }
+}

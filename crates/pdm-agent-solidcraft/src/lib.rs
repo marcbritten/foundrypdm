@@ -16,6 +16,7 @@ pub mod connector;
 pub mod links;
 pub mod lockfile;
 pub mod measure;
+pub mod panel;
 pub mod split;
 pub mod props;
 pub mod stamp;

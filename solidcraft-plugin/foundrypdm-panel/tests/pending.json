@@ -1,0 +1,7 @@
+{
+  "entry": "pending",
+  "params": {},
+  "expect": {
+    "reply": {"result": {"requests": [], "last_id": 0}}
+  }
+}

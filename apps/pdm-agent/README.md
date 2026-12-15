@@ -77,6 +77,8 @@ pdm-agent [--config FILE] [--root DIR] [--dev-server DIR] add <file> | checkout 
 # on the server. design_properties = false in agent.example.toml turns it off.
 # design_references (on by default) sends the files each design links as the references of its new
 # version. design_references = false in agent.example.toml turns it off.
+# solidcraft_panel (on by default): the always-running agent runs the button presses of the
+# SolidCraft panel plugin (solidcraft-plugin/README.md). solidcraft_panel = false turns it off.
 # With shop_dir set (agent.example.toml), cam-push and cam-post use only checked-in, current shop
 # files (template; every post the job reads), and each program posted is recorded with them.
 # cam-push gives the CAM program the pinned .sc. If CamCraft refuses it at "import model", the agent

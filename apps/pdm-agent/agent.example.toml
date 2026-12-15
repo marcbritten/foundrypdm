@@ -61,6 +61,13 @@ design_stamp_key = "org.example.pdm"
 # Default: true. When false, the agent sends no references.
 # design_references = true
 
+# Watch the user settings file of the FoundryPDM panel plugin for SolidCraft (solidcraft-plugin/)
+# and run each button press: check out, check in, undo check-out, get latest. The result shows in
+# the plugin's panel when SolidCraft's control channel is on, else in the tray and the log.
+# Only the always-running agent (serve) watches. A missing file means that the plugin is not installed.
+# Default: true. When false, the agent does not read the file.
+# solidcraft_panel = true
+
 # The PDM server (FoundryPDM). Without this, the PDM commands need --dev-server DIR.
 # - url: https://..., or http:// on this computer only (a scratch server).
 # - Sign in with `pdm-agent sign-in`: it shows a code, opens the portal, and once the code is

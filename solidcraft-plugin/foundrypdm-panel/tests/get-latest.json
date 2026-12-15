@@ -1,0 +1,7 @@
+{
+  "entry": "get-latest",
+  "params": {},
+  "expect": {
+    "reply": {"result": {"id": 1, "op": "get-latest"}}
+  }
+}

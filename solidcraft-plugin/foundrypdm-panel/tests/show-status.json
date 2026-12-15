@@ -1,0 +1,7 @@
+{
+  "entry": "show-status",
+  "params": {"text": "Checked out"},
+  "expect": {
+    "reply": {"result": {"shown": "Checked out"}}
+  }
+}

@@ -333,6 +333,14 @@ fn serve(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBuf>
         }
         (None, false) => Box::new(|| -> Box<dyn Approver> { Box::new(Dialog) }),
     };
+    let panel = if config.solidcraft_panel {
+        pdm_agent_solidcraft::panel::settings_dir().map(|d| daemon::PanelWatch {
+            file: pdm_agent_solidcraft::panel::requests_file(&d),
+            show: pdm_agent_solidcraft::panel::show_in_solidcraft,
+        })
+    } else {
+        None
+    };
     let opts = daemon::Options {
         config,
         root,
@@ -341,6 +349,7 @@ fn serve(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBuf>
         tick: renew_every.min(Duration::from_secs(30)),
         store: signin::token_store()?,
         approver,
+        panel,
     };
     let served = daemon::serve(&ep, opts);
     // The window goes with the agent (its icon too).

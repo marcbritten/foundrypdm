@@ -1,0 +1,7 @@
+{
+  "entry": "undo-checkout",
+  "params": {},
+  "expect": {
+    "reply": {"result": {"id": 1, "op": "undo-checkout"}}
+  }
+}

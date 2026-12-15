@@ -1,0 +1,56 @@
+{
+  "id": "foundrypdm-panel",
+  "name": "FoundryPDM panel",
+  "version": "0.1.0",
+  "description": "Adds a FoundryPDM panel with Check out, Check in, Undo check-out and Get latest. Each button hands its request to the local FoundryPDM agent through this plugin's user settings. No network or file access. Not part of SolidCraft.",
+  "capabilities": ["commands@0.2", "ui@0.1", "user-storage@0.1"],
+  "runtime": {
+    "module": "foundrypdm-panel.wasm",
+    "commands": ["doc.info"],
+    "permissions": {"command_groups": ["doc"], "clock": true},
+    "entries": [
+      {"name": "checkout", "effect": "edit", "input_schema": {"type": "object", "properties": {}}},
+      {"name": "checkin", "effect": "edit", "input_schema": {"type": "object", "properties": {}}},
+      {"name": "undo-checkout", "effect": "edit", "input_schema": {"type": "object", "properties": {}}},
+      {"name": "get-latest", "effect": "edit", "input_schema": {"type": "object", "properties": {}}},
+      {"name": "open-panel", "effect": "edit", "model_group": false, "input_schema": {"type": "object", "properties": {}}},
+      {"name": "close-panel", "effect": "edit", "model_group": false, "input_schema": {"type": "object", "properties": {}}},
+      {
+        "name": "show-status",
+        "effect": "read",
+        "model_group": false,
+        "input_schema": {
+          "type": "object",
+          "properties": {"text": {"type": "string", "title": "Text"}},
+          "required": ["text"]
+        }
+      },
+      {"name": "pending", "effect": "read", "model_group": false, "input_schema": {"type": "object", "properties": {}}}
+    ],
+    "ui": {
+      "ui_version": 1,
+      "panels": [{
+        "id": "pdm", "title": "FoundryPDM", "zones": ["right"],
+        "layout": {"root": 0, "nodes": [
+          {"widget": {"group": [1, 2]}},
+          {"widget": {"toolbar": [
+            {"label": "Check out", "icon": null, "entry": "checkout"},
+            {"label": "Check in", "icon": null, "entry": "checkin"},
+            {"label": "Undo check-out", "icon": null, "entry": "undo-checkout"},
+            {"label": "Get latest", "icon": null, "entry": "get-latest"}
+          ]}},
+          {"widget": {"form": {
+            "bind": "/status",
+            "fields": [
+              {"key": "state", "label": "Result", "kind": "text", "choices": [], "on_change": null},
+              {"key": "last", "label": "Last request", "kind": "text", "choices": [], "on_change": null},
+              {"key": "doc", "label": "Design", "kind": "text", "choices": [], "on_change": null}
+            ]
+          }}}
+        ]}
+      }],
+      "workspaces": []
+    },
+    "limits": {"fuel": 1000000000, "memory_mib": 32, "deadline_ms": 5000}
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "entry": "open-panel",
+  "params": {},
+  "expect": {
+    "reply": {"result": {"open": true}}
+  }
+}

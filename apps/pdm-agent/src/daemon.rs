@@ -34,6 +34,7 @@ use pdm_agent_core::watch::{FolderEvent, SaveWatcher, WatchOptions};
 use pdm_agent_core::workspace::{LeaseSeen, Renewal, Workspace, WorkspaceError};
 use serde_json::{Value, json};
 use pdm_agent_http::tokens::TokenStore;
+use pdm_agent_solidcraft::panel::{self, Request, Verdict};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -85,6 +86,15 @@ pub struct Options {
     pub store: Arc<dyn TokenStore + Send + Sync>,
     /// Makes the Allow prompt, inside the worker.
     pub approver: Box<dyn Fn() -> Box<dyn Approver> + Send>,
+    /// The SolidCraft panel watch. None: no panel watch.
+    pub panel: Option<PanelWatch>,
+}
+
+/// The plugin settings file that the panel watch reads, and how it shows a result in SolidCraft:
+/// `show(path, text)` is true when the panel showed it.
+pub struct PanelWatch {
+    pub file: PathBuf,
+    pub show: fn(&str, &str) -> bool,
 }
 
 /// Something the tray shows once, as a notification.
@@ -202,8 +212,9 @@ pub fn note_in_log(ep: &Endpoint, text: &str) {
 enum Job {
     Mcp { msg: Value, reply: Sender<Option<Value>> },
     /// A user action from the tray or the Explorer menu; `reply` gets its answer (see
-    /// [`crate::actions`]).
-    Action { name: String, path: Option<String>, reply: Sender<Value> },
+    /// [`crate::actions`]). `notice`: the worker posts a tray notice when the action works. The
+    /// panel watch sets it false and shows the result itself.
+    Action { name: String, path: Option<String>, reply: Sender<Value>, notice: bool },
     /// What the folder watcher saw in the local root.
     Folder(Vec<FolderEvent>),
     Stop,
@@ -239,7 +250,7 @@ fn wait_or_report(ep: &Endpoint, until: Instant, held_by: HeldBy) -> Option<Resu
 }
 
 /// Run the agent until `stop`. `Ok(Some(..))` when one was already running.
-pub fn serve(ep: &Endpoint, opts: Options) -> Result<Option<Started>, Failure> {
+pub fn serve(ep: &Endpoint, mut opts: Options) -> Result<Option<Started>, Failure> {
     pipe::prepare_data_dir(&ep.data_dir).map_err(|e| Failure::Other(format!("{}: {e}", ep.data_dir.display())))?;
     // One deadline for both waits below. A holder may start at the same moment and not answer yet.
     let until = Instant::now() + Duration::from_secs(10);
@@ -305,6 +316,19 @@ pub fn serve(ep: &Endpoint, opts: Options) -> Result<Option<Started>, Failure> {
         let (root, jobs, stopping, log, retry) = (opts.root.clone(), jobs.clone(), Arc::clone(&stopping), log.clone(), opts.tick);
         std::thread::spawn(move || watch_root(&root, &options, &jobs, &stopping, &log, retry))
     };
+    let panel = opts.panel.take();
+    let panel_thread = match panel {
+        Some(panel) => {
+            log.line(&format!("the SolidCraft panel watch reads {}", panel.file.display()));
+            let state = ep.data_dir.join("solidcraft-panel.json");
+            let (root, jobs, stopping, status, log) = (opts.root.clone(), jobs.clone(), Arc::clone(&stopping), Arc::clone(&status), log.clone());
+            Some(std::thread::spawn(move || panel_watch(panel, state, root, jobs, stopping, status, log)))
+        }
+        None => {
+            log.line("the SolidCraft panel watch is off");
+            None
+        }
+    };
     let worker = {
         let (status, log, stopping, ep) = (Arc::clone(&status), log.clone(), Arc::clone(&stopping), ep.clone());
         std::thread::spawn(move || {
@@ -349,9 +373,133 @@ pub fn serve(ep: &Endpoint, opts: Options) -> Result<Option<Started>, Failure> {
     }
     let _ = worker.join();
     let _ = watcher.join();
+    if let Some(panel_thread) = panel_thread {
+        let _ = panel_thread.join();
+    }
     let _ = std::fs::remove_file(ep.token_file());
     log.line("stopped");
     Ok(None)
+}
+
+/// How often the panel watch looks at the plugin's settings file.
+const PANEL_POLL: Duration = Duration::from_millis(250);
+
+/// The file's size and modified time when it was last read.
+type Stamp = (u64, Option<std::time::SystemTime>);
+
+/// Read the plugin's settings file when it changed since `seen`. `None` when the file is missing,
+/// unchanged, too big or not readable. A file that cannot be read is logged once for its stamp.
+fn read_panel_file(file: &Path, seen: &mut Option<Stamp>, log: &Log) -> Option<Vec<Request>> {
+    let meta = std::fs::metadata(file).ok()?;
+    let stamp: Stamp = (meta.len(), meta.modified().ok());
+    if *seen == Some(stamp) {
+        return None;
+    }
+    *seen = Some(stamp);
+    if meta.len() > panel::MAX_FILE_BYTES {
+        log.line(&format!("the SolidCraft panel file is {} bytes, over the {} byte limit; not read", meta.len(), panel::MAX_FILE_BYTES));
+        return None;
+    }
+    let bytes = match std::fs::read(file) {
+        Ok(b) => b,
+        Err(e) => {
+            log.line(&format!("the SolidCraft panel file could not be read: {e}"));
+            return None;
+        }
+    };
+    match panel::parse_requests(&bytes) {
+        Ok(list) => Some(list),
+        Err(why) => {
+            log.line(&format!("the SolidCraft panel file could not be read: {why}"));
+            None
+        }
+    }
+}
+
+/// Run each SolidCraft panel button press once, in id order, and show its result. The agent only
+/// reads the plugin's file. Its last handled id is kept in `state`.
+fn panel_watch(panel: PanelWatch, state: PathBuf, root: PathBuf, jobs: Sender<Job>, stopping: Arc<AtomicBool>, status: Shared, log: Log) {
+    let mut seen: Option<Stamp> = None;
+    let at_start = read_panel_file(&panel.file, &mut seen, &log).unwrap_or_default();
+    let stored = panel::load_last_id(&state);
+    let mut last = panel::start_id(stored, &at_start);
+    if stored.is_none()
+        && let Err(e) = panel::save_last_id(&state, last)
+    {
+        log.line(&format!("the SolidCraft panel watch could not save its last id: {e}"));
+    }
+    // A press made while no agent ran is in the file already: the first pass handles it.
+    let mut first = Some(at_start);
+    while !stopping.load(Ordering::SeqCst) {
+        let requests = match first.take() {
+            Some(list) => list,
+            None => {
+                std::thread::sleep(PANEL_POLL);
+                match read_panel_file(&panel.file, &mut seen, &log) {
+                    Some(list) => list,
+                    None => continue,
+                }
+            }
+        };
+        let (new, reset) = panel::new_requests(last, &requests);
+        if reset {
+            let first = new.first().map_or(0, |r| r.id);
+            log.line(&format!("the panel plugin's requests started again at id {first}"));
+        } else if let Some(first) = new.first()
+            && first.id > last + 1
+        {
+            log.line(&format!("the SolidCraft panel requests {} to {} were missed", last + 1, first.id - 1));
+        }
+        for req in new {
+            if stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            // Saved first, so that a request runs at most once.
+            last = req.id;
+            if let Err(e) = panel::save_last_id(&state, last) {
+                log.line(&format!("panel request {}: could not save the last id: {e}", req.id));
+            }
+            log.line(&format!("panel request {}: {} {}", req.id, req.op, req.path.as_deref().unwrap_or("(not saved)")));
+            let (ok, title, text) = match panel::check(&req, &root) {
+                Verdict::Refuse { title, text } => (false, title, text),
+                Verdict::Run { action, path } => {
+                    let (reply, answer) = mpsc::channel();
+                    let job = Job::Action { name: action.into(), path: Some(path.display().to_string()), reply, notice: false };
+                    if jobs.send(job).is_err() {
+                        return;
+                    }
+                    match answer.recv_timeout(ACTION_WAIT) {
+                        Ok(v) => (
+                            v["ok"] == true,
+                            v["title"].as_str().unwrap_or_default().to_string(),
+                            v["text"].as_str().unwrap_or_default().to_string(),
+                        ),
+                        Err(RecvTimeoutError::Timeout) => (
+                            false,
+                            "The PDM agent is still busy".to_string(),
+                            "The PDM agent is still busy with this request. Its result comes as a notice from the tray.".to_string(),
+                        ),
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            };
+            let shown = match req.path.as_deref() {
+                Some(path) => (panel.show)(path, &panel::panel_text(&title, &text)),
+                None => false,
+            };
+            if shown {
+                log.line(&format!("panel request {}: shown in the SolidCraft panel", req.id));
+            } else {
+                notify(&status, Note { warning: !ok, title: title.clone(), text: text.clone() });
+                log.line(&format!("panel request {}: shown in the tray", req.id));
+            }
+            if ok {
+                log.line(&format!("panel request {}: done", req.id));
+            } else {
+                log.line(&format!("panel request {}: failed: {text}", req.id));
+            }
+        }
+    }
 }
 
 /// Watch the local root until the agent stops, and hand what changes to the worker. A root that
@@ -435,7 +583,7 @@ fn run_action(ask: &Value, jobs: &Sender<Job>, log: &Log, actions: &AtomicUsize)
     }
     log.line(&format!("action {name} asked"));
     let (reply, answer) = mpsc::channel();
-    if jobs.send(Job::Action { name: name.clone(), path, reply }).is_err() {
+    if jobs.send(Job::Action { name: name.clone(), path, reply, notice: true }).is_err() {
         return stopped_answer();
     }
     match answer.recv_timeout(ACTION_WAIT) {
@@ -636,9 +784,9 @@ fn not_ready(opts: &Options, inbox: &Receiver<Job>, pending: &mut Option<Job>, a
                 }
                 let _ = reply.send(pdm_agent_mcp_lite::server::handle(&mut handler, &msg));
             }
-            Ok(Job::Action { name, path, reply }) => {
+            Ok(Job::Action { name, path, reply, notice }) => {
                 if current_fingerprint(opts) != seen {
-                    *pending = Some(Job::Action { name, path, reply });
+                    *pending = Some(Job::Action { name, path, reply, notice });
                     return true;
                 }
                 let _ = reply.send(json!({"ok": false, "title": "The PDM agent cannot work now", "text": handler.why.clone()}));
@@ -858,9 +1006,9 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
                     pending = Some(Job::Mcp { msg, reply });
                     break;
                 }
-                Ok(Job::Action { name, path, reply }) if changed => {
+                Ok(Job::Action { name, path, reply, notice }) if changed => {
                     log.line("the kept sign-in changed; opening again");
-                    pending = Some(Job::Action { name, path, reply });
+                    pending = Some(Job::Action { name, path, reply, notice });
                     break;
                 }
                 Err(RecvTimeoutError::Timeout) if changed => {
@@ -880,7 +1028,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
                     let _ = reply.send(answer);
                     publish(&mut activity, tools.workspace.state(), Vec::new(), status, log);
                 }
-                Ok(Job::Action { name, path, reply }) => {
+                Ok(Job::Action { name, path, reply, notice }) => {
                     if let Some(r) = tools.workspace.renew_leases_if_due(opts.renew_every) {
                         log_renewals(&r, status, log);
                     }
@@ -894,13 +1042,16 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
                         s.busy = false;
                         s.doing = None;
                     });
+                    let delivered = reply.send(outcome.json()).is_ok();
                     if outcome.ok {
                         log.line(&format!("action {name}: done"));
-                        notify(status, Note { warning: false, title: outcome.title.clone(), text: outcome.text.clone() });
+                        // The panel watch shows its own result, unless it stopped waiting.
+                        if notice || !delivered {
+                            notify(status, Note { warning: false, title: outcome.title.clone(), text: outcome.text.clone() });
+                        }
                     } else {
                         log.line(&format!("action {name}: failed: {}", outcome.text));
                     }
-                    let delivered = reply.send(outcome.json()).is_ok();
                     if !outcome.ok && !delivered {
                         // Nobody is waiting for the answer any more: the tray must say why.
                         notify(status, Note { warning: true, title: outcome.title.clone(), text: outcome.text.clone() });
@@ -1401,6 +1552,7 @@ mod tests {
             tick: Duration::from_millis(200),
             store,
             approver: Box::new(move || -> Box<dyn Approver> { Box::new(AllowAll(Arc::clone(&asked))) }),
+            panel: None,
         }
     }
 
@@ -2375,6 +2527,69 @@ mod tests {
         assert_eq!(again["ok"], false, "{again}");
         assert!(again["text"].as_str().unwrap().contains("isn't checked out"), "{again}");
         drop(link);
+        stop_and_wait(&ep, h);
+    }
+
+    /// Write the plugin's settings file the way SolidCraft does: a temporary file, then a rename.
+    fn write_panel(file: &Path, v: Value) {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let tmp = file.with_extension("json.tmp");
+        std::fs::write(&tmp, v.to_string()).unwrap();
+        std::fs::rename(&tmp, file).unwrap();
+    }
+
+    /// The SolidCraft panel watch runs each button press once, in id order, and keeps its last id
+    /// across a restart. The plugin's file is only read.
+    #[cfg(any(windows, unix))] // The agent's pipe on Windows, its socket on Unix
+    #[test]
+    fn the_panel_watch_runs_each_request_once_in_order() {
+        let (_data, root, server_dir, ep) = dev_bed();
+        let settings = tempfile::tempdir().unwrap();
+        let file = settings.path().join("plugin-user-data").join("foundrypdm-panel.json");
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let panel_opts = || {
+            let mut opts = options(root.path(), Source::Dev(server_dir.path().to_path_buf()), Arc::new(MemoryTokenStore::default()), &asked);
+            opts.panel = Some(PanelWatch { file: file.clone(), show: |_, _| false });
+            opts
+        };
+        let state_file = ep.data_dir.join("solidcraft-panel.json");
+        let a = root.path().join("a.txt").display().to_string();
+        let req = |id: u64, op: &str, path: Value| json!({"id": id, "op": op, "document_id": "d-1", "path": path, "read_only": false, "unsaved": false, "at": id});
+
+        std::fs::write(root.path().join("a.txt"), b"plain text").unwrap();
+        let h = start(&ep, panel_opts());
+        state_becomes(&ep, |s| s == "ready");
+        assert_eq!(action(&ep, "add", Some("a.txt"), WAIT).unwrap()["ok"], true);
+
+        write_panel(&file, json!({"last_id": 3, "requests": [req(1, "checkout", json!(a)), req(2, "nonsense", json!(a)), req(3, "checkin", Value::Null)]}));
+        let before = std::fs::read(&file).unwrap();
+        let checked = wait_for_notice(&ep, "Checked out");
+        let refused = wait_for_notice(&ep, "PDM request: not done");
+        let unsaved = wait_for_notice(&ep, "Check in: not done");
+        assert_eq!(notices_titled(&ep, "Checked out").len(), 1, "{}", control(&ep, "status").unwrap());
+        let seq = |n: &[Value]| n[0]["seq"].as_u64().unwrap();
+        assert!(seq(&checked) < seq(&refused) && seq(&refused) < seq(&unsaved), "notices in order");
+
+        let state: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert_eq!(state["last_id"], 3, "{state}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "the plugin's file is not changed");
+        stop_and_wait(&ep, h);
+
+        // A press made while no agent runs is handled at the next start. A new agent starts at
+        // the last id, so no old request runs again.
+        write_panel(
+            &file,
+            json!({"last_id": 4, "requests": [req(1, "checkout", json!(a)), req(2, "nonsense", json!(a)), req(3, "checkin", Value::Null), req(4, "undo-checkout", json!(a))]}),
+        );
+        let h = start(&ep, panel_opts());
+        state_becomes(&ep, |s| s == "ready");
+        let undone = wait_for_notice(&ep, "Check-out undone");
+        assert_eq!(undone.len(), 1, "{undone:?}");
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(notices_titled(&ep, "Checked out").is_empty(), "a restart runs no old request");
+        assert!(notices_titled(&ep, "PDM request: not done").is_empty(), "a restart runs no old request");
+        let state: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert_eq!(state["last_id"], 4, "{state}");
         stop_and_wait(&ep, h);
     }
 

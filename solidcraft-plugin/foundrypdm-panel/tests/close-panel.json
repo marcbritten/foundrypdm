@@ -1,0 +1,7 @@
+{
+  "entry": "close-panel",
+  "params": {},
+  "expect": {
+    "reply": {"result": {"open": false}}
+  }
+}
