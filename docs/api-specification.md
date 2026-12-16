@@ -386,7 +386,7 @@ Message kinds:
 - An item with no release gets no `item.obsoleted` message. An ERP sees releases only.
 - An endpoint gets only messages for changes made at or after the time the endpoint was added. For older releases, the endpoint reads the feed.
 - An endpoint that is off gets no new messages. Its waiting deliveries wait until the endpoint is on again.
-- The order of arrival is not guaranteed.
+- The server sends the messages of one endpoint one at a time, in the order of their outbox rows, while the endpoint answers. A retry can still bring a message after a newer one, so the order of arrival is not guaranteed.
 - A change of the URL or a new secret applies to the deliveries that wait too. A change of the kinds applies to new messages only.
 
 Body. The server makes the body once for each outbox row, and it sends the same bytes on every try:

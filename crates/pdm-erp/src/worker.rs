@@ -56,16 +56,19 @@ const DUE_ENDPOINTS_SQL: &str = "SELECT DISTINCT d.endpoint_id FROM release_mess
     LIMIT $1";
 
 /// Claims one due delivery of an endpoint. The claim counts the try and moves the next try forward.
+/// The deliveries of one dispatch share their `next_try_at`, so the outbox order sends them in the
+/// order of their rows.
 const CLAIM_DELIVERY_SQL: &str = "UPDATE release_message_deliveries d
        SET attempts = d.attempts + 1,
            next_try_at = now() + ($2::int * interval '1 second'),
            updated_at = now()
       FROM release_message_endpoints e
      WHERE d.id = (SELECT x.id FROM release_message_deliveries x
+                      JOIN integration_outbox o ON o.id = x.outbox_id
                     WHERE x.endpoint_id = $1 AND x.status = 'pending' AND x.next_try_at <= now()
-                    ORDER BY x.next_try_at, x.created_at, x.id
+                    ORDER BY x.next_try_at, o.created_at, o.id, x.id
                     LIMIT 1
-                    FOR UPDATE SKIP LOCKED)
+                    FOR UPDATE OF x SKIP LOCKED)
        AND e.id = d.endpoint_id AND e.enabled
     RETURNING d.id, d.org_id, d.outbox_id, d.kind, d.body, d.attempts, e.url, e.secret";
 
