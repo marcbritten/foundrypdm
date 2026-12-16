@@ -677,6 +677,60 @@ own row. `flat_pattern_artifacts` (migration 0021) remains the nesting resolutio
   `cad.convert` a `step` output, and `POST /items/{id}/flat-pattern` (attach) a
   `flat_pattern_dxf` output with `origin: uploaded`.
 
+### Production package (issue #187)
+
+One ZIP for production hand-off: the chosen formats of a list of items (or an assembly and its
+children), with a `manifest.json` naming every file's part number, revision, version and SHA-256.
+
+- `POST /packages` `{ items: [uuid], formats?, version?, include_children? }` (any signed-in
+  user; the generation below is an editor action) → the ZIP (`application/zip`,
+  `Content-Disposition: attachment; filename="package-<stamp>.zip"`), with an
+  `X-Package-Summary: items=N;files=M;queued=Q;missing=K;bytes=B` header for the caller.
+  - `items` — 1 to 200 item ids; duplicates drop, the order is kept. An id that is not in the
+    organization is listed in the manifest as missing, not a refusal.
+  - `formats` — any of `native`, `step`, `pdf`, `dxf`; default `["native"]`; an unknown name
+    **400**. The manifest and the ZIP follow the order asked.
+  - `version` — `latest` (default): each item's head version. `released`: the version the
+    item's latest **production** release pins (preliminary releases do not count); a
+    released-only package **refuses** the whole request with **409**
+    (`error.reason: "unreleased_items"`) when any item — selected or expanded — has no
+    released version, naming them in the message.
+  - `include_children` — follow the packaged versions' `version_references` and package the
+    parts they use too, level by level (an item appears once; at most 200 items and 32 levels,
+    past that **400**). The structure is what the versions recorded at check-in: a version
+    whose references were never recorded expands to nothing.
+- The ZIP holds one folder per item (`<part>/v<seq>/…`, the part number sanitised, an item-id
+  suffix on a clash) and `manifest.json` last. **Manifest**: `generated_at`, `version_policy`,
+  `formats`, `include_children`, `totals` (`items`, `files`, `bytes`, `queued`, `missing`) and
+  `items`: per item `item_id`, `part_number`, `description`, `revision` (the production
+  release label of the packaged version, null when it has none), `version_seq`, `version_id`,
+  `via` (the parent version that pulled the item in, when it came in as a child), `files`,
+  `queued` and `missing`. A **file** entry is `format`, `file` (its ZIP path), `sha256`,
+  `size_bytes`, and — when it came from the outputs registry (issue #86) — `output_id` and
+  `origin`. Two formats that resolve to the same blob share one file (a checked-in STEP
+  packaged as STEP is its own STEP, noted as such); the manifest still lists both formats.
+- What each format resolves to, per packaged version:
+  - `native` — the version's checked-in bytes.
+  - `step` — the checked-in bytes when the file is already STEP; else the newest recorded
+    `step` output of that version, else the version's converted-STEP pointer; else a
+    `cad.convert` job is queued when the file converts and the caller is an editor with the CAD
+    CLI on (`queued` entry with the job id — a job already running for the version is reported,
+    not queued twice); else `missing` with the reason.
+  - `dxf` — the newest recorded `flat_pattern_dxf` output of that version (generated or
+    hand-attached), else the item's current flat pattern when the packaged version is the head;
+    else a `sheet.flat-pattern` job is queued when the version has a design to flatten (native
+    `.sc` or a converted artifact) under the same editor/CLI rules; else `missing`.
+  - `pdf` — a recorded `pdf` output of that version; else `missing`: no PDF generator exists
+    yet.
+  A blob that changed outside the PDM is never packaged as a verified file: it answers
+  `missing` with "changed outside the PDM … regenerate it" (the Outputs tab's Regenerate is
+  the repair — a queued generation would hash to the same corrupted key).
+- The build is audited as `package.created` (object type `package`) with the item count, the
+  formats, the policy, and the file/queued/missing/byte totals.
+- The portal offers it from the Items view's selection bulk bar ("Package") and from an item's
+  detail header ("Package"); the dialog picks the formats, the version policy and whether to
+  follow an assembly's children (pre-ticked for an assembly item).
+
 ### Search / audit
 - `GET /search` → `{ results: [ItemSummary], page, limit, total, has_more }`. `q` is full text over
   the part number, the description and the item's full-text index; it may be empty or omitted, in

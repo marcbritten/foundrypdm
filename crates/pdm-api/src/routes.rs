@@ -10358,6 +10358,961 @@ pub async fn regenerate_item_output(
             .into(),
     )
 }
+
+// ── Package for production (issue #187) ──────────────────────────────────
+
+/// The formats `POST /packages` accepts, in the order the manifest lists them.
+const PACKAGE_FORMATS: [&str; 4] = ["native", "step", "pdf", "dxf"];
+/// The most items one package may hold after assembly expansion — the same
+/// limit as the flat-pattern export.
+const PACKAGE_MAX_ITEMS: usize = 200;
+/// How many levels of references the assembly expansion follows.
+const PACKAGE_MAX_DEPTH: usize = 32;
+
+/// Body of `POST /packages`.
+#[derive(Deserialize)]
+pub struct PackageReq {
+    /// The items to package. Duplicates are dropped, the order kept.
+    pub items: Vec<Uuid>,
+    /// Which formats to include — any of "native", "step", "pdf", "dxf".
+    /// Default: the native files.
+    #[serde(default)]
+    pub formats: Vec<String>,
+    /// "latest" (the default) packages each item's head version; "released"
+    /// packages each item's latest production release and refuses the whole
+    /// package when any item has none.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Follow the packaged versions' references and package the parts they use
+    /// too: an assembly and its children.
+    #[serde(default)]
+    pub include_children: bool,
+}
+
+/// The formats of a package request: validated and deduplicated, in the order
+/// they were asked for (the manifest and the ZIP follow that order). An empty
+/// list means the native files.
+fn package_formats(raw: &[String]) -> Result<Vec<&'static str>, AppError> {
+    let mut formats: Vec<&'static str> = Vec::new();
+    for name in raw {
+        let name = name.trim().to_ascii_lowercase();
+        let known = PACKAGE_FORMATS
+            .iter()
+            .find(|p| **p == name.as_str())
+            .copied();
+        match known {
+            Some(f) => {
+                if !formats.contains(&f) {
+                    formats.push(f);
+                }
+            }
+            None => {
+                return Err(AppError(PdmError::BadRequest(format!(
+                    "unknown format '{name}': use native, step, pdf or dxf"
+                ))));
+            }
+        }
+    }
+    if formats.is_empty() {
+        formats.push("native");
+    }
+    Ok(formats)
+}
+
+/// The version policy of a package request: true = released versions only.
+fn package_released_only(raw: Option<&str>) -> Result<bool, AppError> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("") | Some("latest") => Ok(false),
+        Some("released") => Ok(true),
+        Some(other) => Err(AppError(PdmError::BadRequest(format!(
+            "unknown version policy '{other}': use latest or released"
+        )))),
+    }
+}
+
+/// A file name made safe for the ZIP: the characters a path cannot hold become
+/// underscores, and a name that is empty after that gets a fallback.
+fn package_safe_name(name: &str, fallback: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '\0') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        fallback.to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// One item's place in a package: the version it is packaged at and how it got
+/// in (selected, or pulled in as a child of another packaged version).
+struct PackageEntry {
+    item_id: Uuid,
+    part_number: Option<String>,
+    description: Option<String>,
+    version: Option<pdm_core::VersionDetail>,
+    /// Whether the packaged version is the item's head (the item's current
+    /// flat pattern, when it has one, belongs to the head).
+    is_head: bool,
+    /// The production release label of the packaged version, when it has one.
+    revision: Option<String>,
+    /// Why the item has no version ("the item has no checked-in version", "no
+    /// production release yet"), when it could not be packaged.
+    unresolved: Option<String>,
+    /// The parent version that references this item, when it came in as a
+    /// child of another packaged item.
+    via: Option<PackageVia>,
+}
+
+/// Why a packaged item is in the package beyond the selection: the parent
+/// version that references it. The parent's part number is looked up from the
+/// package's own entries when the manifest is written.
+#[derive(Clone)]
+struct PackageVia {
+    item_id: Uuid,
+    version_seq: i32,
+}
+
+/// What became of one format of one packaged item.
+enum PackageOutcome {
+    /// A file going into the ZIP: its blob, the name it gets and where it came
+    /// from (the version itself, or a recorded output row).
+    File {
+        format: &'static str,
+        sha256: String,
+        size_bytes: i64,
+        name: String,
+        output_id: Option<Uuid>,
+        origin: Option<String>,
+        note: Option<String>,
+    },
+    /// Generation queued for this format — or already running for this exact
+    /// version, reported rather than queued a second time.
+    Queued {
+        format: &'static str,
+        job_id: Uuid,
+        note: String,
+    },
+    /// Nothing to package and nothing queued: the reason says why.
+    Missing { format: &'static str, reason: String },
+}
+
+/// The version an item is packaged at under the policy, with its release label
+/// and, when there is none, the reason. "latest" takes the head version;
+/// "released" takes the version the latest production release pins.
+async fn package_pick_version(
+    state: &AppState,
+    item_id: Uuid,
+    released_only: bool,
+) -> Result<(Option<pdm_core::VersionDetail>, Option<String>, Option<String>, bool), AppError> {
+    let Some(file) = pdm_db::get_file(&state.pool, item_id).await? else {
+        return Ok((None, None, Some("the item has no checked-in version".into()), false));
+    };
+    let versions = pdm_db::list_version_details(&state.pool, file.id).await?;
+    let Some(head) = versions.first() else {
+        return Ok((None, None, Some("the item has no checked-in version".into()), false));
+    };
+    let revisions = pdm_db::list_revisions(&state.pool, item_id).await?;
+    // list_revisions orders by release time, so the last production row is
+    // the newest production release. Preliminary releases do not count: a
+    // released-only package ships production releases.
+    let production: Vec<&pdm_core::FileRevision> =
+        revisions.iter().filter(|r| r.kind == "production").collect();
+    let is_head = |v: &pdm_core::VersionDetail| v.id == head.id;
+    if released_only {
+        let Some(release) = production.last() else {
+            return Ok((None, None, Some("no production release yet".into()), false));
+        };
+        return match versions.iter().find(|v| v.id == release.version_id) {
+            Some(v) => Ok((Some(v.clone()), Some(release.label.clone()), None, is_head(v))),
+            None => Ok((
+                None,
+                None,
+                Some("the release's version is no longer on the item".into()),
+                false,
+            )),
+        };
+    }
+    // The head version, carrying its release label when the head is released.
+    let label = production
+        .iter()
+        .rfind(|r| r.version_id == head.id)
+        .map(|r| r.label.clone());
+    Ok((Some(head.clone()), label, None, true))
+}
+
+/// Resolve the package's item set: the selected items, then — with
+/// `include_children` — the items their packaged versions reference, level by
+/// level. Every item appears once; the order is the selection first, then the
+/// discovery order. A package holds at most [`PACKAGE_MAX_ITEMS`] items.
+async fn package_resolve_items(
+    state: &AppState,
+    org: Uuid,
+    seeds: &[Uuid],
+    released_only: bool,
+    include_children: bool,
+) -> Result<Vec<PackageEntry>, AppError> {
+    let mut entries: Vec<PackageEntry> = Vec::new();
+    let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<(Uuid, Option<PackageVia>, usize)> =
+        std::collections::VecDeque::new();
+    for id in seeds {
+        if seen.insert(*id) {
+            queue.push_back((*id, None, 0));
+        }
+    }
+    while let Some((item_id, via, depth)) = queue.pop_front() {
+        let item = pdm_db::get_item(&state.pool, item_id, org).await?;
+        let (part_number, description, version, is_head, revision, unresolved) = match item {
+            None => (None, None, None, false, None, Some("item not found in this organization".into())),
+            Some(item) => {
+                let (version, revision, unresolved, is_head) =
+                    package_pick_version(state, item_id, released_only).await?;
+                (
+                    Some(item.part_number),
+                    Some(item.description),
+                    version,
+                    is_head,
+                    revision,
+                    unresolved,
+                )
+            }
+        };
+        entries.push(PackageEntry {
+            item_id,
+            part_number,
+            description,
+            version,
+            is_head,
+            revision,
+            unresolved,
+            via,
+        });
+        if entries.len() > PACKAGE_MAX_ITEMS {
+            return Err(AppError(PdmError::BadRequest(format!(
+                "the package would hold more than {PACKAGE_MAX_ITEMS} items; narrow the selection \
+                 or leave out the assembly children"
+            ))));
+        }
+        // The expansion: the packaged version's references pull in the parts
+        // it uses. References point at versions that already exist, so they
+        // cannot cycle; the seen set keeps an item in the package once.
+        if include_children
+            && depth < PACKAGE_MAX_DEPTH
+            && let Some(version) = entries.last().and_then(|e| e.version.as_ref())
+        {
+            let (refs, _) = pdm_db::version_reference_page(
+                &state.pool,
+                org,
+                version.id,
+                true,
+                0,
+                PACKAGE_MAX_ITEMS as i64,
+            )
+            .await?;
+            let parent = PackageVia {
+                item_id,
+                version_seq: version.seq,
+            };
+            for r in refs {
+                if seen.insert(r.item_id) {
+                    queue.push_back((r.item_id, Some(parent.clone()), depth + 1));
+                }
+            }
+        }
+    }
+    Ok(entries)
+}
+
+/// Why generation cannot run on this server, or `None` when it can: the CAD
+/// CLI must be configured and turned on in Settings › System. An unreadable
+/// setting reads as on, the way the worker reads it.
+async fn package_cli_block(state: &AppState) -> Option<String> {
+    let configured = std::env::var("PDM_SOLVECRAFT_CLI")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !configured {
+        return Some("the SolidCraft CLI is not configured (Settings › System)".into());
+    }
+    match pdm_db::host_tool_setting(&state.pool, pdm_db::ToolKey::CadCli).await {
+        Ok(setting) if !setting.enabled => {
+            Some("the SolidCraft CLI is turned off in Settings › System".into())
+        }
+        Ok(_) | Err(_) => None,
+    }
+}
+
+/// Why a blob could not be read for a package.
+enum BlobRead {
+    /// The bytes no longer match the recorded SHA-256: the file changed
+    /// outside the PDM. Never packaged as a verified file.
+    Tampered,
+    /// The blob could not be read at all (gone, or a storage fault).
+    Unreadable(String),
+}
+
+impl BlobRead {
+    /// The reason the manifest reports for this failure.
+    fn reason(&self) -> String {
+        match self {
+            Self::Tampered => "the stored file no longer matches its recorded SHA-256: it \
+                               changed outside the PDM, so it is not packaged; regenerate it"
+                .into(),
+            Self::Unreadable(e) => format!("the stored file could not be read: {e}"),
+        }
+    }
+}
+
+/// Read a blob once per package: verified against its recorded SHA-256 and
+/// kept in the request's cache, so a file shared by two items (or by two
+/// formats of one item) is read once. Returns the byte count.
+async fn read_package_blob(
+    state: &AppState,
+    bytes: &mut std::collections::HashMap<String, Vec<u8>>,
+    sha: &str,
+) -> Result<usize, BlobRead> {
+    if let Some(data) = bytes.get(sha) {
+        return Ok(data.len());
+    }
+    match state.store.get_verified_by_sha(sha).await {
+        Ok(data) => {
+            let len = data.len();
+            bytes.insert(sha.to_string(), data);
+            Ok(len)
+        }
+        Err(pdm_storage::StorageError::IntegrityMismatch { .. }) => Err(BlobRead::Tampered),
+        Err(e) => Err(BlobRead::Unreadable(e.to_string())),
+    }
+}
+
+/// Queue the generation of one missing output, or report why it cannot be
+/// queued: the caller's role, the server's CLI, or a job already running for
+/// this exact version (reported, not queued a second time).
+#[allow(clippy::too_many_arguments)]
+async fn package_queue_generation(
+    state: &AppState,
+    org: Uuid,
+    entry: &PackageEntry,
+    version: &pdm_core::VersionDetail,
+    format: &'static str,
+    job_kind: &str,
+    what: &str,
+    can_generate: bool,
+    cli_block: Option<&str>,
+) -> Result<PackageOutcome, AppError> {
+    // A job already queued or running for this version: report it instead of
+    // queueing the same generation twice (a re-packaged package must not pile
+    // up conversions of one version).
+    if let Some(job_id) =
+        pdm_db::active_job_for_version(&state.pool, org, job_kind, version.id).await?
+    {
+        return Ok(PackageOutcome::Queued {
+            format,
+            job_id,
+            note: "already running".into(),
+        });
+    }
+    if !can_generate {
+        return Ok(PackageOutcome::Missing {
+            format,
+            reason: format!("no {what} output, and generating one needs the editor role"),
+        });
+    }
+    if let Some(block) = cli_block {
+        return Ok(PackageOutcome::Missing {
+            format,
+            reason: format!("no {what} output; {block}"),
+        });
+    }
+    let payload = serde_json::json!({
+        "version_id": version.id,
+        "item_id": entry.item_id,
+        "filename": version.filename,
+        // An explicit generation must not end "done" without producing
+        // anything: with the CLI gone by now, the job fails with the reason.
+        "require_cli": true,
+    });
+    let job = pdm_db::enqueue_job(&state.pool, org, job_kind, &payload).await?;
+    Ok(PackageOutcome::Queued {
+        format,
+        job_id: job.id,
+        note: "queued".into(),
+    })
+}
+
+/// Resolve one format of one packaged item to a file, a queued generation or
+/// a missing output with its reason.
+async fn package_resolve_format(
+    state: &AppState,
+    org: Uuid,
+    entry: &PackageEntry,
+    format: &'static str,
+    can_generate: bool,
+    cli_block: Option<&str>,
+    bytes: &mut std::collections::HashMap<String, Vec<u8>>,
+) -> Result<PackageOutcome, AppError> {
+    let Some(version) = &entry.version else {
+        return Ok(PackageOutcome::Missing {
+            format,
+            reason: entry
+                .unresolved
+                .clone()
+                .unwrap_or_else(|| "the item has no version to package".into()),
+        });
+    };
+    let part = package_safe_name(entry.part_number.as_deref().unwrap_or("item"), "item");
+    let ext = version
+        .filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match format {
+        "native" => match read_package_blob(state, bytes, &version.sha256).await {
+            Ok(_) => Ok(PackageOutcome::File {
+                format,
+                sha256: version.sha256.clone(),
+                size_bytes: version.size_bytes,
+                name: package_safe_name(
+                    std::path::Path::new(&version.filename)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&part),
+                    &part,
+                ),
+                output_id: None,
+                origin: None,
+                note: None,
+            }),
+            Err(e) => Ok(PackageOutcome::Missing {
+                format,
+                reason: e.reason(),
+            }),
+        },
+        "step" => {
+            // A STEP file is its own STEP: the checked-in bytes go in as they
+            // are, and the ZIP writer folds them onto the native file.
+            if matches!(ext.as_str(), "step" | "stp") {
+                return match read_package_blob(state, bytes, &version.sha256).await {
+                    Ok(_) => Ok(PackageOutcome::File {
+                        format,
+                        sha256: version.sha256.clone(),
+                        size_bytes: version.size_bytes,
+                        name: format!("{part}.step"),
+                        output_id: None,
+                        origin: None,
+                        note: Some("the checked-in file is already STEP".into()),
+                    }),
+                    Err(e) => Ok(PackageOutcome::Missing {
+                        format,
+                        reason: e.reason(),
+                    }),
+                };
+            }
+            // A recorded conversion of this exact version, newest first: the
+            // outputs registry is the provenance view (issue #86). A blob
+            // that changed outside the PDM is not used; the next candidate
+            // (or the version's own pointer) is tried.
+            let outputs = pdm_db::list_item_outputs(&state.pool, org, entry.item_id).await?;
+            let mut tampered = false;
+            for o in outputs.iter().filter(|o| {
+                o.kind == pdm_core::ItemOutput::KIND_STEP && o.source_version_id == version.id
+            }) {
+                match read_package_blob(state, bytes, &o.sha256).await {
+                    Ok(_) => {
+                        return Ok(PackageOutcome::File {
+                            format,
+                            sha256: o.sha256.clone(),
+                            size_bytes: o.size_bytes,
+                            name: format!("{part}.step"),
+                            output_id: Some(o.id),
+                            origin: Some(o.origin.clone()),
+                            note: None,
+                        })
+                    }
+                    Err(BlobRead::Tampered) => tampered = true,
+                    Err(BlobRead::Unreadable(_)) => {}
+                }
+            }
+            // The version's own converted-STEP pointer (a check-in from before
+            // the outputs registry recorded conversions).
+            if let Some(sha) = &version.derived_step_sha256
+                && read_package_blob(state, bytes, sha).await.is_ok()
+            {
+                return Ok(PackageOutcome::File {
+                    format,
+                    sha256: sha.clone(),
+                    size_bytes: version.derived_step_size_bytes.unwrap_or_default(),
+                    name: format!("{part}.step"),
+                    output_id: None,
+                    origin: Some("generated".into()),
+                    note: Some("the version's converted STEP".into()),
+                });
+            }
+            // A tampered conversion cannot queue its way out: the generator is
+            // deterministic, so fresh bytes hash to the same key and the
+            // corrupted blob would be deduplicated away. The Outputs tab's
+            // Regenerate drops the corrupted blob first — that is the fix.
+            if tampered {
+                return Ok(PackageOutcome::Missing {
+                    format,
+                    reason: "the recorded STEP changed outside the PDM (it no longer matches its \
+                             recorded SHA-256); regenerate it from the item's Outputs tab"
+                        .into(),
+                });
+            }
+            // Nothing recorded: queue a conversion when the file converts and
+            // this server may run it, else say why there is no STEP.
+            if pdm_core::is_cad_convert_path(&version.filename) {
+                return package_queue_generation(
+                    state,
+                    org,
+                    entry,
+                    version,
+                    format,
+                    "cad.convert",
+                    "STEP model",
+                    can_generate,
+                    cli_block,
+                )
+                .await;
+            }
+            Ok(PackageOutcome::Missing {
+                format,
+                reason: format!(
+                    "no STEP model: the checked-in file (.{ext}) has no STEP conversion — check \
+                     in a convertible CAD file (Inventor, FreeCAD, Rhino, IGES) or attach a STEP"
+                ),
+            })
+        }
+        "dxf" => {
+            // A recorded flat pattern of this exact version, newest first
+            // (generated or hand-attached: both are real flat patterns, and
+            // the manifest records which one it is).
+            let outputs = pdm_db::list_item_outputs(&state.pool, org, entry.item_id).await?;
+            let mut tampered = false;
+            for o in outputs.iter().filter(|o| {
+                o.kind == pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF
+                    && o.source_version_id == version.id
+            }) {
+                match read_package_blob(state, bytes, &o.sha256).await {
+                    Ok(_) => {
+                        return Ok(PackageOutcome::File {
+                            format,
+                            sha256: o.sha256.clone(),
+                            size_bytes: o.size_bytes,
+                            name: format!("{part}-flat.dxf"),
+                            output_id: Some(o.id),
+                            origin: Some(o.origin.clone()),
+                            note: None,
+                        })
+                    }
+                    Err(BlobRead::Tampered) => tampered = true,
+                    Err(BlobRead::Unreadable(_)) => {}
+                }
+            }
+            // The item's current flat pattern, when the packaged version is
+            // the head (the spec's pattern belongs to the current design).
+            if entry.is_head
+                && let Some(spec) =
+                    pdm_db::get_item_sheet_metal(&state.pool, org, entry.item_id).await?
+                && let Some(sha) = &spec.flat_pattern_sha
+                && let Ok(size) = read_package_blob(state, bytes, sha).await
+            {
+                return Ok(PackageOutcome::File {
+                    format,
+                    sha256: sha.clone(),
+                    size_bytes: size as i64,
+                    name: format!("{part}-flat.dxf"),
+                    output_id: None,
+                    origin: None,
+                    note: Some("the item's current flat pattern".into()),
+                });
+            }
+            if tampered {
+                return Ok(PackageOutcome::Missing {
+                    format,
+                    reason: "the recorded flat pattern changed outside the PDM (it no longer \
+                             matches its recorded SHA-256); regenerate it from the item's \
+                             Outputs tab"
+                        .into(),
+                });
+            }
+            // Nothing recorded: queue a generation when the version has a
+            // design to flatten, else say why.
+            let design_ready = matches!(
+                version.native_format.as_str(),
+                "sc" | "solidcraft" | "solvecraft"
+            ) || version.derived_solidcraft_sha256.is_some();
+            if design_ready {
+                return package_queue_generation(
+                    state,
+                    org,
+                    entry,
+                    version,
+                    format,
+                    "sheet.flat-pattern",
+                    "flat pattern",
+                    can_generate,
+                    cli_block,
+                )
+                .await;
+            }
+            Ok(PackageOutcome::Missing {
+                format,
+                reason: format!(
+                    "no flat pattern: generation needs a SolidCraft design, and .{ext} has no \
+                     converted .sc artifact — run Convert to SolidCraft first, or attach the DXF"
+                ),
+            })
+        }
+        "pdf" => {
+            // A recorded PDF drawing of this exact version, if there is one.
+            // No generator exists yet, so anything else is reported missing.
+            let outputs = pdm_db::list_item_outputs(&state.pool, org, entry.item_id).await?;
+            let mut tampered = false;
+            for o in outputs.iter().filter(|o| {
+                o.kind == pdm_core::ItemOutput::KIND_PDF && o.source_version_id == version.id
+            }) {
+                match read_package_blob(state, bytes, &o.sha256).await {
+                    Ok(_) => {
+                        return Ok(PackageOutcome::File {
+                            format,
+                            sha256: o.sha256.clone(),
+                            size_bytes: o.size_bytes,
+                            name: format!("{part}.pdf"),
+                            output_id: Some(o.id),
+                            origin: Some(o.origin.clone()),
+                            note: None,
+                        })
+                    }
+                    Err(BlobRead::Tampered) => tampered = true,
+                    Err(BlobRead::Unreadable(_)) => {}
+                }
+            }
+            if tampered {
+                return Ok(PackageOutcome::Missing {
+                    format,
+                    reason: "the recorded PDF drawing changed outside the PDM (it no longer \
+                             matches its recorded SHA-256)"
+                        .into(),
+                });
+            }
+            Ok(PackageOutcome::Missing {
+                format,
+                reason: "no PDF drawing output for this version — no PDF generator is \
+                         configured yet"
+                    .into(),
+            })
+        }
+        // The formats are validated before resolution, so this arm is not
+        // reached; a defensive missing keeps a future format from panicking.
+        _ => Ok(PackageOutcome::Missing {
+            format,
+            reason: "unknown format".to_string(),
+        }),
+    }
+}
+
+/// POST /packages — build one production package: a ZIP of the chosen formats
+/// for a list of items (or an assembly and its children), with a manifest
+/// naming every file's part number, revision, version and SHA-256.
+///
+/// The version policy picks what each item is packaged at: `latest` (the
+/// default) the head version, `released` the version the item's latest
+/// production release pins — and a released-only package refuses the whole
+/// request when any item has no released version. `include_children` follows
+/// the packaged versions' references and packages the parts they use too.
+///
+/// A format with nothing to package is generated by the worker when this
+/// server may run it (the caller holds the editor role and the CAD CLI is on):
+/// the package then answers with what exists and the manifest lists the
+/// queued generations, to be in a re-built package once they finish. When it
+/// cannot be generated, the manifest reports it missing with the reason. A
+/// file whose blob changed outside the PDM is never packaged as verified: it
+/// is reported missing until it is regenerated.
+pub async fn create_package(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Json(body): Json<PackageReq>,
+) -> Result<Response, AppError> {
+    let org = require_org(&authed);
+    // 1. The request: items, formats and the version policy.
+    let formats = package_formats(&body.formats)?;
+    let released_only = package_released_only(body.version.as_deref())?;
+    let mut seeds: Vec<Uuid> = Vec::new();
+    for id in &body.items {
+        if !seeds.contains(id) {
+            seeds.push(*id);
+        }
+    }
+    if seeds.is_empty() {
+        return Err(AppError(PdmError::BadRequest("no items given".into())));
+    }
+    if seeds.len() > PACKAGE_MAX_ITEMS {
+        return Err(AppError(PdmError::BadRequest(format!(
+            "at most {PACKAGE_MAX_ITEMS} items per package"
+        ))));
+    }
+    // 2. The item set: the selection, then the assembly children.
+    let entries =
+        package_resolve_items(&state, org, &seeds, released_only, body.include_children).await?;
+    // 3. A released-only package refuses items without a released version.
+    if released_only {
+        let unreleased: Vec<&PackageEntry> =
+            entries.iter().filter(|e| e.version.is_none()).collect();
+        if !unreleased.is_empty() {
+            let names: Vec<String> = unreleased
+                .iter()
+                .map(|e| match (&e.part_number, &e.unresolved) {
+                    (Some(pn), Some(reason)) => format!("{pn} ({reason})"),
+                    (Some(pn), None) => pn.clone(),
+                    (None, _) => "an item".to_string(),
+                })
+                .collect();
+            return Err(AppError(PdmError::conflict_because(
+                "unreleased_items",
+                format!(
+                    "released-only package: {} item(s) have no released version: {}",
+                    unreleased.len(),
+                    names.join(", ")
+                ),
+            )));
+        }
+    }
+    // 4. Resolve every format of every item. Generating is an editor action:
+    // a viewer packages what exists and sees the rest reported missing.
+    let can_generate = authed
+        .user
+        .as_ref()
+        .is_some_and(|u| role_level(&u.role) >= role_level("editor"));
+    let cli_block = package_cli_block(&state).await;
+    let mut bytes: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+    let mut all_outcomes: Vec<Vec<PackageOutcome>> = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let mut row = Vec::with_capacity(formats.len());
+        for format in formats.iter().copied() {
+            row.push(
+                package_resolve_format(
+                    &state,
+                    org,
+                    entry,
+                    format,
+                    can_generate,
+                    cli_block.as_deref(),
+                    &mut bytes,
+                )
+                .await?,
+            );
+        }
+        all_outcomes.push(row);
+    }
+    // 5. The ZIP: one folder per item, one file per resolved format, the
+    // manifest last. A format whose blob is another format's (a STEP file
+    // packaged as STEP) folds onto the file already written.
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut used_folders: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut manifest_items: Vec<serde_json::Value> = Vec::new();
+    let (mut total_files, mut total_bytes, mut total_queued, mut total_missing) =
+        (0usize, 0i64, 0usize, 0usize);
+    for (entry, outcomes) in entries.iter().zip(&all_outcomes) {
+        let base = entry
+            .part_number
+            .as_deref()
+            .map(|pn| package_safe_name(pn, "item"))
+            .unwrap_or_else(|| "item".to_string());
+        let mut folder = base.clone();
+        if !used_folders.insert(folder.clone()) {
+            folder = format!("{base}-{}", entry.item_id);
+        }
+        let seq = entry.version.as_ref().map(|v| v.seq).unwrap_or(0);
+        // The blob sha of each path already written, and the paths taken: one
+        // file per blob, and no path ever written twice.
+        let mut written: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut files_json: Vec<serde_json::Value> = Vec::new();
+        let mut queued_json: Vec<serde_json::Value> = Vec::new();
+        let mut missing_json: Vec<serde_json::Value> = Vec::new();
+        for outcome in outcomes {
+            match outcome {
+                PackageOutcome::File {
+                    format,
+                    sha256,
+                    size_bytes,
+                    name,
+                    output_id,
+                    origin,
+                    note,
+                } => {
+                    let (path, is_new) = match written.get(sha256) {
+                        // The same bytes under another format: the file
+                        // already written, listed once more in the manifest.
+                        Some(path) => (path.clone(), false),
+                        None => {
+                            // A name another file already holds gets a suffix
+                            // before its extension, so no file is overwritten.
+                            let safe = package_safe_name(name, "file");
+                            let mut path = format!("{folder}/v{seq}/{safe}");
+                            let mut n = 2;
+                            while taken.contains(&path) {
+                                let (stem, ext): (String, String) = match safe.rsplit_once('.') {
+                                    Some((s, e)) => (s.to_string(), format!(".{e}")),
+                                    None => (safe.clone(), String::new()),
+                                };
+                                path = format!("{folder}/v{seq}/{stem}-{n}{ext}");
+                                n += 1;
+                            }
+                            taken.insert(path.clone());
+                            written.insert(sha256.clone(), path.clone());
+                            (path, true)
+                        }
+                    };
+                    // The bytes go in the first time the path is reached; the
+                    // blob itself was read and verified during resolution.
+                    if is_new
+                        && let Some(data) = bytes.get(sha256)
+                    {
+                        let opts = zip::write::FileOptions::<()>::default();
+                        zip.start_file(&path, opts)
+                            .map_err(|err| AppError(PdmError::Internal(format!("zip: {err}"))))?;
+                        std::io::Write::write_all(&mut zip, data)
+                            .map_err(|err| AppError(PdmError::Internal(format!("zip: {err}"))))?;
+                    }
+                    let mut file_json = serde_json::json!({
+                        "format": format,
+                        "file": path,
+                        "sha256": sha256,
+                        "size_bytes": size_bytes,
+                    });
+                    if let Some(id) = output_id {
+                        file_json["output_id"] = serde_json::json!(id);
+                    }
+                    if let Some(origin) = origin {
+                        file_json["origin"] = serde_json::json!(origin);
+                    }
+                    if let Some(note) = note {
+                        file_json["note"] = serde_json::json!(note);
+                    }
+                    files_json.push(file_json);
+                    // One entry per resolved format; a format folded onto
+                    // another's file still counts (the manifest lists it).
+                    total_files += 1;
+                    total_bytes += size_bytes;
+                }
+                PackageOutcome::Queued { format, job_id, note } => {
+                    queued_json.push(serde_json::json!({
+                        "format": format,
+                        "job_id": job_id,
+                        "note": note,
+                    }));
+                    total_queued += 1;
+                }
+                PackageOutcome::Missing { format, reason } => {
+                    missing_json.push(serde_json::json!({
+                        "format": format,
+                        "reason": reason,
+                    }));
+                    total_missing += 1;
+                }
+            }
+        }
+        let via_json = entry.via.as_ref().map(|via| {
+            let parent_pn = entries
+                .iter()
+                .find(|e| e.item_id == via.item_id)
+                .and_then(|e| e.part_number.clone());
+            serde_json::json!({
+                "item_id": via.item_id,
+                "part_number": parent_pn,
+                "version_seq": via.version_seq,
+            })
+        });
+        manifest_items.push(serde_json::json!({
+            "item_id": entry.item_id,
+            "part_number": entry.part_number,
+            "description": entry.description,
+            "revision": entry.revision,
+            "version_seq": entry.version.as_ref().map(|v| v.seq),
+            "version_id": entry.version.as_ref().map(|v| v.id),
+            "via": via_json,
+            "files": files_json,
+            "queued": queued_json,
+            "missing": missing_json,
+        }));
+    }
+    let manifest = serde_json::to_vec_pretty(&serde_json::json!({
+        "generated_at": chrono::Utc::now(),
+        "version_policy": if released_only { "released" } else { "latest" },
+        "formats": formats,
+        "include_children": body.include_children,
+        "totals": {
+            "items": entries.len(),
+            "files": total_files,
+            "bytes": total_bytes,
+            "queued": total_queued,
+            "missing": total_missing,
+        },
+        "items": manifest_items,
+    }))
+    .map_err(|err| AppError(PdmError::Internal(format!("manifest: {err}"))))?;
+    let opts = zip::write::FileOptions::<()>::default();
+    zip.start_file("manifest.json", opts)
+        .map_err(|err| AppError(PdmError::Internal(format!("zip: {err}"))))?;
+    std::io::Write::write_all(&mut zip, &manifest)
+        .map_err(|err| AppError(PdmError::Internal(format!("zip: {err}"))))?;
+    let zip_bytes = zip
+        .finish()
+        .map_err(|err| AppError(PdmError::Internal(format!("zip: {err}"))))?
+        .into_inner();
+    // 6. The audit trail: a production handoff is traceable.
+    if let Some(user) = &authed.user {
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(user.id),
+            "",
+            "package.created",
+            "package",
+            None,
+            Some(serde_json::json!({
+                "items": entries.len(),
+                "formats": formats,
+                "version": if released_only { "released" } else { "latest" },
+                "include_children": body.include_children,
+                "files": total_files,
+                "bytes": total_bytes,
+                "queued": total_queued,
+                "missing": total_missing,
+            })),
+        )
+        .await?;
+    }
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let summary = format!(
+        "items={};files={};queued={};missing={};bytes={}",
+        entries.len(), total_files, total_queued, total_missing, total_bytes
+    );
+    axum::http::Response::builder()
+        .status(200)
+        .header("content-type", "application/zip")
+        .header("content-length", zip_bytes.len().to_string())
+        .header(
+            "content-disposition",
+            format!("attachment; filename=\"package-{stamp}.zip\""),
+        )
+        .header("x-package-summary", summary)
+        .body(axum::body::Body::from(zip_bytes))
+        .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))
+}
+
+/// GET /sheet-metal/flat-patterns?items=id1,id2,… — export the flat patterns
 /// of several items as a single ZIP (one DXF per part plus a manifest
 /// listing what was included and what was missing).
 pub async fn export_flat_patterns(
@@ -12945,6 +13900,7 @@ pub fn api_router() -> Router<AppState> {
             "/items/{item_id}/outputs/{output_id}",
             get(download_item_output),
         )
+        .route("/packages", post(create_package))
         .route(
             "/sheet-materials",
             get(list_sheet_materials).post(create_sheet_material_standard),
@@ -13269,5 +14225,46 @@ mod sso_admin_tests {
         // A pending row among confirmed ones still shows as pending.
         assert_eq!(sso_link_state(&[true, false]), "pending");
         assert_eq!(sso_link_state(&[true, true]), "linked");
+    }
+
+    #[test]
+    fn package_formats_are_validated_and_deduplicated() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+        // An empty or missing list means the native files.
+        assert_eq!(super::package_formats(&s(&[])).unwrap(), vec!["native"]);
+        // Known formats pass, in the order asked, duplicates dropped.
+        assert_eq!(
+            super::package_formats(&s(&["dxf", "native", "dxf", "step", "pdf"])).unwrap(),
+            vec!["dxf", "native", "step", "pdf"]
+        );
+        // Case and surrounding space do not matter.
+        assert_eq!(super::package_formats(&s(&[" STEP "])).unwrap(), vec!["step"]);
+        // An unknown format is refused, naming it.
+        let err = match super::package_formats(&s(&["stp"])) {
+            Ok(_) => panic!("an unknown format must be refused"),
+            Err(e) => e.0.to_string(),
+        };
+        assert!(err.contains("stp"), "the message names the format: {err}");
+        assert!(super::package_formats(&s(&[""])).is_err());
+    }
+
+    #[test]
+    fn package_version_policy_reads_latest_and_released() {
+        assert_eq!(super::package_released_only(None).unwrap(), false);
+        assert_eq!(super::package_released_only(Some("")).unwrap(), false);
+        assert_eq!(super::package_released_only(Some("latest")).unwrap(), false);
+        assert_eq!(super::package_released_only(Some(" Released ")).unwrap(), true);
+        assert!(super::package_released_only(Some("head")).is_err());
+    }
+
+    #[test]
+    fn package_safe_names_hold_the_path_together() {
+        assert_eq!(super::package_safe_name("BRK-001", "item"), "BRK-001");
+        // The characters a path cannot hold become underscores.
+        assert_eq!(super::package_safe_name("a/b\\c:d", "item"), "a_b_c_d");
+        // An empty or traversal name falls back.
+        assert_eq!(super::package_safe_name("", "item"), "item");
+        assert_eq!(super::package_safe_name("..", "item"), "item");
+        assert_eq!(super::package_safe_name("  ", "item"), "item");
     }
 }

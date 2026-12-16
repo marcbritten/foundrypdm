@@ -148,6 +148,10 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/items/{item_id}/flat-pattern", Editor),
     ("POST", "/items/{item_id}/flat-pattern/generate", Editor),
     ("POST", "/items/{item_id}/outputs/regenerate", Editor),
+    // A production package. The route itself is a read that any signed-in caller may run (a
+    // viewer packages the outputs that already exist); the handler only lets an editor or admin
+    // queue the generation of a missing output, so the write half is stricter than this row.
+    ("POST", "/packages", Viewer),
     ("PUT", "/blobs", Editor),
     ("PUT", "/versions/{version_id}/thumbnail", Editor),
     ("POST", "/versions/{version_id}/solidcraft", Editor),

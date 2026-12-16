@@ -6502,6 +6502,32 @@ pub async fn enqueue_job(
     .map_err(PdmError::Db)
 }
 
+/// The id of a job of `kind` that is still `queued` or `running` for
+/// `version_id` (the version the job's payload names), if any. A package uses
+/// it so a re-packaged selection does not queue the same generation of one
+/// version twice while a job for it is already under way.
+pub async fn active_job_for_version(
+    pool: &PgPool,
+    org_id: Uuid,
+    kind: &str,
+    version_id: Uuid,
+) -> Result<Option<Uuid>, PdmError> {
+    sqlx::query_scalar(
+        "SELECT id FROM jobs
+          WHERE org_id = $1 AND kind = $2
+            AND status IN ('queued', 'running')
+            AND payload->>'version_id' = $3
+          ORDER BY created_at
+          LIMIT 1",
+    )
+    .bind(org_id)
+    .bind(kind)
+    .bind(version_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
 /// Claim up to `limit` queued jobs, but never more than `max_running` jobs in
 /// `running` across every worker. Anything past that stays `queued`. An
 /// advisory lock keeps two workers from both reading the same running count
