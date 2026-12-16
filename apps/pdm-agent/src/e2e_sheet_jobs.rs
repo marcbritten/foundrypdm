@@ -2,8 +2,9 @@
 //!
 //! It drives the agent's own MCP tools (`PdmTools`, through the same `Handler::call` path the MCP
 //! server uses) against a throwaway PDM server and the installed CamCraft. The test returns at once
-//! unless `PDM_E2E_PHASE` names a phase: `seed`, `run`, `queue`, `collect` or `floor`. Each phase writes `<phase>.json` into
-//! `PDM_E2E_OUT` (its steps, its asks, and the failure if any) before it asserts.
+//! unless `PDM_E2E_PHASE` names a phase: `seed`, `run`, `queue`, `collect`, `router` or `floor`.
+//! Each phase writes `<phase>.json` into `PDM_E2E_OUT` (its steps, its asks, and the failure if
+//! any) before it asserts.
 //!
 //! The shop values come from the TOML file that `PDM_E2E_SETTINGS` names: `template` (the sheet
 //! template's file name in the Shop folder), `cut_tool` and `hole_tool` (bit names in the template),
@@ -12,6 +13,10 @@
 //! With `PDM_E2E_DESIGN` (a `.sc` file), the seed phase puts the design in the PDM and splits it
 //! with `pdm_split`. Without it, `PDM_E2E_PARTS` works as before. `PDM_SOLIDCRAFT_CLI` names the
 //! `solidcraft-cli` to use (default: `solidcraft-cli` on the path).
+//!
+//! Phase `router` queues a router job for sheet 1 of the nest in `PDM_E2E_NESTS` on its own pool,
+//! runs it, and checks the programs, the setup sheet and the NC provenance. A sheet with no inside
+//! contours gets no inside program.
 //!
 //! Phase `floor` pulls every released program to the floor folder. Two programs with the same
 //! file name collide there: the agent refuses the second one, because another job's program holds
@@ -601,8 +606,63 @@ fn sheet(t: &mut PdmTools<'_, '_>, env: &Env, nest: &str, n: u64, dxf: &str, pos
     }))
 }
 
+/// The router stages a job built, by their job files in run order: 0 = mount holes, 1 = inside, 2 = outside
+/// (`ROUTER_STAGES`). The agent skips a stage the sheet has no contours for (upstream c0d56ad), so a sheet of
+/// plain parts has no inside stage. The mounting holes and the outside cut are always there, and
+/// `has_inside` says whether the sheet has inside contours, so the inside stage must be there exactly then.
+fn router_stages(jobs: &[String], has_inside: bool) -> Result<Vec<usize>, String> {
+    let mut found = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let index = pdm_agent_core::cam::ROUTER_STAGES
+            .iter()
+            .position(|stage| job.ends_with(&format!("-{stage}.camproj")))
+            .ok_or_else(|| format!("job file {job} has no router stage name"))?;
+        found.push(index);
+    }
+    let expected: Vec<usize> = if has_inside {
+        vec![0, 1, 2]
+    } else {
+        vec![0, 2]
+    };
+    if found != expected {
+        return Err(format!(
+            "router stages {found:?} differ from the expected {expected:?} for job files {jobs:?}"
+        ));
+    }
+    Ok(found)
+}
+
+/// The setup sheet's four checks for `count` programs. The sheet must name the mounting holes. It must
+/// have one "run program <n>" step for each program (any case). It must not name a program after the
+/// last one. It must have the hold-down step, "screw each part down", before the outside cut. The lead
+/// of that step depends on the inside program and on the shop's hold.screw setting. Every form of it
+/// says "screw each part down".
+fn check_router_setup_sheet(setup: &str, count: usize) -> Result<(), String> {
+    let text = setup.to_lowercase();
+    let refuse = |rule: &str| format!("the setup sheet {rule}: {setup}");
+    if !text.contains("mounting holes") {
+        return Err(refuse("does not name the mounting holes"));
+    }
+    for n in 1..=count {
+        if !text.contains(&format!("run program {n}")) {
+            return Err(refuse(&format!("has no \"run program {n}\" step")));
+        }
+    }
+    if text.contains(&format!("run program {}", count + 1)) {
+        return Err(refuse(&format!(
+            "names a program after the last one ({count})"
+        )));
+    }
+    if !text.contains("screw each part down") {
+        return Err(refuse(
+            "has no hold-down step (\"screw each part down\") before the outside cut",
+        ));
+    }
+    Ok(())
+}
+
 /// Live router run through the same queue payload as the nest page, including the durable
-/// setup sheet and each of the three NC downloads. Use a unique pool on the disposable server.
+/// setup sheet and each NC download. Use a unique pool on the disposable server.
 fn router(env: &Env, ev: &mut Evidence) -> Result<(), String> {
     use crate::cam_queue::{SHEET, claim, run_claimed};
     use pdm_agent_core::config::RunnerConfig;
@@ -628,8 +688,43 @@ fn router(env: &Env, ev: &mut Evidence) -> Result<(), String> {
     check(done.status == "done", format!("{} {}", done.status, done.last_error))?;
     let result = done.result.ok_or("no router result")?;
     check(result["setup_sheet"]["version_id"].is_string(), "no stored setup sheet".into())?;
-    let posted = result["posted"].as_array().ok_or("no router programs were posted")?;
-    check(posted.len() == 3, format!("expected three router programs: {posted:?}"))?;
+    let jobs: Vec<String> = result["job"]
+        .as_array()
+        .ok_or("no router job files")?
+        .iter()
+        .map(|job| job.as_str().map(str::to_owned).ok_or("no router job files"))
+        .collect::<Result<_, _>>()?;
+    let first = jobs.first().ok_or("no router job files")?;
+    let folder = first
+        .rsplit_once('/')
+        .map(|(folder, _)| folder)
+        .ok_or("the router job has no folder")?;
+    let dxf = format!("{folder}/Sheet 1.dxf");
+    let features = call(&mut tools, "pdm_cam_sheet_features", json!({"dxf": dxf}))?;
+    let has_inside = features["chains"].as_array().is_some_and(|chains| {
+        chains.iter().any(|chain| {
+            let layer = chain["layer"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            layer == "THROUGH" || layer.starts_with("DEPTH_")
+        })
+    });
+    let stages = router_stages(&jobs, has_inside)?;
+    ev.steps.insert(
+        "stages".into(),
+        json!({"jobs": jobs.clone(), "stages": stages.clone(), "has_inside": has_inside}),
+    );
+    let posted = result["posted"]
+        .as_array()
+        .ok_or("no router programs were posted")?;
+    check(
+        posted.len() == stages.len(),
+        format!(
+            "expected {} router programs (stages {stages:?}): {posted:?}",
+            stages.len()
+        ),
+    )?;
 
     let token = std::fs::read_to_string(&env.token_file).map_err(|e| e.to_string())?;
     let setup_id = result["setup_sheet"]["version_id"].as_str().ok_or("no setup sheet version")?;
@@ -637,7 +732,7 @@ fn router(env: &Env, ev: &mut Evidence) -> Result<(), String> {
         .set("Authorization", &format!("Bearer {}", token.trim()))
         .call().map_err(|e| e.to_string())?
         .into_string().map_err(|e| e.to_string())?;
-    check(setup.contains("mounting holes") && setup.contains("inside cuts") && setup.contains("run program 3"), "the setup sheet is missing the sequence".into())?;
+    check_router_setup_sheet(&setup, stages.len())?;
     let mut shared = None;
     for (index, row) in posted.iter().enumerate() {
         let id = row["id"].as_str().ok_or("no NC record id")?;
@@ -1131,4 +1226,89 @@ fn a_changed_move_is_a_difference_with_its_line() {
     let err = compare_programs(local, runner).unwrap_err();
     assert!(err.contains("line 2"), "{err}");
     assert!(err.contains("J2,0,0.5"), "{err}");
+}
+
+#[test]
+fn router_stages_with_inside_cuts_are_mount_inside_outside() {
+    let jobs = vec![
+        "Nest/Sheet 1 runner/Sheet 1-1-mount.camproj".to_string(),
+        "Nest/Sheet 1 runner/Sheet 1-2-inside.camproj".to_string(),
+        "Nest/Sheet 1 runner/Sheet 1-3-outside.camproj".to_string(),
+    ];
+    assert_eq!(router_stages(&jobs, true), Ok(vec![0, 1, 2]));
+}
+
+#[test]
+fn router_stages_of_plain_parts_skip_the_inside_program() {
+    let jobs = vec![
+        "Nest/Sheet 1 runner/Sheet 1-1-mount.camproj".to_string(),
+        "Nest/Sheet 1 runner/Sheet 1-3-outside.camproj".to_string(),
+    ];
+    assert_eq!(router_stages(&jobs, false), Ok(vec![0, 2]));
+}
+
+#[test]
+fn router_stages_refuse_a_missing_inside_program_when_the_sheet_has_inside_cuts() {
+    let jobs = vec![
+        "Nest/Sheet 1 runner/Sheet 1-1-mount.camproj".to_string(),
+        "Nest/Sheet 1 runner/Sheet 1-3-outside.camproj".to_string(),
+    ];
+    assert!(router_stages(&jobs, true).is_err());
+}
+
+#[test]
+fn router_stages_refuse_an_inside_program_on_plain_parts() {
+    let jobs = vec![
+        "Nest/Sheet 1 runner/Sheet 1-1-mount.camproj".to_string(),
+        "Nest/Sheet 1 runner/Sheet 1-2-inside.camproj".to_string(),
+        "Nest/Sheet 1 runner/Sheet 1-3-outside.camproj".to_string(),
+    ];
+    assert!(router_stages(&jobs, false).is_err());
+}
+
+#[test]
+fn router_stages_refuse_a_missing_mount_or_outside_program() {
+    let no_mount = vec![
+        "Nest/Sheet 1 runner/Sheet 1-2-inside.camproj".to_string(),
+        "Nest/Sheet 1 runner/Sheet 1-3-outside.camproj".to_string(),
+    ];
+    assert!(router_stages(&no_mount, true).is_err());
+    let no_outside = vec![
+        "Nest/Sheet 1 runner/Sheet 1-1-mount.camproj".to_string(),
+        "Nest/Sheet 1 runner/Sheet 1-2-inside.camproj".to_string(),
+    ];
+    assert!(router_stages(&no_outside, true).is_err());
+}
+
+#[test]
+fn router_stages_refuse_a_job_file_with_no_stage_name() {
+    let jobs = vec!["Nest/Sheet 1 runner/Sheet 1.camproj".to_string()];
+    assert!(router_stages(&jobs, false).is_err());
+}
+
+#[test]
+fn the_setup_sheet_of_two_programs_needs_the_hold_down_and_no_third() {
+    let text = "# Router programs\n\n1. Run program 1 \u{2014} a.\n2. Screw the sheet down through the 4 mounting holes.\n3. Run program 2 \u{2014} b.\n";
+    let with_hold_down = format!(
+        "{text}4. Screw each part down where it is checked below; the parts that are not are held as marked.\n"
+    );
+    assert_eq!(check_router_setup_sheet(&with_hold_down, 2), Ok(()));
+    assert!(check_router_setup_sheet(text, 2).is_err());
+    assert!(check_router_setup_sheet(&with_hold_down, 3).is_err());
+    let inside_hold_down = format!(
+        "{text}4. Screw each part down through its inside cuts \u{2014} not verified: the agent's configuration sets no sheet.hold.screw thresholds.\n"
+    );
+    assert_eq!(check_router_setup_sheet(&inside_hold_down, 2), Ok(()));
+}
+
+#[test]
+fn the_setup_sheet_of_three_programs_needs_the_hold_down_and_program_3() {
+    let text = "# Router programs\n\n1. Run program 1 \u{2014} a.\n2. Screw the sheet down through the 8 mounting holes.\n3. Run program 2 \u{2014} b.\n4. Clear any retained inside slugs, then screw each part down where it is checked below; the parts that are not are held as marked.\n5. After every part is secure, run program 3 \u{2014} c.\n";
+    assert_eq!(check_router_setup_sheet(text, 3), Ok(()));
+    let inside_variant = "# Router programs\n\n1. Run program 1 \u{2014} a.\n2. Screw the sheet down through the 8 mounting holes.\n3. Run program 2 \u{2014} b.\n4. Clear any retained inside slugs and screw each part down through its inside cuts \u{2014} not verified.\n5. After every part is secure, run program 3 \u{2014} c.\n";
+    assert_eq!(check_router_setup_sheet(inside_variant, 3), Ok(()));
+    let without_three = text.replace("run program 3", "run the last one");
+    assert!(check_router_setup_sheet(&without_three, 3).is_err());
+    let without_holes = text.replace("mounting holes", "holes");
+    assert!(check_router_setup_sheet(&without_holes, 3).is_err());
 }
