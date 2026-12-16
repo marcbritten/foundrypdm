@@ -423,7 +423,7 @@ test("a failed invite that created nothing keeps the invite dialog open with the
 test("Invite user is disabled with a reason when no mail server is set up", async () => {
   const { $ } = stubDom();
   const v = stubEl("view");
-  const c = loadFunctions(["viewAdmin", "usersTable", "auditTable", "themePickerHTML", "wireThemePicker", "markPicked", "ssoLoadConfig", "ssoSignInCell", "ssoButtons", "userPasswordAllowed", "myPasswordAllowed", "scimLoadStatus", "scimCardHTML"], {
+  const c = loadFunctions(["viewAdmin", "usersTable", "auditTable", "themePickerHTML", "wireThemePicker", "markPicked", "ssoLoadConfig", "ssoSignInCell", "ssoButtons", "userPasswordAllowed", "myPasswordAllowed", "scimLoadStatus", "scimCardHTML", "releaseMessagesLoad", "releaseMessagesHTML", "wireReleaseMessages", "rmKindName", "rmSecretName", "rmStatusName", "rmEndpointUrl"], {
     $, v, esc: s => String(s ?? ""), isRole: () => true, myName: () => "Admin", ME:{ user:{ role:"admin" } },
     currentTheme: () => "dark", THEMES: constValue("THEMES"), THEME_SWATCHES: constValue("THEME_SWATCHES"), userAv: () => "", fmtDate: () => "", actorName: () => "",
     USERS: [], UMAP: {}, go(){}, addUser(){}, inviteUser(){}, giveToken(){}, resetPassword(){}, editUser(){}, toggleUserActive(){},
@@ -431,7 +431,7 @@ test("Invite user is disabled with a reason when no mail server is set up", asyn
   await c.viewAdmin(v);
   assert.match(v.innerHTML, /id='invbtn' disabled/);
   assert.match(v.innerHTML, /needs a mail server/);
-  const withMail = loadFunctions(["viewAdmin", "usersTable", "auditTable", "themePickerHTML", "wireThemePicker", "markPicked", "ssoLoadConfig", "ssoSignInCell", "ssoButtons", "userPasswordAllowed", "myPasswordAllowed", "scimLoadStatus", "scimCardHTML"], {
+  const withMail = loadFunctions(["viewAdmin", "usersTable", "auditTable", "themePickerHTML", "wireThemePicker", "markPicked", "ssoLoadConfig", "ssoSignInCell", "ssoButtons", "userPasswordAllowed", "myPasswordAllowed", "scimLoadStatus", "scimCardHTML", "releaseMessagesLoad", "releaseMessagesHTML", "wireReleaseMessages", "rmKindName", "rmSecretName", "rmStatusName", "rmEndpointUrl"], {
     $, esc: s => String(s ?? ""), isRole: () => true, myName: () => "Admin", ME:{ user:{ role:"admin" } },
     currentTheme: () => "dark", THEMES: constValue("THEMES"), THEME_SWATCHES: constValue("THEME_SWATCHES"), userAv: () => "", fmtDate: () => "", actorName: () => "",
     USERS: [], UMAP: {}, go(){}, addUser(){}, inviteUser(){}, giveToken(){}, resetPassword(){}, editUser(){}, toggleUserActive(){},

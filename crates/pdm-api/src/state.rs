@@ -65,4 +65,7 @@ pub struct AppState {
     /// cannot interleave their probes and reports. Held across a check and its timeout;
     /// `GET /system-info` never waits on it.
     pub vault_check_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The release message settings (`PDM_RELEASE_MESSAGES_*`), read once at start. The routes use
+    /// `allow_http` to check an endpoint URL (see `release_messages`).
+    pub release_messages: pdm_erp::Settings,
 }

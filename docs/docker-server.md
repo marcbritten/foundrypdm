@@ -85,6 +85,10 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_GMAIL_API_BASE` | unset | Replaces the Gmail API address. Read only with `PDM_MAIL_OAUTH_TEST=1`. Tests only. |
 | `PDM_SETTINGS_KEY_FILE` | unset | File that holds the settings key. It seals the SMTP password and the JMAP token. Read once at start. See "Settings key". |
 | `PDM_SETTINGS_KEY_REQUIRED` | `off` | When `1` or `true`, a new SMTP password or JMAP token is refused while no settings key is set (409, `settings_key_not_set`). A save that sends no new secret still works. |
+| `PDM_RELEASE_MESSAGES_POLL_SECS` | `5` | How often the worker looks for new outbox rows and due deliveries. Range 1 to 3600. Read once at start. |
+| `PDM_RELEASE_MESSAGES_RETRY_SECS` | `60` | The wait before the first retry of a release message. Each next wait doubles, up to 1 hour. Range 1 to 3600. Read once at start. |
+| `PDM_RELEASE_MESSAGES_MAX_ATTEMPTS` | `10` | The number of tries before a release message delivery is `failed`. Range 1 to 100. Read once at start. |
+| `PDM_RELEASE_MESSAGES_ALLOW_HTTP` | `off` | When `1` or `true` (any case), an endpoint may use an `http:` URL, for tests and a local network. Read once at start. |
 | `PDM_WEB_UPDATE_HOURS` | `6` | Hours between SolidCraft web release checks |
 | `PDM_CRAFT_UPDATE` | `1` | Auto-update the bundled ArtCraft editors (PdfCraft / CadCraft, boot + every 6 h); `0` opts out |
 | `PDM_CRAFT_UPDATE_HOURS` | `6` | Hours between ArtCraft editor release checks |

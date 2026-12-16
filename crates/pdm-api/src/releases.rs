@@ -25,7 +25,6 @@ use axum::Json;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use pdm_core::PdmError;
-use pdm_db::FeedRelease;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -66,35 +65,6 @@ fn decode_cursor(cursor: &str) -> Option<(DateTime<Utc>, Uuid)> {
     Some((released_at, id))
 }
 
-/// One feed entry, as the API answers it.
-fn feed_json(r: &FeedRelease) -> Value {
-    let person = |id: Option<Uuid>, name: Option<String>| {
-        id.map(|id| json!({ "id": id, "name": name.unwrap_or_default() }))
-    };
-    json!({
-        "id": r.revision_id,
-        "item_id": r.item_id,
-        "part_number": r.part_number,
-        "label": r.label,
-        "kind": r.kind,
-        "state": r.state,
-        "released_at": r.released_at,
-        "released_by": person(r.released_by, r.released_by_name.clone()),
-        "approved_by": person(r.approved_by, r.approved_by_name.clone()),
-        "note": r.release_note,
-        "snapshot": r.snapshot,
-        "version": {
-            "id": r.version_id,
-            "seq": r.version_seq,
-            "sha256": r.sha256,
-            "size_bytes": r.size_bytes,
-            "filename": r.filename,
-            "mime_type": r.mime_type,
-        },
-        "download_url": format!("/versions/{}/blob", r.version_id),
-    })
-}
-
 /// GET /releases?since=<cursor>&limit=<n> — the organization's releases in release order,
 /// oldest first. `next_cursor` is the cursor to store and pass as `since` next time: the
 /// cursor of the page's last entry, or the `since` it was given when the page is empty (null
@@ -127,7 +97,7 @@ pub async fn list_releases(
         Some(last) => Some(encode_cursor(last.released_at, last.revision_id)),
         None => since.map(|(at, id)| encode_cursor(at, id)),
     };
-    let releases: Vec<Value> = rows.iter().map(feed_json).collect();
+    let releases: Vec<Value> = rows.iter().map(pdm_db::feed_entry_json).collect();
     Ok(Json(json!({ "releases": releases, "next_cursor": next_cursor, "has_more": has_more })))
 }
 
@@ -141,7 +111,7 @@ pub async fn get_release(
     let row = pdm_db::get_release_feed(&state.pool, org, revision_id)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound(format!("release {revision_id}"))))?;
-    Ok(Json(feed_json(&row)))
+    Ok(Json(pdm_db::feed_entry_json(&row)))
 }
 
 // ── Service accounts ───────────────────────────────────────────────────────

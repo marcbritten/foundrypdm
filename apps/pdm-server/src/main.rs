@@ -301,6 +301,14 @@ async fn main() -> Result<(), MainError> {
     let design_link_key = pdm_db::server_secret(&pool, "design_link", 32).await?;
     let design_links = pdm_api::DesignLinks::new(&design_link_key)?;
 
+    let release_messages = pdm_erp::Settings::from_env();
+    info!(
+        poll_secs = release_messages.poll_secs,
+        retry_secs = release_messages.retry_secs,
+        max_attempts = release_messages.max_attempts,
+        allow_http = release_messages.allow_http,
+        "release messages: settings"
+    );
     let state = pdm_api::AppState {
         pool: pool.clone(),
         store: store.clone(),
@@ -324,9 +332,24 @@ async fn main() -> Result<(), MainError> {
         feed_hold_back_secs,
         vault_check,
         vault_check_lock,
+        release_messages,
     };
     // Live updates: pass audit hints (also from a separate worker process) to open streams.
     pdm_api::spawn_event_listener(pool.clone(), state.events.clone());
+    // Release messages: the worker sends the signed release messages to the endpoints (issue #156 part 2).
+    {
+        let key = state.settings_key.clone();
+        let opener: pdm_erp::SecretOpener = std::sync::Arc::new(move |org, stored: &str| {
+            pdm_api::release_messages::open_endpoint_secret(&key, org, stored)
+        });
+        match pdm_erp::Worker::new(pool.clone(), release_messages, opener) {
+            Ok(worker) => {
+                tokio::spawn(worker.run_forever());
+                info!("release messages: worker started");
+            }
+            Err(e) => warn!(error = %e, "release messages: the worker did not start"),
+        }
+    }
     let app = pdm_api::build_router(state.clone());
 
     // Background release check: at most once every 24 h (marker file next to
