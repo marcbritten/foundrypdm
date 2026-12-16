@@ -7568,6 +7568,30 @@ function fmtUptime(sec){
   p.push(sec + "s");
   return p.join(" ");
 }
+// The vault folder check result as one cell (System › Infrastructure, host admins). The
+// report comes from GET /system-info; null means the check never ran (or storage is S3).
+function vaultCheckLine(rep){
+  if (!rep) return "<span class='dim'>not run yet</span>";
+  const checks = rep.checks || [];
+  const bad = checks.filter(c => c.status === "fail").length;
+  const warned = checks.filter(c => c.status === "warn").length;
+  if (!bad && !warned) return "<span style='color:var(--ok)'>OK</span>";
+  if (bad) return "<span style='color:var(--err)'>" + bad + " problem" + (bad === 1 ? "" : "s") + "</span>";
+  return "<span style='color:var(--warn)'>" + warned + " warning" + (warned === 1 ? "" : "s") + "</span>";
+}
+
+// The failed and warned checks of the vault folder report, listed under the Infrastructure
+// table. Empty when everything passed or nothing ran.
+function vaultCheckDetails(rep){
+  if (!rep) return "";
+  const issues = (rep.checks || []).filter(c => c.status !== "pass");
+  if (!issues.length) return "";
+  return "<div class='dim' style='margin-top:6px'>" +
+    issues.map(c => "<div>[" + (c.status === "fail" ? "FAIL" : "WARN") + "] " +
+      esc(c.name) + " — " + esc(c.detail) + "</div>").join("") +
+    "</div>";
+}
+
 function viewSystem(v){
   v.innerHTML =
     "<div class='head'><h2>System</h2>" +
@@ -7774,7 +7798,16 @@ function viewSystem(v){
               row("PostgreSQL", pg.version ? pg.version + (pg.ok === false ? " (offline)" : "") : "—") +
               row("Object storage", st.kind || "—") +
               row("Storage endpoint", st.endpoint || "—") +
-              row("Bucket", st.bucket || "—") + "</table>"
+              row("Bucket", st.bucket || "—") +
+              (st.kind === "local" ? row("Vault folder", st.local_path || "—") : "") +
+              (st.kind === "local" ? row("Vault check", vaultCheckLine(st.vault_check)) : "") + "</table>" +
+              (st.kind === "local" ? vaultCheckDetails(st.vault_check) : "") +
+              (st.kind === "local"
+                ? "<div class='row'><button id='vault-check' class='primary'" + hostDis + ">Check vault folder</button></div>" +
+                  "<p class='dim'>Checks the folder before the server writes to it: permissions, writes, " +
+                  "interprocess locking, atomic replacement and cloud-sync compatibility. Failed checks " +
+                  "block uploads until the folder is fixed and re-checked." + hostOnlyNote(host)
+                : "")
             : hostSeeNote()) + "</div>" +
         "<div class='card'><h2 class='sec'>Counts</h2><table>" +
           (host ? row("Organizations", c.organizations) + row("Users", c.users) : "") +
@@ -7783,6 +7816,20 @@ function viewSystem(v){
           (host ? "" : hostSeeNote("the server-wide counts")) + "</div>" +
         "</div>";
       $("sys-refresh").onclick = load;
+      const vchk = $("vault-check");
+      if (vchk) vchk.onclick = async () => {
+        vchk.disabled = true; vchk.textContent = "Checking…";
+        try {
+          const r = await api("POST", "/host/vault-check", {});
+          const checks = r.checks || [];
+          const bad = checks.filter(c => c.status === "fail").length;
+          const warned = checks.filter(c => c.status === "warn").length;
+          if (!bad && !warned) toast("Vault folder is ready", "ok");
+          else if (bad) toast("Vault folder: " + bad + " problem(s), " + warned + " warning(s)", "err");
+          else toast("Vault folder: " + warned + " warning(s)", "ok");
+          load();
+        } catch(e){ toast("Vault check: " + e.message, "err"); vchk.disabled = false; vchk.textContent = "Check vault folder"; }
+      };
       // ── Tool controls wiring ───────────────────────────────────────────
       // The version menu of a tool, reloaded from its repo after the repo
       // changes (the menu lists what that repo actually publishes).

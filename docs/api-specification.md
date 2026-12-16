@@ -76,6 +76,9 @@ Base URL in the dev image: `http://<host>:8080`.
   `counts` (projects, items, files, revisions). Host admins also get `postgres`, `storage`,
   `uptime_seconds`, server-wide `counts.organizations` / `counts.users`, `pdm.releases_url`, the
   CLI `path` and `error`, and the GPU `survey` and `error` (only their request runs it).
+  `storage` holds `kind` (`local` or `minio/s3`), `endpoint`, `bucket`, and for local storage
+  `local_path` (the vault folder) and `vault_check` — the latest validation report of that
+  folder (see `POST /host/vault-check`), `null` before the first check.
   `host_details` says which. For everyone but host admins, `GET /settings/cad-cli`,
   `/settings/dutchman` and `/settings/solidcraft-web` return `path` / `dir` and `latest` as
   `null`, list only the current Dutchman channel, and make no release lookup on GitHub.
@@ -537,6 +540,20 @@ the part (owned and shared) in the same transaction as the revision.
   `GET /settings/tools/{tool}/versions` and changing `channel` in
   `PUT /settings/dutchman`. A host admin's password, tokens and account are changed only by a
   host admin.
+- `POST /host/vault-check` (host admin) — re-run the validation of the vault folder
+  (`PDM_STORAGE_LOCAL`) and answer with the report: `{ path, ok, checks }`, one check per
+  `permissions`, `writes`, `atomic_replace`, `locking`, `filesystem` and `sync_compat`, each
+  with `status` (`pass`, `warn` or `fail`) and `detail`. Only permissions, writes and atomic
+  replacement can fail; locking, filesystem and sync problems warn (the store replaces blobs by
+  atomic rename and never takes advisory locks). The server runs the same check at
+  start; while a report has failures, blob writes are blocked (uploads and jobs answer with
+  the reason) and reads keep working. A report without failures lifts the block. `400` when
+  storage is S3/MinIO (no local vault folder), `403` for anyone else. The check writes and
+  removes probe files of its own, so it is safe to run at any time. Re-checks run one at a
+  time, off the async runtime, and the request gives up after 30 s: a folder that does not
+  answer (a hung mount) answers `502` and leaves the stored report and any write block
+  untouched. `pdm-cli vault-check
+  [FOLDER] [--json]` runs the same checks from the command line before a deployment.
 - `GET /settings/release-approval` → `{ require_approval_on_release }` (any member; default `false`).
   `PUT /settings/release-approval` `{ require_approval_on_release: bool }` (admin) — when `true`,
   `POST /items/{id}/release` opens an approval request and puts the item in review instead of

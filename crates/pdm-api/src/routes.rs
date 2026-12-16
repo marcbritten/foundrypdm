@@ -626,13 +626,16 @@ pub async fn system_info(
         .map(|v| v.split_whitespace().take(2).collect::<Vec<_>>().join(" "));
 
     // Object storage backend (MinIO/S3 or local dir) from env.
-    let storage_kind = if std::env::var("PDM_STORAGE_LOCAL").is_ok() {
+    let storage_local = std::env::var("PDM_STORAGE_LOCAL").ok();
+    let storage_kind = if storage_local.is_some() {
         "local"
     } else {
         "minio/s3"
     };
     let storage_endpoint = std::env::var("PDM_S3_ENDPOINT").ok();
     let storage_bucket = std::env::var("PDM_S3_BUCKET").ok();
+    // The latest validation of the admin-provided vault folder (see `host_vault_check`).
+    let vault_check = state.vault_check.read().await.clone();
 
     // Server-wide counts.
     let orgs = sqlx::query_scalar::<_, i64>("SELECT count(*)::bigint FROM organizations")
@@ -678,7 +681,13 @@ pub async fn system_info(
         "solidcraft_cli": cli,
         "gpu": gpu,
         "postgres": { "version": pg_version, "ok": pg_raw.is_some() },
-        "storage": { "kind": storage_kind, "endpoint": storage_endpoint, "bucket": storage_bucket },
+        "storage": {
+            "kind": storage_kind,
+            "endpoint": storage_endpoint,
+            "bucket": storage_bucket,
+            "local_path": storage_local,
+            "vault_check": vault_check
+        },
         "uptime_seconds": state.started_at.elapsed().as_secs(),
         "counts": {
             "organizations": orgs, "users": users,
@@ -686,6 +695,81 @@ pub async fn system_info(
         }
     })
     .into())
+}
+
+/// How long a vault-folder re-check may run before the request gives up on it. The probes
+/// are blocking fs I/O; a hung NFS or SMB mount must not hold the request (or a runtime
+/// thread) forever. The abandoned blocking task is not cancelable: it finishes on its own
+/// and removes its probe files, and a later re-check simply runs the probes again.
+const VAULT_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// POST /host/vault-check — re-run the validation of the admin-provided vault folder.
+///
+/// The folder is the one the server stores blobs in (`PDM_STORAGE_LOCAL`). The report replaces
+/// the one from the start (System › Infrastructure shows it); a report without failures lifts
+/// the write block a failed check put on the store, a report with failures puts it back. The
+/// probes write and remove their own files, so the check is safe to run at any time.
+///
+/// Re-checks run one at a time (the second waits for the first), off the async runtime via
+/// `spawn_blocking`, and the request gives up after [`VAULT_CHECK_TIMEOUT`]: a folder that
+/// does not answer (a hung mount) answers `502` and leaves the stored report and any write
+/// block untouched.
+pub async fn host_vault_check(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_host_admin(&authed)?;
+    let Some(dir) = std::env::var("PDM_STORAGE_LOCAL").ok() else {
+        return Err(AppError(PdmError::BadRequest(
+            "no local vault folder is configured (PDM_STORAGE_LOCAL); storage is S3/MinIO".into(),
+        )));
+    };
+    // One check at a time: a second click waits for the first instead of interleaving its
+    // probes and reports. The lock covers the timeout too, so a timed-out check does not
+    // let a second one start beside it.
+    let _serialized = state.vault_check_lock.lock().await;
+    let dir_for_check = dir.clone();
+    let checked = tokio::time::timeout(
+        VAULT_CHECK_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            pdm_storage::vault_check::validate_vault_dir(std::path::Path::new(&dir_for_check))
+        }),
+    )
+    .await;
+    let report = match checked {
+        Err(_elapsed) => {
+            tracing::error!(
+                path = %dir,
+                timeout_secs = VAULT_CHECK_TIMEOUT.as_secs(),
+                "vault folder check timed out; the folder may be on an unresponsive mount"
+            );
+            return Err(AppError(PdmError::Storage(format!(
+                "the vault folder check timed out after {} s — the folder may be on an unresponsive mount; fix the mount and re-check (a write block from an earlier check stays until a check completes)",
+                VAULT_CHECK_TIMEOUT.as_secs()
+            ))));
+        }
+        Ok(Err(e)) => {
+            return Err(AppError(PdmError::Internal(format!(
+                "the vault folder check could not be run: {e}"
+            ))));
+        }
+        Ok(Ok(report)) => report,
+    };
+    if report.ok {
+        state.store.allow_writes();
+        tracing::info!(path = %dir, "vault folder re-check passed");
+    } else {
+        state.store.block_writes(report.summary());
+        tracing::error!(
+            path = %dir,
+            summary = %report.summary(),
+            "vault folder re-check failed; blob writes are blocked"
+        );
+    }
+    *state.vault_check.write().await = Some(report.clone());
+    let value =
+        serde_json::to_value(&report).map_err(|e| AppError(PdmError::Internal(e.to_string())))?;
+    Ok(Json(value))
 }
 
 /// GET /me
@@ -12305,6 +12389,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/users/{user_id}/sso-link/confirm", post(confirm_sso_link_handler))
         .route("/users/{user_id}/host-admin", put(set_host_admin_handler))
         .route("/host-admins", get(list_host_admins_handler))
+        .route("/host/vault-check", post(host_vault_check))
         .route("/jobs", get(list_jobs_handler).post(create_agent_job_handler))
         .route(
             "/approvals",
