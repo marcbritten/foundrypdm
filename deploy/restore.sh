@@ -129,6 +129,8 @@ if [ "$sealed" = "?" ]; then
     echo "could not check for sealed mail secrets, so check the settings key file by hand before you start the server" >&2
 elif [ "$sealed" != 0 ] && [ ! -e "$keyfile" ]; then
     echo "The restored database holds sealed mail secrets, but the settings key file is missing. The server starts, but mail stops. Restore the key file and restart the server, or enter the mail secrets again." >&2
+elif [ "$sealed" != 0 ] && [ "$runtime" = host ] && ! runuser -u pdm -- test -r "$keyfile"; then
+    echo "The settings key file $keyfile is there, but the server's user (pdm) cannot read it. Run: chown pdm:pdm $keyfile && chmod 600 $keyfile, then restart the server." >&2
 elif [ "$sealed" != 0 ]; then
     echo "The restored database holds sealed mail secrets. They open only with the key that sealed them. If the server log says that saved mail secrets do not open, restore that key file and restart the server." >&2
 fi

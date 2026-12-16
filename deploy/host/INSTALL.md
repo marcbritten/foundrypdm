@@ -133,7 +133,7 @@ not include them.
 
 ## 9. A restore test
 
-Test a restore before you need one:
+Test a restore before you need one. On a new host, put your copies of the settings files and the key in place first (see "The settings key"). Then run:
 
 ```
 sudo bash /opt/foundrypdm/restore.sh /var/backups/foundrypdm            # onto an empty server
@@ -148,6 +148,13 @@ The settings key seals the mail password and the mail token. Its file is named b
 `PDM_SETTINGS_KEY_FILE` in `foundrypdm.env`. The installer makes it once and never overwrites it.
 Keep a copy of the key apart from the backups. DEPLOY.md, "Settings key", says what to do when the
 key is missing.
+
+To use your copy of the key, for example on a new host before a restore:
+
+1. Copy `foundrypdm.env` and `pdm.env` to `/etc/foundrypdm`. Set their mode to 600.
+2. Copy the key file to the path that `PDM_SETTINGS_KEY_FILE` names in `foundrypdm.env`.
+3. Run `install.sh`. It keeps both files and sets the key file owner to `pdm`, mode 600.
+4. Run the restore test in section 9.
 
 ## Upgrading
 

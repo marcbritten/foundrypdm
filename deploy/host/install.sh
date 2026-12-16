@@ -96,11 +96,13 @@ fi
 install -d -m 750 "$(dirname "$keyfile")"
 chgrp pdm "$(dirname "$keyfile")"
 # The settings key (DEPLOY.md, "Settings key"): 64 lower-case hex characters and a newline. Never
-# overwritten.
+# overwritten. The server user (pdm) must own it and read it.
 if [ -e "$keyfile" ]; then
-    echo "kept the settings key $keyfile"
+    chown pdm:pdm "$keyfile"
+    chmod 600 "$keyfile"
+    echo "kept the settings key $keyfile (owner pdm, mode 600)"
 else
-    (umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n'; echo) > "$keyfile"
+    (umask 077; { od -An -tx1 -N32 /dev/urandom | tr -d ' \n'; echo; } > "$keyfile")
     chown pdm:pdm "$keyfile"
     chmod 600 "$keyfile"
     echo "made the settings key $keyfile"
