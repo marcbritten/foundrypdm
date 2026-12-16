@@ -136,11 +136,16 @@ not include them.
 Test a restore before you need one:
 
 ```
-sudo bash /opt/foundrypdm/restore.sh /var/backups/foundrypdm            # onto an empty server
-sudo bash /opt/foundrypdm/restore.sh /var/backups/foundrypdm --replace  # over a server that has data
+sudo bash /opt/foundrypdm/restore.sh /var/backups/foundrypdm                  # onto an empty server
+sudo bash /opt/foundrypdm/restore.sh /var/backups/foundrypdm --replace        # over a server that has data
+sudo bash /opt/foundrypdm/restore.sh /var/backups/foundrypdm --skip-bad-files # without files that do not match their names
 ```
 
 With `--replace`, the script saves what is there first, in `db/pre-restore-<time>.dump`.
+
+The script first compares each stored file in the backup with its SHA-256 name. If a file does not
+match, it changes nothing and names the file. This step reads every stored file, so it takes longer
+on a large store.
 
 ## The settings key
 

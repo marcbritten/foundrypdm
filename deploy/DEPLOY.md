@@ -198,7 +198,9 @@ Encrypt it if it leaves your site.
 
 ### 10. Test a restore
 
-Test a restore before you need one, and again from time to time.
+Test a restore before you need one, and again from time to time. The restore script first compares
+each stored file in the backup with its SHA-256 name. If a file does not match, it changes nothing
+and names the file. This step reads every stored file, so it takes longer on a large store.
 
 1. On a second host, or on this host after you remove the volumes, run:
 
@@ -213,6 +215,12 @@ Test a restore before you need one, and again from time to time.
    ```
 
    This saves what is there first, in `db/pre-restore-<time>.dump`.
+
+3. To restore without the files that do not match their names, add `--skip-bad-files`:
+
+   ```
+   sudo bash restore.sh /var/backups/foundrypdm --skip-bad-files
+   ```
 
 The restore script stops the server, restores the newest dump, copies the stored files back and
 starts the server again.

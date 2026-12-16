@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Restore the FoundryPDM server from a backup made by backup.sh.
 #
-# Usage: bash restore.sh <backup folder> [dump file] [--replace]
+# Usage: bash restore.sh <backup folder> [dump file] [--replace] [--skip-bad-files]
 #   <backup folder>  PDM_BACKUP_DIR, or a copy of it (db/ and blobs/)
 #   [dump file]      a dump in it; the newest when left out
 #   --replace        needed when this server already holds users or files. A dump of what is
 #                    here now is made first (db/pre-restore-<UTC time>.dump in the backup folder).
+#   --skip-bad-files leave out a stored file whose content does not match its SHA-256 name.
 #
 # The image (or the host install's release) should be the one that made the backup, or newer: the
 # server updates an older database when it starts, but doesn't know a newer one (DEPLOY.md,
@@ -30,9 +31,13 @@ else
     exit 1
 fi
 
-replace=0; args=()
-for a in "$@"; do if [ "$a" = --replace ]; then replace=1; else args+=("$a"); fi; done
-[ ${#args[@]} -ge 1 ] || { echo "usage: bash restore.sh <backup folder> [dump file] [--replace]" >&2; exit 2; }
+replace=0; skip_bad=0; args=()
+for a in "$@"; do
+    if [ "$a" = --replace ]; then replace=1
+    elif [ "$a" = --skip-bad-files ]; then skip_bad=1
+    else args+=("$a"); fi
+done
+[ ${#args[@]} -ge 1 ] || { echo "usage: bash restore.sh <backup folder> [dump file] [--replace] [--skip-bad-files]" >&2; exit 2; }
 B=$(abs "${args[0]}")
 if [ ${#args[@]} -ge 2 ]; then dump=$(abs "${args[1]}"); else dump=$( { ls -1t "$B"/db/pdm-*.dump 2>/dev/null || true; } | head -n 1); fi
 [ -n "$dump" ] && [ -s "$dump" ] || { echo "no dump found in $B/db" >&2; exit 1; }
@@ -83,6 +88,33 @@ pgc pg_isready -d pdm >/dev/null 2>&1 \
 echo "checking the dump: $dump"
 pgc pg_restore --list < "$dump" > /dev/null
 
+# A stored file named by its SHA-256 must still match that name. backup.sh checks a file only when it
+# copies the file in. This step finds a file that changed later in the backup folder.
+names=$(cd "$B/blobs" && find . -maxdepth 1 -type f -printf '%f\n')
+hashed=$(printf '%s\n' "$names" | LC_ALL=C grep -E '^[0-9a-f]{64}$' | LC_ALL=C sort || true)
+n=$(printf '%s\n' "$hashed" | grep -c . || true)
+echo "checking $n stored files against their names"
+bad=""
+if [ "$n" != 0 ]; then
+    bad=$(cd "$B/blobs" && printf '%s\n' "$hashed" | xargs -r sha256sum \
+        | awk '{ f = $2; sub(/^\*/, "", f); if ($1 != f) print f }') \
+        || { echo "could not read the stored files in $B/blobs" >&2; exit 1; }
+fi
+nbad=0
+if [ -n "$bad" ]; then nbad=$(printf '%s\n' "$bad" | grep -c . || true); fi
+skipped=0
+if [ "$nbad" != 0 ]; then
+    echo "$nbad stored files do not match their names:" >&2
+    printf '%s\n' "$bad" | sed -n '1,20s/^/  /p' >&2
+    if [ "$nbad" -gt 20 ]; then echo "  and $((nbad - 20)) more" >&2; fi
+    if [ "$skip_bad" != 1 ]; then
+        echo "Nothing was changed. Take these files from another copy of the backup, or add --skip-bad-files to restore without them." >&2
+        exit 1
+    fi
+    echo "These files will not be restored." >&2
+    skipped=$nbad
+fi
+
 users=$(count users); files=$(count file_blobs)
 if [ "$users" != 0 ] || [ "$files" != 0 ]; then
     if [ "$replace" != 1 ]; then
@@ -115,7 +147,16 @@ pgc psql -X -q -d postgres -c "DROP DATABASE IF EXISTS pdm WITH (FORCE)" -c "$cr
 # --role: the tables belong to pdm also when the postgres user restores them (the host install).
 pgc pg_restore -d pdm --no-owner --role=pdm --exit-on-error --single-transaction < "$dump"
 echo "restoring the stored files"
-tar -C "$B/blobs" -cf - . | blobs_in
+if [ "$skipped" = 0 ]; then
+    tar -C "$B/blobs" -cf - . | blobs_in
+else
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    printf '%s\n' "$bad" > "$tmp/bad"
+    (cd "$B/blobs" && find . -type f -printf '%P\n') > "$tmp/all"
+    LC_ALL=C grep -v -x -F -f "$tmp/bad" "$tmp/all" > "$tmp/keep" || [ $? = 1 ]
+    if [ -s "$tmp/keep" ]; then tar -C "$B/blobs" -cf - -T "$tmp/keep" | blobs_in; fi
+fi
 
 # Mail secrets sealed with the settings key need that key file to open (DEPLOY.md, "Settings key").
 if [ "$runtime" = host ]; then keydef=/etc/foundrypdm/secrets/settings.key; else keydef=$PWD/secrets/settings.key; fi
@@ -141,3 +182,6 @@ if ! healthy; then
     exit 1
 fi
 echo "restored: $(count users) users, $(count file_blobs) stored files named by the database"
+if [ "$skipped" != 0 ]; then
+    echo "Restored without $skipped stored files that did not match their names. Downloads of those files will fail." >&2
+fi
