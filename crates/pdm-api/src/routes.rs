@@ -245,6 +245,9 @@ pub struct FlatPatternExportQuery {
 
 #[derive(Deserialize)]
 pub struct SearchQuery {
+    /// Full text over part number, description and the full-text index. Empty (or omitted)
+    /// runs the filters alone.
+    #[serde(default)]
     pub q: String,
     pub project: Option<Uuid>,
     pub include_archived: Option<bool>,
@@ -256,8 +259,42 @@ pub struct SearchQuery {
     pub sheet_metal: Option<bool>,
     pub sort: Option<String>,
     pub dir: Option<String>,
+    /// Only items with a property of this key; with `property_value`, the value must match
+    /// it (a JSON literal when it parses, else text).
+    pub property_key: Option<String>,
+    pub property_value: Option<String>,
+    /// ISO 8601 date or date-time bounds on the item's creation, inclusive.
+    pub created_from: Option<String>,
+    pub created_to: Option<String>,
+    /// The same bounds on the head version's commit time (a summary's `modified_at`).
+    pub modified_from: Option<String>,
+    pub modified_to: Option<String>,
+    /// The author of the head version (a summary's `modified_by`).
+    pub modified_by: Option<Uuid>,
+    /// Only items that a version of the named item references (its parts).
+    pub used_in: Option<Uuid>,
+    /// Only items that reference a version of the named item (its assemblies).
+    pub uses: Option<Uuid>,
     pub page: Option<u32>,
     pub limit: Option<u32>,
+}
+
+/// A search date bound: an RFC 3339 date-time, or a plain date (midnight UTC).
+fn parse_search_time(what: &str, raw: &str) -> Result<chrono::DateTime<chrono::Utc>, AppError> {
+    let bad = || {
+        AppError(PdmError::Validation(format!(
+            "{what} must be an ISO 8601 date or date-time (2026-01-31 or 2026-01-31T12:00:00Z)"
+        )))
+    };
+    if let Ok(d) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Ok(d.with_timezone(&chrono::Utc));
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        if let Some(t) = d.and_hms_opt(0, 0, 0) {
+            return Ok(chrono::DateTime::from_naive_utc_and_offset(t, chrono::Utc));
+        }
+    }
+    Err(bad())
 }
 
 #[derive(Deserialize)]
@@ -3664,6 +3701,7 @@ pub async fn list_items(
         q.sheet_metal,
         q.sort.as_deref(),
         q.dir.as_deref(),
+        &pdm_db::SearchFilters::default(),
         page,
         limit,
     )
@@ -3701,6 +3739,7 @@ pub async fn list_items_org(
         q.sheet_metal,
         q.sort.as_deref(),
         q.dir.as_deref(),
+        &pdm_db::SearchFilters::default(),
         page,
         limit,
     )
@@ -5614,7 +5653,9 @@ pub async fn get_version(
 
 // ── Search ──────────────────────────────────────────────────────────────
 
-/// GET /search?q=... — full-text + server-side filters + pagination.
+/// GET /search?q=... — full text + server-side filters (classification, state, kind, owner,
+/// folder, sheet metal, property value, created/modified date ranges, modified by, where-used)
+/// + pagination.
 pub async fn search(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -5622,6 +5663,34 @@ pub async fn search(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     let (page, limit) = pdm_db::pagination(q.page, q.limit);
+    // A where-used filter names an item; refuse a name that is not this organization's so a
+    // typo reads as 404 instead of an empty list.
+    for (what, item) in [("used_in", q.used_in), ("uses", q.uses)] {
+        if let Some(id) = item {
+            if pdm_db::get_item_summary(&state.pool, id, org)
+                .await?
+                .is_none()
+            {
+                return Err(AppError(PdmError::NotFound(format!(
+                    "{what} item {id}"
+                ))));
+            }
+        }
+    }
+    let parse_bound = |what: &str, raw: Option<&str>| -> Result<Option<chrono::DateTime<chrono::Utc>>, AppError> {
+        raw.map(|v| parse_search_time(what, v)).transpose()
+    };
+    let filters = pdm_db::SearchFilters {
+        prop_key: q.property_key,
+        prop_value: q.property_value,
+        created_from: parse_bound("created_from", q.created_from.as_deref())?,
+        created_to: parse_bound("created_to", q.created_to.as_deref())?,
+        modified_from: parse_bound("modified_from", q.modified_from.as_deref())?,
+        modified_to: parse_bound("modified_to", q.modified_to.as_deref())?,
+        modified_by: q.modified_by,
+        used_in: q.used_in,
+        uses: q.uses,
+    };
     let p = pdm_db::search_items_paginated(
         &state.pool,
         org,
@@ -5636,6 +5705,7 @@ pub async fn search(
         q.sheet_metal,
         q.sort.as_deref(),
         q.dir.as_deref(),
+        &filters,
         page,
         limit,
     )

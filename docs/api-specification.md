@@ -627,7 +627,28 @@ the part (owned and shared) in the same transaction as the revision.
 - The capability `part_documents` is listed by `GET /capabilities`.
 
 ### Search / audit
-- `GET /search?q=&project?` → `{ results: [ItemSummary] }`.
+- `GET /search` → `{ results: [ItemSummary], page, limit, total, has_more }`. `q` is full text over
+  the part number, the description and the item's full-text index; it may be empty or omitted, in
+  which case the filters alone narrow the list. Filters combine with each other and with `q`:
+  `project`, `include_archived`, `classification`, `state`, `kind` (`cad`, `img`, `pdf`, `dxf`,
+  `txt`), `owner`, `folder`, `sheet_metal`, `sort` (`part_number`, `created_at`, `modified_at`,
+  `classification`) and `dir` (`asc` or `desc`), plus `page` (default 1) and `limit` (default 50,
+  at most 200).
+  - `property_key` — only items with a property of that key ("has property"). With
+    `property_value`, the property's value must match it: the value is read as a JSON literal when
+    it parses (`6061` is the number 6061, `true` the boolean), otherwise as text, and a stored
+    value answers the filter as JSON or as text — `material=6061` finds a number property as well
+    as one stored as the string "6061".
+  - `created_from` / `created_to` — inclusive ISO 8601 date or date-time bounds on the item's
+    creation (`2026-01-31` and `2026-01-31T12:00:00Z` both work; a plain date means midnight
+    UTC). A bound that is not a date is `422` (code `validation`).
+  - `modified_from` / `modified_to` — the same bounds on the head version's commit time (the
+    summary's `modified_at`). An item with no version has no commit time and is outside every
+    modified range.
+  - `modified_by` — the author of the head version (the summary's `modified_by`).
+  - `used_in` — only items that a version of the named item references (the parts it uses).
+    `uses` — only items that reference a version of the named item (the assemblies that use it).
+    A named item that is not the caller's gives `404`.
 - `GET /audit?item?` → `{ events: [ {id, action, object_type, actor_id, at, ...} ] }` (newest first; background-job
   rows are left out).
 - `GET /audit?since=<id>&project=<uuid>&limit?` → `{ events, last_id, has_more, next }`: the rows recorded after audit id `since`, oldest

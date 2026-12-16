@@ -5,6 +5,18 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Added
+- **Search filters by property, date and where-used.** `GET /search` (and the portal's Search
+  page) now filter by a property's value — `property_key` with `property_value`, read as a JSON
+  literal when it parses (`6061`, `true`), otherwise as text, so `material=6061` matches a
+  number property as well as one stored as text; a key alone means "has property" —, by created
+  or modified date ranges (`created_from`/`created_to`, `modified_from`/`modified_to`, ISO 8601
+  date or date-time, inclusive; an item with no version is outside every modified range), by
+  the head version's author (`modified_by`), and by where-used: `used_in` keeps the parts an
+  item references, `uses` keeps the assemblies that reference it. `q` may now be empty, so the
+  filters alone narrow the list. A non-date bound is `422`; a `used_in`/`uses` name that is not
+  the caller's item is `404`. The Search page gains matching controls (property, date ranges,
+  modified-by, part-number pickers for used-in/uses, sort and paging) with the filter state kept
+  in the address.
 - **ERP link: signed release messages** (issue #156, part 2). Migration 0067 adds `release_message_endpoints` and `release_message_deliveries`. An org admin registers an endpoint under `/release-messages/`. The server sends a signed POST to each endpoint for each release row of the integration outbox that matches the endpoint kinds: `release.published`, `release.superseded` and `item.obsoleted`. The outbox row id is the message id and the idempotency key, and each row makes one message. The signature follows the Standard Webhooks scheme. A delivery that gets no answer, or a 408, 429 or 5xx answer, retries with a doubling wait, 10 tries by default. The admin routes are listed in `docs/api-specification.md`. The Administration page of the portal has a Release messages section. Four settings control the worker: `PDM_RELEASE_MESSAGES_POLL_SECS`, `PDM_RELEASE_MESSAGES_RETRY_SECS`, `PDM_RELEASE_MESSAGES_MAX_ATTEMPTS` and `PDM_RELEASE_MESSAGES_ALLOW_HTTP`. The capability `release_messages` is listed by `GET /capabilities`.
 - **Where-used: the impact view and the re-link** (issue #184). Before a rename, a move or a new
   version, `GET /items/{id}/impact?op=rename|move|revise` shows what the item affects: the assemblies
