@@ -67,14 +67,19 @@ Foundry PDM server. Dates are UTC.
   it and whether a person attached it by hand. The worker records the rows (`sheet.flat-pattern`,
   `cad.convert`, and the flat-pattern attach route as `uploaded`); `GET /items/{id}/outputs`
   lists them with a state computed on read — `current`, `stale` (the source version is no longer
-  the head or the inputs changed, with the reason), `tampered` (the stored blob no longer hashes
-  to the recorded SHA-256: it changed outside the PDM) or `unavailable` — and the release that
-  pins each output's version. `GET /items/{id}/outputs/{id}` downloads one output, refusing a
-  tampered blob with 409 instead of serving it as verified; `POST /items/{id}/outputs/regenerate`
-  (editor) queues a fresh generation for the head version, appending a new recorded output so an
-  output pinned to an earlier release keeps its own row. The item page gains an **Outputs** tab
-  with the provenance, the state and the regenerate action. `flat_pattern_artifacts` (0021) stays
-  the nesting resolution's table.
+  the head or an input changed — the router-layers setting, or a redone conversion's design
+  file — with the reason), `tampered` (the stored blob no longer hashes to the recorded SHA-256:
+  it changed outside the PDM) or `unavailable` — the release that pins each output's version,
+  and which flat pattern the item actually carries (`in_use`). `GET /items/{id}/outputs/{id}`
+  downloads one output in the one read that verifies it, refusing a tampered blob with 409
+  instead of serving it as verified and answering 404 when the stored file is gone;
+  `POST /items/{id}/outputs/regenerate` (editor) queues a fresh generation for the head version,
+  appending a new recorded output so an output pinned to an earlier release keeps its own row,
+  repairing a tampered output first (the corrupted blob is dropped so the fresh bytes are
+  written, not deduplicated away), and failing with the reason — never ending "done" without
+  producing anything — when the CAD CLI is missing or turned off. The item page gains an
+  **Outputs** tab with the provenance, the state and the regenerate action.
+  `flat_pattern_artifacts` (0021) stays the nesting resolution's table.
 - **Vault folder tree: design and pilot** (issue #84). The folder-backed vault makes the mounted
   directory tree authoritative: projects, folders and items are directories; an item is a folder
   holding a schema-versioned `item.toml` (stable id, part number, properties, tooling, links);

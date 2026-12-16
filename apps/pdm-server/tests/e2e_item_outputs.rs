@@ -3,7 +3,9 @@
 //! generated file came from; an output goes stale when a newer version is
 //! checked in; a release pins the outputs of its version; regenerating
 //! appends a new output and leaves the pinned one untouched; a blob changed
-//! outside the PDM is detected and refused instead of served as verified.
+//! outside the PDM is detected and refused instead of served as verified,
+//! and regenerating repairs it; a recorded output whose stored file is gone
+//! answers 404 instead of a storage error.
 //!
 //! Requires:
 //!   PDM_E2E=1
@@ -242,6 +244,8 @@ async fn e2e_item_outputs_record_provenance_staleness_and_release_pins() {
     );
     assert_eq!(o["inputs"]["router_layers"], false, "{o}");
     assert_eq!(o["inputs"]["design_source"], "native", "{o}");
+    assert!(o["inputs"]["design_sha256"].is_string(), "{o}");
+    assert_eq!(o["in_use"], true, "the generated pattern is the item's flat pattern");
     assert!(o["pinned_release"].is_null(), "{o}");
     let id1 = o["id"].as_str().expect("output id").to_string();
     let sha1 = o["sha256"].as_str().expect("sha").to_string();
@@ -292,11 +296,13 @@ async fn e2e_item_outputs_record_provenance_staleness_and_release_pins() {
         .find(|o| o["source_version_seq"] == 2)
         .expect("a v2 output");
     assert_eq!(cur["state"], "current", "{cur}");
+    assert_eq!(cur["in_use"], true, "the new pattern is the item's flat pattern now");
     assert_ne!(cur["sha256"], sha1, "the new design flattens differently");
     let old = outs.iter().find(|o| o["id"] == id1).expect("the v1 output");
     assert_eq!(old["sha256"], sha1, "the pinned output kept its bytes");
     assert_eq!(old["pinned_release"], "A");
     assert_eq!(old["state"], "stale");
+    assert_eq!(old["in_use"], false, "the superseded pattern is no longer the item's");
 
     // The pinned output still downloads, with its recorded digest.
     let r = c
@@ -477,10 +483,74 @@ async fn e2e_item_outputs_step_tamper_and_roles() {
         "{body}"
     );
 
-    // Restoring the bytes restores the verified state.
-    std::fs::write(&blob_path, original).expect("restore the blob");
+    // Regeneration repairs a tampered output: the generator is deterministic,
+    // so the fresh bytes hash to the same key — and the route drops the
+    // corrupted blob first, so the regeneration's write is not deduplicated
+    // away by the corrupted file that is already there (the bug this test
+    // pins down: a new row used to point at the same corrupted file).
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{item}/outputs/regenerate"),
+        &ed,
+        Some(json!({ "kind": "step" })),
+    )
+    .await;
+    assert!(s.is_success(), "regenerate after the tamper: {s} {v}");
+    let repaired: Vec<String> = v["repaired"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|x| x.as_str().map(str::to_string))
+        .collect();
+    assert!(repaired.contains(&cur_id), "the tampered output is repaired: {v}");
+    let job = wait_job(&c, &ed, v["job"]["id"].as_str().expect("job id")).await;
+    assert_eq!(job["status"], "done", "regenerate job: {job}");
     let outs = outputs_of(&c, &ed, &item).await;
     let back = outs.iter().find(|o| o["id"] == cur_id).expect("the output");
-    assert_eq!(back["state"], "current", "{back}");
-    assert_eq!(back["sha256"], cur_sha);
+    assert_eq!(back["state"], "current", "regeneration repaired it: {back}");
+    assert_eq!(back["sha256"], cur_sha, "the same bytes came back");
+    let on_disk = std::fs::read(&blob_path).expect("read the repaired blob");
+    assert_eq!(on_disk, original, "the corrupted file was rewritten");
+    let r = c
+        .get(format!("{}/items/{item}/outputs/{cur_id}", base()))
+        .bearer_auth(&ed)
+        .send()
+        .await
+        .expect("download");
+    assert_eq!(r.status(), StatusCode::OK, "the repaired output downloads");
+    let body = r.bytes().await.expect("body");
+    assert_eq!(&body[..], &original[..], "the served bytes are the recorded ones");
+
+    // A recorded output whose stored file is gone is not found (404), not a
+    // storage error — and a regeneration writes the file back.
+    std::fs::remove_file(&blob_path).expect("remove the blob");
+    let r = c
+        .get(format!("{}/items/{item}/outputs/{cur_id}", base()))
+        .bearer_auth(&ed)
+        .send()
+        .await
+        .expect("download");
+    assert_eq!(r.status(), StatusCode::NOT_FOUND, "a missing stored file is 404");
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{item}/outputs/regenerate"),
+        &ed,
+        Some(json!({ "kind": "step" })),
+    )
+    .await;
+    assert!(s.is_success(), "regenerate after the loss: {s} {v}");
+    let job = wait_job(&c, &ed, v["job"]["id"].as_str().expect("job id")).await;
+    assert_eq!(job["status"], "done", "regenerate job: {job}");
+    let r = c
+        .get(format!("{}/items/{item}/outputs/{cur_id}", base()))
+        .bearer_auth(&ed)
+        .send()
+        .await
+        .expect("download");
+    assert_eq!(r.status(), StatusCode::OK, "the regenerated output downloads");
+    let body = r.bytes().await.expect("body");
+    assert_eq!(&body[..], &original[..], "the bytes are the recorded ones");
 }

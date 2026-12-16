@@ -132,6 +132,13 @@ test("a row shows kind, state, source, generator, inputs, size and actions", () 
   assert(uploaded.includes("hand-attached"), uploaded);
   assert(uploaded.includes("data-output-regen='flat_pattern_dxf'"), uploaded);
   assert(uploaded.includes("user upload"), "the recorded generator text shows");
+
+  // The flat pattern the item actually carries is marked in use, so several
+  // current rows never leave the reader guessing which one it resolves to.
+  const inUse = c.outputRowHtml(output({ in_use: true }), false);
+  assert(inUse.includes(">in use</span>"), inUse);
+  assert(inUse.includes("title='the current flat pattern of this item'"), inUse);
+  assert(!c.outputRowHtml(output({}), false).includes("in use"), "a row without the flag stays plain");
 });
 
 test("the table renders every row, or the empty state that says where outputs come from", () => {
@@ -147,4 +154,5 @@ test("the table renders every row, or the empty state that says where outputs co
   // The footer explains the rules: never edited in place, releases keep theirs.
   assert(table.includes("never edited in place"), table);
   assert(table.includes("pinned to that release"), table);
+  assert(table.includes("in use"), table);
 });

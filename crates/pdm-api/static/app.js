@@ -10793,9 +10793,16 @@ function outputRowHtml(o, canEdit){
   const regen = canEdit && (o.kind === "flat_pattern_dxf" || o.kind === "step")
     ? " <button class='small' data-output-regen='" + esc(o.kind) + "' data-output-id='" + esc(o.id) + "'>Regenerate</button>"
     : "";
+  // The server marks the flat pattern the item actually carries (the
+  // sheet-metal spec's) so several "current" rows never leave the reader
+  // guessing which one the item resolves to.
+  const inUse = o.in_use
+    ? " <span class='badge' title='the current flat pattern of this item'>in use</span>"
+    : "";
   return "<tr>" +
     "<td><span class='badge " + kind.badge + "'>" + esc(kind.tag) + "</span> " + esc(kind.label) +
-      (o.origin === "uploaded" ? " <span class='badge' title='attached by hand, not generated'>hand-attached</span>" : "") + "</td>" +
+      (o.origin === "uploaded" ? " <span class='badge' title='attached by hand, not generated'>hand-attached</span>" : "") +
+      inUse + "</td>" +
     "<td>" + outputStatePill(o) +
       (o.state_reason && o.state !== "current"
         ? "<div class='dim muted' style='font-size:var(--fs-sm)'>" + esc(o.state_reason) + "</div>" : "") + "</td>" +
@@ -10822,8 +10829,8 @@ function outputsTableHtml(rows, canEdit){
     "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>Each output records the exact " +
     "version and inputs it was generated from. Outputs are never edited in place: regenerating adds " +
     "a new one, and an output whose source version was released stays pinned to that release " +
-    "(shown as its label). An output marked “Modified outside the PDM” no longer matches its " +
-    "recorded SHA-256 — regenerate it.</div>";
+    "(shown as its label). The flat pattern marked “in use” is the item's current one. An output " +
+    "marked “Modified outside the PDM” no longer matches its recorded SHA-256 — regenerate it.</div>";
 }
 
 async function tabOutputs(box){

@@ -1168,6 +1168,24 @@ pub struct NestDefaults {
     pub mount_holes: Option<serde_json::Value>,
 }
 
+/// Parses a boolean environment flag the way PDM reads switches: `1`, `true`,
+/// `yes` or `on` (exact, after trimming) are on; anything else is off.
+pub fn env_flag_set(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+}
+
+/// Whether router layers apply to a flat pattern or a nest: on when the
+/// process sets `PDM_ROUTER_LAYERS`, or when the job's org turned them on in
+/// its nest defaults. One implementation for every reader — the worker that
+/// generates and the API that checks recorded outputs against today's setting
+/// — so the two can never drift apart on the parsing. The worker and the API
+/// must see the same environment: the server runs the worker in-process by
+/// default; a dedicated worker container has to get the same
+/// `PDM_ROUTER_LAYERS` as the API.
+pub fn router_layers_enabled(env_router_layers: bool, org: Option<&NestDefaults>) -> bool {
+    env_router_layers || org.and_then(|d| d.router_layers) == Some(true)
+}
+
 impl DutchmanSettings {
     /// Reject values the CLI would refuse or the update logic cannot reason about.
     pub fn validate(&self) -> Result<(), PdmError> {

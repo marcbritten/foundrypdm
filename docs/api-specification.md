@@ -639,32 +639,43 @@ own row. `flat_pattern_artifacts` (migration 0021) remains the nesting resolutio
   `sha256`, `size_bytes`, `source_version_id`, `source_version_seq` (null when the version is
   gone), `origin` (`generated` when the server made it, `uploaded` when a person attached it —
   an uploaded file is never presented as a verified generated file), `generator`, `inputs`,
-  `state`, `state_reason`, `pinned_release` and `created_at`, newest first.
+  `state`, `state_reason`, `in_use`, `pinned_release` and `created_at`, newest first.
   `state` is computed on read, never stored:
   - `current` — the stored bytes hash to the recorded SHA-256, the source version is still the
     head and the inputs have not changed;
   - `stale` — the source version is no longer the head (`state_reason` names both versions), or
-    for a flat pattern the router-layers setting changed since generation;
+    an input the generator saw changed since: for a flat pattern the router-layers setting, or
+    the design file itself (a redone conversion replaces the version's `.sc` artifact without
+    creating a version, which the head check alone would miss);
   - `tampered` — the stored blob no longer hashes to the recorded SHA-256: it changed outside
     the PDM and is not served as a verified file;
   - `unavailable` — the blob could not be read at all.
-  `pinned_release` is the label of the release whose version is this output's source version
-  (null when it was never released). Every output is verified against the blob store on read,
-  so a changed file is caught here, not only at download.
+  `in_use` (flat patterns only) is true when the row's bytes are the item's current flat pattern
+  (the sheet-metal spec's), so several current rows never leave the reader guessing which one
+  the item resolves to. `pinned_release` is the label of the release whose version is this
+  output's source version (null when it was never released). Every output is verified against
+  the blob store on read, so a changed file is caught here, not only at download.
 - `GET /items/{id}/outputs/{output_id}` — the recorded output's bytes, with
   `Content-Digest: sha-256=…` and a `Content-Disposition` name of the part number plus the
   kind's suffix (`<part>-flat.dxf`, `<part>.step`, `<part>.pdf`). The stored bytes are checked
-  against the recorded SHA-256 first: an output modified outside the PDM answers **409** with
-  "modified outside the PDM … regenerate it" instead of being served as verified.
-- `POST /items/{id}/outputs/regenerate` `{ kind }` (editor) → `{ job, item_id, kind }`. Queues a
-  fresh generation of `kind` for the item's head version (`flat_pattern_dxf` → the
+  against the recorded SHA-256 first, in the one read that serves them: an output modified
+  outside the PDM answers **409** with "modified outside the PDM … regenerate it" instead of
+  being served as verified, and one whose stored file is gone answers **404**.
+- `POST /items/{id}/outputs/regenerate` `{ kind }` (editor) → `{ job, item_id, kind, repaired }`.
+  Queues a fresh generation of `kind` for the item's head version (`flat_pattern_dxf` → the
   `sheet.flat-pattern` job, `step` → `cad.convert`). `pdf` answers **422** (no PDF generator is
   configured yet); any other kind **422**. The item must have a checked-in version. The existing
-  outputs stay: a successful run appends a new recorded output. The audit event is
-  `item.output_regenerate` with the `kind`.
+  outputs stay: a successful run appends a new recorded output. A generated output of the kind
+  whose blob was tampered with is repaired first — the corrupted blob is dropped so the
+  regeneration's write is not deduplicated away by the corrupted file that is already there —
+  and the repaired rows are listed in `repaired`. The job carries `require_cli`: with the CAD
+  CLI missing or turned off in Settings › System it fails with the reason instead of ending
+  "done" without producing anything. The audit event is `item.output_regenerate` with the
+  `kind` and the `repaired` rows.
 - The worker records the rows: `sheet.flat-pattern` writes a `flat_pattern_dxf` output (inputs:
-  the router-layers setting and which design source it used), `cad.convert` a `step` output, and
-  `POST /items/{id}/flat-pattern` (attach) a `flat_pattern_dxf` output with `origin: uploaded`.
+  the router-layers setting, which design source it used and the design file's SHA-256),
+  `cad.convert` a `step` output, and `POST /items/{id}/flat-pattern` (attach) a
+  `flat_pattern_dxf` output with `origin: uploaded`.
 
 ### Search / audit
 - `GET /search` → `{ results: [ItemSummary], page, limit, total, has_more }`. `q` is full text over

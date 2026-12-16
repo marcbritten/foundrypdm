@@ -10046,11 +10046,15 @@ pub async fn flat_pattern_layers(
 /// * `current` — the stored bytes match the recorded SHA-256, the source
 ///   version is still the head and the inputs have not changed;
 /// * `stale` — the source version is no longer the head, or the inputs the
-///   generator saw (e.g. the router-layers setting) changed since; the
-///   reason says which. Regenerate to refresh it;
+///   generator saw (the router-layers setting, or a redone conversion's
+///   design) changed since; the reason says which. Regenerate to refresh it;
 /// * `tampered` — the stored blob no longer hashes to the recorded SHA-256:
 ///   it changed outside the PDM and is not served as a verified file;
 /// * `unavailable` — the blob could not be read at all.
+///
+/// Each flat pattern also carries `in_use`: true when its bytes are the
+/// item's current flat pattern (the sheet-metal spec's), so several current
+/// rows never leave the reader guessing which one the item resolves to.
 ///
 /// Entries with `origin: "uploaded"` were attached by hand, never generated;
 /// they carry no verified-generated claim.
@@ -10069,12 +10073,21 @@ pub async fn list_item_outputs(
         None => None,
     };
     let org_defaults = pdm_db::get_org_nest_defaults(&state.pool, org).await?;
-    // The same two sources the worker's `router_layers_on` reads. The server
-    // runs the worker in-process, so both see the same environment.
-    let env_router_layers = std::env::var("PDM_ROUTER_LAYERS")
-        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
+    // The same two sources the worker's generation reads, through the same
+    // helpers it uses (pdm_core), so the check and the generator cannot drift
+    // apart. The server runs the worker in-process, so both see the same
+    // environment.
+    let env_router_layers =
+        pdm_core::env_flag_set(std::env::var("PDM_ROUTER_LAYERS").ok().as_deref());
     let router_layers_now =
-        env_router_layers || org_defaults.as_ref().and_then(|d| d.router_layers) == Some(true);
+        pdm_core::router_layers_enabled(env_router_layers, org_defaults.as_ref());
+    // Which flat pattern the item actually carries today: the sheet-metal
+    // spec's `flat_pattern_sha` is what the item's flat-pattern flows resolve
+    // to, so the row whose bytes are that pattern is marked in use — several
+    // "current" rows never leave the reader guessing which one it is.
+    let current_flat = pdm_db::get_item_sheet_metal(&state.pool, org, item_id)
+        .await?
+        .and_then(|s| s.flat_pattern_sha);
     // The source versions' labels and the releases that pin them.
     let mut versions = std::collections::HashMap::new();
     let mut releases = std::collections::HashMap::new();
@@ -10107,6 +10120,24 @@ pub async fn list_item_outputs(
                     {
                         reasons.push(
                             "the router-layers setting changed since this was generated".into(),
+                        );
+                    }
+                    // A redone conversion replaces the version's .sc artifact
+                    // without creating a version, so the head check alone
+                    // would miss it: compare the design the generator saw
+                    // with the design this version carries now.
+                    if o.inputs.get("design_source").and_then(|v| v.as_str()) == Some("converted")
+                        && let Some(recorded) =
+                            o.inputs.get("design_sha256").and_then(|v| v.as_str())
+                        && let Ok(artifact) =
+                            pdm_db::get_solidcraft_artifact(&state.pool, o.source_version_id).await
+                        && let Some(current) = artifact.sha256
+                        && current != recorded
+                    {
+                        reasons.push(
+                            "the design file changed since this was generated (the conversion \
+                             was redone)"
+                                .into(),
                         );
                     }
                 }
@@ -10142,6 +10173,8 @@ pub async fn list_item_outputs(
             "inputs": o.inputs,
             "state": state,
             "state_reason": reason,
+            "in_use": o.kind == pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF
+                && current_flat.as_deref() == Some(o.sha256.as_str()),
             "pinned_release": releases.get(&o.source_version_id),
             "created_at": o.created_at,
         }));
@@ -10157,7 +10190,9 @@ pub async fn list_item_outputs(
 /// GET /items/{item_id}/outputs/{output_id} — download one recorded output.
 /// The stored bytes are checked against the recorded SHA-256 first: an output
 /// whose blob changed outside the PDM is refused (409) instead of being served
-/// as if it were the verified generated file.
+/// as if it were the verified generated file, and one whose blob is gone
+/// answers 404. The bytes are read once: the same read verifies them against
+/// the record and serves them.
 pub async fn download_item_output(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -10173,9 +10208,16 @@ pub async fn download_item_output(
             "output {output_id} is not on item {item_id}"
         ))));
     }
-    state
+    // A recorded output whose blob is gone is not found: say so instead of
+    // failing with a storage error.
+    if !state.store.exists(&out.sha256).await {
+        return Err(AppError(PdmError::NotFound(format!(
+            "output {output_id} is recorded, but its stored file is missing"
+        ))));
+    }
+    let data = state
         .store
-        .verify_by_sha(&out.sha256)
+        .get_verified_by_sha(&out.sha256)
         .await
         .map_err(|e| match e {
             pdm_storage::StorageError::IntegrityMismatch { .. } => AppError(PdmError::Conflict(
@@ -10185,11 +10227,6 @@ pub async fn download_item_output(
             )),
             other => AppError(PdmError::Storage(other.to_string())),
         })?;
-    let data = state
-        .store
-        .get_by_sha(&out.sha256)
-        .await
-        .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
     let content_type = match out.kind.as_str() {
         pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF => "application/dxf",
         pdm_core::ItemOutput::KIND_STEP => "model/step",
@@ -10215,7 +10252,11 @@ pub async fn download_item_output(
 /// POST /items/{item_id}/outputs/regenerate — queue a fresh generation of one
 /// output kind for the item's head version. The existing outputs stay: a
 /// successful run appends a new recorded output, so an output pinned to an
-/// earlier release keeps its own row.
+/// earlier release keeps its own row. A generated blob of the kind that was
+/// tampered with is repaired first (the corrupted blob is dropped so the fresh
+/// bytes are written instead of deduplicated away), and the job requires the
+/// CAD CLI: with it missing or turned off, the job fails with the reason
+/// instead of ending "done" without producing anything.
 #[derive(Deserialize)]
 pub struct RegenerateOutputReq {
     /// 'flat_pattern_dxf' | 'step' ('pdf' has no generator yet).
@@ -10241,10 +10282,37 @@ pub async fn regenerate_item_output(
                 "item has no checked-in version yet".into(),
             ))
         })?;
+    // A tampered generated blob of this kind cannot repair itself: the
+    // generator is deterministic, so the fresh bytes hash to the same key, and
+    // `put_content_addressed` skips the write when the key already exists —
+    // the new row would point at the same corrupted file. Drop the corrupted
+    // blob first so the regeneration writes the correct bytes under it. (If
+    // the regeneration then fails, the output reads as unavailable instead of
+    // tampered — still never served as verified.)
+    let mut repaired = Vec::new();
+    if body.kind == pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF
+        || body.kind == pdm_core::ItemOutput::KIND_STEP
+    {
+        for o in pdm_db::list_item_outputs(&state.pool, org, item_id).await? {
+            if o.kind != body.kind || o.origin != "generated" {
+                continue;
+            }
+            if let Err(pdm_storage::StorageError::IntegrityMismatch { .. }) =
+                state.store.verify_by_sha(&o.sha256).await
+                && state.store.delete(&o.sha256).await.is_ok()
+            {
+                repaired.push(o.id);
+            }
+        }
+    }
     let payload = serde_json::json!({
         "version_id": head.id,
         "item_id": item_id,
         "filename": file.filename,
+        // An explicit regeneration must not end "done" without producing
+        // anything: with the CLI missing or turned off, the worker fails the
+        // job with the reason instead of skipping it.
+        "require_cli": true,
     });
     let job = match body.kind.as_str() {
         pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF => {
@@ -10282,10 +10350,13 @@ pub async fn regenerate_item_output(
         "item.output_regenerate",
         "item",
         Some(item_id),
-        Some(serde_json::json!({ "kind": body.kind })),
+        Some(serde_json::json!({ "kind": body.kind, "repaired": repaired })),
     )
     .await?;
-    Ok(serde_json::json!({ "job": job, "item_id": item_id, "kind": body.kind }).into())
+    Ok(
+        serde_json::json!({ "job": job, "item_id": item_id, "kind": body.kind, "repaired": repaired })
+            .into(),
+    )
 }
 /// of several items as a single ZIP (one DXF per part plus a manifest
 /// listing what was included and what was missing).

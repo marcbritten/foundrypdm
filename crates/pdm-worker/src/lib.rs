@@ -116,8 +116,9 @@ impl WorkerConfig {
             sparrow_cli: std::env::var("PDM_SPARROW_CLI")
                 .ok()
                 .filter(|s| !s.is_empty()),
-            router_layers: std::env::var("PDM_ROUTER_LAYERS")
-                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on")),
+            router_layers: pdm_core::env_flag_set(
+                std::env::var("PDM_ROUTER_LAYERS").ok().as_deref(),
+            ),
         }
     }
 }
@@ -873,13 +874,12 @@ async fn analyze_design(
     serde_json::from_str(&stdout).map_err(|e| PdmError::Internal(format!("bad eval output: {e}")))
 }
 
-/// `sheet.flat-pattern`: generate the flat-pattern DXF for a version's design
-/// via `solidcraft-cli run <script> --in <design>` (`sheet.export_dxf`) and
-/// store the result on the item's sheet-metal spec.
 /// Whether router layers apply to one job: on when the process sets
-/// `PDM_ROUTER_LAYERS`, or when the job's org turned them on in its nest defaults.
+/// `PDM_ROUTER_LAYERS`, or when the job's org turned them on in its nest
+/// defaults. The parsing and the combination live in [`pdm_core`] so the API's
+/// staleness check reads the setting exactly the way generation does.
 fn router_layers_on(env: bool, org: Option<&pdm_core::NestDefaults>) -> bool {
-    env || org.and_then(|d| d.router_layers) == Some(true)
+    pdm_core::router_layers_enabled(env, org)
 }
 
 /// A JSON array of three numbers as `[x, y, z]`.
@@ -1024,6 +1024,9 @@ async fn sheet_recognize_params(
     Ok(Some((body.to_string(), point)))
 }
 
+/// `sheet.flat-pattern`: generate the flat-pattern DXF for a version's design
+/// via `solidcraft-cli run <script> --in <design>` (`sheet.export_dxf`) and
+/// store the result on the item's sheet-metal spec.
 async fn generate_flat_pattern(
     pool: &PgPool,
     store: &Arc<BlobStore>,
@@ -1039,15 +1042,19 @@ async fn generate_flat_pattern(
     let router_item = pdm_db::is_onshape_router_part(pool, job.org_id, source.item_id).await?;
     let onshape_router =
         router_item || job.payload.get("router").and_then(|v| v.as_bool()) == Some(true);
+    // An explicit regeneration (the Outputs tab's Regenerate) must not end
+    // "done" without producing anything: with the CLI missing or turned off,
+    // fail the job with the reason instead of skipping it.
+    let require_cli = job.payload.get("require_cli").and_then(|v| v.as_bool()) == Some(true);
     let Some(cli) = cfg.solve_cli.as_deref().filter(|cli| !cli.trim().is_empty()) else {
-        if onshape_router {
+        if onshape_router || require_cli {
             return Err(PdmError::BadRequest("SolidCraft CLI is not configured".into()));
         }
         debug!(version = %version_id, "sheet.flat-pattern skipped: SolidCraft CLI not configured");
         return Ok(());
     };
     if !cad_cli_tool_enabled(pool).await {
-        if onshape_router {
+        if onshape_router || require_cli {
             return Err(PdmError::BadRequest(
                 "SolidCraft CLI is turned off in Settings › System".into(),
             ));
@@ -2590,12 +2597,24 @@ async fn convert_cad(
         .ok_or_else(|| PdmError::Validation("missing version_id in job payload".into()))?;
     let _item_id = item_id_from_job(job)
         .ok_or_else(|| PdmError::Validation("missing item_id in job payload".into()))?;
+    // An explicit regeneration must not end "done" without producing anything:
+    // with the CLI missing or turned off, fail the job with the reason instead
+    // of skipping it.
+    let require_cli = job.payload.get("require_cli").and_then(|v| v.as_bool()) == Some(true);
 
     let Some(cli) = cfg.solve_cli.as_deref() else {
+        if require_cli {
+            return Err(PdmError::BadRequest("SolidCraft CLI is not configured".into()));
+        }
         debug!(version = %version_id, "cad.convert skipped: solvecraft-cli not configured");
         return Ok(None);
     };
     if !cad_cli_tool_enabled(pool).await {
+        if require_cli {
+            return Err(PdmError::BadRequest(
+                "SolidCraft CLI is turned off in Settings › System".into(),
+            ));
+        }
         debug!(
             version = %version_id,
             "cad.convert skipped: SolidCraft CLI is turned off in Settings › System"

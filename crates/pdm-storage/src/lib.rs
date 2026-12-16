@@ -300,16 +300,24 @@ impl BlobStore {
         Ok(data)
     }
 
-    /// Verify stored bytes match the expected SHA-256.
-    pub async fn verify_by_sha(&self, expected_sha: &str) -> Result<(), StorageError> {
-        let data = self.get_by_sha(expected_sha).await?;
+    /// Read object bytes by SHA-256 and verify them in one pass: returns the
+    /// bytes when they hash to `sha`, `IntegrityMismatch` when they do not.
+    /// One read serves both the integrity check and the payload.
+    pub async fn get_verified_by_sha(&self, sha: &str) -> Result<Vec<u8>, StorageError> {
+        let data = self.get_by_sha(sha).await?;
         let actual = hex::encode(sha256_bytes(&data));
-        if actual != expected_sha {
+        if actual != sha {
             return Err(StorageError::IntegrityMismatch {
-                expected: expected_sha.to_string(),
+                expected: sha.to_string(),
                 actual,
             });
         }
+        Ok(data)
+    }
+
+    /// Verify stored bytes match the expected SHA-256.
+    pub async fn verify_by_sha(&self, expected_sha: &str) -> Result<(), StorageError> {
+        self.get_verified_by_sha(expected_sha).await?;
         Ok(())
     }
 
