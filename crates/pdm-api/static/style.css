@@ -1041,3 +1041,19 @@ table.dense th, table.dense td, html.dense table th, html.dense table td { paddi
 .ilist .itile:hover { background:var(--hover); border-color:transparent; }
 .ilist .itile.picked { background:var(--active); }
 .ilist .itx { min-width:0; flex:1; display:flex; flex-direction:column; }
+/* ── Search page: filter panel and where-used item pickers ── */
+.sfilters { border:1px solid var(--line); border-radius:8px; background:var(--panel);
+  padding:4px 12px 8px; margin-bottom:10px; }
+.sfilters > summary { cursor:pointer; padding:6px 0; font-weight:500; }
+.sfilters .row { align-items:center; }
+.sfilters label { display:inline-flex; align-items:center; gap:6px; }
+.spick { position:relative; display:inline-flex; align-items:center; gap:4px; }
+.spick input { width:170px; }
+.spickx { flex:0 0 auto; line-height:1; }
+.spicklist { position:absolute; top:calc(100% + 4px); left:0; z-index:30; min-width:260px; max-width:360px;
+  border:1px solid var(--line); border-radius:6px; background:var(--panel); box-shadow:var(--shadow);
+  max-height:220px; overflow:auto; }
+.spicklist:empty { display:none; }
+.spickrow { padding:6px 10px; border-bottom:1px solid var(--line); cursor:pointer; }
+.spickrow:last-child { border-bottom:none; }
+.spickrow:hover { background:var(--hover); }

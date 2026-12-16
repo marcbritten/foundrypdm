@@ -5,6 +5,18 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Added
+- **Search filters by property, date and where-used.** `GET /search` (and the portal's Search
+  page) now filter by a property's value — `property_key` with `property_value`, read as a JSON
+  literal when it parses (`6061`, `true`), otherwise as text, so `material=6061` matches a
+  number property as well as one stored as text; a key alone means "has property" —, by created
+  or modified date ranges (`created_from`/`created_to`, `modified_from`/`modified_to`, ISO 8601
+  date or date-time, inclusive; an item with no version is outside every modified range), by
+  the head version's author (`modified_by`), and by where-used: `used_in` keeps the parts an
+  item references, `uses` keeps the assemblies that reference it. `q` may now be empty, so the
+  filters alone narrow the list. A non-date bound is `422`; a `used_in`/`uses` name that is not
+  the caller's item is `404`. The Search page gains matching controls (property, date ranges,
+  modified-by, part-number pickers for used-in/uses, sort and paging) with the filter state kept
+  in the address.
 - **Quick preview in the vault browser.** An item's right-click and ⋮ menus (Items, Search and
   the project explorer) gain a **Preview** entry: it opens the stored file in a dialog without
   leaving the list. Images pan and zoom, PDFs open in the browser's viewer, DXFs draw in CADCraft

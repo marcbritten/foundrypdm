@@ -241,6 +241,7 @@ async fn answer(
                 None,
                 None,
                 None,
+                &pdm_db::SearchFilters::default(),
                 page,
                 limit,
             )

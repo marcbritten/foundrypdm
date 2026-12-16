@@ -1451,7 +1451,12 @@ function routeToHash(r){
   if (n === "items")
     q = [["kind", nd(r._kind, "all")], ["cls", nd(r._cls, "all")], ["sm", nd(r._sm, "all")], ["q", r._q],
       ["sort", nd(r._sort, "modified_at")], ["dir", nd(r._dir, "desc")], ["page", r._page > 1 ? String(r._page) : null]];
-  if (n === "search") q = [["q", r.q]];
+  if (n === "search")
+    q = [["q", r.q], ["prop", r._sprop], ["propv", r._spropv],
+      ["cfrom", r._scfrom], ["cto", r._scto], ["mfrom", r._smfrom], ["mto", r._smto],
+      ["mby", r._smb], ["uin", r._susedin], ["uses", r._suses],
+      ["sort", nd(r._ssort, "modified_at")], ["dir", nd(r._sdir, "desc")],
+      ["page", r._spage > 1 ? String(r._spage) : null]];
   if (n === "approvals") q = [["tab", nd(r._atab, "mine")]];
   if (n === "mfg") q = [["focus", r.focus || null]];
   return "#/" + n + hashQuery(q);
@@ -1475,7 +1480,15 @@ function routeFromHash(hash){
     const n = seg[0];
     if (!NAV_NAMES.includes(n)) return null;
     const r = { name:n, origin:n };
-    if (n === "search" && q.q) r.q = q.q;
+    if (n === "search"){
+      if (q.q) r.q = q.q;
+      r._sprop = q.prop || ""; r._spropv = q.propv || "";
+      r._scfrom = q.cfrom || ""; r._scto = q.cto || "";
+      r._smfrom = q.mfrom || ""; r._smto = q.mto || "";
+      r._smb = q.mby || ""; r._susedin = q.uin || ""; r._suses = q.uses || "";
+      r._ssort = pick(q.sort, ITEMS_SORTS, "modified_at"); r._sdir = dir(q.dir);
+      r._spage = Math.max(1, parseInt(q.page, 10) || 1);
+    }
     if (n === "items"){
       r._kind = q.kind || "all"; r._cls = q.cls || "all"; r._sm = pick(q.sm, ["all","on","off"], "all");
       r._q = q.q || ""; r._sort = pick(q.sort, ITEMS_SORTS, "modified_at"); r._dir = dir(q.dir);
@@ -2138,6 +2151,9 @@ const NAV_MENU = { items: null, close_others: false, loaded: false, iconIndex: n
 const DETAIL = { id:null, tab:"overview", data:null, revs:[], comments:[], props:[], cmp:new Set(),
   pvSeq:null, folderCache:null };
 const TOOL = { id:null, tab:"general", data:null, cutting:[], docs:[] };
+// The view we rendered before this one, so a page can tell an entry (focus its box) from a
+// re-render (keep the user's place).
+let PREVIOUS_ROUTE_NAME = "";
 
 async function render(skeleton){
   const v = $("view");
@@ -2146,6 +2162,7 @@ async function render(skeleton){
 }
 async function renderView(v, skeleton){
   if (skeleton){ v.innerHTML = "<div class='skel'><span class='spinner'></span> loading…</div>"; CUR_RELOAD = null; ITEM_ROWS.clear(); }
+  const entering = PREVIOUS_ROUTE_NAME !== ROUTE.name;
   try {
     switch (ROUTE.name){
       case "dashboard": await viewDashboard(v); break;
@@ -2164,7 +2181,7 @@ async function renderView(v, skeleton){
       case "activity": await viewActivity(v); break;
       case "bom": viewSoon(v, bigIcon("ic-bom"), "Bill of materials",
         "The server does not store parent and child links with quantities yet. Until it does, the portal groups items by folder and category."); break;
-      case "search": await viewSearch(v); break;
+      case "search": await viewSearch(v, entering); break;
       case "system": viewSystem(v); break;
       case "settings": await viewSettings(v); break;
       case "menu": await viewArrangeMenu(v); break;
@@ -2178,6 +2195,7 @@ async function renderView(v, skeleton){
       "<div class='row'><button class='primary' id='retry'>Retry</button></div>";
     $("retry").onclick = () => render(true);
   }
+  PREVIOUS_ROUTE_NAME = ROUTE.name;
   CUR_RELOAD = () => render(false);
 }
 // #/laser-nests/{id} opens the list with that nest expanded.
@@ -6750,32 +6768,197 @@ async function viewActivity(v){
   const m = $("amore");
   if (m) m.onclick = () => { ROUTE._alimit = 200; render(false); };
 }
-async function viewSearch(v){
-  if (!PROJECTS.length) await loadCommon();
-  const q = (ROUTE.q || $("globsearch").value || "");
-  v.innerHTML =
-    "<div class='head'><h2>Search</h2></div>" +
-    "<div class='row'><input id='sq' style='flex:1;max-width:520px' " +
-    "placeholder='part number, description or filename…' value='" + esc(q) + "'>" +
-    "<button id='sbtn' class='primary'>Search</button></div>" +
-    "<div id='sres'>" + (q ? "<div class='skel'><span class='spinner'></span> searching…</div>" :
-      "<div class='empty'>Type a query to search all projects.</div>") + "</div>";
-  const run = async () => {
-    const t = $("sq").value.trim();
-    if (!t) return;
+// The /search query string of the search page, from its route state; unset filters stay out
+// so a plain "?q=…" link keeps working.
+function searchRequestParams(r){
+  const p = new URLSearchParams();
+  p.set("limit", "100");
+  p.set("page", String(r._spage || 1));
+  p.set("sort", r._ssort || "modified_at");
+  p.set("dir", r._sdir || "desc");
+  if (r.q) p.set("q", r.q);
+  if (r._sprop){ p.set("property_key", r._sprop); if (r._spropv) p.set("property_value", r._spropv); }
+  if (r._scfrom) p.set("created_from", r._scfrom);
+  if (r._scto) p.set("created_to", r._scto);
+  if (r._smfrom) p.set("modified_from", r._smfrom);
+  if (r._smto) p.set("modified_to", r._smto);
+  if (r._smb) p.set("modified_by", r._smb);
+  if (r._susedin) p.set("used_in", r._susedin);
+  if (r._suses) p.set("uses", r._suses);
+  return p.toString();
+}
+// A query or a filter is active, so the page runs a search instead of showing its hint.
+function searchActive(r){
+  return !!(r.q || r._sprop || r._scfrom || r._scto || r._smfrom || r._smto || r._smb || r._susedin || r._suses);
+}
+// The "Used in" and "Uses" filters pick an item by part number: type, pick one of the top
+// matches, or clear it. The picked id rides the route; the part number is kept beside it and
+// re-resolved on a fresh render so shared links still show it.
+async function searchItemPicker(boxId, key, label){
+  const box = $(boxId);
+  if (!box) return;
+  box.innerHTML =
+    "<div class='spick'>" +
+    "<input id='" + boxId + "in' placeholder='" + label + " (part number)'>" +
+    (ROUTE[key] ? "<button type='button' class='small spickx' aria-label='Clear " + label + "'>×</button>" : "") +
+    "<div class='spicklist' id='" + boxId + "list'></div></div>";
+  const inp = $(boxId + "in");
+  if (ROUTE[key] && ROUTE[key + "_name"]) inp.value = ROUTE[key + "_name"];
+  if (ROUTE[key] && !ROUTE[key + "_name"]){
     try {
-      const d = await api("GET", "/search?q=" + encodeURIComponent(t));
+      const d = await api("GET", "/items/lookup?ids=" + ROUTE[key]);
+      const it = (d.items || [])[0];
+      if (it && $(boxId + "in")){ ROUTE[key + "_name"] = it.part_number; inp.value = it.part_number; }
+    } catch(e){}
+  }
+  let timer = null;
+  inp.oninput = () => {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      const q = inp.value.trim();
+      const list = $(boxId + "list");
+      if (!list || !q) return;
+      try {
+        const d = await api("GET", "/items?q=" + encodeURIComponent(q) + "&limit=8");
+        const items = d.items || [];
+        list.innerHTML = items.length ? items.map(it =>
+          "<div class='spickrow' data-id='" + it.id + "'><b>" + esc(it.part_number) + "</b>" +
+          (it.description ? " <span class='dim'>" + esc(it.description) + "</span>" : "") + "</div>").join("")
+          : "<div class='dim'>No item matches</div>";
+        list.querySelectorAll(".spickrow").forEach(row => row.onclick = () => {
+          const it = items.find(x => x.id === row.dataset.id);
+          if (!it) return;
+          ROUTE[key] = it.id;
+          ROUTE[key + "_name"] = it.part_number;
+          ROUTE._spage = 1;
+          pushHash();
+          render(false);
+        });
+      } catch(e){
+        const list = $(boxId + "list");
+        if (list) list.innerHTML = "<div class='dim'>" + esc(e.message) + "</div>";
+      }
+    }, 250);
+  };
+  const x = box.querySelector(".spickx");
+  if (x) x.onclick = () => {
+    ROUTE[key] = "";
+    ROUTE[key + "_name"] = "";
+    ROUTE._spage = 1;
+    pushHash();
+    render(false);
+  };
+}
+async function viewSearch(v, entering){
+  if (!PROJECTS.length || !USERS.length) await loadCommon();
+  if (ROUTE.q === undefined) ROUTE.q = $("globsearch").value || "";
+  for (const k of ["_sprop","_spropv","_scfrom","_scto","_smfrom","_smto","_smb","_susedin","_suses"])
+    if (ROUTE[k] === undefined) ROUTE[k] = "";
+  if (!ROUTE._ssort) ROUTE._ssort = "modified_at";
+  if (!ROUTE._sdir) ROUTE._sdir = "desc";
+  if (!ROUTE._spage) ROUTE._spage = 1;
+  const userOpt = u => "<option value='" + u.id + "'>" + esc(u.display_name || u.email) + "</option>";
+  v.innerHTML =
+    "<div class='head'><h2>Search</h2>" +
+    "<span class='dim muted' id='smeta'>Filters run on the server, across all projects</span></div>" +
+    "<div class='row' style='margin-bottom:8px'>" +
+      "<input id='sq' style='flex:1;max-width:520px' " +
+      "placeholder='part number, description or filename…' value='" + esc(ROUTE.q) + "'>" +
+      "<button id='sbtn' class='primary'>Search</button></div>" +
+    "<details class='sfilters'" + (searchActive(ROUTE) ? " open" : "") + ">" +
+      "<summary>Filters</summary>" +
+      "<div class='row' style='margin-bottom:6px'>" +
+        "<input id='sprop' style='width:180px' placeholder='Property (material)' value='" + esc(ROUTE._sprop) + "' aria-label='Property'>" +
+        "<input id='spropv' style='width:180px' placeholder='Value (6061)' value='" + esc(ROUTE._spropv) + "' aria-label='Property value'>" +
+        "<span class='dim'>no value = has property</span></div>" +
+      "<div class='row' style='margin-bottom:6px'>" +
+        "<label>Created from <input type='date' id='scfrom' value='" + esc(ROUTE._scfrom) + "'></label>" +
+        "<label>to <input type='date' id='scto' value='" + esc(ROUTE._scto) + "'></label>" +
+        "<label>Modified from <input type='date' id='smfrom' value='" + esc(ROUTE._smfrom) + "'></label>" +
+        "<label>to <input type='date' id='smto' value='" + esc(ROUTE._smto) + "'></label></div>" +
+      "<div class='row'>" +
+        "<label>Modified by <select id='smb'><option value=''>Anyone</option>" + USERS.map(userOpt).join("") + "</select></label>" +
+        "<label>Used in <span id='spickuin' style='display:inline-block;min-width:220px'></span></label>" +
+        "<label>Uses <span id='spickuses' style='display:inline-block;min-width:220px'></span></label></div>" +
+    "</details>" +
+    "<div class='row' style='margin-bottom:8px'>" +
+      "<select id='ssort' aria-label='Sort by'>" +
+        "<option value='modified_at'>Last modified</option>" +
+        "<option value='part_number'>Part number</option>" +
+        "<option value='created_at'>Created</option>" +
+        "<option value='classification'>Category</option></select>" +
+      "<select id='sdir' aria-label='Sort direction'>" + dirOptions(ROUTE._ssort) + "</select>" +
+      "<div class='grow'></div>" +
+      "<span id='spagebox'></span></div>" +
+    "<div id='sres'>" + (searchActive(ROUTE) ? "<div class='skel'><span class='spinner'></span> searching…</div>" :
+      "<div class='empty'>Type a query or add a filter to search all projects.</div>") + "</div>";
+  await searchItemPicker("spickuin", "_susedin", "Used in");
+  await searchItemPicker("spickuses", "_suses", "Uses");
+  if (searchActive(ROUTE)){
+    // The filter runs as it changes: a slower, older answer must not replace a newer one.
+    const asked = routeToHash();
+    try {
+      const d = await api("GET", "/search?" + searchRequestParams(ROUTE));
+      if (ROUTE.name !== "search" || routeToHash() !== asked) return;
       const items = (d.results || []).map(it => Object.assign({}, it,
         { _project: PMAP[it.project_id] ? PMAP[it.project_id].name : "?", _project_id: it.project_id }));
+      const total = d.total != null ? d.total : items.length;
+      const pages = Math.max(1, Math.ceil(total / (d.limit || 100)));
       $("sres").innerHTML = items.length ? itemsTable(items, true) :
-        emptyState("ic-search", "No results", "Nothing matches “" + t + "” across part numbers, descriptions and filenames.");
+        emptyState("ic-search", "No results", "Nothing matches this search across part numbers, descriptions, filenames and properties.");
+      $("smeta").textContent = total + " item(s) match";
+      const box = $("spagebox");
+      if (box) box.innerHTML = pages > 1 ?
+        "<button id='sprev' class='small'" + (ROUTE._spage <= 1 ? " disabled" : "") + ">← Prev</button> " +
+        "<span class='dim'>page " + ROUTE._spage + " / " + pages + "</span> " +
+        "<button id='snext' class='small'" + (ROUTE._spage >= pages ? " disabled" : "") + ">Next →</button>" : "";
+      const sp = $("sprev"), sn = $("snext");
+      if (sp) sp.onclick = () => { ROUTE._spage = Math.max(1, ROUTE._spage - 1); pushHash(); render(false); };
+      if (sn) sn.onclick = () => { ROUTE._spage = Math.min(pages, ROUTE._spage + 1); pushHash(); render(false); };
       await attachThumbs($("sres"));
       wireItemTable($("sres"), {});
     } catch(e){ $("sres").innerHTML = "<div class='errbox'>" + esc(e.message) + "</div>"; }
+  }
+  $("ssort").value = ROUTE._ssort;
+  $("sdir").value = ROUTE._sdir;
+  $("ssort").onchange = e => {
+    ROUTE._ssort = e.target.value; ROUTE._sdir = defaultDir(ROUTE._ssort);
+    ROUTE._spage = 1; pushHash(); render(false);
   };
-  $("sbtn").onclick = run;
-  $("sq").addEventListener("keydown", e => { if (e.key === "Enter") run(); });
-  if (q){ $("sq").focus(); run(); }
+  $("sdir").onchange = e => { ROUTE._sdir = e.target.value; ROUTE._spage = 1; pushHash(); render(false); };
+  const rerun = () => { ROUTE._spage = 1; pushHash(); render(false); };
+  // Text filters apply as you type (without a history step per key); the rest run on change.
+  const debounced = (el, routeKey) => {
+    let t = null;
+    el.addEventListener("input", () => {
+      clearTimeout(t);
+      t = setTimeout(() => {
+        const v = el.value.trim();
+        if (v === (ROUTE[routeKey] || "")) return;
+        ROUTE[routeKey] = v; ROUTE._spage = 1; replaceHash(); render(false);
+      }, 300);
+    });
+  };
+  debounced($("sq"), "q");
+  debounced($("sprop"), "_sprop");
+  debounced($("spropv"), "_spropv");
+  $("sq").addEventListener("keydown", e => {
+    if (e.key !== "Enter") return;
+    const t = $("sq").value.trim();
+    if (t !== (ROUTE.q || "")) ROUTE.q = t;
+    rerun();
+  });
+  $("sbtn").onclick = () => {
+    const t = $("sq").value.trim();
+    if (t !== (ROUTE.q || "")) ROUTE.q = t;
+    rerun();
+  };
+  for (const [id, key] of [["scfrom","_scfrom"],["scto","_scto"],["smfrom","_smfrom"],["smto","_smto"]]){
+    $(id).onchange = e => { ROUTE[key] = e.target.value; rerun(); };
+  }
+  $("smb").onchange = e => { ROUTE._smb = e.target.value; rerun(); };
+  // Focus the box only on a fresh entry (the global search hands off here), not on a filter re-render.
+  if (entering && ROUTE.q) $("sq").focus();
 }
 
 // ── themes ──────────────────────────────────────────────────────────────

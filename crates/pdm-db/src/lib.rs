@@ -3262,6 +3262,31 @@ pub fn pagination(page: Option<u32>, limit: Option<u32>) -> (u32, u32) {
     (page, limit)
 }
 
+/// Search-only filters that layer on top of the shared item-listing filters.
+///
+/// `prop_key` keeps only items that have a property of that key; with `prop_value`, the
+/// property's value must match it — the value is read as a JSON literal when it parses
+/// (`6061`, `true`), otherwise as text, and a stored value matches as JSON or as text, so
+/// `material=6061` finds a number property as well as one stored as the string "6061".
+/// `created_from`/`created_to` bound `items.created_at`; `modified_from`/`modified_to` bound
+/// the head version's commit time (a summary's `modified_at`), so an item with no version is
+/// outside every modified range; `modified_by` is the head version's author (a summary's
+/// `modified_by`). `used_in` keeps only items that a version of the named item references
+/// (the parts it uses); `uses` keeps only items that reference a version of the named item
+/// (the assemblies that use it).
+#[derive(Debug, Clone, Default)]
+pub struct SearchFilters {
+    pub prop_key: Option<String>,
+    pub prop_value: Option<String>,
+    pub created_from: Option<DateTime<Utc>>,
+    pub created_to: Option<DateTime<Utc>>,
+    pub modified_from: Option<DateTime<Utc>>,
+    pub modified_to: Option<DateTime<Utc>>,
+    pub modified_by: Option<Uuid>,
+    pub used_in: Option<Uuid>,
+    pub uses: Option<Uuid>,
+}
+
 /// A page of items with enough metadata for a load-more UI.
 #[derive(Debug, Clone, Serialize)]
 pub struct Paginated<T> {
@@ -3304,12 +3329,63 @@ fn kind_filename_patterns(kind: &str) -> Option<Vec<&'static str>> {
     })
 }
 
+/// A property-value filter read as a JSON literal when it parses (`6061` -> the number 6061,
+/// `true` -> the boolean), otherwise as the given text. The SQL side also matches the stored
+/// value as text, so a number-typed property answers a text filter for the same digits.
+fn property_filter_json(value: &str) -> serde_json::Value {
+    serde_json::from_str(value).unwrap_or_else(|_| serde_json::json!(value))
+}
+
+/// One extra parameter of the search filters, in the order the WHERE clauses bind them.
+enum SearchFilterParam {
+    Text(String),
+    Json(serde_json::Value),
+    Time(DateTime<Utc>),
+    Uuid(Uuid),
+}
+
+/// The extra parameters of the search filters, in the order the WHERE clauses bind them.
+fn search_filter_params(filters: &SearchFilters) -> Vec<SearchFilterParam> {
+    let mut out = Vec::new();
+    if let Some(key) = &filters.prop_key {
+        out.push(SearchFilterParam::Text(key.clone()));
+        if let Some(value) = &filters.prop_value {
+            out.push(SearchFilterParam::Json(property_filter_json(value)));
+            out.push(SearchFilterParam::Text(value.clone()));
+        }
+    }
+    if let Some(t) = filters.created_from {
+        out.push(SearchFilterParam::Time(t));
+    }
+    if let Some(t) = filters.created_to {
+        out.push(SearchFilterParam::Time(t));
+    }
+    if let Some(t) = filters.modified_from {
+        out.push(SearchFilterParam::Time(t));
+    }
+    if let Some(t) = filters.modified_to {
+        out.push(SearchFilterParam::Time(t));
+    }
+    if let Some(u) = filters.modified_by {
+        out.push(SearchFilterParam::Uuid(u));
+    }
+    if let Some(u) = filters.used_in {
+        out.push(SearchFilterParam::Uuid(u));
+    }
+    if let Some(u) = filters.uses {
+        out.push(SearchFilterParam::Uuid(u));
+    }
+    out
+}
+
 /// List an org's items with server-side filters and pagination.
 /// `project_id: None` means org-wide (replaces the per-project fan-out).
 ///
 /// Filters: `classification`, `state` (lifecycle_state), `kind` (filename
 /// glob), `owner`, `folder`, `q` (full-text + part number + description),
-/// `sheet_metal` (only items with a sheet-metal spec / all other items).
+/// `sheet_metal` (only items with a sheet-metal spec / all other items),
+/// and the search-only `filters` (property value, created/modified date
+/// ranges, modified by, where-used).
 /// `sort` may be one of part_number/created_at/modified_at/classification;
 /// `dir` is asc|desc.
 #[allow(clippy::too_many_arguments)]
@@ -3327,6 +3403,7 @@ pub async fn list_items_paginated(
     sheet_metal: Option<bool>,
     sort: Option<&str>,
     dir: Option<&str>,
+    filters: &SearchFilters,
     page: u32,
     limit: u32,
 ) -> Result<Paginated<ItemSummary>, PdmError> {
@@ -3398,6 +3475,60 @@ pub async fn list_items_paginated(
         });
     }
 
+    // Search-only filters. The property value matches the stored jsonb as the parsed literal
+    // or, failing that, as text; an item with no version misses every modified range.
+    if filters.prop_key.is_some() {
+        let mut prop = format!("SELECT 1 FROM properties p WHERE p.item_id = i.id AND p.prop_key = ${param}");
+        param += 1;
+        if filters.prop_value.is_some() {
+            prop.push_str(&format!(" AND (p.value = ${param} OR p.value = to_jsonb(${param}))"));
+            param += 2;
+        }
+        where_clauses.push(format!("AND EXISTS ({prop})"));
+    }
+    if filters.created_from.is_some() {
+        where_clauses.push(format!("AND i.created_at >= ${param}"));
+        param += 1;
+    }
+    if filters.created_to.is_some() {
+        where_clauses.push(format!("AND i.created_at <= ${param}"));
+        param += 1;
+    }
+    if filters.modified_from.is_some() {
+        where_clauses.push(format!("AND hv.committed_at >= ${param}"));
+        param += 1;
+    }
+    if filters.modified_to.is_some() {
+        where_clauses.push(format!("AND hv.committed_at <= ${param}"));
+        param += 1;
+    }
+    if filters.modified_by.is_some() {
+        where_clauses.push(format!("AND hv.author_id = ${param}"));
+        param += 1;
+    }
+    if filters.used_in.is_some() {
+        // The named item references the kept item through one of its versions.
+        where_clauses.push(format!(
+            "AND EXISTS (SELECT 1 FROM version_references vr
+                WHERE vr.from_version_id IN (SELECT v.id FROM file_versions v
+                    WHERE v.file_id = (SELECT f.id FROM files f WHERE f.item_id = ${param}))
+                  AND vr.to_version_id IN (SELECT v.id FROM file_versions v
+                    WHERE v.file_id = (SELECT f.id FROM files f WHERE f.item_id = i.id)))"
+        ));
+        param += 1;
+    }
+    if filters.uses.is_some() {
+        // The kept item references the named one through one of its versions.
+        where_clauses.push(format!(
+            "AND EXISTS (SELECT 1 FROM version_references vr
+                WHERE vr.to_version_id IN (SELECT v.id FROM file_versions v
+                    WHERE v.file_id = (SELECT f.id FROM files f WHERE f.item_id = ${param}))
+                  AND vr.from_version_id IN (SELECT v.id FROM file_versions v
+                    WHERE v.file_id = (SELECT f.id FROM files f WHERE f.item_id = i.id)))"
+        ));
+        param += 1;
+    }
+
     let where_sql = where_clauses.join(" ");
 
     // FROM fragment reused for the count query (split at the first "\nFROM").
@@ -3432,6 +3563,14 @@ pub async fn list_items_paginated(
     if let Some(query_text) = q {
         total_q = total_q.bind(query_text);
     }
+    for p in &search_filter_params(filters) {
+        total_q = match p {
+            SearchFilterParam::Text(s) => total_q.bind(s.clone()),
+            SearchFilterParam::Json(v) => total_q.bind(v.clone()),
+            SearchFilterParam::Time(t) => total_q.bind(*t),
+            SearchFilterParam::Uuid(u) => total_q.bind(*u),
+        };
+    }
     let total: i64 = total_q.fetch_one(pool).await.map_err(PdmError::Db)?;
 
     let data_sql = format!(
@@ -3463,6 +3602,14 @@ pub async fn list_items_paginated(
     }
     if let Some(query_text) = q {
         query = query.bind(query_text);
+    }
+    for p in &search_filter_params(filters) {
+        query = match p {
+            SearchFilterParam::Text(s) => query.bind(s.clone()),
+            SearchFilterParam::Json(v) => query.bind(v.clone()),
+            SearchFilterParam::Time(t) => query.bind(*t),
+            SearchFilterParam::Uuid(u) => query.bind(*u),
+        };
     }
     let items = query
         .bind(i64::from(limit))
@@ -3503,6 +3650,7 @@ pub async fn list_items(
         None,
         None,
         None,
+        &SearchFilters::default(),
         1,
         500,
     )
@@ -3510,7 +3658,9 @@ pub async fn list_items(
     Ok(paginated.items)
 }
 
-/// Paginated search over items, reusing the listing's filters plus full-text `q`.
+/// Paginated search over items, reusing the listing's filters plus the optional
+/// full-text `q` (an empty `query` runs the filters alone) and the search-only
+/// `filters`.
 #[allow(clippy::too_many_arguments)]
 pub async fn search_items_paginated(
     pool: &PgPool,
@@ -3526,9 +3676,15 @@ pub async fn search_items_paginated(
     sheet_metal: Option<bool>,
     sort: Option<&str>,
     dir: Option<&str>,
+    filters: &SearchFilters,
     page: u32,
     limit: u32,
 ) -> Result<Paginated<ItemSummary>, PdmError> {
+    let query = if query.is_empty() {
+        None
+    } else {
+        Some(query)
+    };
     list_items_paginated(
         pool,
         org_id,
@@ -3539,10 +3695,11 @@ pub async fn search_items_paginated(
         kind,
         owner,
         folder,
-        Some(query),
+        query,
         sheet_metal,
         sort,
         dir,
+        filters,
         page,
         limit,
     )
