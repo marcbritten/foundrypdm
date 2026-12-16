@@ -280,7 +280,14 @@ pub struct SearchQuery {
 }
 
 /// A search date bound: an RFC 3339 date-time, or a plain date (midnight UTC).
-fn parse_search_time(what: &str, raw: &str) -> Result<chrono::DateTime<chrono::Utc>, AppError> {
+/// A search date bound. A date-time is taken as it is; a plain date is the start of that day
+/// (UTC) for a lower bound and its last microsecond for an upper bound (`end_of_day`), so
+/// "created_to=2026-01-31" keeps the items of the 31st: the bounds are inclusive.
+fn parse_search_time(
+    what: &str,
+    raw: &str,
+    end_of_day: bool,
+) -> Result<chrono::DateTime<chrono::Utc>, AppError> {
     let bad = || {
         AppError(PdmError::Validation(format!(
             "{what} must be an ISO 8601 date or date-time (2026-01-31 or 2026-01-31T12:00:00Z)"
@@ -290,7 +297,8 @@ fn parse_search_time(what: &str, raw: &str) -> Result<chrono::DateTime<chrono::U
         return Ok(d.with_timezone(&chrono::Utc));
     }
     if let Ok(d) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
-        if let Some(t) = d.and_hms_opt(0, 0, 0) {
+        let t = if end_of_day { d.and_hms_micro_opt(23, 59, 59, 999_999) } else { d.and_hms_opt(0, 0, 0) };
+        if let Some(t) = t {
             return Ok(chrono::DateTime::from_naive_utc_and_offset(t, chrono::Utc));
         }
     }
@@ -5678,7 +5686,7 @@ pub async fn search(
         }
     }
     let parse_bound = |what: &str, raw: Option<&str>| -> Result<Option<chrono::DateTime<chrono::Utc>>, AppError> {
-        raw.map(|v| parse_search_time(what, v)).transpose()
+        raw.map(|v| parse_search_time(what, v, what.ends_with("_to"))).transpose()
     };
     let filters = pdm_db::SearchFilters {
         prop_key: q.property_key,

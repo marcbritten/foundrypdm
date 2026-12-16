@@ -6940,7 +6940,7 @@ async function searchItemPicker(boxId, key, label){
   if (ROUTE[key] && ROUTE[key + "_name"]) inp.value = ROUTE[key + "_name"];
   if (ROUTE[key] && !ROUTE[key + "_name"]){
     try {
-      const d = await api("GET", "/items/lookup?ids=" + ROUTE[key]);
+      const d = await api("GET", "/items/lookup?ids=" + encodeURIComponent(ROUTE[key]));
       const it = (d.items || [])[0];
       if (it && $(boxId + "in")){ ROUTE[key + "_name"] = it.part_number; inp.value = it.part_number; }
     } catch(e){}
@@ -7090,6 +7090,8 @@ async function viewSearch(v, entering){
   for (const [id, key] of [["scfrom","_scfrom"],["scto","_scto"],["smfrom","_smfrom"],["smto","_smto"]]){
     $(id).onchange = e => { ROUTE[key] = e.target.value; rerun(); };
   }
+  // The select is rebuilt on every render: show the active filter (also from a shared link).
+  $("smb").value = ROUTE._smb || "";
   $("smb").onchange = e => { ROUTE._smb = e.target.value; rerun(); };
   // Focus the box only on a fresh entry (the global search hands off here), not on a filter re-render.
   if (entering && ROUTE.q) $("sq").focus();

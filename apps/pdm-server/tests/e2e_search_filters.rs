@@ -267,6 +267,8 @@ async fn e2e_search_filters_property_dates_where_used() {
     set_property(&client, &token, &part_a, "material", json!(6061), "number").await;
     set_property(&client, &token, &part_a, "finish", json!("anodised"), "text").await;
     set_property(&client, &token, &part_b, "material", json!(7075), "number").await;
+    // Digits stored as text (as CAD-sourced properties often are): "6061" must match too.
+    set_property(&client, &token, &part_b, "stock", json!("6061"), "text").await;
 
     let project = &format!("project={project_id}");
 
@@ -290,6 +292,10 @@ async fn e2e_search_filters_property_dates_where_used() {
         search_ids(&client, &token, &format!("{project}&property_key=finish&property_value=anodised")).await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(ids, vec![part_a.clone()], "finish: {body}");
+    let (s, ids, body) =
+        search_ids(&client, &token, &format!("{project}&property_key=stock&property_value=6061")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(ids, vec![part_b.clone()], "6061 stored as text: {body}");
     // The wrong value matches nothing, even though the key exists.
     let (s, ids, body) =
         search_ids(&client, &token, &format!("{project}&property_key=material&property_value=5050")).await;
@@ -317,6 +323,13 @@ async fn e2e_search_filters_property_dates_where_used() {
     .await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(ids.len(), 4, "wide window: {body}");
+    // A plain-date upper bound keeps the whole of that day: everything made today (UTC).
+    let (_, _, all) = search_ids(&client, &token, project).await;
+    let today = all["results"][0]["created_at"].as_str().expect("created_at")[..10].to_string();
+    let (s, ids, body) =
+        search_ids(&client, &token, &format!("{project}&created_from={today}&created_to={today}")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(ids.len(), 4, "created today: {body}");
     let (s, ids, body) =
         search_ids(&client, &token, &format!("{project}&created_from=9999-12-31")).await;
     assert_eq!(s, StatusCode::OK, "{body}");

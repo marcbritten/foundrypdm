@@ -3888,7 +3888,10 @@ pub async fn list_items_paginated(
         let mut prop = format!("SELECT 1 FROM properties p WHERE p.item_id = i.id AND p.prop_key = ${param}");
         param += 1;
         if filters.prop_value.is_some() {
-            prop.push_str(&format!(" AND (p.value = ${param} OR p.value = to_jsonb(${param}))"));
+            // $param is the parsed literal, the next one the value as text: "6061" stored as
+            // text matches material=6061 as well as the number 6061 does.
+            let text = param + 1;
+            prop.push_str(&format!(" AND (p.value = ${param} OR p.value = to_jsonb(${text}::text))"));
             param += 2;
         }
         where_clauses.push(format!("AND EXISTS ({prop})"));
@@ -3914,24 +3917,27 @@ pub async fn list_items_paginated(
         param += 1;
     }
     if filters.used_in.is_some() {
-        // The named item references the kept item through one of its versions.
+        // The named item's newest version references the kept item (any of its versions), as
+        // the item page's where-used counts it.
         where_clauses.push(format!(
             "AND EXISTS (SELECT 1 FROM version_references vr
-                WHERE vr.from_version_id IN (SELECT v.id FROM file_versions v
-                    WHERE v.file_id = (SELECT f.id FROM files f WHERE f.item_id = ${param}))
+                WHERE vr.from_version_id = (SELECT v.id FROM file_versions v
+                    WHERE v.file_id = (SELECT f.id FROM files f WHERE f.item_id = ${param} LIMIT 1)
+                    ORDER BY v.seq DESC LIMIT 1)
                   AND vr.to_version_id IN (SELECT v.id FROM file_versions v
                     WHERE v.file_id = (SELECT f.id FROM files f WHERE f.item_id = i.id)))"
         ));
         param += 1;
     }
     if filters.uses.is_some() {
-        // The kept item references the named one through one of its versions.
+        // The kept item's newest version references the named one (any of its versions).
         where_clauses.push(format!(
             "AND EXISTS (SELECT 1 FROM version_references vr
                 WHERE vr.to_version_id IN (SELECT v.id FROM file_versions v
                     WHERE v.file_id = (SELECT f.id FROM files f WHERE f.item_id = ${param}))
-                  AND vr.from_version_id IN (SELECT v.id FROM file_versions v
-                    WHERE v.file_id = (SELECT f.id FROM files f WHERE f.item_id = i.id)))"
+                  AND vr.from_version_id = (SELECT v.id FROM file_versions v
+                    WHERE v.file_id = (SELECT f.id FROM files f WHERE f.item_id = i.id LIMIT 1)
+                    ORDER BY v.seq DESC LIMIT 1))"
         ));
         param += 1;
     }
