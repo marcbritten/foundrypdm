@@ -57,4 +57,7 @@ pub struct AppState {
     /// never sort before a cursor a consumer already holds (see `releases` and
     /// `pdm_db::list_release_feed`). Read once at start.
     pub feed_hold_back_secs: i64,
+    /// The release message settings (`PDM_RELEASE_MESSAGES_*`), read once at start. The routes use
+    /// `allow_http` to check an endpoint URL (see `release_messages`).
+    pub release_messages: pdm_erp::Settings,
 }

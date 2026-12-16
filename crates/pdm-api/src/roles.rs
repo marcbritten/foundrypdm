@@ -162,6 +162,16 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("DELETE", "/service-accounts/{service_account_id}", Admin),
     ("POST", "/service-accounts/{service_account_id}/tokens", Admin),
     ("DELETE", "/service-accounts/{service_account_id}/tokens/{token_id}", Admin),
+    // Release messages (issue #156 part 2): an org admin registers the endpoints that get signed
+    // release messages, and reads and retries the deliveries. The handlers check the admin role too.
+    ("GET", "/release-messages/endpoints", Admin),
+    ("POST", "/release-messages/endpoints", Admin),
+    ("PATCH", "/release-messages/endpoints/{endpoint_id}", Admin),
+    ("DELETE", "/release-messages/endpoints/{endpoint_id}", Admin),
+    ("POST", "/release-messages/endpoints/{endpoint_id}/secret", Admin),
+    ("POST", "/release-messages/endpoints/{endpoint_id}/test", Admin),
+    ("GET", "/release-messages/deliveries", Admin),
+    ("POST", "/release-messages/deliveries/{delivery_id}/retry", Admin),
     // Shop and manufacturing data.
     ("POST", "/machines", Editor),
     ("POST", "/tools", Editor),

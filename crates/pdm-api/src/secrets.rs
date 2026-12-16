@@ -187,6 +187,8 @@ pub enum Purpose {
     MailOAuthAccessToken,
     /// The result of a mail connect flow, held until the admin's browser collects it.
     MailOAuthFlowResult,
+    /// The signing secret of a release message endpoint.
+    ReleaseEndpointSecret,
 }
 
 impl Purpose {
@@ -199,6 +201,7 @@ impl Purpose {
             Self::MailOAuthRefreshToken => "mail.oauth_refresh_token",
             Self::MailOAuthAccessToken => "mail.oauth_access_token",
             Self::MailOAuthFlowResult => "mail.oauth_flow_result",
+            Self::ReleaseEndpointSecret => "release_messages.endpoint_secret",
         }
     }
 }
@@ -549,6 +552,7 @@ mod tests {
         assert_eq!(Purpose::MailOAuthRefreshToken.label(), "mail.oauth_refresh_token");
         assert_eq!(Purpose::MailOAuthAccessToken.label(), "mail.oauth_access_token");
         assert_eq!(Purpose::MailOAuthFlowResult.label(), "mail.oauth_flow_result");
+        assert_eq!(Purpose::ReleaseEndpointSecret.label(), "release_messages.endpoint_secret");
         let key = key_of(KEY_HEX);
         let stored = seal(&key, Purpose::MailOAuthRefreshToken, org_a(), SECRET).unwrap();
         assert_eq!(open(&key, Purpose::MailOAuthRefreshToken, org_a(), &stored).unwrap(), SECRET);

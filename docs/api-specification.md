@@ -19,7 +19,7 @@ Base URL in the dev image: `http://<host>:8080`.
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
   that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
   `events_stream`, `item_impact`, `item_paths`, `item_relink`, `laser_nests`, `lease_holders`,
-  `nc_programs`, `part_documents`, `preliminary_release`, `preview_model`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list. `tools` maps each bundled tool's API name (`cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`) to `{ enabled, installed }`: the Install switch from Settings › System and whether its files are on this host.
+  `nc_programs`, `part_documents`, `preliminary_release`, `preview_model`, `release_messages`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list. `tools` maps each bundled tool's API name (`cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`) to `{ enabled, installed }`: the Install switch from Settings › System and whether its files are on this host.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org, password_min_length }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -368,6 +368,131 @@ A token carries a space-separated list of scopes. `full` — what every user tok
 - `DELETE /service-accounts/{id}/tokens/{token_id}` → `{ ok: true }`. Org admin. Revokes one token; it stops working at once. `404` for an unknown or already revoked token. Audited as `service_account.token_deleted`.
 
 A scoped token downloads released files only: `GET /versions/{version_id}/blob` answers `404` unless the version is one a release of the organization released, so ids cannot be probed.
+
+### ERP release messages (`crates/pdm-api/src/release_messages.rs`, `crates/pdm-erp`)
+
+An org admin registers endpoints. The server sends a signed `POST` to each endpoint when a release is published, when a newer release supersedes a release, and when an item becomes obsolete. The feed stays the record. A receiver that misses a message reads `GET /releases` again. The message id is the outbox row id. It is also the idempotency key, so a receiver drops a message id that it has already seen.
+
+Message kinds:
+
+| Kind | Made when | `data` |
+|---|---|---|
+| `release.published` | A release is published. | `{ release_id, release }`: the revision id and the feed entry of the release. |
+| `release.superseded` | A newer release of the same kind supersedes an older release. | `{ release_id, superseded_by, release }`: the older revision id, the newer revision id and the feed entry of the older release. |
+| `item.obsoleted` | An item becomes obsolete. | `{ item_id, releases }`: the item id and all its releases, both kinds, oldest first. |
+
+- The `release` field is the feed entry of `GET /releases/{id}`. Its `state` is the state when the server dispatched the message.
+- A preliminary release supersedes only a preliminary release. A production release supersedes only a production release.
+- An item with no release gets no `item.obsoleted` message. An ERP sees releases only.
+- An endpoint gets only messages for changes made at or after the time the endpoint was added. For older releases, the endpoint reads the feed.
+- An endpoint that is off gets no new messages. Its waiting deliveries wait until the endpoint is on again.
+- The order of arrival is not guaranteed.
+- A change of the URL or a new secret applies to the deliveries that wait too. A change of the kinds applies to new messages only.
+
+Body. The server makes the body once for each outbox row, and it sends the same bytes on every try:
+
+```json
+{
+  "id": "6f1a9c2e-0b7d-4e35-8a61-2d9c4b7e1f08",
+  "type": "release.published",
+  "timestamp": "2026-12-15T09:30:00Z",
+  "data": {
+    "release_id": "b3d4e5f6-1a2b-4c3d-9e8f-7a6b5c4d3e2f",
+    "release": {
+      "id": "b3d4e5f6-1a2b-4c3d-9e8f-7a6b5c4d3e2f",
+      "item_id": "c4e5f6a7-2b3c-4d4e-8f9a-8b7c6d5e4f3a",
+      "part_number": "BE-000123",
+      "label": "A",
+      "kind": "production",
+      "state": "current",
+      "...": "..."
+    }
+  }
+}
+```
+
+The `...` marks the other feed fields, which the feed entry of `GET /releases/{id}` lists.
+
+The server sends no message for a release row that has no release in the organization. The message `id` is not the release `id`.
+
+Headers of each message:
+
+| Header | Value |
+|---|---|
+| `Content-Type` | `application/json` |
+| `User-Agent` | `FoundryPDM/<crate version>` |
+| `webhook-id` | The message id (the outbox row id). |
+| `webhook-timestamp` | The send time, in Unix seconds. |
+| `webhook-signature` | `v1,<base64 of HMAC-SHA256>`. |
+| `Idempotency-Key` | The message id (the outbox row id). |
+| `X-FoundryPDM-Kind` | The message kind, or `endpoint.test` for a test message. |
+| `X-FoundryPDM-Delivery` | The delivery id. |
+
+The signature follows the Standard Webhooks scheme (https://www.standardwebhooks.com). The secret has the form `whsec_` followed by the base64 of 32 random bytes. The HMAC key is the decoded base64 after the `whsec_` prefix. The signed content is `<webhook-id>.<webhook-timestamp>.<body>`. The server's unit test checks the example vector of the Standard Webhooks specification.
+
+Checking a message:
+
+1. Read `webhook-id`, `webhook-timestamp` and `webhook-signature`.
+2. Refuse the message when its time stamp is more than 5 minutes from your clock.
+3. Decode the secret after `whsec_` from standard base64. That is the HMAC key.
+4. Compute HMAC-SHA256 over `<webhook-id>.<webhook-timestamp>.<body>`, with the body as the raw bytes received. Encode the result in standard base64.
+5. Compare the result, in constant time, with each `v1,` value in `webhook-signature`. The header can hold several values, separated by spaces.
+6. If you have already processed the `webhook-id`, skip the message. Answer 2xx either way.
+
+This Python example (standard library only) does steps 2 to 5:
+
+```python
+import base64
+import hashlib
+import hmac
+import time
+
+
+def verify(secret, webhook_id, webhook_timestamp, webhook_signature, body):
+    """Return True when the message is current and signed. body is bytes."""
+    # Step 2: refuse a time stamp more than 5 minutes from the clock.
+    if abs(time.time() - int(webhook_timestamp)) > 300:
+        return False
+    # Step 3: the key is the decoded secret after the prefix.
+    key = base64.b64decode(secret.removeprefix("whsec_"))
+    # Step 4: sign the id, the time stamp and the raw body.
+    signed = webhook_id.encode() + b"." + webhook_timestamp.encode() + b"." + body
+    expected = base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
+    # Step 5: compare in constant time with each v1 value.
+    return any(
+        hmac.compare_digest(part[3:], expected)
+        for part in webhook_signature.split()
+        if part.startswith("v1,")
+    )
+```
+
+Retry rule:
+
+- A 2xx answer makes the delivery `delivered`.
+- No answer (a network error or a timeout), 408, 429 and 5xx answers are retried. When the tries reach the maximum, the delivery is `failed`.
+- Any other status is `failed` at once. That includes 1xx, 3xx and other 4xx answers.
+- The server does not follow a redirect. A 3xx answer is `failed` at once.
+- The server does not read the answer body. It keeps the HTTP status and the reason of the last try.
+- If the URL no longer passes the URL check, or the secret is not a valid `whsec_` value, the delivery is `failed` at once.
+- If the stored secret cannot be opened because no ready settings key opens it, the server retries the delivery, as it does for no answer.
+- The wait before each next try is 1 minute, then 2, 4, 8, 16 and 32 minutes, then 1 hour for each next wait. `PDM_RELEASE_MESSAGES_RETRY_SECS` sets the first wait (60 seconds by default). Each next wait is double the one before, up to 1 hour. `PDM_RELEASE_MESSAGES_MAX_ATTEMPTS` sets the number of tries (10 by default). With the defaults, the last try comes about 4 hours after the first.
+
+Routes. Every route is for org admins only, and every route is scoped to the admin's organization. A route that changes data is audited. The audit action follows each route.
+
+- `GET /release-messages/endpoints` → `{ endpoints }`. Org admin. Each endpoint has `id`, `url`, `kinds`, `enabled`, `secret_state`, `created_at` and `updated_at`. The secret is not in the answer. `secret_state` is `sealed` (the settings key opens the secret), `plain` (the secret is stored without a settings key) or `unreadable` (the secret is sealed, and no ready key opens it).
+- `POST /release-messages/endpoints` `{ url, kinds, enabled? }` → `{ endpoint, secret }`. Org admin. The URL must be an absolute `https://` URL with a host, at most 2048 characters. It may use `http://` only when `PDM_RELEASE_MESSAGES_ALLOW_HTTP` is on. It must not hold a user name or a password. `kinds` lists at least one of `release.published`, `release.superseded` and `item.obsoleted`. `enabled` defaults to `true`. A URL that fails a rule answers 400, and the error text gives the reason. A missing or unknown kind answers 400. The secret is in the answer once. With `PDM_SETTINGS_KEY_REQUIRED` on and no settings key set, the request answers 409 `settings_key_not_set`. If the settings key file is broken, it answers 409 `settings_key_broken`. Audited as `release_endpoint.created`.
+- `PATCH /release-messages/endpoints/{endpoint_id}` `{ url?, kinds?, enabled? }` → `{ endpoint }`. Org admin. Each field is optional, and each value follows the rules of the POST. A body with no field answers 400 "nothing to change". `404` for an unknown endpoint. Audited as `release_endpoint.updated`.
+- `DELETE /release-messages/endpoints/{endpoint_id}` → `{ ok: true }`. Org admin. Deletes the endpoint and, with it, its deliveries. `404` for an unknown endpoint. Audited as `release_endpoint.deleted`.
+- `POST /release-messages/endpoints/{endpoint_id}/secret` → `{ endpoint, secret }`. Org admin. Makes a new secret, shown once. The old secret stops working at once. `404` for an unknown endpoint. It follows the same settings key rules as the POST. Audited as `release_endpoint.secret_changed`.
+- `POST /release-messages/endpoints/{endpoint_id}/test` → `{ delivered, status, error }`. Org admin. Sends one `endpoint.test` message at once. `404` for an unknown endpoint. `status` is the HTTP status, or `null` when there was no answer. `error` gives the reason the message did not deliver. The server stores no delivery for the test. Each test has a new `webhook-id`. The test works for an endpoint that is off. With a stored secret that cannot be read, it answers 409 `settings_secret_unreadable`. Audited as `release_endpoint.tested`.
+- `GET /release-messages/deliveries?endpoint_id=&status=&limit=` → `{ deliveries }`. Org admin. `status` is `pending`, `delivered` or `failed`. `limit` defaults to 50 and is kept between 1 and 200. An unknown `endpoint_id` answers 404. Another `status` answers 400. The list is newest first. Each delivery has `id`, `outbox_id`, `endpoint_id`, `kind`, `status`, `attempts`, `next_try_at`, `last_status`, `last_error`, `created_at`, `updated_at` and `delivered_at`. The body is not in the answer. This route is not audited.
+- `POST /release-messages/deliveries/{delivery_id}/retry` → `{ delivery }`. Org admin. `404` for an unknown delivery. Only a `failed` delivery can be retried. Any other delivery answers 409 `delivery_not_failed`. The retry sets `attempts` to 0 and sends the message again with the same `webhook-id`. Audited as `release_delivery.retried`.
+
+A service-account token gets `403` on every route here. A user below the admin role gets `403` on every route here.
+
+The audit rows keep the endpoint URL without its query and fragment, because every member can read the audit log. The answers to the admin give the whole URL.
+
+`GET /capabilities` lists `release_messages`.
 
 ### Files / versions
 - `PUT /blobs` — raw body → `{ blob: { sha256, size_bytes, ... } }` (content-addressed, org-scoped).

@@ -2355,6 +2355,9 @@ function feedIcon(action){
     "user.created":"ic-settings", "user.login":"ic-settings", "user.token_created":"ic-settings",
     "service_account.created":"ic-settings", "service_account.deleted":"ic-settings",
     "service_account.token_created":"ic-settings", "service_account.token_deleted":"ic-settings",
+    "release_endpoint.created":"ic-settings", "release_endpoint.updated":"ic-settings",
+    "release_endpoint.deleted":"ic-settings", "release_endpoint.secret_changed":"ic-settings",
+    "release_endpoint.tested":"ic-settings", "release_delivery.retried":"ic-settings",
     "item.created":"ic-plus", "item.updated":"ic-plus", "item.archived":"ic-warning",
     "item.unarchived":"ic-warning", "item.deleted":"ic-warning",
     "item.property_set":"ic-plus", "item.property_deleted":"ic-warning",
@@ -2412,6 +2415,12 @@ const EVENT_LABELS = {
   "service_account.deleted":"deleted the service account {t}",
   "service_account.token_created":"created a token for the service account {t}",
   "service_account.token_deleted":"revoked a token of the service account {t}",
+  "release_endpoint.created":"added a release message endpoint",
+  "release_endpoint.updated":"changed a release message endpoint",
+  "release_endpoint.deleted":"deleted a release message endpoint",
+  "release_endpoint.secret_changed":"made a new secret for a release message endpoint",
+  "release_endpoint.tested":"sent a test message to a release message endpoint",
+  "release_delivery.retried":"queued a release message again",
   "version.convert_solidcraft":"queued a design conversion of {t}",
   "version.regenerate_preview":"queued a new preview of {t}",
   "version.export_model":"queued a 3D model export of {t}",
@@ -8612,6 +8621,158 @@ function scimCardHTML(st){
     (uncovered.length ? "<table><thead><tr><th>Name</th><th>Email</th></tr></thead><tbody>" + covRows + "</tbody></table>" : none) +
     "</div>";
 }
+// Release messages: the endpoints that get the signed release messages, and the last deliveries.
+// The request fails quietly, and the section then stays hidden. Server text goes through esc().
+async function releaseMessagesLoad(){
+  try {
+    const [e, d] = await Promise.all([
+      api("GET", "/release-messages/endpoints"),
+      api("GET", "/release-messages/deliveries?limit=20")
+    ]);
+    return { endpoints: (e && e.endpoints) || [], deliveries: (d && d.deliveries) || [] };
+  } catch(_){ return null; }
+}
+function rmKindName(kind){
+  switch (kind){
+    case "release.published": return "Release published";
+    case "release.superseded": return "Release superseded";
+    case "item.obsoleted": return "Item obsolete";
+    default: return esc(kind);
+  }
+}
+function rmSecretName(state){
+  switch (state){
+    case "sealed": return "Sealed";
+    case "plain": return "Not sealed";
+    case "unreadable": return "Cannot be read";
+    default: return esc(state);
+  }
+}
+function rmStatusName(status){
+  switch (status){
+    case "pending": return "Waiting";
+    case "delivered": return "Delivered";
+    case "failed": return "Failed";
+    default: return esc(status);
+  }
+}
+// The URL of the endpoint with this id, or the first 8 characters of the id when it is not listed.
+function rmEndpointUrl(rm, id){
+  const ep = (rm.endpoints || []).find(e => e.id === id);
+  return esc(ep ? ep.url : String(id || "").slice(0, 8));
+}
+// The "Release messages" card on the admin page. It is "" when the load failed.
+function releaseMessagesHTML(rm){
+  if (!rm) return "";
+  const eps = rm.endpoints || [], dels = rm.deliveries || [];
+  const epRows = eps.map(ep =>
+    "<tr><td>" + esc(ep.url) + "</td>" +
+    "<td>" + (ep.kinds || []).map(rmKindName).join(", ") + "</td>" +
+    "<td>" + (ep.enabled ? "On" : "Off") + "</td>" +
+    "<td>" + rmSecretName(ep.secret_state) + "</td>" +
+    "<td style='white-space:nowrap'>" +
+    "<button class='small' data-rm-toggle='" + esc(ep.id) + "'>" + (ep.enabled ? "Turn off" : "Turn on") + "</button> " +
+    "<button class='small' data-rm-secret='" + esc(ep.id) + "'>New secret</button> " +
+    "<button class='small' data-rm-test='" + esc(ep.id) + "'>Send test message</button> " +
+    "<button class='small danger' data-rm-del='" + esc(ep.id) + "'>Delete endpoint</button>" +
+    "</td></tr>").join("");
+  const delRows = dels.map(d =>
+    "<tr><td class='muted'>" + fmtDate(d.created_at) + "</td>" +
+    "<td>" + rmEndpointUrl(rm, d.endpoint_id) + "</td>" +
+    "<td>" + rmKindName(d.kind) + "</td>" +
+    "<td>" + rmStatusName(d.status) + "</td>" +
+    "<td>" + esc(d.attempts) + "</td>" +
+    "<td>" + esc(d.last_error) + "</td>" +
+    "<td>" + (d.status === "failed" ? "<button class='small' data-rm-retry='" + esc(d.id) + "'>Try again</button>" : "") +
+    "</td></tr>").join("");
+  return "<h2 class='sec'>Release messages</h2>" +
+    "<div class='card'>" +
+    "<p class='dim'>The server sends a signed message to each endpoint when a release is published, when a newer release supersedes a release, and when an item becomes obsolete.</p>" +
+    "<div class='row'><button id='rm-add' class='small'><svg class='icon'><use href='#ic-plus'/></svg> Add endpoint</button></div>" +
+    (eps.length ? "<table><thead><tr><th>URL</th><th>Message kinds</th><th>Status</th><th>Secret</th><th></th></tr></thead><tbody>" + epRows + "</tbody></table>" : "<p class='dim'>No endpoints</p>") +
+    "<p style='margin-top:14px'><b>Last deliveries</b></p>" +
+    (dels.length ? "<table><thead><tr><th>Time</th><th>Endpoint</th><th>Message kind</th><th>Status</th><th>Tries</th><th>Last error</th><th></th></tr></thead><tbody>" + delRows + "</tbody></table>" : "<p class='dim'>No deliveries</p>") +
+    "</div>";
+}
+// Shows a new endpoint secret once. The dialog stays until the admin closes it.
+function releaseSecretDialog(secret){
+  return openModal("Endpoint secret", [
+    { id:"sec", label:"Copy this secret now. The portal shows it only once. The endpoint uses it to check each message.", type:"textarea", value: secret }
+  ], "Close");
+}
+// Wires the buttons of the Release messages card. Does nothing when the load failed.
+function wireReleaseMessages(v, rm){
+  if (!rm) return;
+  const find = id => (rm.endpoints || []).find(e => e.id === id);
+  const run = async (failText, fn) => {
+    try { await fn(); } catch(e){ toast(failText + e.message, "err"); }
+  };
+  const addBtn = v.querySelectorAll("#rm-add")[0];
+  if (addBtn) addBtn.onclick = async () => {
+    const d = await openModal("Add endpoint", [
+      { id:"url", label:"URL", placeholder:"https://erp.example.com/pdm-messages", required:true },
+      { id:"k_pub", label:"Release published", type:"select", value:"yes",
+        options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
+      { id:"k_sup", label:"Release superseded", type:"select", value:"yes",
+        options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
+      { id:"k_obs", label:"Item obsolete", type:"select", value:"yes",
+        options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] }
+    ], { label:"Add endpoint", busyLabel:"Adding…", onSubmit: async f => {
+      const kinds = [];
+      if (f.k_pub === "yes") kinds.push("release.published");
+      if (f.k_sup === "yes") kinds.push("release.superseded");
+      if (f.k_obs === "yes") kinds.push("item.obsoleted");
+      if (!kinds.length) throw new Error("Choose at least one message kind.");
+      return api("POST", "/release-messages/endpoints", { url: f.url, kinds });
+    } });
+    if (!d) return;
+    toast("Endpoint added", "ok");
+    render(false);
+    await releaseSecretDialog(d.secret);
+  };
+  v.querySelectorAll("[data-rm-toggle]").forEach(b => b.addEventListener("click", () => {
+    const ep = find(b.dataset.rmToggle); if (!ep) return;
+    run("Could not change the endpoint: ", async () => {
+      await api("PATCH", "/release-messages/endpoints/" + ep.id, { enabled: !ep.enabled });
+      toast(ep.enabled ? "Endpoint turned off" : "Endpoint turned on", "ok");
+      render(false);
+    });
+  }));
+  v.querySelectorAll("[data-rm-secret]").forEach(b => b.addEventListener("click", () => {
+    const ep = find(b.dataset.rmSecret); if (!ep) return;
+    run("Could not make a new secret: ", async () => {
+      if (!confirm("Make a new secret for " + ep.url + "? The old secret stops working at once.")) return;
+      const d = await api("POST", "/release-messages/endpoints/" + ep.id + "/secret");
+      toast("New secret made", "ok");
+      render(false);
+      await releaseSecretDialog(d.secret);
+    });
+  }));
+  v.querySelectorAll("[data-rm-test]").forEach(b => b.addEventListener("click", () => {
+    const ep = find(b.dataset.rmTest); if (!ep) return;
+    run("Could not send the test message: ", async () => {
+      const d = await api("POST", "/release-messages/endpoints/" + ep.id + "/test");
+      if (d.delivered) toast("Test message delivered", "ok");
+      else toast("Test message not delivered: " + (d.status ? "HTTP " + d.status : d.error), "err");
+    });
+  }));
+  v.querySelectorAll("[data-rm-del]").forEach(b => b.addEventListener("click", () => {
+    const ep = find(b.dataset.rmDel); if (!ep) return;
+    run("Could not delete the endpoint: ", async () => {
+      if (!confirm("Delete the endpoint " + ep.url + "? Its deliveries are deleted too.")) return;
+      await api("DELETE", "/release-messages/endpoints/" + ep.id);
+      toast("Endpoint deleted", "ok");
+      render(false);
+    });
+  }));
+  v.querySelectorAll("[data-rm-retry]").forEach(b => b.addEventListener("click", () => {
+    run("Could not queue the delivery again: ", async () => {
+      await api("POST", "/release-messages/deliveries/" + b.dataset.rmRetry + "/retry");
+      toast("Delivery queued again", "ok");
+      render(false);
+    });
+  }));
+}
 async function viewAdmin(v){
   if (!isRole("admin")){
     v.innerHTML = "<div class='card' style='max-width:560px'><h2>Administration</h2>" +
@@ -8619,13 +8780,14 @@ async function viewAdmin(v){
       "<b>" + esc(myName()) + "</b> with role <b>" + esc(ME && ME.user ? ME.user.role : "?") + "</b>.</p></div>";
     return;
   }
-  const [us, aud, vs, mail, , scim] = await Promise.all([
+  const [us, aud, vs, mail, , scim, rm] = await Promise.all([
     api("GET", "/users"),
     api("GET", "/audit?limit=100").catch(() => ({ events: [] })),
     api("GET", "/version").catch(() => ({})),
     api("GET", "/settings/mail").catch(() => null),
     ssoLoadConfig(),
-    scimLoadStatus()
+    scimLoadStatus(),
+    releaseMessagesLoad()
   ]);
   USERS = us.users || [];
   UMAP = {};
@@ -8643,6 +8805,7 @@ async function viewAdmin(v){
     themePickerHTML() + "</div>" +
     "<h2 class='sec'>Users</h2>" + usersTable(us.users || [], SSO_ON) +
     scimCardHTML(scim) +
+    releaseMessagesHTML(rm) +
     "<h2 class='sec'>Audit log</h2>" +
     "<div style='max-height:420px;overflow:auto'>" + auditTable(aud.events || []) + "</div>" +
     "<h2 class='sec'>My client settings (JSON)</h2>" +
@@ -8657,6 +8820,7 @@ async function viewAdmin(v){
   if ($("inv-setup")) $("inv-setup").onclick = e => { e.preventDefault(); go("settings"); };
   $("syslink").onclick = () => go("system");
   wireThemePicker(v);
+  wireReleaseMessages(v, rm);
   v.querySelectorAll("[data-tok]").forEach(b => b.addEventListener("click", () => giveToken(UMAP[b.dataset.tok])));
   v.querySelectorAll("[data-pw]").forEach(b => b.addEventListener("click", () => resetPassword(UMAP[b.dataset.pw])));
   v.querySelectorAll("[data-link]").forEach(b => b.addEventListener("click", () => passwordLink(UMAP[b.dataset.link])));

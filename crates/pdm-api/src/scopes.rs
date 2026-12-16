@@ -164,4 +164,20 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn release_message_routes_are_closed_to_scoped_tokens() {
+        for (method, path) in [
+            ("GET", "/release-messages/endpoints"),
+            ("POST", "/release-messages/endpoints"),
+            ("PATCH", "/release-messages/endpoints/{endpoint_id}"),
+            ("DELETE", "/release-messages/endpoints/{endpoint_id}"),
+            ("POST", "/release-messages/endpoints/{endpoint_id}/secret"),
+            ("POST", "/release-messages/endpoints/{endpoint_id}/test"),
+            ("GET", "/release-messages/deliveries"),
+            ("POST", "/release-messages/deliveries/{delivery_id}/retry"),
+        ] {
+            assert_eq!(required(method, path), None, "{method} {path}");
+        }
+    }
 }

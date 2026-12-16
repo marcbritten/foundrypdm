@@ -119,7 +119,7 @@ async function adminHTML(status){
     return els.get(id);
   };
   const v = { innerHTML: "", querySelectorAll: () => [] };
-  const ctx = loadFunctions(["esc", "viewAdmin", "scimLoadStatus", "scimCardHTML"], {
+  const ctx = loadFunctions(["esc", "viewAdmin", "scimLoadStatus", "scimCardHTML", "releaseMessagesLoad", "releaseMessagesHTML", "wireReleaseMessages", "rmKindName", "rmSecretName", "rmStatusName", "rmEndpointUrl"], {
     $, v, isRole: () => true, myName: () => "Admin", ME: { user: { role: "admin" } },
     SSO_ON: false, USERS: [], UMAP: {}, ssoLoadConfig: async () => null,
     usersTable: () => "", auditTable: () => "", themePickerHTML: () => "", wireThemePicker: () => {},

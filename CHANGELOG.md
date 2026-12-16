@@ -5,6 +5,7 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Added
+- **ERP link: signed release messages** (issue #156, part 2). Migration 0067 adds `release_message_endpoints` and `release_message_deliveries`. An org admin registers an endpoint under `/release-messages/`. The server sends a signed POST to each endpoint for each release row of the integration outbox that matches the endpoint kinds: `release.published`, `release.superseded` and `item.obsoleted`. The outbox row id is the message id and the idempotency key, and each row makes one message. The signature follows the Standard Webhooks scheme. A delivery that gets no answer, or a 408, 429 or 5xx answer, retries with a doubling wait, 10 tries by default. The admin routes are listed in `docs/api-specification.md`. The Administration page of the portal has a Release messages section. Four settings control the worker: `PDM_RELEASE_MESSAGES_POLL_SECS`, `PDM_RELEASE_MESSAGES_RETRY_SECS`, `PDM_RELEASE_MESSAGES_MAX_ATTEMPTS` and `PDM_RELEASE_MESSAGES_ALLOW_HTTP`. The capability `release_messages` is listed by `GET /capabilities`.
 - **Where-used: the impact view and the re-link** (issue #184). Before a rename, a move or a new
   version, `GET /items/{id}/impact?op=rename|move|revise` shows what the item affects: the assemblies
   and drawings that use it (each with the version it pins, its kind, its occurrences, and whether the

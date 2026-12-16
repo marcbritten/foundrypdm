@@ -2466,6 +2466,7 @@ dependencies = [
  "openidconnect",
  "pdm-core",
  "pdm-db",
+ "pdm-erp",
  "pdm-nesting",
  "pdm-storage",
  "pdm-update",
@@ -2544,12 +2545,19 @@ dependencies = [
 name = "pdm-erp"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "futures",
+ "hmac 0.12.1",
  "pdm-core",
  "pdm-db",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "uuid",
 ]
@@ -2580,8 +2588,10 @@ name = "pdm-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "clap",
  "hex",
+ "hmac 0.12.1",
  "pdm-api",
  "pdm-core",
  "pdm-db",

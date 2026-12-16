@@ -14,6 +14,7 @@ use crate::auth::{Authed, require_user};
 use crate::design_link;
 use crate::error::AppError;
 use crate::oidc_routes;
+use crate::release_messages;
 use crate::releases;
 use crate::state::AppState;
 
@@ -462,6 +463,7 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "preliminary_release",
         "preview_model",
         "property_delete",
+        "release_messages",
         "unresolved_references",
         "version_references",
     ];
@@ -12299,6 +12301,31 @@ pub fn api_router() -> Router<AppState> {
             "/service-accounts/{service_account_id}/tokens/{token_id}",
             delete(releases::delete_service_token),
         )
+        // Release messages (issue #156 part 2): the admin endpoints and deliveries.
+        .route(
+            "/release-messages/endpoints",
+            get(release_messages::list_endpoints).post(release_messages::create_endpoint),
+        )
+        .route(
+            "/release-messages/endpoints/{endpoint_id}",
+            patch(release_messages::update_endpoint).delete(release_messages::delete_endpoint),
+        )
+        .route(
+            "/release-messages/endpoints/{endpoint_id}/secret",
+            post(release_messages::new_endpoint_secret),
+        )
+        .route(
+            "/release-messages/endpoints/{endpoint_id}/test",
+            post(release_messages::test_endpoint),
+        )
+        .route(
+            "/release-messages/deliveries",
+            get(release_messages::list_deliveries),
+        )
+        .route(
+            "/release-messages/deliveries/{delivery_id}/retry",
+            post(release_messages::retry_delivery),
+        )
         .route("/users/{user_id}/kind", put(set_user_kind_handler))
         .route("/users/{user_id}/sign-in", put(set_sign_in_handler))
         .route("/users/{user_id}/sso-link", delete(remove_sso_link_handler))
@@ -12568,6 +12595,13 @@ mod tests {
     fn capability_features_lists_version_references() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"version_references"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_release_messages() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"release_messages"));
         }
     }
 
