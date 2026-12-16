@@ -161,10 +161,39 @@ key is missing.
    sudo bash /opt/foundrypdm/install.sh foundrypdm-host-<new release name>.tar.gz
    ```
 
+   Write down the dump name that `backup.sh` prints, for example `pdm-<UTC time>.dump`. Keep the
+   old release file.
+
 3. Open `https://<PDM_HOSTNAME>/version`. Check that it shows the new build.
 
-**To roll back, restore the backup from before the upgrade.** Do not only install the old release.
-The database changes go forward only. DEPLOY.md, "Upgrading", says why.
+### To roll back
+
+**Caution.** Do not restore before you install the old release. `restore.sh` starts the installed
+server, and a newer server updates the restored database again. Name the dump when you run
+`restore.sh`. With no dump named, `restore.sh` takes the newest dump, which can be from after the
+upgrade.
+
+1. Install the old release. Unpack it, then run `install.sh` with its release file:
+
+   ```
+   sudo tar -xzf foundrypdm-host-<old release name>.tar.gz -C / opt/foundrypdm
+   sudo bash /opt/foundrypdm/install.sh foundrypdm-host-<old release name>.tar.gz
+   ```
+
+   The old server starts on the newer database. It does not check the database version.
+
+2. At once, restore the dump from before the upgrade. Name the dump that you wrote down, and add
+   `--replace`:
+
+   ```
+   sudo bash /opt/foundrypdm/restore.sh /var/backups/foundrypdm /var/backups/foundrypdm/db/pdm-<time>.dump --replace
+   ```
+
+3. Open `https://<PDM_HOSTNAME>/version`. Check that it shows the old build.
+
+Changes made after the upgrade are lost. The `pre-restore-<time>.dump` in `db/` holds them, with
+the newer schema. `backup.sh` does not prune `pre-restore` dumps, so delete one when you do not
+need it.
 
 ## Day to day
 

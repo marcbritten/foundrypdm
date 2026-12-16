@@ -12,8 +12,9 @@
 #   - makes the pdm system user, the database and its user;
 #   - puts the programs and files at the image's own paths, and the settings in /etc/foundrypdm;
 #   - installs the server and backup units, starts the server and waits until it answers.
-# A release that is older than the database is not refused here. The server refuses to start
-# instead (DEPLOY.md, "Upgrading").
+# A release that is older than the database is not refused here. The server does not check the
+# database version either, so a roll back must restore the backup from before the upgrade
+# (INSTALL.md, "Upgrading").
 set -Eeuo pipefail
 umask 022
 E=/etc/foundrypdm

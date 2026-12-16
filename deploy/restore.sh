@@ -7,8 +7,8 @@
 #   --replace        needed when this server already holds users or files. A dump of what is
 #                    here now is made first (db/pre-restore-<UTC time>.dump in the backup folder).
 #
-# The image (or the host install's release) should be the one that made the backup, or newer: the
-# server updates an older database when it starts, but doesn't know a newer one (DEPLOY.md,
+# The image (or the host install's release) should be the one that made the backup, or newer. The
+# server updates an older database when it starts. It does not check a newer one (DEPLOY.md,
 # "Upgrading").
 #
 # Like backup.sh, it serves both Docker (a .env beside it) and a host install
