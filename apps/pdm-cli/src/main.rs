@@ -7,6 +7,7 @@
 //!   pdm-cli set-sign-in --org acme --email a@acme.com --method password|sso
 //!   pdm-cli create-token --org acme --user a@acme.com
 //!   pdm-cli host-admin grant --email a@acme.com [--org acme]   (also: revoke, list)
+//!   pdm-cli vault-check [FOLDER] [--json]   (validate an admin-provided vault folder)
 //!   pdm-cli update check [--json]
 //!   pdm-cli update apply [--yes]
 //!   pdm-cli vault scan <vault-dir> [--json]
@@ -18,6 +19,7 @@
 //! `update` talks to the Gitea instead (PDM_UPDATE_TOKEN; see the module docs
 //! in `update.rs` for its exit codes). `vault scan` reads a directory only; the other vault
 //! commands need the database (and `vault export` the blob store, see `vault.rs`).
+//! `vault-check` works on a folder alone, with no database.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -115,6 +117,16 @@ enum Command {
     Vault {
         #[command(subcommand)]
         cmd: vault::VaultCmd,
+    },
+    /// Validate a vault folder before the server uses it: permissions, writes, interprocess
+    /// locking, atomic replacement and cloud-sync compatibility. Exits non-zero when a check
+    /// fails. The folder defaults to PDM_STORAGE_LOCAL.
+    VaultCheck {
+        /// The folder to check (default: PDM_STORAGE_LOCAL)
+        path: Option<String>,
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -214,6 +226,32 @@ async fn main() -> ExitCode {
             };
             return vault::run_db(cmd.clone(), &pool).await;
         }
+        Command::VaultCheck { path, json } => {
+            let dir = path
+                .clone()
+                .or_else(|| std::env::var("PDM_STORAGE_LOCAL").ok());
+            let Some(dir) = dir else {
+                eprintln!("error: no folder given and PDM_STORAGE_LOCAL is not set");
+                return ExitCode::FAILURE;
+            };
+            let report = pdm_storage::vault_check::validate_vault_dir(std::path::Path::new(&dir));
+            if *json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(text) => println!("{text}"),
+                    Err(e) => {
+                        eprintln!("error: cannot serialise the report: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                print_vault_report(&report);
+            }
+            if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         _ => {
             let url = database_url(&cli);
             let pool = match PgPoolOptions::new().max_connections(5).connect(&url).await {
@@ -242,6 +280,26 @@ fn password_settings() -> pdm_core::PasswordSettings {
         warn!("{warning}");
     }
     settings
+}
+
+/// The human-readable vault-check report: one line per check, then the summary.
+fn print_vault_report(report: &pdm_storage::vault_check::VaultReport) {
+    use pdm_storage::vault_check::CheckStatus;
+    let mark = |status: CheckStatus| match status {
+        CheckStatus::Pass => "ok  ",
+        CheckStatus::Warn => "WARN",
+        CheckStatus::Fail => "FAIL",
+    };
+    println!("vault folder: {}", report.path);
+    for check in &report.checks {
+        println!(
+            "  [{}] {:<15} {}",
+            mark(check.status),
+            check.name,
+            check.detail
+        );
+    }
+    println!("{}", report.summary());
 }
 
 async fn run_db_command(command: &Command, pool: &sqlx::PgPool) -> Result<(), pdm_core::PdmError> {
@@ -332,6 +390,13 @@ async fn run_db_command(command: &Command, pool: &sqlx::PgPool) -> Result<(), pd
                 }
             }
         },
+
+        Command::VaultCheck { .. } => {
+            // Handled in `main` before the database is opened; never reaches here.
+            return Err(pdm_core::PdmError::Internal(
+                "vault-check does not use the database".into(),
+            ));
+        }
 
         Command::SetPassword {
             org,

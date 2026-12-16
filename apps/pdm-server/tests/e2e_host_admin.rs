@@ -11,7 +11,8 @@
 //!
 //! Run against a disposable server, never one people use: it creates users and grants and
 //! revokes host admin. It switches the server-wide GPU policy and Dutchman channel and puts
-//! them back.
+//! them back. It also re-runs the vault folder check (a local-storage server only), which
+//! writes and removes probe files of its own.
 
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
@@ -394,4 +395,70 @@ async fn e2e_host_admin_grant_and_revoke() {
     } else {
         eprintln!("{active} host admins on this server; last-one check skipped");
     }
+}
+
+/// The vault folder check (roadmap #81): the System info carries the folder and its start
+/// report, a host admin can re-run the check, and an org admin cannot run it. Only meaningful
+/// on a server with local storage; an S3/MinIO server skips the folder parts.
+#[tokio::test]
+#[ignore]
+async fn e2e_vault_folder_check() {
+    if !enabled() {
+        return;
+    }
+    let c = client();
+    let host = admin_token();
+
+    let (s, v) = send(&c, Method::GET, "/system-info", &host, None).await;
+    assert_eq!(s, StatusCode::OK, "GET /system-info");
+    assert_eq!(v["host_details"], json!(true));
+    let kind = v["storage"]["kind"].as_str().unwrap_or_default();
+    if kind != "local" {
+        eprintln!("storage is '{kind}'; the vault folder check applies to local storage only");
+        // The endpoint still answers an org admin with a forbidden error below.
+    } else {
+        let path = v["storage"]["local_path"]
+            .as_str()
+            .expect("local_path for local storage")
+            .to_string();
+        assert!(!path.is_empty());
+        // The start check ran and left its report.
+        let report = &v["storage"]["vault_check"];
+        assert!(!report.is_null(), "the start check left a report");
+        assert_eq!(report["path"], json!(path));
+        let checks = report["checks"].as_array().expect("checks");
+        assert_eq!(checks.len(), 6, "one result per check");
+        for name in [
+            "permissions",
+            "writes",
+            "atomic_replace",
+            "locking",
+            "filesystem",
+            "sync_compat",
+        ] {
+            assert!(
+                checks.iter().any(|c| c["name"] == json!(name)),
+                "missing check {name}"
+            );
+        }
+        // A disposable server's folder is a fresh local dir: everything passes.
+        assert_eq!(report["ok"], json!(true), "report: {report}");
+
+        // A host admin can re-run it; the answer is the report itself.
+        let (s, v) = send(&c, Method::POST, "/host/vault-check", &host, None).await;
+        assert_eq!(s, StatusCode::OK, "POST /host/vault-check: {v}");
+        assert_eq!(v["path"], json!(path));
+        assert_eq!(v["ok"], json!(true));
+        // The re-check replaced the stored report.
+        let (s, v2) = send(&c, Method::GET, "/system-info", &host, None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v2["storage"]["vault_check"]["path"], json!(path));
+        assert_eq!(v2["storage"]["vault_check"]["ok"], json!(true));
+    }
+
+    // An org admin cannot run the check.
+    let key = uuid::Uuid::new_v4().simple().to_string();
+    let (_, org_admin) = user_with_role(&c, &key, "admin").await;
+    let (s, _) = send(&c, Method::POST, "/host/vault-check", &org_admin, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "org admin: {s}");
 }

@@ -45,7 +45,13 @@ const answers = {
     host_details:true, pdm:{ version:"9.9.9", build:"T-1", update_available:true, latest:"9.9.10", releases_url:"https://updates.example/rel" },
     solidcraft_cli:{ present:true, version:"cli 1.2.3", path:"/opt/bin/cad-cli" },
     gpu:{ policy:"auto", survey:{ lands_on:"Test adapter", backends:["vulkan"] } },
-    postgres:{ version:"PostgreSQL 16", ok:true }, storage:{ kind:"local" }, uptime_seconds:90,
+    postgres:{ version:"PostgreSQL 16", ok:true },
+    storage:{ kind:"local", local_path:"/var/lib/pdm/blobs",
+      vault_check:{ path:"/var/lib/pdm/blobs", ok:false, checks:[
+        { name:"permissions", status:"pass", detail:"the folder exists and can be listed" },
+        { name:"writes", status:"fail", detail:"writing a probe file failed: read-only file system" },
+        { name:"sync_compat", status:"warn", detail:"2 cloud-sync trace(s) among 40 entries" } ] } },
+    uptime_seconds:90,
     counts:{ organizations:4, users:12, ...own },
   },
 };
@@ -82,7 +88,7 @@ function toolAnswers(kind, locked){
 async function renderSystem(kind, meHost, locked){
   const v = { innerHTML:"" }, els = {}, calls = [];
   const tools = toolAnswers(kind, locked);
-  const ctx = loadFunctions(["viewSystem", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime"], {
+  const ctx = loadFunctions(["viewSystem", "vaultCheckLine", "vaultCheckDetails", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime"], {
     ME:{ host_admin:meHost === undefined ? kind === "host" : meHost, user:{ role:"admin", active:true } }, esc, toast(){},
     confirm: () => true,
     $:id => (els[id] = els[id] || {}),
@@ -135,7 +141,11 @@ test("a host admin sees everything and no 'can see' notes", async () => {
                        "/opt/bin/dm", "Test adapter", "GitHub latest", "<a href='https://updates.example/rel'",
                        "github.com/tangency-labs/solidcraft", "github.com/dutchman-cad/dutchman",
                        "github.com/storytold/pdfcraft", "github.com/storytold/cadcraft",
-                       "Reset to upstream", "Install now", "Remove installed files"])
+                       "Reset to upstream", "Install now", "Remove installed files",
+                       // The vault folder and its check (System › Infrastructure).
+                       "Vault folder", "/var/lib/pdm/blobs", "Vault check", "1 problem",
+                       "[FAIL] writes — writing a probe file failed: read-only file system",
+                       "[WARN] sync_compat", "Check vault folder"])
     assert.ok(html.includes(shown), "shows " + shown);
   assert.doesNotMatch(html, /Only a host admin can see/);
   // The Install switch, repository field and version menu of every tool.
@@ -154,6 +164,23 @@ test("a host admin sees everything and no 'can see' notes", async () => {
     5,
     "one warning per tool card"
   );
+});
+
+test("the vault check cell follows the report, and missing reports say so", async () => {
+  const ctx = loadFunctions(["vaultCheckLine", "vaultCheckDetails"], { esc });
+  assert.match(ctx.vaultCheckLine(null), /not run yet/);
+  assert.equal(ctx.vaultCheckDetails(null), "");
+  const ok = { ok:true, checks:[{ name:"writes", status:"pass", detail:"fine" }] };
+  assert.match(ctx.vaultCheckLine(ok), />OK</);
+  assert.equal(ctx.vaultCheckDetails(ok), "");
+  const bad = { ok:false, checks:[
+    { name:"writes", status:"fail", detail:"read-only file system" },
+    { name:"sync_compat", status:"warn", detail:"2 cloud-sync trace(s)" } ] };
+  assert.match(ctx.vaultCheckLine(bad), />1 problem</);
+  const detail = ctx.vaultCheckDetails(bad);
+  assert.match(detail, /\[FAIL\] writes — read-only file system/);
+  assert.match(detail, /\[WARN\] sync_compat — 2 cloud-sync trace\(s\)/);
+  assert.ok(!detail.includes("writes\", status"), "the report's own shape never leaks into the page");
 });
 
 test("the page follows the server's answer, not the browser's idea of the role", async () => {
@@ -193,7 +220,7 @@ test("an env opt-out keeps the saved Install state visible and blocks the downlo
   tools["/settings/cad-cli"] = Object.assign({}, tools["/settings/cad-cli"], {
     auto_update_env_off: true, update_env: "PDM_CLI_UPDATE",
   });
-  const ctx = loadFunctions(["viewSystem", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime"], {
+  const ctx = loadFunctions(["viewSystem", "vaultCheckLine", "vaultCheckDetails", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime"], {
     ME:{ host_admin:true, user:{ role:"admin", active:true } }, esc, toast(){},
     confirm: () => true,
     $:id => (els[id] = els[id] || {}),
@@ -256,7 +283,7 @@ test("the Install switch and the version menu PUT their field", async () => {
 test("a refused repo keeps the typed value and shows the error", async () => {
   const v = { innerHTML:"" }, els = {};
   let refused = false;
-  const ctx = loadFunctions(["viewSystem", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime"], {
+  const ctx = loadFunctions(["viewSystem", "vaultCheckLine", "vaultCheckDetails", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime"], {
     ME:{ host_admin:true, user:{ role:"admin", active:true } }, esc, toast(){}, confirm: () => true,
     $:id => (els[id] = els[id] || {}),
     api: async (method, url, body) => {

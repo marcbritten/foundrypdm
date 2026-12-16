@@ -14,6 +14,7 @@ use crate::auth::{Authed, require_user};
 use crate::design_link;
 use crate::error::AppError;
 use crate::oidc_routes;
+use crate::release_messages;
 use crate::releases;
 use crate::state::AppState;
 
@@ -244,6 +245,9 @@ pub struct FlatPatternExportQuery {
 
 #[derive(Deserialize)]
 pub struct SearchQuery {
+    /// Full text over part number, description and the full-text index. Empty (or omitted)
+    /// runs the filters alone.
+    #[serde(default)]
     pub q: String,
     pub project: Option<Uuid>,
     pub include_archived: Option<bool>,
@@ -255,8 +259,50 @@ pub struct SearchQuery {
     pub sheet_metal: Option<bool>,
     pub sort: Option<String>,
     pub dir: Option<String>,
+    /// Only items with a property of this key; with `property_value`, the value must match
+    /// it (a JSON literal when it parses, else text).
+    pub property_key: Option<String>,
+    pub property_value: Option<String>,
+    /// ISO 8601 date or date-time bounds on the item's creation, inclusive.
+    pub created_from: Option<String>,
+    pub created_to: Option<String>,
+    /// The same bounds on the head version's commit time (a summary's `modified_at`).
+    pub modified_from: Option<String>,
+    pub modified_to: Option<String>,
+    /// The author of the head version (a summary's `modified_by`).
+    pub modified_by: Option<Uuid>,
+    /// Only items that a version of the named item references (its parts).
+    pub used_in: Option<Uuid>,
+    /// Only items that reference a version of the named item (its assemblies).
+    pub uses: Option<Uuid>,
     pub page: Option<u32>,
     pub limit: Option<u32>,
+}
+
+/// A search date bound: an RFC 3339 date-time, or a plain date (midnight UTC).
+/// A search date bound. A date-time is taken as it is; a plain date is the start of that day
+/// (UTC) for a lower bound and its last microsecond for an upper bound (`end_of_day`), so
+/// "created_to=2026-01-31" keeps the items of the 31st: the bounds are inclusive.
+fn parse_search_time(
+    what: &str,
+    raw: &str,
+    end_of_day: bool,
+) -> Result<chrono::DateTime<chrono::Utc>, AppError> {
+    let bad = || {
+        AppError(PdmError::Validation(format!(
+            "{what} must be an ISO 8601 date or date-time (2026-01-31 or 2026-01-31T12:00:00Z)"
+        )))
+    };
+    if let Ok(d) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Ok(d.with_timezone(&chrono::Utc));
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        let t = if end_of_day { d.and_hms_micro_opt(23, 59, 59, 999_999) } else { d.and_hms_opt(0, 0, 0) };
+        if let Some(t) = t {
+            return Ok(chrono::DateTime::from_naive_utc_and_offset(t, chrono::Utc));
+        }
+    }
+    Err(bad())
 }
 
 #[derive(Deserialize)]
@@ -462,6 +508,7 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "preliminary_release",
         "preview_model",
         "property_delete",
+        "release_messages",
         "unresolved_references",
         "version_references",
     ];
@@ -626,13 +673,16 @@ pub async fn system_info(
         .map(|v| v.split_whitespace().take(2).collect::<Vec<_>>().join(" "));
 
     // Object storage backend (MinIO/S3 or local dir) from env.
-    let storage_kind = if std::env::var("PDM_STORAGE_LOCAL").is_ok() {
+    let storage_local = std::env::var("PDM_STORAGE_LOCAL").ok();
+    let storage_kind = if storage_local.is_some() {
         "local"
     } else {
         "minio/s3"
     };
     let storage_endpoint = std::env::var("PDM_S3_ENDPOINT").ok();
     let storage_bucket = std::env::var("PDM_S3_BUCKET").ok();
+    // The latest validation of the admin-provided vault folder (see `host_vault_check`).
+    let vault_check = state.vault_check.read().await.clone();
 
     // Server-wide counts.
     let orgs = sqlx::query_scalar::<_, i64>("SELECT count(*)::bigint FROM organizations")
@@ -678,7 +728,13 @@ pub async fn system_info(
         "solidcraft_cli": cli,
         "gpu": gpu,
         "postgres": { "version": pg_version, "ok": pg_raw.is_some() },
-        "storage": { "kind": storage_kind, "endpoint": storage_endpoint, "bucket": storage_bucket },
+        "storage": {
+            "kind": storage_kind,
+            "endpoint": storage_endpoint,
+            "bucket": storage_bucket,
+            "local_path": storage_local,
+            "vault_check": vault_check
+        },
         "uptime_seconds": state.started_at.elapsed().as_secs(),
         "counts": {
             "organizations": orgs, "users": users,
@@ -686,6 +742,81 @@ pub async fn system_info(
         }
     })
     .into())
+}
+
+/// How long a vault-folder re-check may run before the request gives up on it. The probes
+/// are blocking fs I/O; a hung NFS or SMB mount must not hold the request (or a runtime
+/// thread) forever. The abandoned blocking task is not cancelable: it finishes on its own
+/// and removes its probe files, and a later re-check simply runs the probes again.
+const VAULT_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// POST /host/vault-check — re-run the validation of the admin-provided vault folder.
+///
+/// The folder is the one the server stores blobs in (`PDM_STORAGE_LOCAL`). The report replaces
+/// the one from the start (System › Infrastructure shows it); a report without failures lifts
+/// the write block a failed check put on the store, a report with failures puts it back. The
+/// probes write and remove their own files, so the check is safe to run at any time.
+///
+/// Re-checks run one at a time (the second waits for the first), off the async runtime via
+/// `spawn_blocking`, and the request gives up after [`VAULT_CHECK_TIMEOUT`]: a folder that
+/// does not answer (a hung mount) answers `502` and leaves the stored report and any write
+/// block untouched.
+pub async fn host_vault_check(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_host_admin(&authed)?;
+    let Some(dir) = std::env::var("PDM_STORAGE_LOCAL").ok() else {
+        return Err(AppError(PdmError::BadRequest(
+            "no local vault folder is configured (PDM_STORAGE_LOCAL); storage is S3/MinIO".into(),
+        )));
+    };
+    // One check at a time: a second click waits for the first instead of interleaving its
+    // probes and reports. The lock covers the timeout too, so a timed-out check does not
+    // let a second one start beside it.
+    let _serialized = state.vault_check_lock.lock().await;
+    let dir_for_check = dir.clone();
+    let checked = tokio::time::timeout(
+        VAULT_CHECK_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            pdm_storage::vault_check::validate_vault_dir(std::path::Path::new(&dir_for_check))
+        }),
+    )
+    .await;
+    let report = match checked {
+        Err(_elapsed) => {
+            tracing::error!(
+                path = %dir,
+                timeout_secs = VAULT_CHECK_TIMEOUT.as_secs(),
+                "vault folder check timed out; the folder may be on an unresponsive mount"
+            );
+            return Err(AppError(PdmError::Storage(format!(
+                "the vault folder check timed out after {} s — the folder may be on an unresponsive mount; fix the mount and re-check (a write block from an earlier check stays until a check completes)",
+                VAULT_CHECK_TIMEOUT.as_secs()
+            ))));
+        }
+        Ok(Err(e)) => {
+            return Err(AppError(PdmError::Internal(format!(
+                "the vault folder check could not be run: {e}"
+            ))));
+        }
+        Ok(Ok(report)) => report,
+    };
+    if report.ok {
+        state.store.allow_writes();
+        tracing::info!(path = %dir, "vault folder re-check passed");
+    } else {
+        state.store.block_writes(report.summary());
+        tracing::error!(
+            path = %dir,
+            summary = %report.summary(),
+            "vault folder re-check failed; blob writes are blocked"
+        );
+    }
+    *state.vault_check.write().await = Some(report.clone());
+    let value =
+        serde_json::to_value(&report).map_err(|e| AppError(PdmError::Internal(e.to_string())))?;
+    Ok(Json(value))
 }
 
 /// GET /me
@@ -3578,6 +3709,7 @@ pub async fn list_items(
         q.sheet_metal,
         q.sort.as_deref(),
         q.dir.as_deref(),
+        &pdm_db::SearchFilters::default(),
         page,
         limit,
     )
@@ -3615,6 +3747,7 @@ pub async fn list_items_org(
         q.sheet_metal,
         q.sort.as_deref(),
         q.dir.as_deref(),
+        &pdm_db::SearchFilters::default(),
         page,
         limit,
     )
@@ -5528,7 +5661,9 @@ pub async fn get_version(
 
 // ── Search ──────────────────────────────────────────────────────────────
 
-/// GET /search?q=... — full-text + server-side filters + pagination.
+/// GET /search?q=... — full text + server-side filters (classification, state, kind, owner,
+/// folder, sheet metal, property value, created/modified date ranges, modified by, where-used)
+/// + pagination.
 pub async fn search(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -5536,6 +5671,34 @@ pub async fn search(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
     let (page, limit) = pdm_db::pagination(q.page, q.limit);
+    // A where-used filter names an item; refuse a name that is not this organization's so a
+    // typo reads as 404 instead of an empty list.
+    for (what, item) in [("used_in", q.used_in), ("uses", q.uses)] {
+        if let Some(id) = item {
+            if pdm_db::get_item_summary(&state.pool, id, org)
+                .await?
+                .is_none()
+            {
+                return Err(AppError(PdmError::NotFound(format!(
+                    "{what} item {id}"
+                ))));
+            }
+        }
+    }
+    let parse_bound = |what: &str, raw: Option<&str>| -> Result<Option<chrono::DateTime<chrono::Utc>>, AppError> {
+        raw.map(|v| parse_search_time(what, v, what.ends_with("_to"))).transpose()
+    };
+    let filters = pdm_db::SearchFilters {
+        prop_key: q.property_key,
+        prop_value: q.property_value,
+        created_from: parse_bound("created_from", q.created_from.as_deref())?,
+        created_to: parse_bound("created_to", q.created_to.as_deref())?,
+        modified_from: parse_bound("modified_from", q.modified_from.as_deref())?,
+        modified_to: parse_bound("modified_to", q.modified_to.as_deref())?,
+        modified_by: q.modified_by,
+        used_in: q.used_in,
+        uses: q.uses,
+    };
     let p = pdm_db::search_items_paginated(
         &state.pool,
         org,
@@ -5550,6 +5713,7 @@ pub async fn search(
         q.sheet_metal,
         q.sort.as_deref(),
         q.dir.as_deref(),
+        &filters,
         page,
         limit,
     )
@@ -12299,12 +12463,38 @@ pub fn api_router() -> Router<AppState> {
             "/service-accounts/{service_account_id}/tokens/{token_id}",
             delete(releases::delete_service_token),
         )
+        // Release messages (issue #156 part 2): the admin endpoints and deliveries.
+        .route(
+            "/release-messages/endpoints",
+            get(release_messages::list_endpoints).post(release_messages::create_endpoint),
+        )
+        .route(
+            "/release-messages/endpoints/{endpoint_id}",
+            patch(release_messages::update_endpoint).delete(release_messages::delete_endpoint),
+        )
+        .route(
+            "/release-messages/endpoints/{endpoint_id}/secret",
+            post(release_messages::new_endpoint_secret),
+        )
+        .route(
+            "/release-messages/endpoints/{endpoint_id}/test",
+            post(release_messages::test_endpoint),
+        )
+        .route(
+            "/release-messages/deliveries",
+            get(release_messages::list_deliveries),
+        )
+        .route(
+            "/release-messages/deliveries/{delivery_id}/retry",
+            post(release_messages::retry_delivery),
+        )
         .route("/users/{user_id}/kind", put(set_user_kind_handler))
         .route("/users/{user_id}/sign-in", put(set_sign_in_handler))
         .route("/users/{user_id}/sso-link", delete(remove_sso_link_handler))
         .route("/users/{user_id}/sso-link/confirm", post(confirm_sso_link_handler))
         .route("/users/{user_id}/host-admin", put(set_host_admin_handler))
         .route("/host-admins", get(list_host_admins_handler))
+        .route("/host/vault-check", post(host_vault_check))
         .route("/jobs", get(list_jobs_handler).post(create_agent_job_handler))
         .route(
             "/approvals",
@@ -12568,6 +12758,13 @@ mod tests {
     fn capability_features_lists_version_references() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"version_references"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_release_messages() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"release_messages"));
         }
     }
 

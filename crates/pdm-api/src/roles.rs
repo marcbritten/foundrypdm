@@ -162,6 +162,16 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("DELETE", "/service-accounts/{service_account_id}", Admin),
     ("POST", "/service-accounts/{service_account_id}/tokens", Admin),
     ("DELETE", "/service-accounts/{service_account_id}/tokens/{token_id}", Admin),
+    // Release messages (issue #156 part 2): an org admin registers the endpoints that get signed
+    // release messages, and reads and retries the deliveries. The handlers check the admin role too.
+    ("GET", "/release-messages/endpoints", Admin),
+    ("POST", "/release-messages/endpoints", Admin),
+    ("PATCH", "/release-messages/endpoints/{endpoint_id}", Admin),
+    ("DELETE", "/release-messages/endpoints/{endpoint_id}", Admin),
+    ("POST", "/release-messages/endpoints/{endpoint_id}/secret", Admin),
+    ("POST", "/release-messages/endpoints/{endpoint_id}/test", Admin),
+    ("GET", "/release-messages/deliveries", Admin),
+    ("POST", "/release-messages/deliveries/{delivery_id}/retry", Admin),
     // Shop and manufacturing data.
     ("POST", "/machines", Editor),
     ("POST", "/tools", Editor),
@@ -218,6 +228,9 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("PUT", "/projects/{project_id}/members/{user_id}", Admin),
     ("DELETE", "/projects/{project_id}/members/{user_id}", Admin),
     ("PUT", "/users/{user_id}/host-admin", Admin),
+    // The vault folder check re-runs the start validation of the admin-provided folder; the
+    // handler narrows it to host admins.
+    ("POST", "/host/vault-check", Admin),
     ("PUT", "/settings/gpu-policy", Admin),
     ("PUT", "/settings/worker-limits", Admin),
     ("PUT", "/settings/preview-style", Admin),

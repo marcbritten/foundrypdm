@@ -38,6 +38,7 @@ mod project_image;
 pub mod public_url;
 mod reading_font;
 mod release_approval;
+pub mod release_messages;
 mod releases;
 mod roles;
 pub use roles::parse_hard_delete_role;

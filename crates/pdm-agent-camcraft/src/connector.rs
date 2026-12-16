@@ -291,6 +291,9 @@ impl CamCraftConnector {
         // the sheet DXF (2026-11-27). CamCraft's reader skips comments, so this reads the file.
         let text = std::fs::read(dxf).map_err(|e| failed(format!("{}: {e}", dxf.display())))?;
         features.recorded_gap = nest_part_gap(&String::from_utf8_lossy(&text));
+        // The real outlines and inside cuts for the screw check: the sheet DXF's own geometry,
+        // matched to the read's contours (the read gives boxes only).
+        features.match_dxf_contours(&String::from_utf8_lossy(&text));
         Ok((template, features))
     }
 
@@ -360,6 +363,8 @@ impl CamCraftConnector {
             let (operations, steps) = plan_steps(&plan, &features, &self.settings.sheet, route).map_err(refused)?;
             (vec![job.clone()], vec![crate::sheet::RouterProgram { stage: 0, operations, steps }])
         };
+        // Each part checked for screwing down through its inside cuts, for the setup sheet.
+        let screws: Vec<crate::sheet::PartScrew> = programs.iter().flat_map(|p| p.operations.iter().flat_map(|o| o.screws.clone())).collect();
         let (repoint, notes) = self.repoints(&template, args)?;
         let dir = job.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(dir).map_err(|e| failed(format!("{}: {e}", dir.display())))?;
@@ -425,7 +430,7 @@ impl CamCraftConnector {
             Ok(json!({
                 "job": job.display().to_string(),
                 "programs": answers,
-                "setup_sheet": crate::sheet::router_setup_sheet(&features, &sheet_paths),
+                "setup_sheet": crate::sheet::router_setup_sheet(&features, &sheet_paths, &screws, &self.settings.sheet),
             }))
         } else {
             answers.into_iter().next().ok_or_else(|| failed("the sheet build returned no job"))

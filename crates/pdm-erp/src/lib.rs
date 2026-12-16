@@ -1,9 +1,10 @@
-//! PDM Odoo ERP connector (toDo §17). Phase 1 stub.
+//! Release messages for ERP systems (issue #156 part 2), and later the Odoo adapter (toDo §17).
 //!
-//! The outbox-driven connector that maps released engineering items/EBOMs to
-//! Odoo 18 `product.template` / `product.product` / manufacturing BOM records
-//! lands in Phase 5. The `integration_outbox` table already accumulates events
-//! so nothing is lost while the real mapping is built.
+//! The release routes write rows to `integration_outbox`. This crate reads that outbox as one more
+//! consumer. For each release row it makes one signed message and records one delivery for each
+//! endpoint that wants the message kind. The outbox row id is the message id and the idempotency
+//! key, so a receiver can drop a repeat. The feed (`GET /releases`) stays the record: a receiver that
+//! misses a message reads the feed again. The Odoo mapping is still to come.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -13,31 +14,13 @@
     clippy::unreachable
 )]
 
-use pdm_core::PdmError;
-use serde_json::Value;
-use sqlx::PgPool;
+mod message;
+mod send;
+mod worker;
 
-/// Process pending outbox entries destined for Odoo.
-///
-/// Phase 1 reads the outbox and marks entries as `sent` without calling Odoo.
-/// Phase 5 implements the version-specific mapping and idempotent sync.
-pub async fn process_outbox(pool: &PgPool) -> Result<usize, PdmError> {
-    let pending: Vec<(uuid::Uuid, String, Value)> = sqlx::query_as(
-        "SELECT id, kind, payload FROM integration_outbox
-         WHERE status = 'pending' ORDER BY created_at LIMIT 50",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(PdmError::Db)?;
-
-    for (id, _kind, _payload) in &pending {
-        let _ = sqlx::query(
-            "UPDATE integration_outbox SET status = 'sent', sent_at = now() WHERE id = $1",
-        )
-        .bind(id)
-        .execute(pool)
-        .await
-        .map_err(PdmError::Db)?;
-    }
-    Ok(pending.len())
-}
+pub use message::{
+    Answer, MESSAGE_KINDS, Outcome, SignError, TEST_MESSAGE_TYPE, backoff, check_url, error_text,
+    message_body, message_kind, outcome, sign, status_code, url_for_audit,
+};
+pub use send::{Outgoing, Sender};
+pub use worker::{SecretOpener, Settings, Worker, process_outbox};

@@ -3664,6 +3664,31 @@ pub fn pagination(page: Option<u32>, limit: Option<u32>) -> (u32, u32) {
     (page, limit)
 }
 
+/// Search-only filters that layer on top of the shared item-listing filters.
+///
+/// `prop_key` keeps only items that have a property of that key; with `prop_value`, the
+/// property's value must match it — the value is read as a JSON literal when it parses
+/// (`6061`, `true`), otherwise as text, and a stored value matches as JSON or as text, so
+/// `material=6061` finds a number property as well as one stored as the string "6061".
+/// `created_from`/`created_to` bound `items.created_at`; `modified_from`/`modified_to` bound
+/// the head version's commit time (a summary's `modified_at`), so an item with no version is
+/// outside every modified range; `modified_by` is the head version's author (a summary's
+/// `modified_by`). `used_in` keeps only items that a version of the named item references
+/// (the parts it uses); `uses` keeps only items that reference a version of the named item
+/// (the assemblies that use it).
+#[derive(Debug, Clone, Default)]
+pub struct SearchFilters {
+    pub prop_key: Option<String>,
+    pub prop_value: Option<String>,
+    pub created_from: Option<DateTime<Utc>>,
+    pub created_to: Option<DateTime<Utc>>,
+    pub modified_from: Option<DateTime<Utc>>,
+    pub modified_to: Option<DateTime<Utc>>,
+    pub modified_by: Option<Uuid>,
+    pub used_in: Option<Uuid>,
+    pub uses: Option<Uuid>,
+}
+
 /// A page of items with enough metadata for a load-more UI.
 #[derive(Debug, Clone, Serialize)]
 pub struct Paginated<T> {
@@ -3706,12 +3731,63 @@ fn kind_filename_patterns(kind: &str) -> Option<Vec<&'static str>> {
     })
 }
 
+/// A property-value filter read as a JSON literal when it parses (`6061` -> the number 6061,
+/// `true` -> the boolean), otherwise as the given text. The SQL side also matches the stored
+/// value as text, so a number-typed property answers a text filter for the same digits.
+fn property_filter_json(value: &str) -> serde_json::Value {
+    serde_json::from_str(value).unwrap_or_else(|_| serde_json::json!(value))
+}
+
+/// One extra parameter of the search filters, in the order the WHERE clauses bind them.
+enum SearchFilterParam {
+    Text(String),
+    Json(serde_json::Value),
+    Time(DateTime<Utc>),
+    Uuid(Uuid),
+}
+
+/// The extra parameters of the search filters, in the order the WHERE clauses bind them.
+fn search_filter_params(filters: &SearchFilters) -> Vec<SearchFilterParam> {
+    let mut out = Vec::new();
+    if let Some(key) = &filters.prop_key {
+        out.push(SearchFilterParam::Text(key.clone()));
+        if let Some(value) = &filters.prop_value {
+            out.push(SearchFilterParam::Json(property_filter_json(value)));
+            out.push(SearchFilterParam::Text(value.clone()));
+        }
+    }
+    if let Some(t) = filters.created_from {
+        out.push(SearchFilterParam::Time(t));
+    }
+    if let Some(t) = filters.created_to {
+        out.push(SearchFilterParam::Time(t));
+    }
+    if let Some(t) = filters.modified_from {
+        out.push(SearchFilterParam::Time(t));
+    }
+    if let Some(t) = filters.modified_to {
+        out.push(SearchFilterParam::Time(t));
+    }
+    if let Some(u) = filters.modified_by {
+        out.push(SearchFilterParam::Uuid(u));
+    }
+    if let Some(u) = filters.used_in {
+        out.push(SearchFilterParam::Uuid(u));
+    }
+    if let Some(u) = filters.uses {
+        out.push(SearchFilterParam::Uuid(u));
+    }
+    out
+}
+
 /// List an org's items with server-side filters and pagination.
 /// `project_id: None` means org-wide (replaces the per-project fan-out).
 ///
 /// Filters: `classification`, `state` (lifecycle_state), `kind` (filename
 /// glob), `owner`, `folder`, `q` (full-text + part number + description),
-/// `sheet_metal` (only items with a sheet-metal spec / all other items).
+/// `sheet_metal` (only items with a sheet-metal spec / all other items),
+/// and the search-only `filters` (property value, created/modified date
+/// ranges, modified by, where-used).
 /// `sort` may be one of part_number/created_at/modified_at/classification;
 /// `dir` is asc|desc.
 #[allow(clippy::too_many_arguments)]
@@ -3729,6 +3805,7 @@ pub async fn list_items_paginated(
     sheet_metal: Option<bool>,
     sort: Option<&str>,
     dir: Option<&str>,
+    filters: &SearchFilters,
     page: u32,
     limit: u32,
 ) -> Result<Paginated<ItemSummary>, PdmError> {
@@ -3805,6 +3882,66 @@ pub async fn list_items_paginated(
         });
     }
 
+    // Search-only filters. The property value matches the stored jsonb as the parsed literal
+    // or, failing that, as text; an item with no version misses every modified range.
+    if filters.prop_key.is_some() {
+        let mut prop = format!("SELECT 1 FROM properties p WHERE p.item_id = i.id AND p.prop_key = ${param}");
+        param += 1;
+        if filters.prop_value.is_some() {
+            // $param is the parsed literal, the next one the value as text: "6061" stored as
+            // text matches material=6061 as well as the number 6061 does.
+            let text = param + 1;
+            prop.push_str(&format!(" AND (p.value = ${param} OR p.value = to_jsonb(${text}::text))"));
+            param += 2;
+        }
+        where_clauses.push(format!("AND EXISTS ({prop})"));
+    }
+    if filters.created_from.is_some() {
+        where_clauses.push(format!("AND i.created_at >= ${param}"));
+        param += 1;
+    }
+    if filters.created_to.is_some() {
+        where_clauses.push(format!("AND i.created_at <= ${param}"));
+        param += 1;
+    }
+    if filters.modified_from.is_some() {
+        where_clauses.push(format!("AND hv.committed_at >= ${param}"));
+        param += 1;
+    }
+    if filters.modified_to.is_some() {
+        where_clauses.push(format!("AND hv.committed_at <= ${param}"));
+        param += 1;
+    }
+    if filters.modified_by.is_some() {
+        where_clauses.push(format!("AND hv.author_id = ${param}"));
+        param += 1;
+    }
+    if filters.used_in.is_some() {
+        // The named item's newest version references the kept item (any of its versions), as
+        // the item page's where-used counts it.
+        where_clauses.push(format!(
+            "AND EXISTS (SELECT 1 FROM version_references vr
+                WHERE vr.from_version_id = (SELECT v.id FROM file_versions v
+                    WHERE v.file_id = (SELECT f.id FROM files f WHERE f.item_id = ${param} LIMIT 1)
+                    ORDER BY v.seq DESC LIMIT 1)
+                  AND vr.to_version_id IN (SELECT v.id FROM file_versions v
+                    WHERE v.file_id = (SELECT f.id FROM files f WHERE f.item_id = i.id)))"
+        ));
+        param += 1;
+    }
+    if filters.uses.is_some() {
+        // The kept item's newest version references the named one (any of its versions).
+        where_clauses.push(format!(
+            "AND EXISTS (SELECT 1 FROM version_references vr
+                WHERE vr.to_version_id IN (SELECT v.id FROM file_versions v
+                    WHERE v.file_id = (SELECT f.id FROM files f WHERE f.item_id = ${param}))
+                  AND vr.from_version_id = (SELECT v.id FROM file_versions v
+                    WHERE v.file_id = (SELECT f.id FROM files f WHERE f.item_id = i.id LIMIT 1)
+                    ORDER BY v.seq DESC LIMIT 1))"
+        ));
+        param += 1;
+    }
+
     let where_sql = where_clauses.join(" ");
 
     // FROM fragment reused for the count query (split at the first "\nFROM").
@@ -3839,6 +3976,14 @@ pub async fn list_items_paginated(
     if let Some(query_text) = q {
         total_q = total_q.bind(query_text);
     }
+    for p in &search_filter_params(filters) {
+        total_q = match p {
+            SearchFilterParam::Text(s) => total_q.bind(s.clone()),
+            SearchFilterParam::Json(v) => total_q.bind(v.clone()),
+            SearchFilterParam::Time(t) => total_q.bind(*t),
+            SearchFilterParam::Uuid(u) => total_q.bind(*u),
+        };
+    }
     let total: i64 = total_q.fetch_one(pool).await.map_err(PdmError::Db)?;
 
     let data_sql = format!(
@@ -3870,6 +4015,14 @@ pub async fn list_items_paginated(
     }
     if let Some(query_text) = q {
         query = query.bind(query_text);
+    }
+    for p in &search_filter_params(filters) {
+        query = match p {
+            SearchFilterParam::Text(s) => query.bind(s.clone()),
+            SearchFilterParam::Json(v) => query.bind(v.clone()),
+            SearchFilterParam::Time(t) => query.bind(*t),
+            SearchFilterParam::Uuid(u) => query.bind(*u),
+        };
     }
     let items = query
         .bind(i64::from(limit))
@@ -3910,6 +4063,7 @@ pub async fn list_items(
         None,
         None,
         None,
+        &SearchFilters::default(),
         1,
         500,
     )
@@ -3917,7 +4071,9 @@ pub async fn list_items(
     Ok(paginated.items)
 }
 
-/// Paginated search over items, reusing the listing's filters plus full-text `q`.
+/// Paginated search over items, reusing the listing's filters plus the optional
+/// full-text `q` (an empty `query` runs the filters alone) and the search-only
+/// `filters`.
 #[allow(clippy::too_many_arguments)]
 pub async fn search_items_paginated(
     pool: &PgPool,
@@ -3933,9 +4089,15 @@ pub async fn search_items_paginated(
     sheet_metal: Option<bool>,
     sort: Option<&str>,
     dir: Option<&str>,
+    filters: &SearchFilters,
     page: u32,
     limit: u32,
 ) -> Result<Paginated<ItemSummary>, PdmError> {
+    let query = if query.is_empty() {
+        None
+    } else {
+        Some(query)
+    };
     list_items_paginated(
         pool,
         org_id,
@@ -3946,10 +4108,11 @@ pub async fn search_items_paginated(
         kind,
         owner,
         folder,
-        Some(query),
+        query,
         sheet_metal,
         sort,
         dir,
+        filters,
         page,
         limit,
     )
@@ -7440,13 +7603,96 @@ pub async fn get_release_feed(
     org_id: Uuid,
     revision_id: Uuid,
 ) -> Result<Option<FeedRelease>, PdmError> {
+    let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
+    get_release_feed_in(&mut conn, org_id, revision_id).await
+}
+
+/// One release feed entry as the API and the release messages carry it (`GET /releases`, `GET /releases/{id}`,
+/// and the `release` field of a release message).
+pub fn feed_entry_json(r: &FeedRelease) -> serde_json::Value {
+    let person = |id: Option<Uuid>, name: Option<String>| {
+        id.map(|id| serde_json::json!({ "id": id, "name": name.unwrap_or_default() }))
+    };
+    serde_json::json!({
+        "id": r.revision_id,
+        "item_id": r.item_id,
+        "part_number": r.part_number,
+        "label": r.label,
+        "kind": r.kind,
+        "state": r.state,
+        "released_at": r.released_at,
+        "released_by": person(r.released_by, r.released_by_name.clone()),
+        "approved_by": person(r.approved_by, r.approved_by_name.clone()),
+        "note": r.release_note,
+        "snapshot": r.snapshot,
+        "version": {
+            "id": r.version_id,
+            "seq": r.version_seq,
+            "sha256": r.sha256,
+            "size_bytes": r.size_bytes,
+            "filename": r.filename,
+            "mime_type": r.mime_type,
+        },
+        "download_url": format!("/versions/{}/blob", r.version_id),
+    })
+}
+
+/// [`get_release_feed`] on the caller's connection (for example inside the release message worker's
+/// transaction).
+pub async fn get_release_feed_in(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Option<FeedRelease>, PdmError> {
     let sql = format!("{} AND r.id = $2", feed_sql());
     sqlx::query_as::<_, FeedRelease>(&sql)
         .bind(org_id)
         .bind(revision_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(PdmError::Db)
+}
+
+/// The feed entries of one item of the organization, both kinds, in release order (oldest first).
+/// Empty when the item has no release or is another organization's.
+pub async fn list_item_release_feed_in(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    item_id: Uuid,
+) -> Result<Vec<FeedRelease>, PdmError> {
+    let sql = format!("{} AND r.item_id = $2 ORDER BY r.released_at, r.id", feed_sql());
+    sqlx::query_as::<_, FeedRelease>(&sql)
+        .bind(org_id)
+        .bind(item_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// The release that `revision_id` superseded: the release of the same item and the same kind just
+/// before it in release order (`released_at`, then id). `None` when it is the item's first release of
+/// its kind, or when the revision is not the organization's. A preliminary release never supersedes
+/// a production release, nor the reverse.
+pub async fn superseded_release_in(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Option<Uuid>, PdmError> {
+    sqlx::query_scalar(
+        "SELECT p.id
+           FROM file_revisions r
+           JOIN items i ON i.id = r.item_id
+           JOIN file_revisions p ON p.item_id = r.item_id AND p.kind = r.kind
+                                AND (p.released_at, p.id) < (r.released_at, r.id)
+          WHERE r.id = $2 AND i.org_id = $1
+          ORDER BY p.released_at DESC, p.id DESC
+          LIMIT 1",
+    )
+    .bind(org_id)
+    .bind(revision_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(PdmError::Db)
 }
 
 /// Whether the version is the one a release of the organization released (the feed's released
@@ -7464,6 +7710,244 @@ pub async fn version_is_released(pool: &PgPool, org_id: Uuid, version_id: Uuid) 
     .fetch_one(pool)
     .await
     .map_err(PdmError::Db)
+}
+
+// ── Release messages ─────────────────────────────────────────────────────
+
+/// An endpoint that gets signed release messages (issue #156 part 2). `secret` is the stored value:
+/// sealed with the settings key, or plain when no key was set. It never goes into an API answer.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ReleaseEndpoint {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub url: String,
+    pub kinds: Vec<String>,
+    pub enabled: bool,
+    pub secret: String,
+    pub created_by: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One message to one endpoint (no body).
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ReleaseDelivery {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub outbox_id: Uuid,
+    pub endpoint_id: Uuid,
+    pub kind: String,
+    pub status: String,
+    pub attempts: i32,
+    pub next_try_at: DateTime<Utc>,
+    pub last_status: Option<i32>,
+    pub last_error: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub delivered_at: Option<DateTime<Utc>>,
+}
+
+const RELEASE_ENDPOINT_COLS: &str = "id, org_id, url, kinds, enabled, secret, created_by,
+    created_at, updated_at";
+
+const RELEASE_DELIVERY_COLS: &str = "id, org_id, outbox_id, endpoint_id, kind, status, attempts,
+    next_try_at, last_status, last_error, created_at, updated_at, delivered_at";
+
+/// Adds an endpoint of the organization. The secret is stored as the caller gives it.
+pub async fn create_release_endpoint(
+    pool: &PgPool,
+    org_id: Uuid,
+    url: &str,
+    kinds: &[String],
+    enabled: bool,
+    secret: &str,
+    created_by: Option<Uuid>,
+) -> Result<ReleaseEndpoint, PdmError> {
+    let sql = format!(
+        "INSERT INTO release_message_endpoints (org_id, url, kinds, enabled, secret, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING {RELEASE_ENDPOINT_COLS}"
+    );
+    sqlx::query_as::<_, ReleaseEndpoint>(&sql)
+        .bind(org_id)
+        .bind(url)
+        .bind(kinds)
+        .bind(enabled)
+        .bind(secret)
+        .bind(created_by)
+        .fetch_one(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// The endpoints of the organization, oldest first.
+pub async fn list_release_endpoints(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<Vec<ReleaseEndpoint>, PdmError> {
+    let sql = format!(
+        "SELECT {RELEASE_ENDPOINT_COLS} FROM release_message_endpoints
+         WHERE org_id = $1 ORDER BY created_at, id"
+    );
+    sqlx::query_as::<_, ReleaseEndpoint>(&sql)
+        .bind(org_id)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// One endpoint of the organization. `None` when it does not exist or is another organization's.
+pub async fn get_release_endpoint(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<ReleaseEndpoint>, PdmError> {
+    let sql = format!(
+        "SELECT {RELEASE_ENDPOINT_COLS} FROM release_message_endpoints
+         WHERE org_id = $1 AND id = $2"
+    );
+    sqlx::query_as::<_, ReleaseEndpoint>(&sql)
+        .bind(org_id)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Changes the given fields of an endpoint. A field given as `None` keeps its value. `None` when
+/// no endpoint of the organization has this id.
+pub async fn update_release_endpoint(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+    url: Option<&str>,
+    kinds: Option<&[String]>,
+    enabled: Option<bool>,
+) -> Result<Option<ReleaseEndpoint>, PdmError> {
+    let kinds: Option<Vec<String>> = kinds.map(|k| k.to_vec());
+    let sql = format!(
+        "UPDATE release_message_endpoints SET
+            url = COALESCE($3, url),
+            kinds = COALESCE($4, kinds),
+            enabled = COALESCE($5, enabled),
+            updated_at = now()
+         WHERE org_id = $1 AND id = $2
+         RETURNING {RELEASE_ENDPOINT_COLS}"
+    );
+    sqlx::query_as::<_, ReleaseEndpoint>(&sql)
+        .bind(org_id)
+        .bind(id)
+        .bind(url)
+        .bind(kinds)
+        .bind(enabled)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Replaces the stored secret of an endpoint. `None` when no endpoint of the organization has this id.
+pub async fn set_release_endpoint_secret(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+    secret: &str,
+) -> Result<Option<ReleaseEndpoint>, PdmError> {
+    let sql = format!(
+        "UPDATE release_message_endpoints SET secret = $3, updated_at = now()
+         WHERE org_id = $1 AND id = $2
+         RETURNING {RELEASE_ENDPOINT_COLS}"
+    );
+    sqlx::query_as::<_, ReleaseEndpoint>(&sql)
+        .bind(org_id)
+        .bind(id)
+        .bind(secret)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Deletes an endpoint of the organization. Its deliveries go with it. `false` when no endpoint
+/// of the organization has this id.
+pub async fn delete_release_endpoint(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<bool, PdmError> {
+    let result = sqlx::query("DELETE FROM release_message_endpoints WHERE org_id = $1 AND id = $2")
+        .bind(org_id)
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// The newest deliveries of the organization, newest first. `endpoint_id` and `status` filter
+/// when given. `limit` caps the count.
+pub async fn list_release_deliveries(
+    pool: &PgPool,
+    org_id: Uuid,
+    endpoint_id: Option<Uuid>,
+    status: Option<&str>,
+    limit: i64,
+) -> Result<Vec<ReleaseDelivery>, PdmError> {
+    let sql = format!(
+        "SELECT {RELEASE_DELIVERY_COLS} FROM release_message_deliveries
+         WHERE org_id = $1
+           AND ($2::uuid IS NULL OR endpoint_id = $2)
+           AND ($3::text IS NULL OR status = $3)
+         ORDER BY created_at DESC, id DESC
+         LIMIT $4"
+    );
+    sqlx::query_as::<_, ReleaseDelivery>(&sql)
+        .bind(org_id)
+        .bind(endpoint_id)
+        .bind(status)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// One delivery of the organization, by id. `None` when it does not exist or is another
+/// organization's.
+pub async fn get_release_delivery(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<ReleaseDelivery>, PdmError> {
+    let sql = format!(
+        "SELECT {RELEASE_DELIVERY_COLS} FROM release_message_deliveries
+         WHERE org_id = $1 AND id = $2"
+    );
+    sqlx::query_as::<_, ReleaseDelivery>(&sql)
+        .bind(org_id)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Sets a failed delivery of the organization to pending again, with no tries counted. The last
+/// status and error stay until the next try. `None` when no failed delivery of the organization
+/// has this id.
+pub async fn retry_release_delivery(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<ReleaseDelivery>, PdmError> {
+    let sql = format!(
+        "UPDATE release_message_deliveries
+         SET status = 'pending', attempts = 0, next_try_at = now(), updated_at = now()
+         WHERE id = $1 AND org_id = $2 AND status = 'failed'
+         RETURNING {RELEASE_DELIVERY_COLS}"
+    );
+    sqlx::query_as::<_, ReleaseDelivery>(&sql)
+        .bind(id)
+        .bind(org_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
 }
 
 // ── Comments ─────────────────────────────────────────────────────────────
@@ -13954,6 +14438,98 @@ mod tests {
         ] {
             sqlx::query(sql).bind(org.id).execute(&pool).await?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn superseded_release_stays_within_a_kind() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("supersede-{stamp}")).await?;
+        let other = create_org(&pool, &format!("supersede-other-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "s@test.invalid", "S", "editor", None).await?;
+        let project = create_project(&pool, org.id, "S", "").await?;
+        let item =
+            create_item(&pool, org.id, project.id, None, "SU-1", "Supersede", "BE", None).await?;
+        let file = ensure_file(&pool, item.id, "s.scdesign", "application/octet-stream").await?;
+        // Each version needs its own blob, with a 64-digit hex sha.
+        let version = |n: u32| {
+            let pool = pool.clone();
+            let file_id = file.id;
+            let sha = format!("{}{:032}", stamp.simple(), n);
+            async move {
+                let blob = upload_blob(&pool, org.id, &sha, 1, &sha).await?;
+                create_version(&pool, file_id, blob.id, editor.id, "", None, "", n > 1).await
+            }
+        };
+        let v1 = version(1).await?;
+        let v2 = version(2).await?;
+        // The order alternates the kinds: P1 (v1), A (v1), P2 (v2), B (v2).
+        let (org_id, item_id, editor_id) = (org.id, item.id, editor.id);
+        let release = |version_id: Uuid, kind: ReleaseKind| {
+            let pool = pool.clone();
+            async move {
+                release_revision(
+                    &pool,
+                    org_id,
+                    item_id,
+                    None,
+                    version_id,
+                    Some(editor_id),
+                    "",
+                    "alpha",
+                    kind,
+                )
+                .await
+            }
+        };
+        let p1 = release(v1.id, ReleaseKind::Preliminary).await?;
+        let a = release(v1.id, ReleaseKind::Production).await?;
+        let p2 = release(v2.id, ReleaseKind::Preliminary).await?;
+        let b = release(v2.id, ReleaseKind::Production).await?;
+
+        let mut conn = pool.acquire().await?;
+        assert_eq!(superseded_release_in(&mut conn, org.id, p1.id).await?, None);
+        assert_eq!(superseded_release_in(&mut conn, org.id, a.id).await?, None);
+        assert_eq!(superseded_release_in(&mut conn, org.id, p2.id).await?, Some(p1.id));
+        assert_eq!(superseded_release_in(&mut conn, org.id, b.id).await?, Some(a.id));
+        assert_eq!(superseded_release_in(&mut conn, other.id, b.id).await?, None);
+
+        let feed = list_item_release_feed_in(&mut conn, org.id, item.id).await?;
+        let ids: Vec<Uuid> = feed.iter().map(|r| r.revision_id).collect();
+        assert_eq!(ids, vec![p1.id, a.id, p2.id, b.id], "{feed:?}");
+        let state_b = get_release_feed_in(&mut conn, org.id, b.id)
+            .await?
+            .ok_or("B is in the feed")?;
+        assert_eq!(state_b.state, "current");
+        let state_a = get_release_feed_in(&mut conn, org.id, a.id)
+            .await?
+            .ok_or("A is in the feed")?;
+        assert_eq!(state_a.state, "superseded");
+
+        let json = feed_entry_json(&state_b);
+        assert_eq!(json["id"], serde_json::json!(b.id));
+        assert_eq!(json["label"], serde_json::json!(state_b.label));
+        assert_eq!(json["kind"], serde_json::json!(state_b.kind));
+        assert_eq!(json["version"]["sha256"], serde_json::json!(state_b.sha256));
+        drop(conn);
+
+        for sql in [
+            "DELETE FROM items WHERE org_id = $1",
+            "DELETE FROM file_blobs WHERE org_id = $1",
+            "DELETE FROM organizations WHERE id = $1",
+        ] {
+            sqlx::query(sql).bind(org.id).execute(&pool).await?;
+        }
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(other.id)
+            .execute(&pool)
+            .await?;
         Ok(())
     }
 

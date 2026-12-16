@@ -1467,7 +1467,12 @@ function routeToHash(r){
   if (n === "items")
     q = [["kind", nd(r._kind, "all")], ["cls", nd(r._cls, "all")], ["sm", nd(r._sm, "all")], ["q", r._q],
       ["sort", nd(r._sort, "modified_at")], ["dir", nd(r._dir, "desc")], ["page", r._page > 1 ? String(r._page) : null]];
-  if (n === "search") q = [["q", r.q]];
+  if (n === "search")
+    q = [["q", r.q], ["prop", r._sprop], ["propv", r._spropv],
+      ["cfrom", r._scfrom], ["cto", r._scto], ["mfrom", r._smfrom], ["mto", r._smto],
+      ["mby", r._smb], ["uin", r._susedin], ["uses", r._suses],
+      ["sort", nd(r._ssort, "modified_at")], ["dir", nd(r._sdir, "desc")],
+      ["page", r._spage > 1 ? String(r._spage) : null]];
   if (n === "approvals") q = [["tab", nd(r._atab, "mine")]];
   if (n === "mfg") q = [["focus", r.focus || null]];
   return "#/" + n + hashQuery(q);
@@ -1491,7 +1496,15 @@ function routeFromHash(hash){
     const n = seg[0];
     if (!NAV_NAMES.includes(n)) return null;
     const r = { name:n, origin:n };
-    if (n === "search" && q.q) r.q = q.q;
+    if (n === "search"){
+      if (q.q) r.q = q.q;
+      r._sprop = q.prop || ""; r._spropv = q.propv || "";
+      r._scfrom = q.cfrom || ""; r._scto = q.cto || "";
+      r._smfrom = q.mfrom || ""; r._smto = q.mto || "";
+      r._smb = q.mby || ""; r._susedin = q.uin || ""; r._suses = q.uses || "";
+      r._ssort = pick(q.sort, ITEMS_SORTS, "modified_at"); r._sdir = dir(q.dir);
+      r._spage = Math.max(1, parseInt(q.page, 10) || 1);
+    }
     if (n === "items"){
       r._kind = q.kind || "all"; r._cls = q.cls || "all"; r._sm = pick(q.sm, ["all","on","off"], "all");
       r._q = q.q || ""; r._sort = pick(q.sort, ITEMS_SORTS, "modified_at"); r._dir = dir(q.dir);
@@ -2154,6 +2167,9 @@ const NAV_MENU = { items: null, close_others: false, loaded: false, iconIndex: n
 const DETAIL = { id:null, tab:"overview", data:null, revs:[], comments:[], props:[], cmp:new Set(),
   pvSeq:null, folderCache:null, docs:[] };
 const TOOL = { id:null, tab:"general", data:null, cutting:[], docs:[] };
+// The view we rendered before this one, so a page can tell an entry (focus its box) from a
+// re-render (keep the user's place).
+let PREVIOUS_ROUTE_NAME = "";
 
 async function render(skeleton){
   const v = $("view");
@@ -2162,6 +2178,7 @@ async function render(skeleton){
 }
 async function renderView(v, skeleton){
   if (skeleton){ v.innerHTML = "<div class='skel'><span class='spinner'></span> loading…</div>"; CUR_RELOAD = null; ITEM_ROWS.clear(); }
+  const entering = PREVIOUS_ROUTE_NAME !== ROUTE.name;
   try {
     switch (ROUTE.name){
       case "dashboard": await viewDashboard(v); break;
@@ -2180,7 +2197,7 @@ async function renderView(v, skeleton){
       case "activity": await viewActivity(v); break;
       case "bom": viewSoon(v, bigIcon("ic-bom"), "Bill of materials",
         "The server does not store parent and child links with quantities yet. Until it does, the portal groups items by folder and category."); break;
-      case "search": await viewSearch(v); break;
+      case "search": await viewSearch(v, entering); break;
       case "system": viewSystem(v); break;
       case "settings": await viewSettings(v); break;
       case "menu": await viewArrangeMenu(v); break;
@@ -2194,6 +2211,7 @@ async function renderView(v, skeleton){
       "<div class='row'><button class='primary' id='retry'>Retry</button></div>";
     $("retry").onclick = () => render(true);
   }
+  PREVIOUS_ROUTE_NAME = ROUTE.name;
   CUR_RELOAD = () => render(false);
 }
 // #/laser-nests/{id} opens the list with that nest expanded.
@@ -2355,6 +2373,9 @@ function feedIcon(action){
     "user.created":"ic-settings", "user.login":"ic-settings", "user.token_created":"ic-settings",
     "service_account.created":"ic-settings", "service_account.deleted":"ic-settings",
     "service_account.token_created":"ic-settings", "service_account.token_deleted":"ic-settings",
+    "release_endpoint.created":"ic-settings", "release_endpoint.updated":"ic-settings",
+    "release_endpoint.deleted":"ic-settings", "release_endpoint.secret_changed":"ic-settings",
+    "release_endpoint.tested":"ic-settings", "release_delivery.retried":"ic-settings",
     "item.created":"ic-plus", "item.updated":"ic-plus", "item.archived":"ic-warning",
     "item.unarchived":"ic-warning", "item.deleted":"ic-warning",
     "item.property_set":"ic-plus", "item.property_deleted":"ic-warning",
@@ -2412,6 +2433,12 @@ const EVENT_LABELS = {
   "service_account.deleted":"deleted the service account {t}",
   "service_account.token_created":"created a token for the service account {t}",
   "service_account.token_deleted":"revoked a token of the service account {t}",
+  "release_endpoint.created":"added a release message endpoint",
+  "release_endpoint.updated":"changed a release message endpoint",
+  "release_endpoint.deleted":"deleted a release message endpoint",
+  "release_endpoint.secret_changed":"made a new secret for a release message endpoint",
+  "release_endpoint.tested":"sent a test message to a release message endpoint",
+  "release_delivery.retried":"queued a release message again",
   "version.convert_solidcraft":"queued a design conversion of {t}",
   "version.regenerate_preview":"queued a new preview of {t}",
   "version.export_model":"queued a 3D model export of {t}",
@@ -6875,32 +6902,199 @@ async function viewActivity(v){
   const m = $("amore");
   if (m) m.onclick = () => { ROUTE._alimit = 200; render(false); };
 }
-async function viewSearch(v){
-  if (!PROJECTS.length) await loadCommon();
-  const q = (ROUTE.q || $("globsearch").value || "");
-  v.innerHTML =
-    "<div class='head'><h2>Search</h2></div>" +
-    "<div class='row'><input id='sq' style='flex:1;max-width:520px' " +
-    "placeholder='part number, description or filename…' value='" + esc(q) + "'>" +
-    "<button id='sbtn' class='primary'>Search</button></div>" +
-    "<div id='sres'>" + (q ? "<div class='skel'><span class='spinner'></span> searching…</div>" :
-      "<div class='empty'>Type a query to search all projects.</div>") + "</div>";
-  const run = async () => {
-    const t = $("sq").value.trim();
-    if (!t) return;
+// The /search query string of the search page, from its route state; unset filters stay out
+// so a plain "?q=…" link keeps working.
+function searchRequestParams(r){
+  const p = new URLSearchParams();
+  p.set("limit", "100");
+  p.set("page", String(r._spage || 1));
+  p.set("sort", r._ssort || "modified_at");
+  p.set("dir", r._sdir || "desc");
+  if (r.q) p.set("q", r.q);
+  if (r._sprop){ p.set("property_key", r._sprop); if (r._spropv) p.set("property_value", r._spropv); }
+  if (r._scfrom) p.set("created_from", r._scfrom);
+  if (r._scto) p.set("created_to", r._scto);
+  if (r._smfrom) p.set("modified_from", r._smfrom);
+  if (r._smto) p.set("modified_to", r._smto);
+  if (r._smb) p.set("modified_by", r._smb);
+  if (r._susedin) p.set("used_in", r._susedin);
+  if (r._suses) p.set("uses", r._suses);
+  return p.toString();
+}
+// A query or a filter is active, so the page runs a search instead of showing its hint.
+function searchActive(r){
+  return !!(r.q || r._sprop || r._scfrom || r._scto || r._smfrom || r._smto || r._smb || r._susedin || r._suses);
+}
+// The "Used in" and "Uses" filters pick an item by part number: type, pick one of the top
+// matches, or clear it. The picked id rides the route; the part number is kept beside it and
+// re-resolved on a fresh render so shared links still show it.
+async function searchItemPicker(boxId, key, label){
+  const box = $(boxId);
+  if (!box) return;
+  box.innerHTML =
+    "<div class='spick'>" +
+    "<input id='" + boxId + "in' placeholder='" + label + " (part number)'>" +
+    (ROUTE[key] ? "<button type='button' class='small spickx' aria-label='Clear " + label + "'>×</button>" : "") +
+    "<div class='spicklist' id='" + boxId + "list'></div></div>";
+  const inp = $(boxId + "in");
+  if (ROUTE[key] && ROUTE[key + "_name"]) inp.value = ROUTE[key + "_name"];
+  if (ROUTE[key] && !ROUTE[key + "_name"]){
     try {
-      const d = await api("GET", "/search?q=" + encodeURIComponent(t));
+      const d = await api("GET", "/items/lookup?ids=" + encodeURIComponent(ROUTE[key]));
+      const it = (d.items || [])[0];
+      if (it && $(boxId + "in")){ ROUTE[key + "_name"] = it.part_number; inp.value = it.part_number; }
+    } catch(e){}
+  }
+  let timer = null;
+  inp.oninput = () => {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      const q = inp.value.trim();
+      const list = $(boxId + "list");
+      if (!list || !q) return;
+      try {
+        const d = await api("GET", "/items?q=" + encodeURIComponent(q) + "&limit=8");
+        const items = d.items || [];
+        list.innerHTML = items.length ? items.map(it =>
+          "<div class='spickrow' data-id='" + it.id + "'><b>" + esc(it.part_number) + "</b>" +
+          (it.description ? " <span class='dim'>" + esc(it.description) + "</span>" : "") + "</div>").join("")
+          : "<div class='dim'>No item matches</div>";
+        list.querySelectorAll(".spickrow").forEach(row => row.onclick = () => {
+          const it = items.find(x => x.id === row.dataset.id);
+          if (!it) return;
+          ROUTE[key] = it.id;
+          ROUTE[key + "_name"] = it.part_number;
+          ROUTE._spage = 1;
+          pushHash();
+          render(false);
+        });
+      } catch(e){
+        const list = $(boxId + "list");
+        if (list) list.innerHTML = "<div class='dim'>" + esc(e.message) + "</div>";
+      }
+    }, 250);
+  };
+  const x = box.querySelector(".spickx");
+  if (x) x.onclick = () => {
+    ROUTE[key] = "";
+    ROUTE[key + "_name"] = "";
+    ROUTE._spage = 1;
+    pushHash();
+    render(false);
+  };
+}
+async function viewSearch(v, entering){
+  if (!PROJECTS.length || !USERS.length) await loadCommon();
+  if (ROUTE.q === undefined) ROUTE.q = $("globsearch").value || "";
+  for (const k of ["_sprop","_spropv","_scfrom","_scto","_smfrom","_smto","_smb","_susedin","_suses"])
+    if (ROUTE[k] === undefined) ROUTE[k] = "";
+  if (!ROUTE._ssort) ROUTE._ssort = "modified_at";
+  if (!ROUTE._sdir) ROUTE._sdir = "desc";
+  if (!ROUTE._spage) ROUTE._spage = 1;
+  const userOpt = u => "<option value='" + u.id + "'>" + esc(u.display_name || u.email) + "</option>";
+  v.innerHTML =
+    "<div class='head'><h2>Search</h2>" +
+    "<span class='dim muted' id='smeta'>Filters run on the server, across all projects</span></div>" +
+    "<div class='row' style='margin-bottom:8px'>" +
+      "<input id='sq' style='flex:1;max-width:520px' " +
+      "placeholder='part number, description or filename…' value='" + esc(ROUTE.q) + "'>" +
+      "<button id='sbtn' class='primary'>Search</button></div>" +
+    "<details class='sfilters'" + (searchActive(ROUTE) ? " open" : "") + ">" +
+      "<summary>Filters</summary>" +
+      "<div class='row' style='margin-bottom:6px'>" +
+        "<input id='sprop' style='width:180px' placeholder='Property (material)' value='" + esc(ROUTE._sprop) + "' aria-label='Property'>" +
+        "<input id='spropv' style='width:180px' placeholder='Value (6061)' value='" + esc(ROUTE._spropv) + "' aria-label='Property value'>" +
+        "<span class='dim'>no value = has property</span></div>" +
+      "<div class='row' style='margin-bottom:6px'>" +
+        "<label>Created from <input type='date' id='scfrom' value='" + esc(ROUTE._scfrom) + "'></label>" +
+        "<label>to <input type='date' id='scto' value='" + esc(ROUTE._scto) + "'></label>" +
+        "<label>Modified from <input type='date' id='smfrom' value='" + esc(ROUTE._smfrom) + "'></label>" +
+        "<label>to <input type='date' id='smto' value='" + esc(ROUTE._smto) + "'></label></div>" +
+      "<div class='row'>" +
+        "<label>Modified by <select id='smb'><option value=''>Anyone</option>" + USERS.map(userOpt).join("") + "</select></label>" +
+        "<label>Used in <span id='spickuin' style='display:inline-block;min-width:220px'></span></label>" +
+        "<label>Uses <span id='spickuses' style='display:inline-block;min-width:220px'></span></label></div>" +
+    "</details>" +
+    "<div class='row' style='margin-bottom:8px'>" +
+      "<select id='ssort' aria-label='Sort by'>" +
+        "<option value='modified_at'>Last modified</option>" +
+        "<option value='part_number'>Part number</option>" +
+        "<option value='created_at'>Created</option>" +
+        "<option value='classification'>Category</option></select>" +
+      "<select id='sdir' aria-label='Sort direction'>" + dirOptions(ROUTE._ssort) + "</select>" +
+      "<div class='grow'></div>" +
+      "<span id='spagebox'></span></div>" +
+    "<div id='sres'>" + (searchActive(ROUTE) ? "<div class='skel'><span class='spinner'></span> searching…</div>" :
+      "<div class='empty'>Type a query or add a filter to search all projects.</div>") + "</div>";
+  await searchItemPicker("spickuin", "_susedin", "Used in");
+  await searchItemPicker("spickuses", "_suses", "Uses");
+  if (searchActive(ROUTE)){
+    // The filter runs as it changes: a slower, older answer must not replace a newer one.
+    const asked = routeToHash();
+    try {
+      const d = await api("GET", "/search?" + searchRequestParams(ROUTE));
+      if (ROUTE.name !== "search" || routeToHash() !== asked) return;
       const items = (d.results || []).map(it => Object.assign({}, it,
         { _project: PMAP[it.project_id] ? PMAP[it.project_id].name : "?", _project_id: it.project_id }));
+      const total = d.total != null ? d.total : items.length;
+      const pages = Math.max(1, Math.ceil(total / (d.limit || 100)));
       $("sres").innerHTML = items.length ? itemsTable(items, true) :
-        emptyState("ic-search", "No results", "Nothing matches “" + t + "” across part numbers, descriptions and filenames.");
+        emptyState("ic-search", "No results", "Nothing matches this search across part numbers, descriptions, filenames and properties.");
+      $("smeta").textContent = total + " item(s) match";
+      const box = $("spagebox");
+      if (box) box.innerHTML = pages > 1 ?
+        "<button id='sprev' class='small'" + (ROUTE._spage <= 1 ? " disabled" : "") + ">← Prev</button> " +
+        "<span class='dim'>page " + ROUTE._spage + " / " + pages + "</span> " +
+        "<button id='snext' class='small'" + (ROUTE._spage >= pages ? " disabled" : "") + ">Next →</button>" : "";
+      const sp = $("sprev"), sn = $("snext");
+      if (sp) sp.onclick = () => { ROUTE._spage = Math.max(1, ROUTE._spage - 1); pushHash(); render(false); };
+      if (sn) sn.onclick = () => { ROUTE._spage = Math.min(pages, ROUTE._spage + 1); pushHash(); render(false); };
       await attachThumbs($("sres"));
       wireItemTable($("sres"), {});
     } catch(e){ $("sres").innerHTML = "<div class='errbox'>" + esc(e.message) + "</div>"; }
+  }
+  $("ssort").value = ROUTE._ssort;
+  $("sdir").value = ROUTE._sdir;
+  $("ssort").onchange = e => {
+    ROUTE._ssort = e.target.value; ROUTE._sdir = defaultDir(ROUTE._ssort);
+    ROUTE._spage = 1; pushHash(); render(false);
   };
-  $("sbtn").onclick = run;
-  $("sq").addEventListener("keydown", e => { if (e.key === "Enter") run(); });
-  if (q){ $("sq").focus(); run(); }
+  $("sdir").onchange = e => { ROUTE._sdir = e.target.value; ROUTE._spage = 1; pushHash(); render(false); };
+  const rerun = () => { ROUTE._spage = 1; pushHash(); render(false); };
+  // Text filters apply as you type (without a history step per key); the rest run on change.
+  const debounced = (el, routeKey) => {
+    let t = null;
+    el.addEventListener("input", () => {
+      clearTimeout(t);
+      t = setTimeout(() => {
+        const v = el.value.trim();
+        if (v === (ROUTE[routeKey] || "")) return;
+        ROUTE[routeKey] = v; ROUTE._spage = 1; replaceHash(); render(false);
+      }, 300);
+    });
+  };
+  debounced($("sq"), "q");
+  debounced($("sprop"), "_sprop");
+  debounced($("spropv"), "_spropv");
+  $("sq").addEventListener("keydown", e => {
+    if (e.key !== "Enter") return;
+    const t = $("sq").value.trim();
+    if (t !== (ROUTE.q || "")) ROUTE.q = t;
+    rerun();
+  });
+  $("sbtn").onclick = () => {
+    const t = $("sq").value.trim();
+    if (t !== (ROUTE.q || "")) ROUTE.q = t;
+    rerun();
+  };
+  for (const [id, key] of [["scfrom","_scfrom"],["scto","_scto"],["smfrom","_smfrom"],["smto","_smto"]]){
+    $(id).onchange = e => { ROUTE[key] = e.target.value; rerun(); };
+  }
+  // The select is rebuilt on every render: show the active filter (also from a shared link).
+  $("smb").value = ROUTE._smb || "";
+  $("smb").onchange = e => { ROUTE._smb = e.target.value; rerun(); };
+  // Focus the box only on a fresh entry (the global search hands off here), not on a filter re-render.
+  if (entering && ROUTE.q) $("sq").focus();
 }
 
 // ── themes ──────────────────────────────────────────────────────────────
@@ -7568,6 +7762,30 @@ function fmtUptime(sec){
   p.push(sec + "s");
   return p.join(" ");
 }
+// The vault folder check result as one cell (System › Infrastructure, host admins). The
+// report comes from GET /system-info; null means the check never ran (or storage is S3).
+function vaultCheckLine(rep){
+  if (!rep) return "<span class='dim'>not run yet</span>";
+  const checks = rep.checks || [];
+  const bad = checks.filter(c => c.status === "fail").length;
+  const warned = checks.filter(c => c.status === "warn").length;
+  if (!bad && !warned) return "<span style='color:var(--ok)'>OK</span>";
+  if (bad) return "<span style='color:var(--err)'>" + bad + " problem" + (bad === 1 ? "" : "s") + "</span>";
+  return "<span style='color:var(--warn)'>" + warned + " warning" + (warned === 1 ? "" : "s") + "</span>";
+}
+
+// The failed and warned checks of the vault folder report, listed under the Infrastructure
+// table. Empty when everything passed or nothing ran.
+function vaultCheckDetails(rep){
+  if (!rep) return "";
+  const issues = (rep.checks || []).filter(c => c.status !== "pass");
+  if (!issues.length) return "";
+  return "<div class='dim' style='margin-top:6px'>" +
+    issues.map(c => "<div>[" + (c.status === "fail" ? "FAIL" : "WARN") + "] " +
+      esc(c.name) + " — " + esc(c.detail) + "</div>").join("") +
+    "</div>";
+}
+
 function viewSystem(v){
   v.innerHTML =
     "<div class='head'><h2>System</h2>" +
@@ -7774,7 +7992,16 @@ function viewSystem(v){
               row("PostgreSQL", pg.version ? pg.version + (pg.ok === false ? " (offline)" : "") : "—") +
               row("Object storage", st.kind || "—") +
               row("Storage endpoint", st.endpoint || "—") +
-              row("Bucket", st.bucket || "—") + "</table>"
+              row("Bucket", st.bucket || "—") +
+              (st.kind === "local" ? row("Vault folder", st.local_path || "—") : "") +
+              (st.kind === "local" ? row("Vault check", vaultCheckLine(st.vault_check)) : "") + "</table>" +
+              (st.kind === "local" ? vaultCheckDetails(st.vault_check) : "") +
+              (st.kind === "local"
+                ? "<div class='row'><button id='vault-check' class='primary'" + hostDis + ">Check vault folder</button></div>" +
+                  "<p class='dim'>Checks the folder before the server writes to it: permissions, writes, " +
+                  "interprocess locking, atomic replacement and cloud-sync compatibility. Failed checks " +
+                  "block uploads until the folder is fixed and re-checked." + hostOnlyNote(host)
+                : "")
             : hostSeeNote()) + "</div>" +
         "<div class='card'><h2 class='sec'>Counts</h2><table>" +
           (host ? row("Organizations", c.organizations) + row("Users", c.users) : "") +
@@ -7783,6 +8010,20 @@ function viewSystem(v){
           (host ? "" : hostSeeNote("the server-wide counts")) + "</div>" +
         "</div>";
       $("sys-refresh").onclick = load;
+      const vchk = $("vault-check");
+      if (vchk) vchk.onclick = async () => {
+        vchk.disabled = true; vchk.textContent = "Checking…";
+        try {
+          const r = await api("POST", "/host/vault-check", {});
+          const checks = r.checks || [];
+          const bad = checks.filter(c => c.status === "fail").length;
+          const warned = checks.filter(c => c.status === "warn").length;
+          if (!bad && !warned) toast("Vault folder is ready", "ok");
+          else if (bad) toast("Vault folder: " + bad + " problem(s), " + warned + " warning(s)", "err");
+          else toast("Vault folder: " + warned + " warning(s)", "ok");
+          load();
+        } catch(e){ toast("Vault check: " + e.message, "err"); vchk.disabled = false; vchk.textContent = "Check vault folder"; }
+      };
       // ── Tool controls wiring ───────────────────────────────────────────
       // The version menu of a tool, reloaded from its repo after the repo
       // changes (the menu lists what that repo actually publishes).
@@ -8612,6 +8853,158 @@ function scimCardHTML(st){
     (uncovered.length ? "<table><thead><tr><th>Name</th><th>Email</th></tr></thead><tbody>" + covRows + "</tbody></table>" : none) +
     "</div>";
 }
+// Release messages: the endpoints that get the signed release messages, and the last deliveries.
+// The request fails quietly, and the section then stays hidden. Server text goes through esc().
+async function releaseMessagesLoad(){
+  try {
+    const [e, d] = await Promise.all([
+      api("GET", "/release-messages/endpoints"),
+      api("GET", "/release-messages/deliveries?limit=20")
+    ]);
+    return { endpoints: (e && e.endpoints) || [], deliveries: (d && d.deliveries) || [] };
+  } catch(_){ return null; }
+}
+function rmKindName(kind){
+  switch (kind){
+    case "release.published": return "Release published";
+    case "release.superseded": return "Release superseded";
+    case "item.obsoleted": return "Item obsolete";
+    default: return esc(kind);
+  }
+}
+function rmSecretName(state){
+  switch (state){
+    case "sealed": return "Sealed";
+    case "plain": return "Not sealed";
+    case "unreadable": return "Cannot be read";
+    default: return esc(state);
+  }
+}
+function rmStatusName(status){
+  switch (status){
+    case "pending": return "Waiting";
+    case "delivered": return "Delivered";
+    case "failed": return "Failed";
+    default: return esc(status);
+  }
+}
+// The URL of the endpoint with this id, or the first 8 characters of the id when it is not listed.
+function rmEndpointUrl(rm, id){
+  const ep = (rm.endpoints || []).find(e => e.id === id);
+  return esc(ep ? ep.url : String(id || "").slice(0, 8));
+}
+// The "Release messages" card on the admin page. It is "" when the load failed.
+function releaseMessagesHTML(rm){
+  if (!rm) return "";
+  const eps = rm.endpoints || [], dels = rm.deliveries || [];
+  const epRows = eps.map(ep =>
+    "<tr><td>" + esc(ep.url) + "</td>" +
+    "<td>" + (ep.kinds || []).map(rmKindName).join(", ") + "</td>" +
+    "<td>" + (ep.enabled ? "On" : "Off") + "</td>" +
+    "<td>" + rmSecretName(ep.secret_state) + "</td>" +
+    "<td style='white-space:nowrap'>" +
+    "<button class='small' data-rm-toggle='" + esc(ep.id) + "'>" + (ep.enabled ? "Turn off" : "Turn on") + "</button> " +
+    "<button class='small' data-rm-secret='" + esc(ep.id) + "'>New secret</button> " +
+    "<button class='small' data-rm-test='" + esc(ep.id) + "'>Send test message</button> " +
+    "<button class='small danger' data-rm-del='" + esc(ep.id) + "'>Delete endpoint</button>" +
+    "</td></tr>").join("");
+  const delRows = dels.map(d =>
+    "<tr><td class='muted'>" + fmtDate(d.created_at) + "</td>" +
+    "<td>" + rmEndpointUrl(rm, d.endpoint_id) + "</td>" +
+    "<td>" + rmKindName(d.kind) + "</td>" +
+    "<td>" + rmStatusName(d.status) + "</td>" +
+    "<td>" + esc(d.attempts) + "</td>" +
+    "<td>" + esc(d.last_error) + "</td>" +
+    "<td>" + (d.status === "failed" ? "<button class='small' data-rm-retry='" + esc(d.id) + "'>Try again</button>" : "") +
+    "</td></tr>").join("");
+  return "<h2 class='sec'>Release messages</h2>" +
+    "<div class='card'>" +
+    "<p class='dim'>The server sends a signed message to each endpoint when a release is published, when a newer release supersedes a release, and when an item becomes obsolete.</p>" +
+    "<div class='row'><button id='rm-add' class='small'><svg class='icon'><use href='#ic-plus'/></svg> Add endpoint</button></div>" +
+    (eps.length ? "<table><thead><tr><th>URL</th><th>Message kinds</th><th>Status</th><th>Secret</th><th></th></tr></thead><tbody>" + epRows + "</tbody></table>" : "<p class='dim'>No endpoints</p>") +
+    "<p style='margin-top:14px'><b>Last deliveries</b></p>" +
+    (dels.length ? "<table><thead><tr><th>Time</th><th>Endpoint</th><th>Message kind</th><th>Status</th><th>Tries</th><th>Last error</th><th></th></tr></thead><tbody>" + delRows + "</tbody></table>" : "<p class='dim'>No deliveries</p>") +
+    "</div>";
+}
+// Shows a new endpoint secret once. The dialog stays until the admin closes it.
+function releaseSecretDialog(secret){
+  return openModal("Endpoint secret", [
+    { id:"sec", label:"Copy this secret now. The portal shows it only once. The endpoint uses it to check each message.", type:"textarea", value: secret }
+  ], "Close");
+}
+// Wires the buttons of the Release messages card. Does nothing when the load failed.
+function wireReleaseMessages(v, rm){
+  if (!rm) return;
+  const find = id => (rm.endpoints || []).find(e => e.id === id);
+  const run = async (failText, fn) => {
+    try { await fn(); } catch(e){ toast(failText + e.message, "err"); }
+  };
+  const addBtn = v.querySelectorAll("#rm-add")[0];
+  if (addBtn) addBtn.onclick = async () => {
+    const d = await openModal("Add endpoint", [
+      { id:"url", label:"URL", placeholder:"https://erp.example.com/pdm-messages", required:true },
+      { id:"k_pub", label:"Release published", type:"select", value:"yes",
+        options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
+      { id:"k_sup", label:"Release superseded", type:"select", value:"yes",
+        options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
+      { id:"k_obs", label:"Item obsolete", type:"select", value:"yes",
+        options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] }
+    ], { label:"Add endpoint", busyLabel:"Adding…", onSubmit: async f => {
+      const kinds = [];
+      if (f.k_pub === "yes") kinds.push("release.published");
+      if (f.k_sup === "yes") kinds.push("release.superseded");
+      if (f.k_obs === "yes") kinds.push("item.obsoleted");
+      if (!kinds.length) throw new Error("Choose at least one message kind.");
+      return api("POST", "/release-messages/endpoints", { url: f.url, kinds });
+    } });
+    if (!d) return;
+    toast("Endpoint added", "ok");
+    render(false);
+    await releaseSecretDialog(d.secret);
+  };
+  v.querySelectorAll("[data-rm-toggle]").forEach(b => b.addEventListener("click", () => {
+    const ep = find(b.dataset.rmToggle); if (!ep) return;
+    run("Could not change the endpoint: ", async () => {
+      await api("PATCH", "/release-messages/endpoints/" + ep.id, { enabled: !ep.enabled });
+      toast(ep.enabled ? "Endpoint turned off" : "Endpoint turned on", "ok");
+      render(false);
+    });
+  }));
+  v.querySelectorAll("[data-rm-secret]").forEach(b => b.addEventListener("click", () => {
+    const ep = find(b.dataset.rmSecret); if (!ep) return;
+    run("Could not make a new secret: ", async () => {
+      if (!confirm("Make a new secret for " + ep.url + "? The old secret stops working at once.")) return;
+      const d = await api("POST", "/release-messages/endpoints/" + ep.id + "/secret");
+      toast("New secret made", "ok");
+      render(false);
+      await releaseSecretDialog(d.secret);
+    });
+  }));
+  v.querySelectorAll("[data-rm-test]").forEach(b => b.addEventListener("click", () => {
+    const ep = find(b.dataset.rmTest); if (!ep) return;
+    run("Could not send the test message: ", async () => {
+      const d = await api("POST", "/release-messages/endpoints/" + ep.id + "/test");
+      if (d.delivered) toast("Test message delivered", "ok");
+      else toast("Test message not delivered: " + (d.status ? "HTTP " + d.status : d.error), "err");
+    });
+  }));
+  v.querySelectorAll("[data-rm-del]").forEach(b => b.addEventListener("click", () => {
+    const ep = find(b.dataset.rmDel); if (!ep) return;
+    run("Could not delete the endpoint: ", async () => {
+      if (!confirm("Delete the endpoint " + ep.url + "? Its deliveries are deleted too.")) return;
+      await api("DELETE", "/release-messages/endpoints/" + ep.id);
+      toast("Endpoint deleted", "ok");
+      render(false);
+    });
+  }));
+  v.querySelectorAll("[data-rm-retry]").forEach(b => b.addEventListener("click", () => {
+    run("Could not queue the delivery again: ", async () => {
+      await api("POST", "/release-messages/deliveries/" + b.dataset.rmRetry + "/retry");
+      toast("Delivery queued again", "ok");
+      render(false);
+    });
+  }));
+}
 async function viewAdmin(v){
   if (!isRole("admin")){
     v.innerHTML = "<div class='card' style='max-width:560px'><h2>Administration</h2>" +
@@ -8619,13 +9012,14 @@ async function viewAdmin(v){
       "<b>" + esc(myName()) + "</b> with role <b>" + esc(ME && ME.user ? ME.user.role : "?") + "</b>.</p></div>";
     return;
   }
-  const [us, aud, vs, mail, , scim] = await Promise.all([
+  const [us, aud, vs, mail, , scim, rm] = await Promise.all([
     api("GET", "/users"),
     api("GET", "/audit?limit=100").catch(() => ({ events: [] })),
     api("GET", "/version").catch(() => ({})),
     api("GET", "/settings/mail").catch(() => null),
     ssoLoadConfig(),
-    scimLoadStatus()
+    scimLoadStatus(),
+    releaseMessagesLoad()
   ]);
   USERS = us.users || [];
   UMAP = {};
@@ -8643,6 +9037,7 @@ async function viewAdmin(v){
     themePickerHTML() + "</div>" +
     "<h2 class='sec'>Users</h2>" + usersTable(us.users || [], SSO_ON) +
     scimCardHTML(scim) +
+    releaseMessagesHTML(rm) +
     "<h2 class='sec'>Audit log</h2>" +
     "<div style='max-height:420px;overflow:auto'>" + auditTable(aud.events || []) + "</div>" +
     "<h2 class='sec'>My client settings (JSON)</h2>" +
@@ -8657,6 +9052,7 @@ async function viewAdmin(v){
   if ($("inv-setup")) $("inv-setup").onclick = e => { e.preventDefault(); go("settings"); };
   $("syslink").onclick = () => go("system");
   wireThemePicker(v);
+  wireReleaseMessages(v, rm);
   v.querySelectorAll("[data-tok]").forEach(b => b.addEventListener("click", () => giveToken(UMAP[b.dataset.tok])));
   v.querySelectorAll("[data-pw]").forEach(b => b.addEventListener("click", () => resetPassword(UMAP[b.dataset.pw])));
   v.querySelectorAll("[data-link]").forEach(b => b.addEventListener("click", () => passwordLink(UMAP[b.dataset.link])));
