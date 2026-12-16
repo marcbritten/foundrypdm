@@ -200,6 +200,8 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
+    // The signing test vector of the Standard Webhooks reference library (`test_sign_function`
+    // in its Python tests). Python `hmac` gives the same signature.
     const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
     const MSG_ID: &str = "msg_p5jXN8AQM9LWM0D4loKWxJek";
     const TIMESTAMP: i64 = 1_614_265_330;

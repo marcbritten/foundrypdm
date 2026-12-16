@@ -386,7 +386,7 @@ Message kinds:
 - An item with no release gets no `item.obsoleted` message. An ERP sees releases only.
 - An endpoint gets only messages for changes made at or after the time the endpoint was added. For older releases, the endpoint reads the feed.
 - An endpoint that is off gets no new messages. Its waiting deliveries wait until the endpoint is on again.
-- The server sends the messages of one endpoint one at a time, in the order of their outbox rows, while the endpoint answers. A retry can still bring a message after a newer one, so the order of arrival is not guaranteed.
+- The server sends the messages of one endpoint one at a time, in the order in which it dispatched them. The server dispatches a `release.superseded` message one pass after the `release.published` message of the newer release, so a later message can arrive before it. A retry can also bring a message after a newer one. The order of arrival is not guaranteed.
 - A change of the URL or a new secret applies to the deliveries that wait too. A change of the kinds applies to new messages only.
 
 Body. The server makes the body once for each outbox row, and it sends the same bytes on every try:
@@ -428,7 +428,7 @@ Headers of each message:
 | `X-FoundryPDM-Kind` | The message kind, or `endpoint.test` for a test message. |
 | `X-FoundryPDM-Delivery` | The delivery id. |
 
-The signature follows the Standard Webhooks scheme (https://www.standardwebhooks.com). The secret has the form `whsec_` followed by the base64 of 32 random bytes. The HMAC key is the decoded base64 after the `whsec_` prefix. The signed content is `<webhook-id>.<webhook-timestamp>.<body>`. The server's unit test checks the example vector of the Standard Webhooks specification.
+The signature follows the Standard Webhooks scheme (https://www.standardwebhooks.com). The secret has the form `whsec_` followed by the base64 of 32 random bytes. The HMAC key is the decoded base64 after the `whsec_` prefix. The signed content is `<webhook-id>.<webhook-timestamp>.<body>`. The server's unit test checks the signing test vector of the Standard Webhooks reference library (`test_sign_function` in its Python tests).
 
 Checking a message:
 
