@@ -14276,7 +14276,6 @@ mod tests {
             sqlx::query(sql).bind(org.id).execute(&pool).await?;
         }
         Ok(())
-
     }
 
     #[tokio::test]
@@ -14292,7 +14291,8 @@ mod tests {
         let other = create_org(&pool, &format!("supersede-other-{stamp}")).await?;
         let editor = create_user(&pool, org.id, "s@test.invalid", "S", "editor", None).await?;
         let project = create_project(&pool, org.id, "S", "").await?;
-        let item = create_item(&pool, org.id, project.id, None, "SU-1", "Supersede", "BE", None).await?;
+        let item =
+            create_item(&pool, org.id, project.id, None, "SU-1", "Supersede", "BE", None).await?;
         let file = ensure_file(&pool, item.id, "s.scdesign", "application/octet-stream").await?;
         // Each version needs its own blob, with a 64-digit hex sha.
         let version = |n: u32| {

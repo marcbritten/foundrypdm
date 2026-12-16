@@ -49,10 +49,13 @@ const INSERT_DELIVERIES_SQL: &str =
     SELECT $1, $2, e, $3, $4 FROM unnest($5::uuid[]) AS e
     ON CONFLICT (outbox_id, endpoint_id) DO NOTHING";
 
-/// The endpoints with a due delivery.
-const DUE_ENDPOINTS_SQL: &str = "SELECT DISTINCT d.endpoint_id FROM release_message_deliveries d
+/// The endpoints with a due delivery, the one that waits longest first, so every endpoint gets its
+/// turn when more endpoints wait than one pass serves.
+const DUE_ENDPOINTS_SQL: &str = "SELECT d.endpoint_id FROM release_message_deliveries d
     JOIN release_message_endpoints e ON e.id = d.endpoint_id
     WHERE d.status = 'pending' AND d.next_try_at <= now() AND e.enabled
+    GROUP BY d.endpoint_id
+    ORDER BY min(d.next_try_at)
     LIMIT $1";
 
 /// Claims one due delivery of an endpoint. The claim counts the try and moves the next try forward.
