@@ -80,6 +80,6 @@ test("the release dialog adds the warning above its note, and the release call i
 
 test("the portal reads the new route and the migration is listed", () => {
   assert.match(routes, /\.route\("\/versions\/\{version_id\}\/unresolved-references", get\(get_version_unresolved_references\)\)/);
-  assert.match(routes, /"unresolved_references",\s*"version_references",/, "the capability is listed");
+  assert.match(routes, /"unresolved_references",/, "the capability is listed");
   assert.match(migrate, /\(56, MIGRATION_0056\)/);
 });

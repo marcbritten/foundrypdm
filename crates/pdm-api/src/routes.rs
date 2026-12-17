@@ -4,6 +4,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -509,8 +510,11 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "preview_model",
         "property_delete",
         "release_messages",
+        "restore_as_of_date",
         "unresolved_references",
+        "version_compare",
         "version_references",
+        "version_retention",
     ];
     if company_sign_in {
         features.push("company_sign_in");
@@ -5657,6 +5661,315 @@ pub async fn get_version(
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound(format!("version {version_id}"))))?;
     Ok(serde_json::json!({ "version": version }).into())
+}
+
+// ── History: restore as of a date, compare versions, retention ──────────
+
+/// Body of `POST /projects/{project_id}/restore-as-of`.
+#[derive(Deserialize)]
+pub struct RestoreAsOfReq {
+    /// The time to restore to: RFC 3339 (`2026-12-01T14:30:00Z`), a date alone
+    /// (`2026-12-01`, the start of that day in UTC) or `2026-12-01T14:30` (UTC).
+    pub as_of: String,
+    /// Limits the restore to this folder and its sub-folders. Default: the whole project.
+    pub folder_id: Option<Uuid>,
+    /// Works out the plan without checking anything in. Default: false.
+    pub dry_run: Option<bool>,
+    /// The check-in note of the restored versions. Default: `Restored to <date> (project restore)`.
+    pub commit_message: Option<String>,
+}
+
+/// The time of a restore request: RFC 3339, a date alone (its start in UTC) or
+/// `YYYY-MM-DDTHH:MM` (UTC). Anything else is a 400 that names the forms.
+fn parse_as_of(value: &str) -> Result<DateTime<Utc>, AppError> {
+    let value = value.trim();
+    if let Ok(at) = DateTime::parse_from_rfc3339(value) {
+        return Ok(at.with_timezone(&Utc));
+    }
+    if let Ok(at) = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M") {
+        return Ok(at.and_utc());
+    }
+    if let Ok(day) = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        && let Some(at) = day.and_hms_opt(0, 0, 0)
+    {
+        return Ok(at.and_utc());
+    }
+    Err(AppError(PdmError::BadRequest(
+        "as_of must be a date or time: 2026-12-01, 2026-12-01T14:30 or 2026-12-01T14:30:00Z"
+            .into(),
+    )))
+}
+
+/// POST /projects/{project_id}/restore-as-of — puts the project (or one folder of it) back to
+/// the versions current at a chosen time, as new check-ins. Every item whose head is not the
+/// version it held at the time gets that version checked in again, with its references, preview
+/// and derived files. Items already at the time, items made after it and items with a live
+/// checkout are skipped and reported. `dry_run` works out the plan without writing.
+pub async fn restore_as_of(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(project_id): Path<Uuid>,
+    Json(body): Json<RestoreAsOfReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let user = require_role(&authed, "editor")?.clone();
+    require_project_and_folder(&state, org, project_id, body.folder_id).await?;
+    let as_of = parse_as_of(&body.as_of)?;
+    let dry_run = body.dry_run.unwrap_or(false);
+    let outcomes = pdm_db::restore_project_as_of(
+        &state.pool,
+        org,
+        project_id,
+        body.folder_id,
+        as_of,
+        user.id,
+        body.commit_message.as_deref(),
+        dry_run,
+    )
+    .await?;
+    let restored = outcomes.iter().filter(|o| o.action == "restored").count();
+    let skipped = outcomes.len() - restored;
+    if !dry_run && restored > 0 {
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(user.id),
+            "",
+            "project.restored",
+            "project",
+            Some(project_id),
+            Some(serde_json::json!({
+                "as_of": as_of.to_rfc3339(),
+                "folder_id": body.folder_id,
+                "restored": restored,
+                "skipped": skipped,
+            })),
+        )
+        .await?;
+    }
+    Ok(serde_json::json!({
+        "as_of": as_of.to_rfc3339(),
+        "dry_run": dry_run,
+        "restored": restored,
+        "skipped": skipped,
+        "items": outcomes,
+    }).into())
+}
+
+/// Query of `GET /items/{item_id}/versions/compare`.
+#[derive(Deserialize)]
+pub struct CompareVersionsQuery {
+    /// The older version to compare from.
+    pub a: Uuid,
+    /// The newer version to compare to.
+    pub b: Uuid,
+}
+
+/// One side of a version comparison: the version, its references, its unresolved references and
+/// its properties at the version's check-in time.
+async fn compare_side(
+    state: &AppState,
+    org: Uuid,
+    item_id: Uuid,
+    file_id: Uuid,
+    version_id: Uuid,
+) -> Result<serde_json::Value, AppError> {
+    let detail = pdm_db::get_version_detail(&state.pool, org, version_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("version {version_id}"))))?;
+    if detail.file_id != file_id {
+        return Err(AppError(PdmError::NotFound(format!(
+            "version {version_id} is not a version of item {item_id}"
+        ))));
+    }
+    let (references, references_total) =
+        pdm_db::version_reference_page(&state.pool, org, version_id, true, 0, 1000).await?;
+    let (unresolved, unresolved_total) =
+        pdm_db::version_unresolved_page(&state.pool, org, version_id, 0, 1000).await?;
+    let properties = pdm_db::properties_at(&state.pool, org, item_id, detail.committed_at).await?;
+    let mut side = serde_json::to_value(&detail)
+        .map_err(|e| AppError(PdmError::Internal(format!("version serialize: {e}"))))?;
+    side["references"] = serde_json::json!(references);
+    side["references_total"] = serde_json::json!(references_total);
+    side["unresolved_references"] = serde_json::json!(unresolved);
+    side["unresolved_references_total"] = serde_json::json!(unresolved_total);
+    side["properties"] = serde_json::json!(properties);
+    Ok(side)
+}
+
+/// GET /items/{item_id}/versions/compare?a={id}&b={id} — two versions of one item side by side:
+/// their type, size, hash, author and note, the versions and files each uses, and the item's
+/// properties at each version's check-in time. The properties are rebuilt from the audit log;
+/// a property an import set without an audit row is not rewound, and the answer says so. 404 for
+/// a version that is not one of the item's.
+pub async fn compare_versions(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+    Query(q): Query<CompareVersionsQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    owned_item(&state, org, item_id).await?;
+    if q.a == q.b {
+        return Err(AppError(PdmError::BadRequest(
+            "a and b must be two different versions".into(),
+        )));
+    }
+    let file = pdm_db::get_file(&state.pool, item_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("item {item_id} has no file"))))?;
+    let a = compare_side(&state, org, item_id, file.id, q.a).await?;
+    let b = compare_side(&state, org, item_id, file.id, q.b).await?;
+    Ok(serde_json::json!({
+        "item_id": item_id,
+        "a": a,
+        "b": b,
+        "properties_note": "Properties are rebuilt from the audit log at each version's check-in time. A property an import set without an audit row is not rewound.",
+    }).into())
+}
+
+/// Body of `PUT /settings/retention`.
+#[derive(Deserialize)]
+pub struct RetentionSettingsReq {
+    /// `all`, `last_n` or `released_plus_last_n`.
+    pub mode: String,
+    /// How many versions of every item a mode that keeps a count keeps (1 to 1000).
+    pub keep: Option<i32>,
+}
+
+/// The retention settings of `org`, with the vault's storage used. The answer of both
+/// `GET /settings/retention` and `PUT /settings/retention`.
+async fn retention_settings_answer(
+    state: &AppState,
+    org: Uuid,
+) -> Result<serde_json::Value, AppError> {
+    let policy = pdm_db::get_retention_policy(&state.pool, org).await?;
+    let usage = pdm_db::storage_usage(&state.pool, org).await?;
+    Ok(serde_json::json!({
+        "mode": policy.mode.as_str(),
+        "keep": policy.keep,
+        "usage": usage,
+    }))
+}
+
+/// GET /settings/retention — the organization's version retention policy and the storage its
+/// vault holds. An admin's setting, checked here (the role middleware lets every role read).
+pub async fn get_retention_settings(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_admin(&authed)?;
+    let org = require_org(&authed);
+    Ok(retention_settings_answer(&state, org).await?.into())
+}
+
+/// PUT /settings/retention — saves the organization's version retention policy (admin).
+/// `all` keeps every version; `last_n` keeps the last `keep` of every item;
+/// `released_plus_last_n` keeps the released versions plus the last `keep`. Pruning never removes
+/// a released version or one still referenced, whatever the mode.
+pub async fn put_retention_settings(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Json(body): Json<RetentionSettingsReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_admin(&authed)?;
+    let org = require_org(&authed);
+    let user = require_user(&authed)?.clone();
+    let Some(mode) = pdm_db::RetentionMode::parse(body.mode.trim()) else {
+        return Err(AppError(PdmError::BadRequest(
+            "mode must be all, last_n or released_plus_last_n".into(),
+        )));
+    };
+    let keep = body.keep.unwrap_or(pdm_db::RETENTION_KEEP_DEFAULT);
+    if mode.needs_keep()
+        && !(pdm_db::RETENTION_KEEP_MIN..=pdm_db::RETENTION_KEEP_MAX).contains(&keep)
+    {
+        return Err(AppError(PdmError::BadRequest(format!(
+            "keep must be from {} to {}",
+            pdm_db::RETENTION_KEEP_MIN,
+            pdm_db::RETENTION_KEEP_MAX
+        ))));
+    }
+    pdm_db::set_retention_policy(
+        &state.pool,
+        org,
+        &pdm_db::RetentionPolicy { mode, keep },
+    )
+    .await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "settings.retention",
+        "settings",
+        None,
+        Some(serde_json::json!({ "mode": mode.as_str(), "keep": keep })),
+    )
+    .await?;
+    Ok(retention_settings_answer(&state, org).await?.into())
+}
+
+/// Body of `POST /settings/retention/prune`.
+#[derive(Deserialize)]
+pub struct PruneRetentionReq {
+    /// Works out the plan without deleting anything. Default: false.
+    pub dry_run: Option<bool>,
+}
+
+/// POST /settings/retention/prune — removes the versions the retention policy does not keep,
+/// then deletes the blobs nothing references anymore (admin). A dry run answers the plan without
+/// deleting. Never removed: a released version, the head of an item, a version a surviving
+/// version uses, one a manufacturing record pins or one an open checkout points at. The answer
+/// names every version and blob removed, and the bytes freed.
+pub async fn run_retention_prune(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Json(body): Json<PruneRetentionReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_admin(&authed)?;
+    let org = require_org(&authed);
+    let user = require_user(&authed)?.clone();
+    let dry_run = body.dry_run.unwrap_or(false);
+    let outcome = pdm_db::prune_retention(&state.pool, org, dry_run).await?;
+    // The blob rows are gone with the transaction; the storage objects go after it. A failed
+    // delete leaves an orphan object: it is counted and logged, never guessed at again.
+    let mut storage_errors = 0;
+    if !dry_run {
+        for blob in &outcome.blobs {
+            if let Err(e) = state.store.delete(&blob.sha256).await {
+                tracing::warn!(blob = %blob.sha256, error = %e, "prune: storage object not deleted");
+                storage_errors += 1;
+            }
+        }
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(user.id),
+            "",
+            "settings.retention_pruned",
+            "settings",
+            None,
+            Some(serde_json::json!({
+                "mode": outcome.mode.as_str(),
+                "keep": outcome.keep,
+                "versions_removed": outcome.versions.len(),
+                "blobs_removed": outcome.blobs.len(),
+                "bytes_freed": outcome.bytes_freed,
+                "storage_errors": storage_errors,
+            })),
+        )
+        .await?;
+    }
+    Ok(serde_json::json!({
+        "dry_run": dry_run,
+        "mode": outcome.mode.as_str(),
+        "keep": outcome.keep,
+        "versions": outcome.versions,
+        "blobs": outcome.blobs,
+        "bytes_freed": outcome.bytes_freed,
+        "storage_errors": storage_errors,
+    }).into())
 }
 
 // ── Search ──────────────────────────────────────────────────────────────
@@ -13524,6 +13837,11 @@ pub fn api_router() -> Router<AppState> {
             get(get_preview_style).put(put_preview_style),
         )
         .route(
+            "/settings/retention",
+            get(get_retention_settings).put(put_retention_settings),
+        )
+        .route("/settings/retention/prune", post(run_retention_prune))
+        .route(
             "/settings/release-approval",
             get(crate::release_approval::get_release_approval)
                 .put(crate::release_approval::put_release_approval),
@@ -13620,6 +13938,10 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/projects/{project_id}/archive", patch(archive_project))
         .route("/projects/{project_id}/unarchive", patch(unarchive_project))
+        .route(
+            "/projects/{project_id}/restore-as-of",
+            post(restore_as_of),
+        )
         .route("/projects/{project_id}/members", get(list_project_members_handler))
         .route(
             "/projects/{project_id}/members/{user_id}",
@@ -13657,6 +13979,10 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/items/{item_id}/checkin", post(checkin))
         .route("/items/{item_id}/versions", get(list_item_versions))
+        .route(
+            "/items/{item_id}/versions/compare",
+            get(compare_versions),
+        )
         .route("/items/{item_id}/properties", get(get_properties))
         .route(
             "/items/{item_id}/properties/{key}",
@@ -14119,6 +14445,16 @@ mod tests {
     fn capability_features_lists_property_delete() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"property_delete"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_history_tools() {
+        for company in [false, true] {
+            let features = super::capability_features(company);
+            assert!(features.contains(&"restore_as_of_date"));
+            assert!(features.contains(&"version_compare"));
+            assert!(features.contains(&"version_retention"));
         }
     }
 
