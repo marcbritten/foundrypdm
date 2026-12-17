@@ -11182,6 +11182,9 @@ pub fn api_router() -> Router<AppState> {
             get(download_laser_nest_package),
         )
         .route("/auth/login", post(login))
+        // First-run setup: the browser makes the organization and the first admin (setup.rs).
+        .route("/setup", post(crate::setup::complete))
+        .route("/setup/status", get(crate::setup::status))
         .route("/auth/oidc/config", get(oidc_routes::config))
         .route("/auth/oidc/start", post(oidc_routes::start))
         .route("/auth/oidc/callback", get(oidc_routes::callback))

@@ -46,6 +46,13 @@ pub async fn create_org(pool: &PgPool, name: &str) -> Result<Organization, PdmEr
 /// Seed the "Standard" lifecycle (wip -> in_review -> released -> obsolete) for one org.
 /// Idempotent: safe to call where the migration's org-wide seed has not run for this org.
 pub async fn seed_standard_lifecycle(pool: &PgPool, org_id: Uuid) -> Result<(), PdmError> {
+    let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
+    seed_standard_lifecycle_in(&mut conn, org_id).await
+}
+
+/// The same seed inside a transaction, so the first-run setup can seed the organization it
+/// makes in the same transaction that makes it.
+async fn seed_standard_lifecycle_in(conn: &mut sqlx::PgConnection, org_id: Uuid) -> Result<(), PdmError> {
     let def_id: Uuid = match sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO lifecycle_definitions (org_id, name)
          SELECT $1, 'Standard'
@@ -53,7 +60,7 @@ pub async fn seed_standard_lifecycle(pool: &PgPool, org_id: Uuid) -> Result<(), 
          RETURNING id",
     )
     .bind(org_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(PdmError::Db)?
     {
@@ -62,7 +69,7 @@ pub async fn seed_standard_lifecycle(pool: &PgPool, org_id: Uuid) -> Result<(), 
             "SELECT id FROM lifecycle_definitions WHERE org_id = $1 AND name = 'Standard'",
         )
         .bind(org_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *conn)
         .await
         .map_err(PdmError::Db)?,
     };
@@ -83,7 +90,7 @@ pub async fn seed_standard_lifecycle(pool: &PgPool, org_id: Uuid) -> Result<(), 
         .bind(name)
         .bind(is_released)
         .bind(is_terminal)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .map_err(PdmError::Db)?;
     }
@@ -107,7 +114,7 @@ pub async fn seed_standard_lifecycle(pool: &PgPool, org_id: Uuid) -> Result<(), 
         .bind(from)
         .bind(to)
         .bind(org_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .map_err(PdmError::Db)?;
     }
@@ -10982,6 +10989,108 @@ pub async fn set_user_menu_close_others(
     Ok(())
 }
 
+// ── First-run setup ───────────────────────────────────────────────────────
+
+/// Whether the server has any account at all. While it has none, the portal offers the
+/// first-run setup page instead of sign-in (see the `setup` module of pdm-api).
+pub async fn any_users(pool: &PgPool) -> Result<bool, PdmError> {
+    sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM users LIMIT 1)")
+        .fetch_one(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// The lock that keeps two first-run setups — a browser and a `pdm-cli` run at the same time —
+/// from both making accounts. A fixed key, like [`HOST_ADMIN_LOCK`].
+const FIRST_RUN_LOCK: i64 = 0x4652_5331; // "FRS1"
+
+/// What a completed first-run setup made.
+pub struct FirstRunMade {
+    pub org: Organization,
+    pub user: User,
+    pub project: Option<Project>,
+}
+
+/// The first-run setup in one transaction: while the server has no accounts at all, make the
+/// organization, its first admin and an optional first project. The admin is also the server's
+/// first host admin, the way `pdm-cli create-user --role admin` on a new server makes one.
+///
+/// The organization is the oldest one that already exists (an org made with
+/// `pdm-cli create-org` but no user yet); `org_name` names a new one only when none exists.
+/// Returns `None` when the server already has accounts: the setup locks itself after the
+/// first admin, so a second call changes nothing.
+pub async fn complete_first_run(
+    pool: &PgPool,
+    org_name: &str,
+    email: &str,
+    display_name: &str,
+    password_hash: &str,
+    project_name: Option<&str>,
+) -> Result<Option<FirstRunMade>, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(FIRST_RUN_LOCK)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let has_users: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users LIMIT 1)")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+    if has_users {
+        tx.rollback().await.map_err(PdmError::Db)?;
+        return Ok(None);
+    }
+    let org = match sqlx::query_as::<_, Organization>(
+        "SELECT id, name, created_at FROM organizations ORDER BY created_at, id LIMIT 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?
+    {
+        Some(org) => org,
+        None => {
+            let org = sqlx::query_as::<_, Organization>(
+                "INSERT INTO organizations (name) VALUES ($1) RETURNING id, name, created_at",
+            )
+            .bind(org_name)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+            seed_standard_lifecycle_in(&mut tx, org.id).await?;
+            org
+        }
+    };
+    let user = sqlx::query_as::<_, User>(
+        "INSERT INTO users (org_id, email, display_name, role, password_hash, is_host_admin)
+         VALUES ($1, $2, $3, 'admin', $4, true)
+         RETURNING id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash",
+    )
+    .bind(org.id)
+    .bind(email)
+    .bind(display_name)
+    .bind(password_hash)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let project = match project_name {
+        Some(name) => Some(
+            sqlx::query_as::<_, Project>(&format!(
+                "INSERT INTO projects (org_id, name, description) VALUES ($1, $2, '') RETURNING {PROJECT_COLS}"
+            ))
+            .bind(org.id)
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?,
+        ),
+        None => None,
+    };
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(Some(FirstRunMade { org, user, project }))
+}
+
 // ── Server secrets ──────────────────────────────────────────────────────
 
 /// The server-wide secret `name`: `len` random bytes, made by whichever process asks first and
@@ -11004,6 +11113,39 @@ pub async fn server_secret(pool: &PgPool, name: &str, len: usize) -> Result<Vec<
         .fetch_one(pool)
         .await
         .map_err(PdmError::Db)
+}
+
+/// The stored secret `name`, without making one when it is missing (unlike [`server_secret`]).
+pub async fn server_secret_value(pool: &PgPool, name: &str) -> Result<Option<Vec<u8>>, PdmError> {
+    sqlx::query_scalar("SELECT secret FROM server_secrets WHERE name = $1")
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Store the secret `name` when it is not stored yet. Returns whether a new one was stored,
+/// so two processes asking at once agree on the value the first one stored.
+pub async fn store_server_secret(pool: &PgPool, name: &str, secret: &[u8]) -> Result<bool, PdmError> {
+    let done = sqlx::query(
+        "INSERT INTO server_secrets (name, secret) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING",
+    )
+    .bind(name)
+    .bind(secret)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Delete the stored secret `name`, so the next start makes a new one (the one-time setup code).
+pub async fn delete_server_secret(pool: &PgPool, name: &str) -> Result<(), PdmError> {
+    sqlx::query("DELETE FROM server_secrets WHERE name = $1")
+        .bind(name)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(())
 }
 
 #[cfg(test)]

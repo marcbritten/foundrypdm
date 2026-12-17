@@ -134,6 +134,9 @@ td.mono, td.dim { font-size:var(--fs-base); }
 /* ── Login ── */
 #login-view { min-height:100vh; display:flex; align-items:flex-start;
   justify-content:center; padding-top:9vh; }
+/* ── First-run setup ── */
+#setup-view { min-height:100vh; display:flex; align-items:flex-start;
+  justify-content:center; padding-top:7vh; }
 .auth-card { background:var(--panel); border:1px solid var(--line); border-radius:12px;
   width:410px; max-width:94vw; padding:26px 28px; box-shadow:var(--shadow); }
 .auth-logo { font-size:var(--fs-xl); font-weight:700; letter-spacing:.02em; }

@@ -178,6 +178,11 @@ async fn main() -> Result<(), MainError> {
     pdm_db::migrate(&pool).await?;
     info!("migrations applied");
 
+    // First-run setup (the browser makes the organization and the first admin, see
+    // pdm_api::setup): while the server has no accounts, the portal opens a setup page at /.
+    // A guarded server prints its one-time setup code here.
+    pdm_api::announce_first_run(&pool).await;
+
     // Seals the plain mail secrets (key ready) and counts the stored ones. Logs counts only.
     let secrets = pdm_api::settle_mail_secrets(&pool, &settings_key)
         .await

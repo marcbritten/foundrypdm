@@ -44,7 +44,33 @@ with `PDM_PORT=8081 docker compose up -d --build` (or put `PDM_PORT=8081`
 in a `.env` file in the repository root). PostgreSQL is only accessible on the
 internal Docker network.
 
-### 3. Create the first admin
+### 3. Set up your workspace in the browser
+
+Open http://localhost:8080/. A server with no accounts yet shows a **setup page**
+instead of sign-in: give it the organization name, your name, email and password,
+and an optional first project, then select **Finish setup**. You are signed in as
+the organization's first administrator, and the setup page closes itself — once an
+account exists it is never offered again.
+
+This first admin is also the server's host admin: the one who changes what every
+organization on the server shares and can make other admins host admins (see
+[docs/security.md](docs/security.md#authorization); recovery:
+`pdm-cli host-admin grant --email … [--org …]`).
+
+For safety, the server prints a one-time **setup code** in its log when it starts
+with no accounts; the setup page asks for it. Find it with:
+
+```sh
+docker compose logs pdm | grep "setup page"
+```
+
+The code works once and the log prints it again at every start until the setup is
+done. To run the setup page without a code (for example, on a trusted private
+network), add `PDM_SETUP_CODE: "off"` to the `pdm` service in `compose.yaml` and
+restart.
+
+<details>
+<summary>Prefer the command line? The CLI still works.</summary>
 
 ```sh
 docker compose exec pdm pdm-cli create-org --name "Acme"
@@ -53,10 +79,9 @@ docker compose exec pdm pdm-cli create-user \
   --password "change-me"
 ```
 
-Open http://localhost:8080/ and sign in. This first admin is also the server's host admin: the
-one who changes what every organization on the server shares and can make other admins host
-admins (see [docs/security.md](docs/security.md#authorization); recovery:
-`pdm-cli host-admin grant --email … [--org …]`).
+Open http://localhost:8080/ and sign in. Once any account exists, the browser setup
+page stays closed.
+</details>
 
 ### 4. Manage your installation
 

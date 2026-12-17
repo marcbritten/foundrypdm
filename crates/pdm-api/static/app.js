@@ -1109,6 +1109,63 @@ async function signin(){
   } catch(e){ authBusy(false); toast("Sign in failed: " + e.message, "err"); }
 }
 
+// ── first-run setup ───────────────────────────────────────────────────────
+// A server with no accounts yet shows a setup page instead of sign-in (card:64): it makes the
+// organization, the first admin (you) and an optional first project, then signs you in. Once
+// an account exists the server closes it — GET /setup/status says so — and this never shows.
+async function setupStatusCheck(){
+  try { return await api("GET", "/setup/status"); }
+  catch(e){ return null; }
+}
+
+function showSetupView(d){
+  $("login-view").classList.add("hidden");
+  $("setup-view").classList.remove("hidden");
+  const min = (d && d.password_min_length) || 4;
+  $("setup_password_label").textContent = "Password (at least " + min + " characters)";
+  $("setup_code_f").hidden = !(d && d.code_required);
+  $("setup_org").focus();
+}
+
+function setupShowError(msg){
+  const b = $("setup-msg");
+  b.textContent = msg;
+  b.hidden = false;
+}
+
+async function setupSubmit(){
+  const body = {
+    org: $("setup_org").value.trim(),
+    name: $("setup_name").value.trim(),
+    email: $("setup_email").value.trim(),
+    password: $("setup_password").value,
+    project: $("setup_project").value.trim() || null,
+  };
+  if (!$("setup_code_f").hidden) body.code = $("setup_code").value.trim();
+  if (!body.org || !body.name || !body.email || !body.password){
+    setupShowError("Please fill in every field.");
+    return;
+  }
+  const btn = $("setup-go");
+  btn.disabled = true;
+  try {
+    const d = await api("POST", "/setup", body);
+    TOKEN = d.token;
+    localStorage.setItem("pdm_token", TOKEN);
+    ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", password_min_length: d.password_min_length };
+    enterWorkspace();
+  } catch(e){
+    btn.disabled = false;
+    if (e.status === 409){
+      // Someone else finished the setup first (another browser, or the CLI): back to sign-in.
+      toast("This server is already set up. Opening the sign-in page…", "err", 6000);
+      setTimeout(() => location.reload(), 1500);
+      return;
+    }
+    setupShowError(e.message);
+  }
+}
+
 // Desktop app sign-in. A desktop app opens /?device=CODE. Once the user is signed in, the portal
 // shows the app's name and code, and the user approves or refuses. Nothing is approved on load.
 function deviceSignInFromAddress(){
@@ -2337,6 +2394,7 @@ function feedIcon(action){
     "project.archived":"ic-project", "project.unarchived":"ic-project", "project.deleted":"ic-project",
     "project.external_id_set":"ic-project", "project.external_id_removed":"ic-project",
     "user.created":"ic-settings", "user.login":"ic-settings", "user.token_created":"ic-settings",
+    "setup.complete":"ic-settings",
     "item.created":"ic-plus", "item.updated":"ic-plus", "item.archived":"ic-warning",
     "item.unarchived":"ic-warning", "item.deleted":"ic-warning",
     "item.property_set":"ic-plus", "item.property_deleted":"ic-warning",
@@ -2378,6 +2436,7 @@ const EVENT_LABELS = {
   "onshape.send":"sent {t} from Onshape",
   "user.created":"added user {t}", "user.invited":"invited {t}", "user.updated":"updated user {t}",
   "user.login":"signed in", "user.password_changed":"changed their password",
+  "setup.complete":"set up this server",
   "user.password_set":"set a new password for {t}",
   "user.password_link_made":"made a password link for {t}", "user.password_set_by_link":"chose a password with a link",
   "user.sign_in_cleared":"unlocked the sign-in of {t}",
@@ -11151,6 +11210,7 @@ function liveBarHide(){
   $("sbuserbtn").onclick = showUserMenu;
   $("userkebab").onclick = showUserMenu;
   $("signin-form").onsubmit = e => { e.preventDefault(); signin(); };
+  $("setup-form").onsubmit = e => { e.preventDefault(); setupSubmit(); };
   $("token-form").onsubmit = e => { e.preventDefault(); connectFromToken(); };
   $("sso-start").onclick = () => { if (SSO_CFG && !ssoHopToPublic(SSO_CFG)) ssoBegin(); };
   $("globsearch").addEventListener("keydown", e => {
@@ -11178,10 +11238,14 @@ function liveBarHide(){
   startPolling();
   const ssoCfg = ssoLoadConfig();
   if (mailFrag) mailConnectOnLoad(mailFrag);
-  if (linkToken){ $("login-view").classList.remove("hidden"); passwordLinkPage(linkToken); }
-  // The company sign-in fragment takes the start-up, so a saved token cannot race its collect.
-  else if (ssoOnLoad(sso, ssoCfg)){ /* the company sign-in runs the start-up */ }
-  else if (TOKEN) connectFromToken();
-  else $("login-view").classList.remove("hidden");
+  // First-run: a server with no accounts shows the setup page instead of sign-in (card:64).
+  setupStatusCheck().then(d => {
+    if (d && d.setup_needed){ showSetupView(d); return; }
+    if (linkToken){ $("login-view").classList.remove("hidden"); passwordLinkPage(linkToken); }
+    // The company sign-in fragment takes the start-up, so a saved token cannot race its collect.
+    else if (ssoOnLoad(sso, ssoCfg)){ /* the company sign-in runs the start-up */ }
+    else if (TOKEN) connectFromToken();
+    else $("login-view").classList.remove("hidden");
+  });
 })();
 })();

@@ -24,6 +24,14 @@ Check: `curl http://localhost:8080/healthz` → `ok`
 
 ### First-time bootstrap
 
+A server with no accounts yet opens a **setup page** at http://localhost:8080/ instead of
+sign-in: organization name, your name, email and password, and an optional first project.
+**Finish setup** signs you in as the first administrator and closes the page for good. The
+server prints a one-time setup code in its log (`docker logs docker-pdm-1 | grep "setup page"`)
+and the page asks for it.
+
+The command line still works:
+
 ```sh
 docker exec -it docker-pdm-1 pdm-cli create-org --name "Acme"
 docker exec -it docker-pdm-1 pdm-cli create-user \
