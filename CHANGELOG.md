@@ -5,6 +5,14 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Added
+- **System › PDM server: host admins can change the release repository.** The server's own
+  update check can point at another repository on the configured Gitea server: a host admin
+  enters an `owner/repo` or a repository URL under **System › PDM server → Change repository**
+  (blank restores the deployment default). The choice is saved server-wide, survives restarts,
+  and a change re-checks releases right away; the 24 h check marker records which repository it
+  came from, so a new repository never reuses the old one's answer. New route:
+  `PUT /settings/pdm-release-repo` (host admin). `GET /system-info` reports `releases_url`,
+  `repo_override` and `default_repo` to host admins only.
 - **Package for production: STEP, PDF and DXF for a list of items or an assembly** (issue #187).
   `POST /packages` builds one ZIP — the chosen formats (`native`, `step`, `pdf`, `dxf`) of the
   selected items or of an assembly and its children (the versions' recorded references, followed

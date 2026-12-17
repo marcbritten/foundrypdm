@@ -172,7 +172,11 @@ pdm-cli update apply --yes      # download the matching asset and replace this p
   `.pdm-update-check` next to the local data dir when `PDM_STORAGE_LOCAL` is
   set; in-memory otherwise) and is silent on failure. `PDM_UPDATE_CHECK=0`
   disables it; `PDM_UPDATE_BASE_URL` and `PDM_UPDATE_REPO` select the Gitea
-  server and repository. Set both to your own release source.
+  server and default repository. Under **System → PDM server → Change
+  repository**, a host admin can enter an `owner/repo` or a repository URL on
+  that Gitea server. Clear the field to restore the deployment default. Saving
+  checks the selected repository immediately when release checks are enabled
+  and a token is configured. The standalone CLI reads its own environment.
   When a newer release exists the server logs
   `PDM update available: <tag> (running <build>); pdm-cli update check` and
   answers `GET /version` with the additive fields `latest` (tag or null) and

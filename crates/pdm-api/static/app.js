@@ -8130,7 +8130,8 @@ function viewSystem(v){
           // The PDM's own release host (private): host admins only, so the row appears for them only.
           (pdm.releases_url
             ? "<tr><td class='dim'>Repository</td><td class='mono'><a href='" + esc(pdm.releases_url) +
-              "' target='_blank' rel='noopener'>" + esc(pdm.releases_url) + "</a></td></tr>"
+              "' target='_blank' rel='noopener'>" + esc(pdm.releases_url) + "</a>" +
+              (host ? " <button id='pdm-repo-edit'>Change repository</button>" : "") + "</td></tr>"
             : "") +
           "<tr><td class='dim'>Update</td><td class='mono'>" +
             (pdm.update_available
@@ -8248,6 +8249,18 @@ function viewSystem(v){
           (host ? "" : hostSeeNote("the server-wide counts")) + "</div>" +
         "</div>";
       $("sys-refresh").onclick = load;
+      if (host && pdm.releases_url) $("pdm-repo-edit").onclick = async () => {
+        const saved = await openModal("PDM release repository", [
+          { id:"repo", label:"Owner/repo or repository URL on this Gitea server",
+            value:pdm.repo_override || "", placeholder:pdm.default_repo }
+        ], { label:"Save repository", busyLabel:"Saving…",
+          onSubmit: fields => api("PUT", "/settings/pdm-release-repo", { repo:fields.repo })
+        }, "<p class='dim'>Applies to the whole server. Leave blank to use the deployment default.</p>");
+        if (saved) {
+          toast("PDM release repository saved", "ok");
+          load();
+        }
+      };
       const vchk = $("vault-check");
       if (vchk) vchk.onclick = async () => {
         vchk.disabled = true; vchk.textContent = "Checking…";

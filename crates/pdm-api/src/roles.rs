@@ -259,6 +259,7 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("PUT", "/settings/tools/{tool}", Admin),
     ("POST", "/settings/tools/{tool}/install", Admin),
     ("DELETE", "/settings/tools/{tool}/files", Admin),
+    ("PUT", "/settings/pdm-release-repo", Admin),
     ("PUT", "/settings/mail", Admin),
     ("POST", "/settings/mail/test", Admin),
     ("DELETE", "/settings/mail/oauth", Admin),

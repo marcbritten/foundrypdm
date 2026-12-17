@@ -640,7 +640,12 @@ pub async fn system_info(
         let mut pdm = version_info();
         pdm["latest"] = serde_json::json!(update.latest);
         pdm["update_available"] = serde_json::json!(update.update_available);
-        pdm["releases_url"] = serde_json::json!(pdm_update::releases_page_url());
+        if host {
+            pdm["releases_url"] =
+                serde_json::json!(pdm_update::releases_page_url_for(&update.effective_repo()));
+            pdm["repo_override"] = serde_json::json!(update.repo_override);
+            pdm["default_repo"] = serde_json::json!(pdm_update::repo());
+        }
         pdm
     };
 
@@ -649,11 +654,6 @@ pub async fn system_info(
         .unwrap_or_else(|_| "auto".into());
 
     if !host {
-        // The update source may be a private host; only host admins act on updates.
-        let mut pdm = pdm;
-        if let Some(o) = pdm.as_object_mut() {
-            o.remove("releases_url");
-        }
         let version = cli["version"].as_str().and_then(plain_version);
         return Ok(serde_json::json!({
             "host_details": false,
@@ -2042,6 +2042,50 @@ pub async fn update_artcraft(
         "skipped": skipped,
     })
     .into())
+}
+
+/// PUT /settings/pdm-release-repo — change the server-wide PDM release repository.
+#[derive(serde::Deserialize)]
+pub struct PdmReleaseRepoReq {
+    repo: String,
+}
+
+pub async fn save_pdm_release_repo(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Json(body): Json<PdmReleaseRepoReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_host_admin(&authed)?;
+    let repo = if body.repo.trim().is_empty() {
+        None
+    } else {
+        Some(
+            pdm_update::parse_repo_input(&body.repo, &pdm_update::base_url()).ok_or_else(|| {
+                AppError(PdmError::BadRequest(
+                    "Enter owner/repo or a repository URL on the configured Gitea server.".into(),
+                ))
+            })?,
+        )
+    };
+    {
+        let mut update = state.update.write().await;
+        pdm_db::set_host_pdm_update_repo(&state.pool, repo).await?;
+        let previous = update.effective_repo();
+        update.repo_override = repo.map(str::to_owned);
+        if update.effective_repo() != previous {
+            update.latest = None;
+            update.update_available = false;
+        }
+    }
+    if !pdm_update::check_disabled() {
+        let build = version_info();
+        let current = build["build"]
+            .as_str()
+            .or_else(|| build["version"].as_str())
+            .unwrap_or_default();
+        pdm_update::boot_check(state.update, None, current).await;
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /// PUT /settings/auto-update — the host-admin auto-update switch for one
@@ -13902,6 +13946,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/settings/tools/{tool}/files", delete(remove_tool_files))
         .route("/settings/tools/{tool}", put(save_tool_setting))
         .route("/settings/auto-update", put(save_auto_update))
+        .route("/settings/pdm-release-repo", put(save_pdm_release_repo))
         .route(
             "/settings/mail",
             get(get_mail_settings).put(put_mail_settings),

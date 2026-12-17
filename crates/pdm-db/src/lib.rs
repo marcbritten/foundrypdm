@@ -720,6 +720,18 @@ async fn set_host_setting_str(pool: &PgPool, key: &str, value: &str) -> Result<(
     Ok(())
 }
 
+const HOST_PDM_UPDATE_REPO: &str = "pdm_update_repo";
+
+pub async fn host_pdm_update_repo(pool: &PgPool) -> Result<Option<String>, PdmError> {
+    Ok(get_host_setting_str(pool, HOST_PDM_UPDATE_REPO)
+        .await?
+        .filter(|repo| !repo.is_empty()))
+}
+
+pub async fn set_host_pdm_update_repo(pool: &PgPool, repo: Option<&str>) -> Result<(), PdmError> {
+    set_host_setting_str(pool, HOST_PDM_UPDATE_REPO, repo.unwrap_or_default()).await
+}
+
 /// The server-wide Dutchman release channel (`None` until a host admin picks
 /// one). Every conversion uses the one installed binary, so the channel is not
 /// per organization. The channel lives in the Dutchman tool's settings record

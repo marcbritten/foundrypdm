@@ -85,7 +85,7 @@ function toolAnswers(kind, locked){
   };
 }
 
-async function renderSystem(kind, meHost, locked){
+async function renderSystem(kind, meHost, locked, overrides = {}){
   const v = { innerHTML:"" }, els = {}, calls = [];
   const tools = toolAnswers(kind, locked);
   const ctx = loadFunctions(["viewSystem", "vaultCheckLine", "vaultCheckDetails", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime"], {
@@ -101,6 +101,7 @@ async function renderSystem(kind, meHost, locked){
       }
       return {};
     },
+    ...overrides,
   });
   ctx.viewSystem(v);
   for (let i = 0; i < 20 && !v.innerHTML.includes("Counts"); i++) await new Promise(r => setImmediate(r));
@@ -112,7 +113,7 @@ test("an org admin, editor or viewer sees the build and own counts, not the serv
   for (const kept of ["T-1", "Projects (this organization)", ">7<", "Policy"])
     assert.ok(html.includes(kept), "keeps " + kept);
   for (const hidden of ["PostgreSQL", "Object storage", "Organizations", "Users<", "Uptime", "Binary path", "Lands on",
-                        "Test adapter", "/opt/bin", "GitHub latest", "<a href='https://updates"])
+                        "Test adapter", "/opt/bin", "GitHub latest", "<a href='https://updates", "pdm-repo-edit"])
     assert.ok(!html.includes(hidden), "hides " + hidden);
   assert.ok(html.includes("available 9.9.10"), "says an update exists, without the link");
   assert.ok(html.includes("Not installed. The server gets it when a job needs it."), "Dutchman state without the path");
@@ -138,7 +139,7 @@ test("an org admin, editor or viewer sees the build and own counts, not the serv
 test("a host admin sees everything and no 'can see' notes", async () => {
   const { html } = await renderSystem("host");
   for (const shown of ["PostgreSQL 16", "Object storage", "Organizations", ">12<", "Uptime", "Binary path", "/opt/bin/cad-cli",
-                       "/opt/bin/dm", "Test adapter", "GitHub latest", "<a href='https://updates.example/rel'",
+                       "/opt/bin/dm", "Test adapter", "GitHub latest", "<a href='https://updates.example/rel'", "pdm-repo-edit",
                        "github.com/tangency-labs/solidcraft", "github.com/dutchman-cad/dutchman",
                        "github.com/storytold/pdfcraft", "github.com/storytold/cadcraft",
                        "Reset to upstream", "Install now", "Remove installed files",
@@ -305,4 +306,34 @@ test("a refused repo keeps the typed value and shows the error", async () => {
   // The input keeps what was typed and the button is usable again.
   assert.equal(els["cli-repo"].value, "fork/solidcraft");
   assert.equal(els["cli-repo-save"].disabled, false);
+});
+test("a host admin can submit a new release repository and refresh the System page", async () => {
+  const requests = [];
+  const tools = toolAnswers("host", false);
+  let pdm = { ...answers.host.pdm, repo_override:"team/old", default_repo:"team/default" };
+  const { els } = await renderSystem("host", true, false, {
+    openModal: async (title, fields, options) => {
+      assert.equal(fields[0].value, "team/old");
+      assert.equal(fields[0].placeholder, "team/default");
+      return options.onSubmit({ repo:"team/new" });
+    },
+    api: async (method, url, body) => {
+      requests.push({ method, url, body });
+      if (method === "PUT" && url === "/settings/pdm-release-repo") {
+        pdm = { ...pdm, repo_override:body.repo, releases_url:"https://updates.example/team/new/releases" };
+        return { ok:true };
+      }
+      if (url === "/system-info") return { ...answers.host, pdm };
+      if (tools[url]) return tools[url];
+      if (/\/settings\/tools\/[^/]+\/versions$/.test(url)) {
+        return { versions: [{ value: "latest", label: "Latest stable" }] };
+      }
+      return {};
+    },
+  });
+  await els["pdm-repo-edit"].onclick();
+  assert.deepEqual(requests.filter(r => r.method === "PUT").map(r => [r.url, r.body.repo]), [
+    ["/settings/pdm-release-repo", "team/new"],
+  ]);
+  assert.equal(requests.filter(r => r.url === "/system-info").length, 2);
 });

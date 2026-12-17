@@ -138,6 +138,11 @@ async fn e2e_org_admin_cannot_change_the_server() {
         (Method::POST, "/settings/dutchman/update", json!({})),
         (Method::POST, "/settings/cad-cli/update", json!({})),
         (Method::POST, "/settings/solidcraft-web/update", json!({})),
+        (
+            Method::PUT,
+            "/settings/pdm-release-repo",
+            json!({ "repo": "team/other" }),
+        ),
     ] {
         let (s, v) = send(&c, method.clone(), path, &org_admin, Some(body)).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{method} {path}: {v}");

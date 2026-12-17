@@ -316,7 +316,10 @@ async fn main() -> Result<(), MainError> {
         lease_hours,
         device_token_days,
         started_at: std::time::Instant::now(),
-        update: std::sync::Arc::new(tokio::sync::RwLock::new(pdm_update::UpdateState::default())),
+        update: std::sync::Arc::new(tokio::sync::RwLock::new(pdm_update::UpdateState {
+            repo_override: pdm_db::host_pdm_update_repo(&pool).await?,
+            ..Default::default()
+        })),
         design_links,
         sessions,
         auth: std::sync::Arc::new(pdm_api::AuthPolicy::from_env()),
