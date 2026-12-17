@@ -5937,6 +5937,15 @@ pub async fn run_retention_prune(
     let mut storage_errors = 0;
     if !dry_run {
         for blob in &outcome.blobs {
+            // The object store is keyed by SHA-256 across every organization.
+            // This org's row is already gone; leave the bytes when another
+            // row still names them.
+            let still_stored = pdm_db::blob_sha_still_stored(&state.pool, &blob.sha256)
+                .await
+                .unwrap_or(true);
+            if still_stored {
+                continue;
+            }
             if let Err(e) = state.store.delete(&blob.sha256).await {
                 tracing::warn!(blob = %blob.sha256, error = %e, "prune: storage object not deleted");
                 storage_errors += 1;
@@ -10394,6 +10403,10 @@ pub async fn list_item_outputs(
         pdm_core::env_flag_set(std::env::var("PDM_ROUTER_LAYERS").ok().as_deref());
     let router_layers_now =
         pdm_core::router_layers_enabled(env_router_layers, org_defaults.as_ref());
+    // The worker records the effective flag: on for an Onshape router part
+    // even when the org setting is off. Compare against that same value.
+    let onshape_router = pdm_db::is_onshape_router_part(&state.pool, org, item_id).await?;
+    let effective_router_layers = onshape_router || router_layers_now;
     // Which flat pattern the item actually carries today: the sheet-metal
     // spec's `flat_pattern_sha` is what the item's flat-pattern flows resolve
     // to, so the row whose bytes are that pattern is marked in use — several
@@ -10429,7 +10442,7 @@ pub async fn list_item_outputs(
                 if o.kind == pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF {
                     let recorded = o.inputs.get("router_layers").and_then(|v| v.as_bool());
                     if let Some(recorded) = recorded
-                        && recorded != router_layers_now
+                        && recorded != effective_router_layers
                     {
                         reasons.push(
                             "the router-layers setting changed since this was generated".into(),
@@ -10565,11 +10578,10 @@ pub async fn download_item_output(
 /// POST /items/{item_id}/outputs/regenerate — queue a fresh generation of one
 /// output kind for the item's head version. The existing outputs stay: a
 /// successful run appends a new recorded output, so an output pinned to an
-/// earlier release keeps its own row. A generated blob of the kind that was
-/// tampered with is repaired first (the corrupted blob is dropped so the fresh
-/// bytes are written instead of deduplicated away), and the job requires the
-/// CAD CLI: with it missing or turned off, the job fails with the reason
-/// instead of ending "done" without producing anything.
+/// earlier release keeps its own row. A tampered head blob of this kind is
+/// reported in `repaired`; the worker replaces that one key after it has the
+/// new bytes. The job requires the CAD CLI: with it missing or turned off, the
+/// job fails with the reason instead of ending "done" without producing anything.
 #[derive(Deserialize)]
 pub struct RegenerateOutputReq {
     /// 'flat_pattern_dxf' | 'step' ('pdf' has no generator yet).
@@ -10595,24 +10607,20 @@ pub async fn regenerate_item_output(
                 "item has no checked-in version yet".into(),
             ))
         })?;
-    // A tampered generated blob of this kind cannot repair itself: the
-    // generator is deterministic, so the fresh bytes hash to the same key, and
-    // `put_content_addressed` skips the write when the key already exists —
-    // the new row would point at the same corrupted file. Drop the corrupted
-    // blob first so the regeneration writes the correct bytes under it. (If
-    // the regeneration then fails, the output reads as unavailable instead of
-    // tampered — still never served as verified.)
+    // Report the head's tampered generated rows of this kind. The worker
+    // rewrites only the key it is about to store, and only after it has the
+    // new bytes, so a historical or shared hash is left alone and a failed
+    // job does not drop the file.
     let mut repaired = Vec::new();
     if body.kind == pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF
         || body.kind == pdm_core::ItemOutput::KIND_STEP
     {
         for o in pdm_db::list_item_outputs(&state.pool, org, item_id).await? {
-            if o.kind != body.kind || o.origin != "generated" {
+            if o.kind != body.kind || o.origin != "generated" || o.source_version_id != head.id {
                 continue;
             }
             if let Err(pdm_storage::StorageError::IntegrityMismatch { .. }) =
                 state.store.verify_by_sha(&o.sha256).await
-                && state.store.delete(&o.sha256).await.is_ok()
             {
                 repaired.push(o.id);
             }
@@ -10918,25 +10926,51 @@ async fn package_resolve_items(
         // it uses. References point at versions that already exist, so they
         // cannot cycle; the seen set keeps an item in the package once.
         if include_children
-            && depth < PACKAGE_MAX_DEPTH
             && let Some(version) = entries.last().and_then(|e| e.version.as_ref())
         {
-            let (refs, _) = pdm_db::version_reference_page(
-                &state.pool,
-                org,
-                version.id,
-                true,
-                0,
-                PACKAGE_MAX_ITEMS as i64,
-            )
-            .await?;
-            let parent = PackageVia {
-                item_id,
-                version_seq: version.seq,
-            };
-            for r in refs {
-                if seen.insert(r.item_id) {
-                    queue.push_back((r.item_id, Some(parent.clone()), depth + 1));
+            if depth >= PACKAGE_MAX_DEPTH {
+                let (_, total) = pdm_db::version_reference_page(
+                    &state.pool,
+                    org,
+                    version.id,
+                    true,
+                    0,
+                    1,
+                )
+                .await?;
+                if total > 0 {
+                    return Err(AppError(PdmError::BadRequest(format!(
+                        "the assembly is deeper than {PACKAGE_MAX_DEPTH} levels"
+                    ))));
+                }
+            } else {
+                let parent = PackageVia {
+                    item_id,
+                    version_seq: version.seq,
+                };
+                let mut offset = 0_i64;
+                loop {
+                    let (refs, total) = pdm_db::version_reference_page(
+                        &state.pool,
+                        org,
+                        version.id,
+                        true,
+                        offset,
+                        PACKAGE_MAX_ITEMS as i64,
+                    )
+                    .await?;
+                    if refs.is_empty() {
+                        break;
+                    }
+                    for r in refs {
+                        if seen.insert(r.item_id) {
+                            queue.push_back((r.item_id, Some(parent.clone()), depth + 1));
+                        }
+                    }
+                    offset += PACKAGE_MAX_ITEMS as i64;
+                    if offset >= total {
+                        break;
+                    }
                 }
             }
         }
@@ -11169,9 +11203,8 @@ async fn package_resolve_format(
                 });
             }
             // A tampered conversion cannot queue its way out: the generator is
-            // deterministic, so fresh bytes hash to the same key and the
-            // corrupted blob would be deduplicated away. The Outputs tab's
-            // Regenerate drops the corrupted blob first — that is the fix.
+            // deterministic, so fresh bytes hash to the same key. The worker
+            // replaces that one key only after it has the new bytes.
             if tampered {
                 return Ok(PackageOutcome::Missing {
                     format,

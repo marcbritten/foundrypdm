@@ -236,7 +236,9 @@ test("the database layer has the restore, the compare rebuild and the pruning", 
   assert.match(db, /pub async fn prune_retention\(/);
   // The pruning never removes a released version or one still referenced.
   assert.match(db, /file_revisions r/);
-  assert.match(db, /FROM version_references WHERE from_version_id = ANY/);
+  assert.match(db, /FROM version_references vr/);
+  assert.match(db, /release_documents/);
+  assert.match(db, /print_jobs/);
   assert.match(db, /Unreferenced|unreferenced/);
 });
 

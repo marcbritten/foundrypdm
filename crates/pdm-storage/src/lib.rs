@@ -185,6 +185,34 @@ impl BlobStore {
     }
 
     /// Store bytes, keyed by their SHA-256. Returns (sha_hex, size). Dedups on existing key.
+    ///
+    /// When the key exists but the stored bytes do not hash to it, the corrupt
+    /// object is replaced. A generation that is deterministic can then repair
+    /// a tampered output without deleting any other key first.
+    pub async fn put_content_addressed_repairing(
+        &self,
+        data: &[u8],
+    ) -> Result<(String, u64), StorageError> {
+        self.check_writes_allowed()?;
+        let sha = hex::encode(sha256_bytes(data));
+        if self.exists(&sha).await {
+            match self.verify_by_sha(&sha).await {
+                Ok(()) => return Ok((sha, data.len() as u64)),
+                Err(StorageError::IntegrityMismatch { .. }) => {
+                    self.delete(&sha).await?;
+                }
+                Err(StorageError::Validation(msg)) if msg.contains("blob not found") => {}
+                Err(other) => return Err(other),
+            }
+        }
+        self.inner
+            .put(&Self::key_for(&sha), Bytes::from(data.to_vec()).into())
+            .await
+            .map_err(StorageError::ObjectStore)?;
+        Ok((sha, data.len() as u64))
+    }
+
+    /// Store bytes, keyed by their SHA-256. Returns (sha_hex, size). Dedups on existing key.
     pub async fn put_content_addressed(&self, data: &[u8]) -> Result<(String, u64), StorageError> {
         self.check_writes_allowed()?;
         let sha = hex::encode(sha256_bytes(data));

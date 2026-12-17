@@ -4810,6 +4810,18 @@ pub async fn upload_blob(
     .map_err(PdmError::Db)
 }
 
+/// True when any organization still has a `file_blobs` row for this SHA-256.
+/// The object store is global, so a prune must not delete the bytes while
+/// another organization's row still names them.
+pub async fn blob_sha_still_stored(pool: &PgPool, sha256: &str) -> Result<bool, PdmError> {
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_blobs WHERE sha256 = $1")
+        .bind(sha256)
+        .fetch_one(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(n > 0)
+}
+
 pub async fn get_blob_by_sha(
     pool: &PgPool,
     org_id: Uuid,
@@ -5560,11 +5572,15 @@ pub async fn restore_project_as_of(
                 .await?;
             }
             Err(e) => {
+                let reason = match &e {
+                    PdmError::Conflict(msg) if msg == "checked_out" => "checked_out".to_string(),
+                    other => format!("failed: {other}"),
+                };
                 outcomes.push(RestoreItemOutcome {
                     item_id,
                     part_number,
                     action: "skipped".to_string(),
-                    reason: Some(format!("failed: {e}")),
+                    reason: Some(reason),
                     from_version_id: Some(from_version_id),
                     from_seq: Some(from_seq),
                     new_version_id: None,
@@ -5588,6 +5604,24 @@ async fn restore_item_as_of(
 ) -> Result<(Uuid, i32), PdmError> {
     for _ in 0..3 {
         let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+        // Serialize with checkout: acquire_lock takes this same row lock before
+        // writing file_locks, so a lease taken after the caller's earlier read
+        // is visible here and the restore leaves the item alone.
+        sqlx::query("SELECT id FROM items WHERE id = $1 FOR UPDATE")
+            .bind(item_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+        let locked: Option<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM file_locks WHERE item_id = $1 AND lease_expires_at > now()",
+        )
+        .bind(item_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+        if locked.is_some() {
+            return Err(PdmError::Conflict("checked_out".into()));
+        }
         let head: Option<(i32, i32, i32)> = sqlx::query_as(
             "SELECT v.seq, v.version, v.revision FROM file_versions v
                JOIN files f ON f.id = v.file_id WHERE f.item_id = $1
@@ -5605,12 +5639,16 @@ async fn restore_item_as_of(
             "INSERT INTO file_versions (file_id, seq, version, revision, blob_id, author_id,
                                          commit_message, base_version_id, native_format,
                                          measurements, thumbnail_sha256, thumbnail_size_bytes,
-                                         thumbnail_error, derived_step_sha256, derived_step_size_bytes,
+                                         thumbnail_error, model_sha256, model_size_bytes,
+                                         model_format, model_error,
+                                         derived_step_sha256, derived_step_size_bytes,
                                          derived_solidcraft_sha256, derived_solidcraft_size_bytes,
                                          derived_solidcraft_error, derived_solidcraft_job_id)
              SELECT f.id, $2, $3, $4, v.blob_id, $5, $6, v.id, v.native_format,
                     v.measurements, v.thumbnail_sha256, v.thumbnail_size_bytes,
-                    v.thumbnail_error, v.derived_step_sha256, v.derived_step_size_bytes,
+                    v.thumbnail_error, v.model_sha256, v.model_size_bytes,
+                    v.model_format, v.model_error,
+                    v.derived_step_sha256, v.derived_step_size_bytes,
                     v.derived_solidcraft_sha256, v.derived_solidcraft_size_bytes,
                     v.derived_solidcraft_error, v.derived_solidcraft_job_id
                FROM file_versions v JOIN files f ON f.id = v.file_id
@@ -5871,8 +5909,12 @@ fn unreferenced_blobs_sql() -> &'static str {
         AND NOT EXISTS (SELECT 1 FROM tool_documents d WHERE d.blob_id = b.id)
         AND NOT EXISTS (SELECT 1 FROM file_versions v
                          WHERE v.thumbnail_sha256 = b.sha256
+                            OR v.model_sha256 = b.sha256
                             OR v.derived_step_sha256 = b.sha256
                             OR v.derived_solidcraft_sha256 = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM item_outputs o WHERE o.sha256 = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM release_documents d WHERE d.sha256 = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM print_jobs p WHERE p.machine_file_sha = b.sha256)
         AND NOT EXISTS (SELECT 1 FROM nc_programs p WHERE p.gcode_sha256 = b.sha256)
         AND NOT EXISTS (SELECT 1 FROM nc_program_pulls p WHERE p.sha256 = b.sha256)
         AND NOT EXISTS (SELECT 1 FROM nc_program_inputs p WHERE p.sha256 = b.sha256)
@@ -6025,8 +6067,19 @@ pub async fn prune_retention(
     // points at.
     let keep_list: Vec<Uuid> = keep.iter().copied().collect();
     let mut protected: std::collections::HashSet<Uuid> = keep.clone();
+    // Close the keep-set under version_references. One hop is not enough: a kept
+    // assembly's child can itself use an older version, and that grandchild is
+    // still named by a surviving row. The deferred foreign key would otherwise
+    // reject the whole prune.
     let referenced: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT to_version_id FROM version_references WHERE from_version_id = ANY($1)",
+        "WITH RECURSIVE used AS (
+             SELECT unnest($1::uuid[]) AS id
+             UNION
+             SELECT vr.to_version_id
+               FROM version_references vr
+               JOIN used ON vr.from_version_id = used.id
+         )
+         SELECT id FROM used",
     )
     .bind(&keep_list)
     .fetch_all(pool)
@@ -6049,6 +6102,10 @@ pub async fn prune_retention(
           WHERE p.org_id = $1
          UNION
          SELECT release_version_id FROM approval_requests WHERE org_id = $1 AND release_version_id IS NOT NULL
+         UNION
+         SELECT version_id FROM release_documents WHERE org_id = $1
+         UNION
+         SELECT file_version_id FROM print_jobs WHERE org_id = $1 AND file_version_id IS NOT NULL
          UNION
          SELECT l.base_version_id FROM file_locks l
            JOIN items li ON li.id = l.item_id
@@ -6521,6 +6578,14 @@ pub async fn acquire_lock(
     lease_hours: i64,
 ) -> Result<Option<FileLock>, PdmError> {
     let lease = Duration::hours(lease_hours);
+    // The item row lock is the same one a restore takes before it re-reads the
+    // lease, so a checkout and a restore of one item cannot pass each other.
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    sqlx::query("SELECT id FROM items WHERE id = $1 FOR UPDATE")
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
     // `same` is true when the live row is this holder's. In ON CONFLICT ... DO UPDATE,
     // `file_locks.*` is the row as it was, and `EXCLUDED.*` is the row we tried to insert.
     let same = "file_locks.lease_expires_at > now()
@@ -6545,16 +6610,18 @@ pub async fn acquire_lock(
                   AND file_locks.session = EXCLUDED.session)
          RETURNING {LOCK_COLUMNS}"
     );
-    sqlx::query_as::<_, FileLock>(&sql)
+    let row = sqlx::query_as::<_, FileLock>(&sql)
         .bind(item_id)
         .bind(user_id)
         .bind(workstation)
         .bind(session)
         .bind(base_version_id)
         .bind(lease)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(PdmError::Db)
+        .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(row)
 }
 
 /// The live lease on the item, if any.

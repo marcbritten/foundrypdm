@@ -1189,7 +1189,7 @@ async fn generate_flat_pattern(
         dxf
     };
     let (sha, size) = store
-        .put_content_addressed(&dxf)
+        .put_content_addressed_repairing(&dxf)
         .await
         .map_err(|e| PdmError::Storage(e.to_string()))?;
     let size_i64 =
@@ -1229,7 +1229,19 @@ async fn generate_flat_pattern(
         pdm_db::attach_onshape_router_pattern(pool, job.org_id, source.item_id, version_id, &sha)
             .await?;
     } else {
-        pdm_db::set_item_flat_pattern(pool, job.org_id, source.item_id, &sha).await?;
+        // The item has one current flat pattern. A package of an older
+        // released version must not replace the head's DXF with that older
+        // geometry. The version-scoped artifact and output row are still written.
+        let head_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM file_versions WHERE file_id = $1 ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(version.file_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)?;
+        if head_id == Some(version_id) {
+            pdm_db::set_item_flat_pattern(pool, job.org_id, source.item_id, &sha).await?;
+        }
     }
     // Record the output in the item's provenance registry (issue #86): the
     // exact version and the inputs the generator saw, so the Outputs tab can
@@ -2667,7 +2679,7 @@ async fn convert_cad(
     }
 
     let (sha, size) = store
-        .put_content_addressed(&step)
+        .put_content_addressed_repairing(&step)
         .await
         .map_err(|e| PdmError::Storage(e.to_string()))?;
     let size =
