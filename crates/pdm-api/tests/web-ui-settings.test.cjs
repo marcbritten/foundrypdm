@@ -121,7 +121,7 @@ async function settingsHarness(mailGet, putError){
     NEST_LEN_FIELDS: constValue("NEST_LEN_FIELDS"),
     toast: (m, k) => notes.push([m, k]), render: () => { renders++; },
     addPrefix(){}, changePassword(){}, editPrefix(){}, deletePrefix(){}, applyTheme(){},
-    releaseApprovalCard(){}, // another Settings card, loaded on its own
+    releaseApprovalCard(){}, retentionCard(){}, // other Settings cards, loaded on their own
     mountBrandingCard(){}, // the Branding card, tested on its own
     keyRefusal: (refusals => e => !!e && refusals.includes(e.reason))(constValue("KEY_REFUSALS")),
     MAIL_MODES: constValue("MAIL_MODES"), MAIL_NOTE: "", MAIL_ANSWER: null, // the mail card's modes and connect state

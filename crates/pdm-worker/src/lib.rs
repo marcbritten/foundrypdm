@@ -116,8 +116,9 @@ impl WorkerConfig {
             sparrow_cli: std::env::var("PDM_SPARROW_CLI")
                 .ok()
                 .filter(|s| !s.is_empty()),
-            router_layers: std::env::var("PDM_ROUTER_LAYERS")
-                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on")),
+            router_layers: pdm_core::env_flag_set(
+                std::env::var("PDM_ROUTER_LAYERS").ok().as_deref(),
+            ),
         }
     }
 }
@@ -700,7 +701,34 @@ async fn store_derived_step(
     let Some(version_id) = version_id_from_job(job) else {
         return Err(PdmError::Validation("job has no version_id".into()));
     };
-    pdm_db::store_derived_step(pool, version_id, sha256, size_bytes).await
+    pdm_db::store_derived_step(pool, version_id, sha256, size_bytes).await?;
+    // Record the converted STEP in the item's output registry (issue #86).
+    // Best effort, like the other derived records: the version's own pointer
+    // is what the portal reads, the registry is the provenance view.
+    let item_id = match item_id_from_job(job) {
+        Some(id) => Some(id),
+        None => pdm_db::version_source(pool, job.org_id, version_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.item_id),
+    };
+    if let Some(item_id) = item_id {
+        let _ = pdm_db::create_item_output(
+            pool,
+            job.org_id,
+            item_id,
+            pdm_core::ItemOutput::KIND_STEP,
+            sha256,
+            size_bytes,
+            version_id,
+            "generated",
+            "solidcraft-cli convert",
+            &serde_json::json!({}),
+        )
+        .await;
+    }
+    Ok(())
 }
 
 fn item_id_from_job(job: &Job) -> Option<Uuid> {
@@ -846,13 +874,12 @@ async fn analyze_design(
     serde_json::from_str(&stdout).map_err(|e| PdmError::Internal(format!("bad eval output: {e}")))
 }
 
-/// `sheet.flat-pattern`: generate the flat-pattern DXF for a version's design
-/// via `solidcraft-cli run <script> --in <design>` (`sheet.export_dxf`) and
-/// store the result on the item's sheet-metal spec.
 /// Whether router layers apply to one job: on when the process sets
-/// `PDM_ROUTER_LAYERS`, or when the job's org turned them on in its nest defaults.
+/// `PDM_ROUTER_LAYERS`, or when the job's org turned them on in its nest
+/// defaults. The parsing and the combination live in [`pdm_core`] so the API's
+/// staleness check reads the setting exactly the way generation does.
 fn router_layers_on(env: bool, org: Option<&pdm_core::NestDefaults>) -> bool {
-    env || org.and_then(|d| d.router_layers) == Some(true)
+    pdm_core::router_layers_enabled(env, org)
 }
 
 /// A JSON array of three numbers as `[x, y, z]`.
@@ -997,6 +1024,9 @@ async fn sheet_recognize_params(
     Ok(Some((body.to_string(), point)))
 }
 
+/// `sheet.flat-pattern`: generate the flat-pattern DXF for a version's design
+/// via `solidcraft-cli run <script> --in <design>` (`sheet.export_dxf`) and
+/// store the result on the item's sheet-metal spec.
 async fn generate_flat_pattern(
     pool: &PgPool,
     store: &Arc<BlobStore>,
@@ -1012,15 +1042,19 @@ async fn generate_flat_pattern(
     let router_item = pdm_db::is_onshape_router_part(pool, job.org_id, source.item_id).await?;
     let onshape_router =
         router_item || job.payload.get("router").and_then(|v| v.as_bool()) == Some(true);
+    // An explicit regeneration (the Outputs tab's Regenerate) must not end
+    // "done" without producing anything: with the CLI missing or turned off,
+    // fail the job with the reason instead of skipping it.
+    let require_cli = job.payload.get("require_cli").and_then(|v| v.as_bool()) == Some(true);
     let Some(cli) = cfg.solve_cli.as_deref().filter(|cli| !cli.trim().is_empty()) else {
-        if onshape_router {
+        if onshape_router || require_cli {
             return Err(PdmError::BadRequest("SolidCraft CLI is not configured".into()));
         }
         debug!(version = %version_id, "sheet.flat-pattern skipped: SolidCraft CLI not configured");
         return Ok(());
     };
     if !cad_cli_tool_enabled(pool).await {
-        if onshape_router {
+        if onshape_router || require_cli {
             return Err(PdmError::BadRequest(
                 "SolidCraft CLI is turned off in Settings › System".into(),
             ));
@@ -1041,26 +1075,31 @@ async fn generate_flat_pattern(
     // Design source: a native SolidCraft design checked in directly (the version's own
     // format, not the item file's — a `.sc` may live on a `.ipt` item), otherwise this
     // version's converted `.sc` artifact (imported CAD and the like).
-    let design_data: Vec<u8> =
-        if matches!(version.native_format.as_str(), "sc" | "solidcraft" | "solvecraft") {
-            store
-                .get_by_sha(&blob.sha256)
-                .await
-                .map_err(|e| PdmError::Storage(e.to_string()))?
-        } else {
-            let artifact = pdm_db::get_solidcraft_artifact(pool, version_id).await?;
-            let sha = artifact.sha256.ok_or_else(|| {
-                PdmError::Validation(format!(
-                    "flat-pattern generation needs a SolidCraft design: .{} has no converted \
+    let design_native =
+        matches!(version.native_format.as_str(), "sc" | "solidcraft" | "solvecraft");
+    // The design's exact blob sha: recorded with the output so a redone
+    // conversion (same version, a new .sc artifact) marks the flat pattern stale.
+    let (design_sha, design_data): (String, Vec<u8>) = if design_native {
+        let data = store
+            .get_by_sha(&blob.sha256)
+            .await
+            .map_err(|e| PdmError::Storage(e.to_string()))?;
+        (blob.sha256.clone(), data)
+    } else {
+        let artifact = pdm_db::get_solidcraft_artifact(pool, version_id).await?;
+        let sha = artifact.sha256.ok_or_else(|| {
+            PdmError::Validation(format!(
+                "flat-pattern generation needs a SolidCraft design: .{} has no converted \
                      .sc artifact — run Convert to SolidCraft first, or attach the DXF manually",
-                    file.ext
-                ))
-            })?;
-            store
-                .get_by_sha(&sha)
-                .await
-                .map_err(|e| PdmError::Storage(e.to_string()))?
-        };
+                file.ext
+            ))
+        })?;
+        let data = store
+            .get_by_sha(&sha)
+            .await
+            .map_err(|e| PdmError::Storage(e.to_string()))?;
+        (sha, data)
+    };
 
     let work = tempfile::Builder::new()
         .prefix("pdm-flat-")
@@ -1150,7 +1189,7 @@ async fn generate_flat_pattern(
         dxf
     };
     let (sha, size) = store
-        .put_content_addressed(&dxf)
+        .put_content_addressed_repairing(&dxf)
         .await
         .map_err(|e| PdmError::Storage(e.to_string()))?;
     let size_i64 =
@@ -1190,8 +1229,41 @@ async fn generate_flat_pattern(
         pdm_db::attach_onshape_router_pattern(pool, job.org_id, source.item_id, version_id, &sha)
             .await?;
     } else {
-        pdm_db::set_item_flat_pattern(pool, job.org_id, source.item_id, &sha).await?;
+        // The item has one current flat pattern. A package of an older
+        // released version must not replace the head's DXF with that older
+        // geometry. The version-scoped artifact and output row are still written.
+        let head_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM file_versions WHERE file_id = $1 ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(version.file_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)?;
+        if head_id == Some(version_id) {
+            pdm_db::set_item_flat_pattern(pool, job.org_id, source.item_id, &sha).await?;
+        }
     }
+    // Record the output in the item's provenance registry (issue #86): the
+    // exact version and the inputs the generator saw, so the Outputs tab can
+    // show where it came from and mark it stale when they change. Best
+    // effort, like the artifact row above.
+    let _ = pdm_db::create_item_output(
+        pool,
+        job.org_id,
+        source.item_id,
+        pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF,
+        &sha,
+        size_i64,
+        version_id,
+        "generated",
+        &generator,
+        &serde_json::json!({
+            "router_layers": router_layers,
+            "design_source": if design_native { "native" } else { "converted" },
+            "design_sha256": design_sha,
+        }),
+    )
+    .await;
     info!(item = %source.item_id, version = %version_id, "flat pattern generated");
     Ok(())
 }
@@ -2537,12 +2609,24 @@ async fn convert_cad(
         .ok_or_else(|| PdmError::Validation("missing version_id in job payload".into()))?;
     let _item_id = item_id_from_job(job)
         .ok_or_else(|| PdmError::Validation("missing item_id in job payload".into()))?;
+    // An explicit regeneration must not end "done" without producing anything:
+    // with the CLI missing or turned off, fail the job with the reason instead
+    // of skipping it.
+    let require_cli = job.payload.get("require_cli").and_then(|v| v.as_bool()) == Some(true);
 
     let Some(cli) = cfg.solve_cli.as_deref() else {
+        if require_cli {
+            return Err(PdmError::BadRequest("SolidCraft CLI is not configured".into()));
+        }
         debug!(version = %version_id, "cad.convert skipped: solvecraft-cli not configured");
         return Ok(None);
     };
     if !cad_cli_tool_enabled(pool).await {
+        if require_cli {
+            return Err(PdmError::BadRequest(
+                "SolidCraft CLI is turned off in Settings › System".into(),
+            ));
+        }
         debug!(
             version = %version_id,
             "cad.convert skipped: SolidCraft CLI is turned off in Settings › System"
@@ -2595,7 +2679,7 @@ async fn convert_cad(
     }
 
     let (sha, size) = store
-        .put_content_addressed(&step)
+        .put_content_addressed_repairing(&step)
         .await
         .map_err(|e| PdmError::Storage(e.to_string()))?;
     let size =

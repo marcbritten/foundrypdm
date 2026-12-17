@@ -16,6 +16,9 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
   documents and what a release pins), and `approval_requests.release_documents` (the documents a
   release request would pin, captured when the request is made); the file-name trigger leaves
   documents of a part out of the folder-tree name namespace.
+- `0068_item_outputs.sql` — `item_outputs`, the registry of generated outputs (issue #86): one
+  append-only row per generated file (flat pattern DXF, STEP, PDF) with its exact source version,
+  the inputs the generator saw and whether a person attached it by hand.
 
 ## Tenancy & identity
 - **organizations** — top-level tenant. `settings` (JSONB) holds org-wide settings, one top-level
@@ -67,6 +70,15 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
   `commit_message`, `base_version_id` (for conflict detection), `native_format`, `measurements`
   (jsonb, from the worker), `thumbnail_sha256`/`thumbnail_size_bytes` (a blob, PNG preview), `committed_at`.
 - **file_revisions** — named labels onto versions (`label`, e.g. `A`, `B`, `REL-1`).
+- **item_outputs** — the item's generated outputs (issue #86, the vault layout's `outputs/`
+  folder): `org_id`, `item_id`, `kind` (`flat_pattern_dxf`|`step`|`pdf`), `sha256`, `size_bytes`,
+  `source_version_id` (the exact version the file was generated from), `origin`
+  (`generated`|`uploaded`), `generator`, `inputs` (jsonb snapshot of what the generator saw) and
+  `created_at`. Rows are never updated or deleted: regenerating appends, so an output whose source
+  version was released keeps its own row and stays pinned to that release. Staleness (source no
+  longer head, inputs changed) and tamper state (the blob no longer hashes to the recorded
+  SHA-256) are computed when outputs are read, not stored. `flat_pattern_artifacts` (0021) stays
+  the nesting resolution's table; this registry is the provenance view.
 - **file_references** — cross-document refs (`pdm://`), where-used.
 - **file_locks** — exclusive checkout: `item_id`, `user_id`, `workstation`, `lease_expires_at`.
 

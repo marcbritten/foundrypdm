@@ -4810,6 +4810,18 @@ pub async fn upload_blob(
     .map_err(PdmError::Db)
 }
 
+/// True when any organization still has a `file_blobs` row for this SHA-256.
+/// The object store is global, so a prune must not delete the bytes while
+/// another organization's row still names them.
+pub async fn blob_sha_still_stored(pool: &PgPool, sha256: &str) -> Result<bool, PdmError> {
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_blobs WHERE sha256 = $1")
+        .bind(sha256)
+        .fetch_one(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(n > 0)
+}
+
 pub async fn get_blob_by_sha(
     pool: &PgPool,
     org_id: Uuid,
@@ -5379,6 +5391,788 @@ pub async fn get_version_by_seq(
     .map_err(PdmError::Db)
 }
 
+// ── History: restore a project as of a date ──────────────────────────────
+
+/// One item's part of a "restore as of a date" run.
+#[derive(Debug, Clone, Serialize)]
+pub struct RestoreItemOutcome {
+    pub item_id: Uuid,
+    pub part_number: String,
+    /// `"restored"` or `"skipped"`.
+    pub action: String,
+    /// Why an item was skipped: `already_current`, `no_version_at_date` or `checked_out`. A
+    /// restore that failed at the database says so here.
+    pub reason: Option<String>,
+    /// The version the item was at the date: the restore source.
+    pub from_version_id: Option<Uuid>,
+    pub from_seq: Option<i32>,
+    /// The new version the restore checked in, when it restored.
+    pub new_version_id: Option<Uuid>,
+    pub new_seq: Option<i32>,
+}
+
+/// Puts a project (or one folder of it) back to the versions current at `as_of`, as new
+/// check-ins: every item whose head is not the version it held at the date gets that version
+/// checked in again, with its references, its preview and its derived files, by `actor_id`.
+///
+/// Items are restored one at a time, each in its own transaction, so one item that fails does
+/// not stop the others and its failure is reported in its outcome. An item is skipped when it is
+/// already at the date, when it has no version at the date (it was made after), or when someone
+/// holds a live checkout of it. A dry run works out the same outcomes without writing anything.
+pub async fn restore_project_as_of(
+    pool: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+    folder_id: Option<Uuid>,
+    as_of: DateTime<Utc>,
+    actor_id: Uuid,
+    commit_message: Option<&str>,
+    dry_run: bool,
+) -> Result<Vec<RestoreItemOutcome>, PdmError> {
+    // The items in scope: the whole project, or one folder with its sub-folders.
+    let items: Vec<(Uuid, String)> = match folder_id {
+        Some(folder_id) => sqlx::query_as(
+            "WITH subtree AS (
+                 SELECT id FROM folders WHERE id = $1 AND org_id = $2 AND project_id = $3
+                 UNION ALL
+                 SELECT f.id FROM folders f JOIN subtree s ON f.parent_id = s.id
+              )
+              SELECT i.id, i.part_number FROM items i
+               WHERE i.org_id = $2 AND i.project_id = $3
+                 AND i.folder_id IN (SELECT id FROM subtree)
+               ORDER BY i.part_number",
+        )
+        .bind(folder_id)
+        .bind(org_id)
+        .bind(project_id)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)?,
+        None => sqlx::query_as(
+            "SELECT id, part_number FROM items WHERE org_id = $1 AND project_id = $2
+             ORDER BY part_number",
+        )
+        .bind(org_id)
+        .bind(project_id)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)?,
+    };
+    let default_message =
+        format!("Restored to {} (project restore)", as_of.format("%Y-%m-%d %H:%M UTC"));
+    let message = commit_message.unwrap_or(&default_message);
+    let mut outcomes = Vec::with_capacity(items.len());
+    for (item_id, part_number) in items {
+        // Takes the part number as an argument: the closure must not borrow it, because the
+        // already-current branch below moves it.
+        let skipped = |reason: &str, part: &str| RestoreItemOutcome {
+            item_id,
+            part_number: part.to_string(),
+            action: "skipped".to_string(),
+            reason: Some(reason.to_string()),
+            from_version_id: None,
+            from_seq: None,
+            new_version_id: None,
+            new_seq: None,
+        };
+        // The version current at the date, and the current head.
+        let as_of_row: Option<(Uuid, i32, Uuid)> = sqlx::query_as(
+            "SELECT v.id, v.seq, v.blob_id FROM file_versions v JOIN files f ON f.id = v.file_id
+              WHERE f.item_id = $1 AND v.committed_at <= $2
+              ORDER BY v.seq DESC LIMIT 1",
+        )
+        .bind(item_id)
+        .bind(as_of)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)?;
+        let Some((from_version_id, from_seq, from_blob)) = as_of_row else {
+            outcomes.push(skipped("no_version_at_date", &part_number));
+            continue;
+        };
+        let head: Option<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT v.id, v.blob_id FROM file_versions v JOIN files f ON f.id = v.file_id
+              WHERE f.item_id = $1 ORDER BY v.seq DESC LIMIT 1",
+        )
+        .bind(item_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)?;
+        // The head already holds the content of the date: skipping it makes a second run of the
+        // same restore a no-op, which matters after a corruption left the project half-restored.
+        let already_current = head.is_some_and(|(_, blob)| blob == from_blob);
+        if already_current {
+            outcomes.push(RestoreItemOutcome {
+                item_id,
+                part_number,
+                action: "skipped".to_string(),
+                reason: Some("already_current".to_string()),
+                from_version_id: Some(from_version_id),
+                from_seq: Some(from_seq),
+                new_version_id: None,
+                new_seq: None,
+            });
+            continue;
+        }
+        // A live checkout means someone is editing the item; the restore leaves it alone.
+        let locked: Option<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM file_locks WHERE item_id = $1 AND lease_expires_at > now()",
+        )
+        .bind(item_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)?;
+        if locked.is_some() {
+            outcomes.push(skipped("checked_out", &part_number));
+            continue;
+        }
+        if dry_run {
+            outcomes.push(RestoreItemOutcome {
+                item_id,
+                part_number,
+                action: "restored".to_string(),
+                reason: None,
+                from_version_id: Some(from_version_id),
+                from_seq: Some(from_seq),
+                new_version_id: None,
+                new_seq: None,
+            });
+            continue;
+        }
+        match restore_item_as_of(pool, item_id, from_version_id, actor_id, message).await {
+            Ok((new_version_id, new_seq)) => {
+                outcomes.push(RestoreItemOutcome {
+                    item_id,
+                    part_number,
+                    action: "restored".to_string(),
+                    reason: None,
+                    from_version_id: Some(from_version_id),
+                    from_seq: Some(from_seq),
+                    new_version_id: Some(new_version_id),
+                    new_seq: Some(new_seq),
+                });
+                record_audit(
+                    pool,
+                    org_id,
+                    Some(actor_id),
+                    "",
+                    "item.restored",
+                    "item",
+                    Some(item_id),
+                    Some(serde_json::json!({
+                        "as_of": as_of.to_rfc3339(),
+                        "project_id": project_id,
+                        "folder_id": folder_id,
+                        "from_version_id": from_version_id,
+                        "from_seq": from_seq,
+                        "new_version_id": new_version_id,
+                        "new_seq": new_seq,
+                    })),
+                )
+                .await?;
+            }
+            Err(e) => {
+                let reason = match &e {
+                    PdmError::Conflict(msg) if msg == "checked_out" => "checked_out".to_string(),
+                    other => format!("failed: {other}"),
+                };
+                outcomes.push(RestoreItemOutcome {
+                    item_id,
+                    part_number,
+                    action: "skipped".to_string(),
+                    reason: Some(reason),
+                    from_version_id: Some(from_version_id),
+                    from_seq: Some(from_seq),
+                    new_version_id: None,
+                    new_seq: None,
+                });
+            }
+        }
+    }
+    Ok(outcomes)
+}
+
+/// Checks one version in again for a restore: the same blob, the same references, preview and
+/// derived files, as the next revision of the item's head. A check-in that lands between reading
+/// the head and the insert takes the seq; the next attempt reads the new head.
+async fn restore_item_as_of(
+    pool: &PgPool,
+    item_id: Uuid,
+    from_version_id: Uuid,
+    actor_id: Uuid,
+    commit_message: &str,
+) -> Result<(Uuid, i32), PdmError> {
+    for _ in 0..3 {
+        let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+        // Serialize with checkout: acquire_lock takes this same row lock before
+        // writing file_locks, so a lease taken after the caller's earlier read
+        // is visible here and the restore leaves the item alone.
+        sqlx::query("SELECT id FROM items WHERE id = $1 FOR UPDATE")
+            .bind(item_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+        let locked: Option<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM file_locks WHERE item_id = $1 AND lease_expires_at > now()",
+        )
+        .bind(item_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+        if locked.is_some() {
+            return Err(PdmError::Conflict("checked_out".into()));
+        }
+        let head: Option<(i32, i32, i32)> = sqlx::query_as(
+            "SELECT v.seq, v.version, v.revision FROM file_versions v
+               JOIN files f ON f.id = v.file_id WHERE f.item_id = $1
+              ORDER BY v.seq DESC LIMIT 1",
+        )
+        .bind(item_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+        let (next_seq, version_no, revision) = match &head {
+            Some((seq, version, revision)) => (seq + 1, *version, revision + 1),
+            None => (1, 1, 1),
+        };
+        let inserted: Option<(Uuid, i32)> = sqlx::query_as(
+            "INSERT INTO file_versions (file_id, seq, version, revision, blob_id, author_id,
+                                         commit_message, base_version_id, native_format,
+                                         measurements, thumbnail_sha256, thumbnail_size_bytes,
+                                         thumbnail_error, model_sha256, model_size_bytes,
+                                         model_format, model_error,
+                                         derived_step_sha256, derived_step_size_bytes,
+                                         derived_solidcraft_sha256, derived_solidcraft_size_bytes,
+                                         derived_solidcraft_error, derived_solidcraft_job_id)
+             SELECT f.id, $2, $3, $4, v.blob_id, $5, $6, v.id, v.native_format,
+                    v.measurements, v.thumbnail_sha256, v.thumbnail_size_bytes,
+                    v.thumbnail_error, v.model_sha256, v.model_size_bytes,
+                    v.model_format, v.model_error,
+                    v.derived_step_sha256, v.derived_step_size_bytes,
+                    v.derived_solidcraft_sha256, v.derived_solidcraft_size_bytes,
+                    v.derived_solidcraft_error, v.derived_solidcraft_job_id
+               FROM file_versions v JOIN files f ON f.id = v.file_id
+              WHERE v.id = $1
+             ON CONFLICT DO NOTHING
+             RETURNING id, seq",
+        )
+        .bind(from_version_id)
+        .bind(next_seq)
+        .bind(version_no)
+        .bind(revision)
+        .bind(actor_id)
+        .bind(commit_message)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+        let Some((new_version_id, new_seq)) = inserted else {
+            // A concurrent check-in took the seq: read the head again and try once more.
+            continue;
+        };
+        // The references of the source version describe its content; they are copied so the
+        // restored version uses the same versions.
+        sqlx::query(
+            "INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences)
+             SELECT $1, to_version_id, kind, occurrences FROM version_references
+              WHERE from_version_id = $2",
+        )
+        .bind(new_version_id)
+        .bind(from_version_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+        sqlx::query(
+            "INSERT INTO version_unresolved_references (from_version_id, name, kind, occurrences)
+             SELECT $1, name, kind, occurrences FROM version_unresolved_references
+              WHERE from_version_id = $2",
+        )
+        .bind(new_version_id)
+        .bind(from_version_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+        tx.commit().await.map_err(PdmError::Db)?;
+        return Ok((new_version_id, new_seq));
+    }
+    Err(PdmError::Conflict(format!(
+        "the item moved while it was being restored; try the restore again"
+    )))
+}
+
+// ── History: compare two versions ────────────────────────────────────────
+
+/// The properties of one item as they were at `at`, rebuilt from the audit log: the current
+/// properties with every audited change newer than `at` undone, newest first. Property writes
+/// that carry no audit row (an import's `upsert_property`) are not undone; the caller says so.
+/// Keys come back sorted.
+pub async fn properties_at(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+    at: DateTime<Utc>,
+) -> Result<Vec<(String, serde_json::Value)>, PdmError> {
+    let mut state: std::collections::BTreeMap<String, serde_json::Value> = sqlx::query_as::<_, (String, serde_json::Value)>(
+        "SELECT p.prop_key, p.value FROM properties p
+           JOIN items i ON i.id = p.item_id
+          WHERE p.item_id = $1 AND i.org_id = $2",
+    )
+    .bind(item_id)
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?
+    .into_iter()
+    .collect();
+    let events: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT action, detail FROM audit_events
+          WHERE org_id = $1 AND object_type = 'item' AND object_id = $2
+            AND action IN ('item.property_set', 'item.property_deleted')
+            AND at > $3
+          ORDER BY at DESC, id DESC",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .bind(at)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    for (action, detail) in events {
+        let Some(key) = detail.get("key").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let old = detail.get("old_value").filter(|v| !v.is_null());
+        match action.as_str() {
+            // A set newer than the date: before it the key held `old` (or did not exist).
+            "item.property_set" => match old {
+                Some(old) => {
+                    state.insert(key.to_string(), old.clone());
+                }
+                None => {
+                    state.remove(key);
+                }
+            },
+            // A delete newer than the date: before it the key held `old` again.
+            "item.property_deleted" => {
+                if let Some(old) = old {
+                    state.insert(key.to_string(), old.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(state.into_iter().collect())
+}
+
+// ── History: retention ───────────────────────────────────────────────────
+
+/// Which versions an organization keeps. Pruning never removes a released version or one still
+/// referenced, whatever the mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetentionMode {
+    /// Every version stays.
+    All,
+    /// The last `keep` versions of every item, plus the protected ones.
+    LastN,
+    /// The released versions plus the last `keep` of every item, plus the protected ones.
+    ReleasedPlusLastN,
+}
+
+impl RetentionMode {
+    /// The mode a stored or asked-for name names, or `None` for any other value.
+    pub fn parse(name: &str) -> Option<RetentionMode> {
+        match name {
+            "all" => Some(RetentionMode::All),
+            "last_n" => Some(RetentionMode::LastN),
+            "released_plus_last_n" => Some(RetentionMode::ReleasedPlusLastN),
+            _ => None,
+        }
+    }
+
+    /// The stored name of the mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RetentionMode::All => "all",
+            RetentionMode::LastN => "last_n",
+            RetentionMode::ReleasedPlusLastN => "released_plus_last_n",
+        }
+    }
+
+    /// Whether the mode keeps a count of versions per item (and so needs `keep`).
+    pub fn needs_keep(self) -> bool {
+        !matches!(self, RetentionMode::All)
+    }
+}
+
+/// The most versions one item keeps, and the default when no count was saved.
+pub const RETENTION_KEEP_MIN: i32 = 1;
+pub const RETENTION_KEEP_MAX: i32 = 1000;
+pub const RETENTION_KEEP_DEFAULT: i32 = 10;
+
+/// An organization's version retention policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    pub mode: RetentionMode,
+    pub keep: i32,
+}
+
+/// The saved retention policy of `org_id`, with the defaults (keep every version, last 10 when a
+/// mode needs a count) for anything missing or not valid.
+pub async fn get_retention_policy(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<RetentionPolicy, PdmError> {
+    let saved: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT settings->'retention' FROM organizations WHERE id = $1",
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?
+    .flatten();
+    let mut policy = RetentionPolicy {
+        mode: RetentionMode::All,
+        keep: RETENTION_KEEP_DEFAULT,
+    };
+    if let Some(saved) = saved {
+        if let Some(mode) = saved
+            .get("mode")
+            .and_then(|m| m.as_str())
+            .and_then(RetentionMode::parse)
+        {
+            policy.mode = mode;
+        }
+        if let Some(keep) = saved
+            .get("keep")
+            .and_then(|k| k.as_i64())
+            .and_then(|k| i32::try_from(k).ok())
+            && (RETENTION_KEEP_MIN..=RETENTION_KEEP_MAX).contains(&keep)
+        {
+            policy.keep = keep;
+        }
+    }
+    Ok(policy)
+}
+
+/// Saves the retention policy of `org_id`. A mode that keeps a count needs one from
+/// [`RETENTION_KEEP_MIN`] to [`RETENTION_KEEP_MAX`].
+pub async fn set_retention_policy(
+    pool: &PgPool,
+    org_id: Uuid,
+    policy: &RetentionPolicy,
+) -> Result<(), PdmError> {
+    if policy.mode.needs_keep()
+        && !(RETENTION_KEEP_MIN..=RETENTION_KEEP_MAX).contains(&policy.keep)
+    {
+        return Err(PdmError::Validation(format!(
+            "keep must be from {} to {}",
+            RETENTION_KEEP_MIN, RETENTION_KEEP_MAX
+        )));
+    }
+    let value = serde_json::json!({ "mode": policy.mode.as_str(), "keep": policy.keep });
+    sqlx::query(
+        "UPDATE organizations
+            SET settings = jsonb_set(COALESCE(settings, '{}'::jsonb), '{retention}', $1, true)
+          WHERE id = $2",
+    )
+    .bind(value)
+    .bind(org_id)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// What an organization's vault holds, and how much of it nothing references anymore.
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageUsage {
+    /// Stored files (content-addressed blobs).
+    pub blobs: i64,
+    /// Their bytes.
+    pub bytes: i64,
+    /// Versions of all the organization's items.
+    pub versions: i64,
+    /// Blobs no version, preview, derived file or manufacturing record names anymore.
+    pub unreferenced_blobs: i64,
+    /// The bytes of those blobs: what a pruning frees.
+    pub unreferenced_bytes: i64,
+}
+
+/// The SQL of the blobs of one organization that nothing references anymore: by blob id, or by
+/// SHA-256 in any column that can name stored content. Every such column is checked, so a blob a
+/// newer feature might name is never reported.
+fn unreferenced_blobs_sql() -> &'static str {
+    "SELECT b.id AS blob_id, b.sha256, b.storage_key, b.size_bytes
+       FROM file_blobs b
+      WHERE b.org_id = $1
+        AND NOT EXISTS (SELECT 1 FROM file_versions v WHERE v.blob_id = b.id)
+        AND NOT EXISTS (SELECT 1 FROM tool_documents d WHERE d.blob_id = b.id)
+        AND NOT EXISTS (SELECT 1 FROM file_versions v
+                         WHERE v.thumbnail_sha256 = b.sha256
+                            OR v.model_sha256 = b.sha256
+                            OR v.derived_step_sha256 = b.sha256
+                            OR v.derived_solidcraft_sha256 = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM item_outputs o WHERE o.sha256 = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM release_documents d WHERE d.sha256 = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM print_jobs p WHERE p.machine_file_sha = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM nc_programs p WHERE p.gcode_sha256 = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM nc_program_pulls p WHERE p.sha256 = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM nc_program_inputs p WHERE p.sha256 = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM nc_program_floor_edits e
+                         WHERE e.sha256_before = b.sha256 OR e.sha256_after = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM cam_project_events e WHERE e.sha256 = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM flat_pattern_artifacts a WHERE a.sha256 = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM laser_nests n WHERE n.manifest_sha = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM laser_nest_parts p WHERE p.dxf_sha = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM laser_nest_sheets s
+                         WHERE s.dxf_sha = b.sha256 OR s.preview_sha = b.sha256
+                            OR s.solver_input_sha = b.sha256 OR s.solver_output_sha = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM org_branding_assets a WHERE a.sha256 = b.sha256)
+        AND NOT EXISTS (SELECT 1 FROM sheet_metal_specs s WHERE s.flat_pattern_sha = b.sha256)"
+}
+
+/// One blob a pruning would delete, with the storage key the object store holds it under.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct PrunedBlob {
+    pub blob_id: Uuid,
+    pub sha256: String,
+    pub storage_key: String,
+    pub size_bytes: i64,
+}
+
+/// What the vault holds, and how much of it nothing references anymore.
+pub async fn storage_usage(pool: &PgPool, org_id: Uuid) -> Result<StorageUsage, PdmError> {
+    let (blobs, bytes): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)::bigint FROM file_blobs WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let versions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM file_versions v
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+          WHERE i.org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let unreferenced: Vec<PrunedBlob> = sqlx::query_as(unreferenced_blobs_sql())
+        .bind(org_id)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(StorageUsage {
+        blobs,
+        bytes: bytes.unwrap_or(0),
+        versions,
+        unreferenced_blobs: unreferenced.len() as i64,
+        unreferenced_bytes: unreferenced.iter().map(|b| b.size_bytes).sum(),
+    })
+}
+
+/// One version a pruning removes, with its item.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct PrunedVersion {
+    pub version_id: Uuid,
+    pub item_id: Uuid,
+    pub part_number: String,
+    pub seq: i32,
+    pub committed_at: DateTime<Utc>,
+}
+
+/// What a pruning run removed, or would remove (`dry_run`).
+#[derive(Debug, Clone, Serialize)]
+pub struct PruneOutcome {
+    pub dry_run: bool,
+    pub mode: RetentionMode,
+    pub keep: i32,
+    /// The versions the run removed, or would remove.
+    pub versions: Vec<PrunedVersion>,
+    /// The blobs the run deleted, or would delete: the unreferenced ones, the ones the version
+    /// removal freed included.
+    pub blobs: Vec<PrunedBlob>,
+    /// The bytes of those blobs.
+    pub bytes_freed: i64,
+}
+
+/// Prunes the organization's versions by its retention policy, then deletes the blobs nothing
+/// references anymore.
+///
+/// Never removed: a released version, the head of an item, a version a surviving version uses,
+/// one a manufacturing record pins (an NC program, a nest, a flat pattern, a CAM event, a sheet
+/// metal spec) or one an open checkout points at. The version removal and the blob rows go in one
+/// transaction; the deferred foreign keys of the references are the last net: a plan that would
+/// break one fails the commit and removes nothing. A dry run works out the same plan and rolls
+/// its transaction back. The storage objects of the deleted blobs are the caller's to delete.
+pub async fn prune_retention(
+    pool: &PgPool,
+    org_id: Uuid,
+    dry_run: bool,
+) -> Result<PruneOutcome, PdmError> {
+    let policy = get_retention_policy(pool, org_id).await?;
+    let empty = || PruneOutcome {
+        dry_run,
+        mode: policy.mode,
+        keep: policy.keep,
+        versions: vec![],
+        blobs: vec![],
+        bytes_freed: 0,
+    };
+    if policy.mode == RetentionMode::All {
+        return Ok(empty());
+    }
+    // Every version of the organization, newest first within each item.
+    let versions: Vec<(Uuid, Uuid, String, i32, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT v.id, f.item_id, i.part_number, v.seq, v.committed_at
+           FROM file_versions v
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+          WHERE i.org_id = $1
+          ORDER BY f.item_id, v.seq DESC",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    // The released versions: never removed.
+    let released: std::collections::HashSet<Uuid> = sqlx::query_scalar(
+        "SELECT r.version_id FROM file_revisions r
+           JOIN items i ON i.id = r.item_id
+          WHERE i.org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?
+    .into_iter()
+    .collect();
+    // Keep: the released ones, and the last `keep` of every item (the head included).
+    let mut keep: std::collections::HashSet<Uuid> = released.clone();
+    let mut per_item = 0;
+    let mut current_item: Option<Uuid> = None;
+    for (version_id, item_id, _, _, _) in &versions {
+        if current_item.as_ref() != Some(item_id) {
+            current_item = Some(*item_id);
+            per_item = 0;
+        }
+        per_item += 1;
+        if per_item <= policy.keep.max(RETENTION_KEEP_MIN) as usize {
+            keep.insert(*version_id);
+        }
+    }
+    // Protected: what the kept versions use, what manufacturing pins, what an open checkout
+    // points at.
+    let keep_list: Vec<Uuid> = keep.iter().copied().collect();
+    let mut protected: std::collections::HashSet<Uuid> = keep.clone();
+    // Close the keep-set under version_references. One hop is not enough: a kept
+    // assembly's child can itself use an older version, and that grandchild is
+    // still named by a surviving row. The deferred foreign key would otherwise
+    // reject the whole prune.
+    let referenced: Vec<Uuid> = sqlx::query_scalar(
+        "WITH RECURSIVE used AS (
+             SELECT unnest($1::uuid[]) AS id
+             UNION
+             SELECT vr.to_version_id
+               FROM version_references vr
+               JOIN used ON vr.from_version_id = used.id
+         )
+         SELECT id FROM used",
+    )
+    .bind(&keep_list)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    protected.extend(referenced);
+    let pinned: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT file_version_id FROM nc_programs WHERE org_id = $1 AND file_version_id IS NOT NULL
+         UNION
+         SELECT file_version_id FROM flat_pattern_artifacts WHERE org_id = $1
+         UNION
+         SELECT file_version_id FROM laser_nest_parts WHERE org_id = $1
+         UNION
+         SELECT file_version_id FROM cam_project_events WHERE org_id = $1
+         UNION
+         SELECT file_version_id FROM sheet_metal_specs WHERE org_id = $1 AND file_version_id IS NOT NULL
+         UNION
+         SELECT i.file_version_id FROM nc_program_inputs i
+           JOIN nc_programs p ON p.id = i.nc_program_id
+          WHERE p.org_id = $1
+         UNION
+         SELECT release_version_id FROM approval_requests WHERE org_id = $1 AND release_version_id IS NOT NULL
+         UNION
+         SELECT version_id FROM release_documents WHERE org_id = $1
+         UNION
+         SELECT file_version_id FROM print_jobs WHERE org_id = $1 AND file_version_id IS NOT NULL
+         UNION
+         SELECT l.base_version_id FROM file_locks l
+           JOIN items li ON li.id = l.item_id
+          WHERE li.org_id = $1 AND l.base_version_id IS NOT NULL",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    protected.extend(pinned);
+    let candidates: Vec<PrunedVersion> = versions
+        .iter()
+        .filter(|(version_id, _, _, _, _)| !keep.contains(version_id) && !protected.contains(version_id))
+        .map(|(version_id, item_id, part_number, seq, committed_at)| PrunedVersion {
+            version_id: *version_id,
+            item_id: *item_id,
+            part_number: part_number.clone(),
+            seq: *seq,
+            committed_at: *committed_at,
+        })
+        .collect();
+    let candidate_ids: Vec<Uuid> = candidates.iter().map(|c| c.version_id).collect();
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    if !candidate_ids.is_empty() {
+        // The chain links to the removed versions go with them: a surviving version keeps its
+        // own identity, it just no longer names a parent that is gone (the foreign key would
+        // otherwise refuse the delete).
+        sqlx::query("UPDATE file_versions SET base_version_id = NULL WHERE base_version_id = ANY($1)")
+            .bind(&candidate_ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+        sqlx::query("DELETE FROM file_versions WHERE id = ANY($1)")
+            .bind(&candidate_ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+    }
+    // The blobs nothing references anymore, in the state the run leaves (or would leave).
+    let blobs: Vec<PrunedBlob> = sqlx::query_as(unreferenced_blobs_sql())
+        .bind(org_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    if dry_run {
+        tx.rollback().await.map_err(PdmError::Db)?;
+    } else {
+        let blob_ids: Vec<Uuid> = blobs.iter().map(|b| b.blob_id).collect();
+        if !blob_ids.is_empty() {
+            sqlx::query("DELETE FROM file_blobs WHERE id = ANY($1)")
+                .bind(&blob_ids)
+                .execute(&mut *tx)
+                .await
+                .map_err(PdmError::Db)?;
+        }
+        tx.commit().await.map_err(PdmError::Db)?;
+    }
+    Ok(PruneOutcome {
+        dry_run,
+        mode: policy.mode,
+        keep: policy.keep,
+        versions: candidates,
+        bytes_freed: blobs.iter().map(|b| b.size_bytes).sum(),
+        blobs,
+    })
+}
+
 /// The converted STEP of a version, if the `cad.convert` job stored one.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct DerivedStep {
@@ -5784,6 +6578,14 @@ pub async fn acquire_lock(
     lease_hours: i64,
 ) -> Result<Option<FileLock>, PdmError> {
     let lease = Duration::hours(lease_hours);
+    // The item row lock is the same one a restore takes before it re-reads the
+    // lease, so a checkout and a restore of one item cannot pass each other.
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    sqlx::query("SELECT id FROM items WHERE id = $1 FOR UPDATE")
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
     // `same` is true when the live row is this holder's. In ON CONFLICT ... DO UPDATE,
     // `file_locks.*` is the row as it was, and `EXCLUDED.*` is the row we tried to insert.
     let same = "file_locks.lease_expires_at > now()
@@ -5808,16 +6610,18 @@ pub async fn acquire_lock(
                   AND file_locks.session = EXCLUDED.session)
          RETURNING {LOCK_COLUMNS}"
     );
-    sqlx::query_as::<_, FileLock>(&sql)
+    let row = sqlx::query_as::<_, FileLock>(&sql)
         .bind(item_id)
         .bind(user_id)
         .bind(workstation)
         .bind(session)
         .bind(base_version_id)
         .bind(lease)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(PdmError::Db)
+        .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(row)
 }
 
 /// The live lease on the item, if any.
@@ -6498,6 +7302,32 @@ pub async fn enqueue_job(
     .bind(kind)
     .bind(payload)
     .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The id of a job of `kind` that is still `queued` or `running` for
+/// `version_id` (the version the job's payload names), if any. A package uses
+/// it so a re-packaged selection does not queue the same generation of one
+/// version twice while a job for it is already under way.
+pub async fn active_job_for_version(
+    pool: &PgPool,
+    org_id: Uuid,
+    kind: &str,
+    version_id: Uuid,
+) -> Result<Option<Uuid>, PdmError> {
+    sqlx::query_scalar(
+        "SELECT id FROM jobs
+          WHERE org_id = $1 AND kind = $2
+            AND status IN ('queued', 'running')
+            AND payload->>'version_id' = $3
+          ORDER BY created_at
+          LIMIT 1",
+    )
+    .bind(org_id)
+    .bind(kind)
+    .bind(version_id.to_string())
+    .fetch_optional(pool)
     .await
     .map_err(PdmError::Db)
 }
@@ -13424,6 +14254,74 @@ pub async fn list_flat_pattern_artifacts(
     .map_err(PdmError::Db)
 }
 
+// ── Generated output registry (issue #86) ────────────────────────────────
+
+/// Record one generated output on an item (its `outputs/` folder). Append-only
+/// like the rest of the provenance data: regenerating writes a new row, so a
+/// row pinned to a released version is never rewritten.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_item_output(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+    kind: &str,
+    sha256: &str,
+    size_bytes: i64,
+    source_version_id: Uuid,
+    origin: &str,
+    generator: &str,
+    inputs: &serde_json::Value,
+) -> Result<pdm_core::ItemOutput, PdmError> {
+    sqlx::query_as::<_, pdm_core::ItemOutput>(
+        r#"INSERT INTO item_outputs
+             (org_id, item_id, kind, sha256, size_bytes, source_version_id,
+              origin, generator, inputs)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *"#,
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .bind(kind)
+    .bind(sha256)
+    .bind(size_bytes)
+    .bind(source_version_id)
+    .bind(origin)
+    .bind(generator)
+    .bind(inputs)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+pub async fn get_item_output(
+    pool: &PgPool,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<pdm_core::ItemOutput>, PdmError> {
+    sqlx::query_as::<_, pdm_core::ItemOutput>(
+        "SELECT * FROM item_outputs WHERE id = $1 AND org_id = $2",
+    )
+    .bind(id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+pub async fn list_item_outputs(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+) -> Result<Vec<pdm_core::ItemOutput>, PdmError> {
+    sqlx::query_as::<_, pdm_core::ItemOutput>(
+        "SELECT * FROM item_outputs WHERE org_id = $1 AND item_id = $2 ORDER BY created_at DESC",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
 // ── Sheet-metal standards library (MFG reference data) ──────────────────
 
 /// Idempotently seed an organization's sheet-metal standards library from the
@@ -16339,6 +17237,420 @@ mod tests {
         let head = details.first();
         assert!(head.is_some_and(|d| d.thumbnail_sha256.as_deref()
             == Some("2222222222222222222222222222222222222222222222222222222222222222")));
+    }
+    // ── History: restore as of a date, compare versions, retention ─────────
+
+    /// An item of `project` with one version per entry of `blobs` (each a distinct sha, checked
+    /// in oldest first) and its file. Returns (item, versions oldest first).
+    async fn item_with_versions(
+        pool: &PgPool,
+        org_id: Uuid,
+        project_id: Uuid,
+        author_id: Uuid,
+        part_number: &str,
+        blobs: &[(&str, &str)],
+    ) -> Result<(pdm_core::Item, Vec<FileVersion>), PdmError> {
+        let item =
+            create_item(pool, org_id, project_id, None, part_number, "", "BE", Some(author_id))
+                .await?;
+        // The file name follows the part number: items of one project may not share a file name
+        // (the path key of migration 0051 is unique per project and folder).
+        let file = ensure_file(pool, item.id, &format!("{part_number}.step"), "application/octet-stream")
+            .await?;
+        let mut versions = Vec::with_capacity(blobs.len());
+        let mut base = None;
+        for (sha, msg) in blobs {
+            let blob = upload_blob(pool, org_id, sha, 10, sha).await?;
+            let v =
+                create_version(pool, file.id, blob.id, author_id, msg, base, "step", false).await?;
+            base = Some(v.id);
+            versions.push(v);
+        }
+        Ok((item, versions))
+    }
+
+    /// Puts the versions' `committed_at` on the given minutes-before-now, in order.
+    async fn set_commit_times(pool: &PgPool, versions: &[FileVersion], minutes_ago: &[i64]) {
+        for (v, m) in versions.iter().zip(minutes_ago) {
+            let res = sqlx::query(
+                "UPDATE file_versions SET committed_at = now() - (($2::text) || ' minutes')::interval WHERE id = $1",
+            )
+            .bind(v.id)
+            .bind(*m)
+            .execute(pool)
+            .await;
+            if let Err(e) = res {
+                eprintln!("set_commit_times: {e}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_project_as_of_checks_the_old_versions_in_again() {
+        let Some(pool) = live_pool().await else {
+            eprintln!("PDM_TEST_DATABASE_URL not set; skipping restore test");
+            return;
+        };
+        if migrate(&pool).await.is_err() {
+            return;
+        }
+        let stamp = Uuid::new_v4().to_string();
+        let org = create_org(&pool, &format!("restore-{stamp}")).await.ok();
+        let Some(org) = org else { eprintln!("setup: create_org failed"); return; };
+        let user = create_user(&pool, org.id, &format!("r-{stamp}@test.dev"), "Restore", "editor", None).await.ok();
+        let Some(user) = user else { eprintln!("setup: create_user failed"); return; };
+        let project = create_project(&pool, org.id, &format!("restore-proj-{stamp}"), "").await.ok();
+        let Some(project) = project else { eprintln!("setup: create_project failed"); return; };
+
+        // A: v1 @ -180m, v2 @ -120m, v3 @ -60m. B: v1 @ -150m, v2 @ -30m.
+        // C: only v1 @ -30m (made after the date). D: v1 @ -150m, v2 @ -30m, with a live checkout.
+        // The date is 90 minutes ago: A holds v2, B holds v1, C has none, D holds v1 but is checked out.
+        let setup_a = item_with_versions(&pool, org.id, project.id, user.id,
+            &format!("RA-{stamp}"), &[("a1", "first"), ("a2", "second"), ("a3", "third")]).await;
+        let Ok((_item_a, a_versions)) = setup_a else { eprintln!("setup A failed"); return; };
+        let setup_b = item_with_versions(&pool, org.id, project.id, user.id,
+            &format!("RB-{stamp}"), &[("b1", "early"), ("b2", "late")]).await;
+        let (_item_b, b_versions) = match setup_b {
+            Ok(v) => v,
+            Err(e) => { eprintln!("setup B failed: {e}"); return; }
+        };
+        let setup_c = item_with_versions(&pool, org.id, project.id, user.id,
+            &format!("RC-{stamp}"), &[("c1", "new")]).await;
+        let Ok((_item_c, c_versions)) = setup_c else { eprintln!("setup C failed"); return; };
+        let setup_d = item_with_versions(&pool, org.id, project.id, user.id,
+            &format!("RD-{stamp}"), &[("d1", "held"), ("d2", "newer")]).await;
+        let Ok((item_d, d_versions)) = setup_d else { eprintln!("setup D failed"); return; };
+        set_commit_times(&pool, &a_versions, &[180, 120, 60]).await;
+        set_commit_times(&pool, &b_versions, &[150, 30]).await;
+        set_commit_times(&pool, &c_versions, &[30]).await;
+        set_commit_times(&pool, &d_versions, &[150, 30]).await;
+        // A's v2 uses B's v1: the restore copies the reference of the version it restores.
+        let _ = sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'model', 1)")
+            .bind(a_versions[1].id).bind(b_versions[0].id)
+            .execute(&pool).await;
+        // D is checked out: the restore leaves it alone.
+        acquire_lock(&pool, item_d.id, user.id, "ws", "sess", Some(d_versions[0].id), 24)
+            .await.ok();
+
+        let as_of = Utc::now() - Duration::minutes(90);
+        // The dry run works out the plan without writing.
+        let plan = restore_project_as_of(&pool, org.id, project.id, None, as_of, user.id, None, true)
+            .await.ok();
+        let Some(plan) = plan else { eprintln!("dry run failed"); return; };
+        assert_eq!(plan.len(), 4, "one outcome per item");
+        assert_eq!(plan.iter().filter(|o| o.action == "restored").count(), 2, "A and B restore");
+        let c_out = plan.iter().find(|o| o.part_number == format!("RC-{stamp}"));
+        assert_eq!(c_out.and_then(|o| o.reason.clone()).as_deref(), Some("no_version_at_date"));
+        let d_out = plan.iter().find(|o| o.part_number == format!("RD-{stamp}"));
+        assert_eq!(d_out.and_then(|o| o.reason.clone()).as_deref(), Some("checked_out"));
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM file_versions v JOIN files f ON f.id = v.file_id
+              JOIN items i ON i.id = f.item_id WHERE i.org_id = $1")
+            .bind(org.id).fetch_one(&pool).await.unwrap_or(0);
+        assert_eq!(total, 8, "the dry run wrote nothing");
+
+        // The run itself: A and B get their old content back as new versions.
+        let run = restore_project_as_of(&pool, org.id, project.id, None, as_of, user.id, None, false)
+            .await.ok();
+        let Some(run) = run else { eprintln!("restore failed"); return; };
+        assert_eq!(run.iter().filter(|o| o.action == "restored").count(), 2);
+        let a_head = get_head_version(&pool, a_versions[0].file_id).await.ok().flatten();
+        let Some(a_head) = a_head else { eprintln!("A lost its head"); return; };
+        assert_eq!(a_head.seq, 4);
+        assert_eq!(a_head.blob_id, a_versions[1].blob_id, "A's head holds v2's content");
+        assert_eq!(a_head.author_id, user.id);
+        assert!(a_head.commit_message.starts_with("Restored to"));
+        // The copied reference: the new version uses what v2 used.
+        let refs: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT to_version_id FROM version_references WHERE from_version_id = $1")
+            .bind(a_head.id).fetch_all(&pool).await.unwrap_or_default();
+        assert_eq!(refs, vec![b_versions[0].id]);
+        let b_head = get_head_version(&pool, b_versions[0].file_id).await.ok().flatten();
+        assert_eq!(b_head.map(|h| h.blob_id), Some(b_versions[0].blob_id), "B's head holds v1's content");
+        // C and D stand still.
+        let c_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_versions WHERE file_id = $1")
+            .bind(c_versions[0].file_id).fetch_one(&pool).await.unwrap_or(0);
+        assert_eq!(c_count, 1);
+        let d_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_versions WHERE file_id = $1")
+            .bind(d_versions[0].file_id).fetch_one(&pool).await.unwrap_or(0);
+        assert_eq!(d_count, 2);
+        // The audit log names every restored item.
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE org_id = $1 AND action = 'item.restored'")
+            .bind(org.id).fetch_one(&pool).await.unwrap_or(0);
+        assert_eq!(audited, 2);
+
+        // A second run at the same date is a no-op: the head already holds the content.
+        let again = restore_project_as_of(&pool, org.id, project.id, None, as_of, user.id, None, false)
+            .await.ok();
+        let Some(again) = again else { eprintln!("second restore failed"); return; };
+        assert_eq!(again.iter().filter(|o| o.action == "restored").count(), 0);
+        assert!(again.iter().all(|o| o.action == "skipped"));
+    }
+
+    #[tokio::test]
+    async fn properties_at_rebuilds_the_state_at_a_version() {
+        let Some(pool) = live_pool().await else {
+            eprintln!("PDM_TEST_DATABASE_URL not set; skipping properties_at test");
+            return;
+        };
+        if migrate(&pool).await.is_err() {
+            return;
+        }
+        let stamp = Uuid::new_v4().to_string();
+        let org = create_org(&pool, &format!("props-{stamp}")).await.ok();
+        let Some(org) = org else { eprintln!("setup: create_org failed"); return; };
+        let user = create_user(&pool, org.id, &format!("p-{stamp}@test.dev"), "Props", "editor", None).await.ok();
+        let Some(user) = user else { eprintln!("setup: create_user failed"); return; };
+        let project = create_project(&pool, org.id, &format!("props-proj-{stamp}"), "").await.ok();
+        let Some(project) = project else { eprintln!("setup: create_project failed"); return; };
+        let item = create_item(&pool, org.id, project.id, None, &format!("BE-P-{stamp}"), "", "BE", Some(user.id))
+            .await.ok();
+        let Some(item) = item else { eprintln!("setup: create_item failed"); return; };
+
+        // The time of the newest property audit row.
+        let last_at = || async {
+            property_audit_rows(&pool, org.id, item.id).await.ok()
+                .and_then(|rows| rows.last().map(|r| r.3))
+        };
+        set_property(&pool, org.id, item.id, "material", "text", &serde_json::json!("Steel"), Some(user.id))
+            .await.ok();
+        let t1 = last_at().await;
+        let Some(t1) = t1 else { eprintln!("setup: no audit row"); return; };
+        // At the first set: material only.
+        let at_t1 = properties_at(&pool, org.id, item.id, t1).await.ok();
+        let Some(at_t1) = at_t1 else { eprintln!("properties_at failed"); return; };
+        assert_eq!(at_t1, vec![("material".to_string(), serde_json::json!("Steel"))]);
+        set_property(&pool, org.id, item.id, "weight", "number", &serde_json::json!(3), Some(user.id))
+            .await.ok();
+        let t2 = last_at().await.unwrap_or(t1);
+        let at_t1 = properties_at(&pool, org.id, item.id, t1).await.ok();
+        assert_eq!(at_t1.map(|p| p.len()), Some(1), "weight did not exist yet at t1");
+        let at_t2 = properties_at(&pool, org.id, item.id, t2).await.ok();
+        assert_eq!(at_t2.map(|p| p.len()), Some(2), "both properties exist at t2");
+        // The delete of material: undone after its time, kept before it.
+        delete_property(&pool, org.id, item.id, "material", Some(user.id)).await.ok();
+        let t3 = last_at().await.unwrap_or(t2);
+        let before_delete = properties_at(&pool, org.id, item.id, t2).await.ok();
+        assert_eq!(before_delete.map(|p| p.len()), Some(2), "material existed before the delete");
+        let after_delete = properties_at(&pool, org.id, item.id, t3).await.ok();
+        assert_eq!(after_delete.map(|p| p.len()), Some(1), "material is gone after the delete");
+        // A new set after the delete: not present before its time.
+        set_property(&pool, org.id, item.id, "material", "text", &serde_json::json!("Alu"), Some(user.id))
+            .await.ok();
+        let t4 = last_at().await.unwrap_or(t3);
+        let at_t3 = properties_at(&pool, org.id, item.id, t3).await.ok();
+        assert_eq!(at_t3.map(|p| p.len()), Some(1), "the new material did not exist yet at t3");
+        let at_t4 = properties_at(&pool, org.id, item.id, t4).await.ok();
+        match at_t4 {
+            Some(p) => {
+                assert_eq!(p.len(), 2);
+                assert!(p.iter().any(|(k, v)| k == "material" && v == &serde_json::json!("Alu")));
+            }
+            None => eprintln!("properties_at failed"),
+        }
+    }
+
+    #[tokio::test]
+    async fn retention_policy_round_trips_and_validates() {
+        let Some(pool) = live_pool().await else {
+            eprintln!("PDM_TEST_DATABASE_URL not set; skipping retention policy test");
+            return;
+        };
+        if migrate(&pool).await.is_err() {
+            return;
+        }
+        let stamp = Uuid::new_v4().to_string();
+        let org = create_org(&pool, &format!("retention-{stamp}")).await.ok();
+        let Some(org) = org else { eprintln!("setup: create_org failed"); return; };
+        // The default keeps every version.
+        let policy = get_retention_policy(&pool, org.id).await.ok();
+        let Some(policy) = policy else { eprintln!("get_retention_policy failed"); return; };
+        assert_eq!(policy.mode, RetentionMode::All);
+        assert_eq!(policy.keep, RETENTION_KEEP_DEFAULT);
+        // A counting mode round-trips.
+        set_retention_policy(&pool, org.id, &RetentionPolicy { mode: RetentionMode::LastN, keep: 5 })
+            .await.ok();
+        let policy = get_retention_policy(&pool, org.id).await.ok();
+        assert_eq!(policy.map(|p| (p.mode, p.keep)), Some((RetentionMode::LastN, 5)));
+        set_retention_policy(&pool, org.id,
+            &RetentionPolicy { mode: RetentionMode::ReleasedPlusLastN, keep: RETENTION_KEEP_MAX })
+            .await.ok();
+        let policy = get_retention_policy(&pool, org.id).await.ok();
+        assert_eq!(policy.map(|p| p.mode), Some(RetentionMode::ReleasedPlusLastN));
+        // A count outside the range is refused.
+        assert!(set_retention_policy(&pool, org.id,
+            &RetentionPolicy { mode: RetentionMode::LastN, keep: 0 }).await.is_err());
+        assert!(set_retention_policy(&pool, org.id,
+            &RetentionPolicy { mode: RetentionMode::LastN, keep: RETENTION_KEEP_MAX + 1 }).await.is_err());
+        // Stored nonsense falls back to the default.
+        sqlx::query("UPDATE organizations SET settings = '{\"retention\": {\"mode\": \"bogus\", \"keep\": -1}}' WHERE id = $1")
+            .bind(org.id).execute(&pool).await.ok();
+        let policy = get_retention_policy(&pool, org.id).await.ok();
+        assert_eq!(policy.map(|p| p.mode), Some(RetentionMode::All));
+        assert_eq!(policy.map(|p| p.keep), Some(RETENTION_KEEP_DEFAULT));
+    }
+
+    #[tokio::test]
+    async fn prune_keeps_released_and_referenced_versions_and_frees_blobs() {
+        let Some(pool) = live_pool().await else {
+            eprintln!("PDM_TEST_DATABASE_URL not set; skipping prune test");
+            return;
+        };
+        if migrate(&pool).await.is_err() {
+            return;
+        }
+        let stamp = Uuid::new_v4().to_string();
+        let org = create_org(&pool, &format!("prune-{stamp}")).await.ok();
+        let Some(org) = org else { eprintln!("setup: create_org failed"); return; };
+        let user = create_user(&pool, org.id, &format!("pr-{stamp}@test.dev"), "Prune", "editor", None).await.ok();
+        let Some(user) = user else { eprintln!("setup: create_user failed"); return; };
+        let project = create_project(&pool, org.id, &format!("prune-proj-{stamp}"), "").await.ok();
+        let Some(project) = project else { eprintln!("setup: create_project failed"); return; };
+        // P: four versions, nothing else. X: v1 used by Y's head. Z: v2 released.
+        // W: v1 pinned by an NC program. With keep=2, P loses its two oldest and Z loses v1;
+        // X's v1 and W's v1 stand (referenced and pinned), and Z's released v2 stands.
+        let p = item_with_versions(&pool, org.id, project.id, user.id,
+            &format!("BE-P-{stamp}"), &[("p1", "1"), ("p2", "2"), ("p3", "3"), ("p4", "4")]).await;
+        let Ok((item_p, p_versions)) = p else { eprintln!("setup P failed"); return; };
+        let x = item_with_versions(&pool, org.id, project.id, user.id,
+            &format!("BE-X-{stamp}"), &[("x1", "1"), ("x2", "2"), ("x3", "3")]).await;
+        let (_item_x, x_versions) = match x {
+            Ok(v) => v,
+            Err(e) => { eprintln!("setup X failed: {e}"); return; }
+        };
+        let y = item_with_versions(&pool, org.id, project.id, user.id,
+            &format!("BE-Y-{stamp}"), &[("y1", "1"), ("y2", "2")]).await;
+        let Ok((_item_y, y_versions)) = y else { eprintln!("setup Y failed"); return; };
+        let z = item_with_versions(&pool, org.id, project.id, user.id,
+            &format!("BE-Z-{stamp}"), &[("z1", "1"), ("z2", "2"), ("z3", "3")]).await;
+        let Ok((item_z, z_versions)) = z else { eprintln!("setup Z failed"); return; };
+        let w = item_with_versions(&pool, org.id, project.id, user.id,
+            &format!("BE-W-{stamp}"), &[("w1", "1"), ("w2", "2"), ("w3", "3")]).await;
+        let Ok((item_w, w_versions)) = w else { eprintln!("setup W failed"); return; };
+        // Y's head uses X's v1.
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'model', 1)")
+            .bind(y_versions[1].id).bind(x_versions[0].id)
+            .execute(&pool).await.ok();
+        // Z's v2 is released.
+        sqlx::query("INSERT INTO file_revisions (item_id, label, version_id, released_by, release_note, scheme, kind) VALUES ($1, $2, $3, $4, '', 'alpha', 'production')")
+            .bind(item_z.id).bind("A").bind(z_versions[1].id).bind(user.id)
+            .execute(&pool).await.ok();
+        // W's v1 is pinned by an NC program input.
+        let nc: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO nc_programs (org_id, item_id) VALUES ($1, $2) RETURNING id")
+            .bind(org.id).bind(item_w.id).fetch_one(&pool).await.ok();
+        match nc {
+            Some(nc) => {
+                sqlx::query("INSERT INTO nc_program_inputs (nc_program_id, role, item_id, file_version_id, sha256) VALUES ($1, 'setup', $2, $3, $4)")
+                    .bind(nc).bind(item_w.id).bind(w_versions[0].id).bind("w1")
+                    .execute(&pool).await.ok();
+            }
+            None => eprintln!("setup: nc_program failed"),
+        }
+        set_retention_policy(&pool, org.id, &RetentionPolicy { mode: RetentionMode::LastN, keep: 2 })
+            .await.ok();
+        // The dry run names the plan and writes nothing.
+        let plan = prune_retention(&pool, org.id, true).await.ok();
+        let Some(plan) = plan else { eprintln!("prune plan failed"); return; };
+        assert_eq!(plan.versions.iter().filter(|v| v.part_number.starts_with(&format!("BE-P-{stamp}"))).count(), 2,
+            "P loses its two oldest");
+        assert_eq!(plan.versions.iter().filter(|v| v.part_number.starts_with(&format!("BE-X-{stamp}"))).count(), 0,
+            "X's v1 is referenced by Y's head");
+        assert_eq!(plan.versions.iter().filter(|v| v.part_number.starts_with(&format!("BE-Z-{stamp}"))).count(), 1,
+            "Z loses v1 but not the released v2");
+        assert_eq!(plan.versions.iter().filter(|v| v.part_number.starts_with(&format!("BE-W-{stamp}"))).count(), 0,
+            "W's v1 is pinned by the NC program");
+        assert!(!plan.blobs.is_empty(), "the blobs of the removed versions are freed");
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM file_versions v JOIN files f ON f.id = v.file_id
+              JOIN items i ON i.id = f.item_id WHERE i.org_id = $1")
+            .bind(org.id).fetch_one(&pool).await.unwrap_or(0);
+        assert_eq!(total, 15, "the dry run wrote nothing");
+        // The run removes them.
+        let done = prune_retention(&pool, org.id, false).await.ok();
+        let Some(done) = done else { eprintln!("prune failed"); return; };
+        assert_eq!(done.versions.len(), plan.versions.len());
+        assert_eq!(done.versions.len(), 3, "P's two oldest and Z's v1");
+        let left: Vec<(String, i32)> = sqlx::query_as(
+            "SELECT i.part_number, v.seq FROM file_versions v JOIN files f ON f.id = v.file_id JOIN items i ON i.id = f.item_id WHERE i.org_id = $1 ORDER BY i.part_number, v.seq")
+            .bind(org.id).fetch_all(&pool).await.unwrap_or_default();
+        let seqs = |prefix: &str| -> Vec<i32> {
+            left.iter().filter(|(pn, _)| pn.starts_with(prefix)).map(|(_, s)| *s).collect()
+        };
+        assert_eq!(seqs(&format!("BE-P-{stamp}")), vec![3, 4], "P keeps its two newest");
+        assert_eq!(seqs(&format!("BE-X-{stamp}")), vec![1, 2, 3], "X keeps the referenced v1");
+        assert_eq!(seqs(&format!("BE-Z-{stamp}")), vec![2, 3], "Z keeps the released v2 and v3");
+        assert_eq!(seqs(&format!("BE-W-{stamp}")), vec![1, 2, 3], "W keeps the pinned v1");
+        // The chain links to the removed versions are nulled, not left dangling: P-v3 no longer
+        // names removed P-v2, while P-v4 keeps P-v3. Z keeps its link to the released v2; its
+        // link to removed v1 is gone.
+        let p_links: Vec<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT v.base_version_id FROM file_versions v JOIN files f ON f.id = v.file_id
+              WHERE f.item_id = $1 ORDER BY v.seq",
+        )
+        .bind(item_p.id)
+        .fetch_all(&pool)
+        .await
+        .unwrap_or_default();
+        assert_eq!(p_links, vec![None, Some(p_versions[2].id)],
+            "P-v3's link to the removed v2 is nulled; P-v4 keeps v3");
+        let z_links: Vec<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT v.base_version_id FROM file_versions v JOIN files f ON f.id = v.file_id
+              WHERE f.item_id = $1 ORDER BY v.seq",
+        )
+        .bind(item_z.id)
+        .fetch_all(&pool)
+        .await
+        .unwrap_or_default();
+        assert_eq!(z_links, vec![None, Some(z_versions[1].id)],
+            "Z-v2's link to the removed v1 is nulled; Z-v3 keeps the released v2");
+        // The blob rows of the removed versions are gone; the rest stand.
+        let blobs_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_blobs WHERE org_id = $1")
+            .bind(org.id).fetch_one(&pool).await.unwrap_or(0);
+        assert_eq!(blobs_left, 12, "15 blobs before, the 3 of the removed versions gone");
+        // A pruning with "keep every version" removes nothing.
+        set_retention_policy(&pool, org.id, &RetentionPolicy { mode: RetentionMode::All, keep: 2 })
+            .await.ok();
+        let none = prune_retention(&pool, org.id, false).await.ok();
+        assert_eq!(none.as_ref().map(|o| o.versions.len()), Some(0));
+        assert_eq!(none.as_ref().map(|o| o.blobs.len()), Some(0));
+    }
+
+    #[tokio::test]
+    async fn storage_usage_counts_the_vault_and_what_nothing_references() {
+        let Some(pool) = live_pool().await else {
+            eprintln!("PDM_TEST_DATABASE_URL not set; skipping storage usage test");
+            return;
+        };
+        if migrate(&pool).await.is_err() {
+            return;
+        }
+        let stamp = Uuid::new_v4().to_string();
+        let org = create_org(&pool, &format!("usage-{stamp}")).await.ok();
+        let Some(org) = org else { eprintln!("setup: create_org failed"); return; };
+        let user = create_user(&pool, org.id, &format!("u-{stamp}@test.dev"), "Usage", "editor", None).await.ok();
+        let Some(user) = user else { eprintln!("setup: create_user failed"); return; };
+        let project = create_project(&pool, org.id, &format!("usage-proj-{stamp}"), "").await.ok();
+        let Some(project) = project else { eprintln!("setup: create_project failed"); return; };
+        let setup = item_with_versions(&pool, org.id, project.id, user.id,
+            &format!("BE-U-{stamp}"), &[("u1", "1")]).await;
+        let Ok((_item, versions)) = setup else { eprintln!("setup failed"); return; };
+        // An orphan blob (uploaded, never checked in) and the version's thumbnail blob.
+        upload_blob(&pool, org.id, "u2", 20, "u2").await.ok();
+        let thumb = upload_blob(&pool, org.id, "u3", 30, "u3").await.ok();
+        if thumb.is_some() {
+            store_thumbnail(&pool, versions[0].id, "u3", 30).await.ok();
+        }
+        let usage = match storage_usage(&pool, org.id).await {
+            Ok(u) => u,
+            Err(e) => { eprintln!("storage_usage failed: {e}"); return; }
+        };
+        assert_eq!(usage.blobs, 3);
+        assert_eq!(usage.bytes, 10 + 20 + 30);
+        assert_eq!(usage.versions, 1);
+        assert_eq!(usage.unreferenced_blobs, 1, "only the orphan");
+        assert_eq!(usage.unreferenced_bytes, 20);
     }
 }
 

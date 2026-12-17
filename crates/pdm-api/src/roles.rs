@@ -119,6 +119,8 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("DELETE", "/projects/{project_id}/external-ids/{system}", Editor),
     ("PATCH", "/projects/{project_id}/archive", Editor),
     ("PATCH", "/projects/{project_id}/unarchive", Editor),
+    // A project back to the versions it held at a chosen time, as new check-ins.
+    ("POST", "/projects/{project_id}/restore-as-of", Editor),
     ("PUT", "/projects/{project_id}/main-assembly", Editor),
     ("PUT", "/projects/{project_id}/onshape-folder", Editor),
     ("POST", "/projects/{project_id}/onshape-folder/sync", Editor),
@@ -147,6 +149,11 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/items/{item_id}/sheet-metal", Editor),
     ("POST", "/items/{item_id}/flat-pattern", Editor),
     ("POST", "/items/{item_id}/flat-pattern/generate", Editor),
+    ("POST", "/items/{item_id}/outputs/regenerate", Editor),
+    // A production package. The route itself is a read that any signed-in caller may run (a
+    // viewer packages the outputs that already exist); the handler only lets an editor or admin
+    // queue the generation of a missing output, so the write half is stricter than this row.
+    ("POST", "/packages", Viewer),
     ("PUT", "/blobs", Editor),
     ("PUT", "/versions/{version_id}/thumbnail", Editor),
     ("POST", "/versions/{version_id}/solidcraft", Editor),
@@ -235,6 +242,9 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("PUT", "/settings/worker-limits", Admin),
     ("PUT", "/settings/preview-style", Admin),
     ("PUT", "/settings/release-approval", Admin),
+    // Version retention: the policy and the pruning that removes what it does not keep.
+    ("PUT", "/settings/retention", Admin),
+    ("POST", "/settings/retention/prune", Admin),
     ("PUT", "/settings/reading-font", Admin),
     ("POST", "/settings/cad-cli/update", Admin),
     ("PUT", "/settings/dutchman", Admin),

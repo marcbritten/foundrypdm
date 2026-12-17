@@ -198,16 +198,37 @@ test("feed, item Activity tab and audit log show sentences, not codes or JSON", 
 });
 
 test("version compare marks changed rows with a word and bold values", () => {
-  const c = load(["esc", "bytes", "fmtDate", "kindInfo", "kindSvg", "updateCompare"],
-    { CAD_EXTS: [], GCODE_EXTS: [], DETAIL: { cmp: new Set(["a", "b"]) } });
-  const cbox = { innerHTML: "" };
-  c.updateCompare({ querySelector: () => cbox }, [
-    { id: "a", seq: 2, size_bytes: 10, author_name: "Ana", mime_type: "model/stl" },
-    { id: "b", seq: 1, size_bytes: 20, author_name: "Ana", mime_type: "model/stl" }]);
-  const rows = cbox.innerHTML.split("<tr").slice(2);
+  const c = load(["esc", "bytes", "fmtDate", "kindInfo", "kindSvg", "compareHtml"],
+    { CAD_EXTS: [], GCODE_EXTS: [] });
+  const ref = { item_id: "i2", item_number: "PN-2", version_id: "v2x", version: 1, kind: "model", occurrences: 2 };
+  const d = {
+    a: { id: "va", seq: 2, size_bytes: 10, author_name: "Ana", mime_type: "model/stl",
+      sha256: "aa", committed_at: "2026-01-01T00:00:00Z", commit_message: "",
+      properties: [["material", "Steel"], ["weight", 2]], references: [ref],
+      unresolved_references: [], thumbnail_sha256: "t1" },
+    b: { id: "vb", seq: 1, size_bytes: 20, author_name: "Ana", mime_type: "model/stl",
+      sha256: "bb", committed_at: "2025-12-01T00:00:00Z", commit_message: "",
+      properties: [["material", "Steel"]], references: [],
+      unresolved_references: [{ name: "shaft.stl", kind: "model", occurrences: 1 }], thumbnail_sha256: null },
+    properties_note: "Rebuilt from the audit log.",
+  };
+  const h = c.compareHtml(d);
+  const rows = h.split("<tr").slice(2);
   const size = rows.find(r => r.includes(">Size<")), author = rows.find(r => r.includes(">Author<"));
   assert.match(size, /<b>10 B<\/b>.*<b>20 B<\/b>.*<b>Changed<\/b>/);
   assert.doesNotMatch(author, /Changed|<b>/);
+  // The properties, the versions each uses and the previews are side by side too.
+  assert.match(h, />material</);
+  assert.match(h, />weight<\/td><td><b>2<\/b><\/td><td><b>—<\/b>/, "a property only one side has");
+  assert.match(h, /Uses nothing/, "v1 uses nothing");
+  assert.match(h, /PN-2.*×2/, "the version v2 uses, with its count");
+  assert.match(h, /only in v2/, "the reference v2 alone has says so");
+  assert.match(h, /shaft\.stl/, "the unresolved file v1 lists");
+  assert.match(h, /data-thumb='\/versions\/va\/thumbnail'/, "the preview v2 has");
+  assert.match(h, /No preview stored/, "the preview v1 lacks");
+  assert.match(h, /Rebuilt from the audit log\./, "the properties note");
+  // The compare box reads the compare route of the item.
+  assert.match(app, /\/items\/" \+ DETAIL\.id \+ "\/versions\/compare\?a="/);
 });
 
 test("manufacturing steps: done has a check, the current step is marked, nothing pulses", () => {

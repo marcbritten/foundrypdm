@@ -575,6 +575,23 @@ The audit rows keep the endpoint URL without its query and fragment, because eve
   → `{ job: Job }` queues the export again; the version carries `model_sha256`, `model_size_bytes`,
   `model_format` and `model_error` in its version rows.
 
+- `POST /projects/{id}/restore-as-of` (editor) `{ as_of, folder_id?, dry_run?, commit_message? }` — puts the
+  project (or one folder of it, with its sub-folders) back to the versions it held at `as_of`, as new
+  check-ins: every item whose head does not hold the content of the version current at the date gets that
+  version checked in again, with its references, preview and derived files. `as_of` is RFC 3339, a date
+  alone (its start in UTC) or `YYYY-MM-DDTHH:MM` (UTC); anything else gives `400`. Items already at the
+  date, items made after it (no version at the date) and items with a live checkout are skipped and
+  reported. The answer is `{ as_of, dry_run, restored, skipped, items: [{ item_id, part_number, action,
+  reason?, from_version_id?, from_seq?, new_version_id?, new_seq? }] }`. `dry_run: true` works out the
+  plan without writing. Each restored item records `item.restored`; the run records `project.restored`.
+- `GET /items/{id}/versions/compare?a={version}&b={version}` → `{ item_id, a, b, properties_note }`: two
+  versions of one item side by side. Each side is the version (the fields of `GET /versions/{id}`) with
+  `references` and `references_total`, `unresolved_references` and `unresolved_references_total`, and
+  `properties`: the item's properties at that version's check-in time, as `[[key, value], …]` sorted by
+  key. The properties are rebuilt from the audit log (`item.property_set`, `item.property_deleted`); a
+  property an import set without an audit row is not rewound, and `properties_note` says so. A version
+  that is not one of the item's gives `404`; the same version twice gives `400`.
+
 ### Part documents (issue #83)
 
 A part's documents come in two kinds. An **owned** document is stored under the part: it is an item
@@ -625,6 +642,111 @@ the part (owned and shared) in the same transaction as the revision.
   keep an empty list. A document whose version a release pinned cannot be hard-deleted alone (409
   `version_in_use`); deleting the released part takes its releases, pins and owned documents with it.
 - The capability `part_documents` is listed by `GET /capabilities`.
+
+### Generated outputs (issue #86)
+
+The item's `outputs/` folder: the generated files (flat pattern DXF, converted STEP, PDF drawing)
+with the provenance and staleness rules of `docs/vault-folder-tree.md` §1. Every row records the
+exact source version and the inputs the generator saw. Outputs are never edited in place:
+regenerating appends a new recorded output, so an output pinned to an earlier release keeps its
+own row. `flat_pattern_artifacts` (migration 0021) remains the nesting resolution's table.
+
+- `GET /items/{id}/outputs` → `{ item_id, part_number, head_version_seq, outputs: [Output] }`
+  (any signed-in user). **Output**: `id`, `kind` (`flat_pattern_dxf`|`step`|`pdf`), `kind_label`,
+  `sha256`, `size_bytes`, `source_version_id`, `source_version_seq` (null when the version is
+  gone), `origin` (`generated` when the server made it, `uploaded` when a person attached it —
+  an uploaded file is never presented as a verified generated file), `generator`, `inputs`,
+  `state`, `state_reason`, `in_use`, `pinned_release` and `created_at`, newest first.
+  `state` is computed on read, never stored:
+  - `current` — the stored bytes hash to the recorded SHA-256, the source version is still the
+    head and the inputs have not changed;
+  - `stale` — the source version is no longer the head (`state_reason` names both versions), or
+    an input the generator saw changed since: for a flat pattern the router-layers setting, or
+    the design file itself (a redone conversion replaces the version's `.sc` artifact without
+    creating a version, which the head check alone would miss);
+  - `tampered` — the stored blob no longer hashes to the recorded SHA-256: it changed outside
+    the PDM and is not served as a verified file;
+  - `unavailable` — the blob could not be read at all.
+  `in_use` (flat patterns only) is true when the row's bytes are the item's current flat pattern
+  (the sheet-metal spec's), so several current rows never leave the reader guessing which one
+  the item resolves to. `pinned_release` is the label of the release whose version is this
+  output's source version (null when it was never released). Every output is verified against
+  the blob store on read, so a changed file is caught here, not only at download.
+- `GET /items/{id}/outputs/{output_id}` — the recorded output's bytes, with
+  `Content-Digest: sha-256=…` and a `Content-Disposition` name of the part number plus the
+  kind's suffix (`<part>-flat.dxf`, `<part>.step`, `<part>.pdf`). The stored bytes are checked
+  against the recorded SHA-256 first, in the one read that serves them: an output modified
+  outside the PDM answers **409** with "modified outside the PDM … regenerate it" instead of
+  being served as verified, and one whose stored file is gone answers **404**.
+- `POST /items/{id}/outputs/regenerate` `{ kind }` (editor) → `{ job, item_id, kind, repaired }`.
+  Queues a fresh generation of `kind` for the item's head version (`flat_pattern_dxf` → the
+  `sheet.flat-pattern` job, `step` → `cad.convert`). `pdf` answers **422** (no PDF generator is
+  configured yet); any other kind **422**. The item must have a checked-in version. The existing
+  outputs stay: a successful run appends a new recorded output. A generated output of the kind
+  whose blob was tampered with is repaired first — the corrupted blob is dropped so the
+  regeneration's write is not deduplicated away by the corrupted file that is already there —
+  and the repaired rows are listed in `repaired`. The job carries `require_cli`: with the CAD
+  CLI missing or turned off in Settings › System it fails with the reason instead of ending
+  "done" without producing anything. The audit event is `item.output_regenerate` with the
+  `kind` and the `repaired` rows.
+- The worker records the rows: `sheet.flat-pattern` writes a `flat_pattern_dxf` output (inputs:
+  the router-layers setting, which design source it used and the design file's SHA-256),
+  `cad.convert` a `step` output, and `POST /items/{id}/flat-pattern` (attach) a
+  `flat_pattern_dxf` output with `origin: uploaded`.
+
+### Production package (issue #187)
+
+One ZIP for production hand-off: the chosen formats of a list of items (or an assembly and its
+children), with a `manifest.json` naming every file's part number, revision, version and SHA-256.
+
+- `POST /packages` `{ items: [uuid], formats?, version?, include_children? }` (any signed-in
+  user; the generation below is an editor action) → the ZIP (`application/zip`,
+  `Content-Disposition: attachment; filename="package-<stamp>.zip"`), with an
+  `X-Package-Summary: items=N;files=M;queued=Q;missing=K;bytes=B` header for the caller.
+  - `items` — 1 to 200 item ids; duplicates drop, the order is kept. An id that is not in the
+    organization is listed in the manifest as missing, not a refusal.
+  - `formats` — any of `native`, `step`, `pdf`, `dxf`; default `["native"]`; an unknown name
+    **400**. The manifest and the ZIP follow the order asked.
+  - `version` — `latest` (default): each item's head version. `released`: the version the
+    item's latest **production** release pins (preliminary releases do not count); a
+    released-only package **refuses** the whole request with **409**
+    (`error.reason: "unreleased_items"`) when any item — selected or expanded — has no
+    released version, naming them in the message.
+  - `include_children` — follow the packaged versions' `version_references` and package the
+    parts they use too, level by level (an item appears once; at most 200 items and 32 levels,
+    past that **400**). The structure is what the versions recorded at check-in: a version
+    whose references were never recorded expands to nothing.
+- The ZIP holds one folder per item (`<part>/v<seq>/…`, the part number sanitised, an item-id
+  suffix on a clash) and `manifest.json` last. **Manifest**: `generated_at`, `version_policy`,
+  `formats`, `include_children`, `totals` (`items`, `files`, `bytes`, `queued`, `missing`) and
+  `items`: per item `item_id`, `part_number`, `description`, `revision` (the production
+  release label of the packaged version, null when it has none), `version_seq`, `version_id`,
+  `via` (the parent version that pulled the item in, when it came in as a child), `files`,
+  `queued` and `missing`. A **file** entry is `format`, `file` (its ZIP path), `sha256`,
+  `size_bytes`, and — when it came from the outputs registry (issue #86) — `output_id` and
+  `origin`. Two formats that resolve to the same blob share one file (a checked-in STEP
+  packaged as STEP is its own STEP, noted as such); the manifest still lists both formats.
+- What each format resolves to, per packaged version:
+  - `native` — the version's checked-in bytes.
+  - `step` — the checked-in bytes when the file is already STEP; else the newest recorded
+    `step` output of that version, else the version's converted-STEP pointer; else a
+    `cad.convert` job is queued when the file converts and the caller is an editor with the CAD
+    CLI on (`queued` entry with the job id — a job already running for the version is reported,
+    not queued twice); else `missing` with the reason.
+  - `dxf` — the newest recorded `flat_pattern_dxf` output of that version (generated or
+    hand-attached), else the item's current flat pattern when the packaged version is the head;
+    else a `sheet.flat-pattern` job is queued when the version has a design to flatten (native
+    `.sc` or a converted artifact) under the same editor/CLI rules; else `missing`.
+  - `pdf` — a recorded `pdf` output of that version; else `missing`: no PDF generator exists
+    yet.
+  A blob that changed outside the PDM is never packaged as a verified file: it answers
+  `missing` with "changed outside the PDM … regenerate it" (the Outputs tab's Regenerate is
+  the repair — a queued generation would hash to the same corrupted key).
+- The build is audited as `package.created` (object type `package`) with the item count, the
+  formats, the policy, and the file/queued/missing/byte totals.
+- The portal offers it from the Items view's selection bulk bar ("Package") and from an item's
+  detail header ("Package"); the dialog picks the formats, the version policy and whether to
+  follow an assembly's children (pre-ticked for an assembly item).
 
 ### Search / audit
 - `GET /search` → `{ results: [ItemSummary], page, limit, total, has_more }`. `q` is full text over
@@ -744,6 +866,20 @@ the part (owned and shared) in the same transaction as the revision.
   the caller's organization. Any other id gets `400`, with the same message for another
   organization's user, a deactivated user and an unknown id. Lists and decisions name only users
   of the caller's organization.
+- Version retention (admin): `GET /settings/retention` → `{ mode, keep, usage }`, where `mode` is
+  `all` (the default), `last_n` or `released_plus_last_n`, `keep` is the count a counting mode keeps
+  per item (1 to 1000, default 10), and `usage` is `{ blobs, bytes, versions, unreferenced_blobs,
+  unreferenced_bytes }` — what the vault holds and how much of it nothing references anymore.
+  `PUT /settings/retention` `{ mode, keep? }` saves the policy (a bad mode or a `keep` out of range
+  gives `400`) and answers the `GET` shape; it records `settings.retention`. `POST
+  /settings/retention/prune` `{ dry_run? }` removes the versions the policy does not keep, then
+  deletes the blobs nothing references anymore, and answers `{ dry_run, mode, keep, versions, blobs,
+  bytes_freed, storage_errors }` — every version and blob removed (`versions` with `item_id`,
+  `part_number`, `seq`, `committed_at`; `blobs` with `blob_id`, `sha256`, `storage_key`, `size_bytes`).
+  A dry run answers the plan without deleting. Never removed, whatever the mode: a released version,
+  the head of an item, a version a surviving version uses, one a manufacturing record pins (an NC
+  program, a nest, a flat pattern, a CAM event, a sheet-metal spec, an NC input) or one an open
+  checkout or a pending approval names. The run records `settings.retention_pruned`.
 
 ### Outside accounts (`crates/pdm-api/src/outside.rs`)
 An outside account is a designer or customer from outside the company. Its `users.kind` is

@@ -83,7 +83,7 @@ test("with both kinds of row the tab has a heading for each, and a full assembli
 test("the portal reads the references routes and the migration is listed", () => {
   assert.match(routes, /\.route\("\/versions\/\{version_id\}\/references", get\(get_version_references\)\)/);
   assert.match(routes, /\.route\("\/versions\/\{version_id\}\/used-by", get\(get_version_used_by\)\)/);
-  assert.match(routes, /"version_references",\s*\]/, "the capability is listed");
+  assert.match(routes, /"version_references",/, "the capability is listed");
   assert.match(migrate, /\(55, MIGRATION_0055\)/);
   assert.match(db, /pub async fn where_used_assemblies\(/);
   assert.match(db, /"version_references_to_version_id_fkey"/);
