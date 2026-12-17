@@ -2393,6 +2393,7 @@ const EVENT_LABELS = {
   "item.created":"created {t}", "item.updated":"updated {t}",
   "item.checkin":"checked in {t}", "item.checkout":"checked out {t}",
   "item.undo_checkout":"ended the lock on {t}",
+  "item.restored":"restored {t} from history",
   "item.release":"released {t}", "item.released":"released {t}",
   "item.release_requested":"requested release of {t}",
   "item.lifecycle_transitioned":"changed the state of {t}",
@@ -2415,6 +2416,7 @@ const EVENT_LABELS = {
   "project.created":"created project {t}", "project.updated":"updated project {t}",
   "project.archived":"archived project {t}", "project.unarchived":"unarchived project {t}",
   "project.deleted":"deleted project {t}",
+  "project.restored":"restored project {t} from history",
   "project.main_assembly_set":"set the main assembly of {t}",
   "project.main_assembly_cleared":"cleared the main assembly of {t}",
   "project.onshape_import":"imported {t} from Onshape",
@@ -2468,6 +2470,9 @@ const EVENT_LABELS = {
   // Desktop app sign-in and access tokens.
   "auth.device_sign_in":"signed in a desktop app", "auth.device_approved":"approved a desktop sign-in",
   "auth.device_denied":"refused a desktop sign-in", "auth.token_revoked":"revoked an access token",
+  // Version retention (Settings): the policy change and the pruning that follows it.
+  "settings.retention":"changed the version retention policy",
+  "settings.retention_pruned":"pruned versions by the retention policy",
 };
 // The event as HTML: its phrase with the object linked, or the humanised code.
 function eventSentence(ev, targetHtml){
@@ -2488,6 +2493,9 @@ const DETAIL_LABELS = {
   token_name:"API token", workstation:"Workstation", assignees:"Assignees", owner_id:"Owner", url:"Link",
   size_bytes:"Size", system:"System", external_id:"External ID", previous:"Replaced", status:"Status",
   key:"Property", old_value:"Old value", new_value:"New value", value_type:"Type",
+  as_of:"As of", restored:"Restored", skipped:"Skipped", keep:"Kept per item", mode:"Mode",
+  versions_removed:"Versions removed", blobs_removed:"Files removed", bytes_freed:"Bytes freed",
+  storage_errors:"Storage errors",
 };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function clipText(s, n){ s = String(s); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
@@ -7420,6 +7428,128 @@ async function releaseApprovalCard(box, canEdit){
   };
 }
 
+// The "History & retention" card (Settings): how much the vault holds, which versions the
+// organization keeps, and the pruning that removes what the policy does not keep. An admin's
+// card: the setting, the preview and the pruning are admin actions.
+async function retentionCard(box, canEdit){
+  if (!box) return;
+  if (!canEdit){ box.innerHTML = ""; return; }
+  box.innerHTML = "<h2 class='sec'>History &amp; retention</h2><div class='card'><p class='dim'>Loading…</p></div>";
+  let d;
+  try { d = await api("GET", "/settings/retention"); }
+  catch(e){
+    box.innerHTML = "<h2 class='sec'>History &amp; retention</h2><div class='card'>" +
+      "<p>Retention settings not loaded: " + esc(e.message) + "</p>" +
+      "<button id='ret-retry'>Try again</button></div>";
+    $("ret-retry").onclick = () => retentionCard(box, canEdit);
+    return;
+  }
+  const usage = d.usage || {};
+  const reclaim = usage.unreferenced_bytes
+    ? " · <b>" + bytes(usage.unreferenced_bytes) + "</b> reclaimable (" +
+      (usage.unreferenced_blobs || 0) + " stored files nothing references)"
+    : "";
+  box.innerHTML = "<h2 class='sec'>History &amp; retention</h2>" +
+    "<div class='card' data-section='retention'>" +
+    "<p class='dim'>Storage used: <b>" + bytes(usage.bytes) + "</b> in " + (usage.blobs || 0) +
+    " stored files · " + (usage.versions || 0) + " versions" + reclaim + ".</p>" +
+    "<div class='grid2'>" +
+      setSelect("ret-mode", "Keep", [
+        ["all", "Every version"],
+        ["last_n", "The last N versions of every item"],
+        ["released_plus_last_n", "Released versions plus the last N"],
+      ], d.mode || "all", { hint: "Pruning never removes a released version or one still referenced, whatever this is." }) +
+      setInput("ret-keep", "N versions kept per item", d.keep == null ? 10 : d.keep,
+        { type:"number", inputmode:"numeric", hint:"From 1 to 1000." }) +
+    "</div>" +
+    "<div class='row' style='margin-top:10px'><button id='ret-save'>Save retention</button>" +
+    "<span class='dim' id='ret-state' role='status'></span>" + unsavedHTML() + "</div>" +
+    "<div style='margin-top:12px;border-top:1px solid var(--line);padding-top:12px'>" +
+    "<p class='dim'>Pruning removes the versions this policy does not keep, then deletes the stored files nothing references anymore. " +
+    "Preview it first: it names every version and file the run would remove. Nothing is ever removed that a release, a surviving version, " +
+    "a manufacturing record or an open checkout still names.</p>" +
+    "<div class='row'><button id='ret-preview'>Preview pruning</button> " +
+    "<button id='ret-prune' class='danger'>Prune now</button></div>" +
+    "<div id='ret-plan' role='status' aria-live='polite'></div>" +
+    "</div></div>";
+  // The card rendered after the page's own wiring ran; mark its section dirty the same way.
+  wireDirty(box);
+  const modeSel = $("ret-mode"), keepIn = $("ret-keep");
+  const showKeep = () => {
+    const field = keepIn.closest(".modal-field");
+    if (field) field.style.display = modeSel.value === "all" ? "none" : "";
+  };
+  modeSel.addEventListener("change", showKeep);
+  showKeep();
+  $("ret-save").onclick = () => {
+    const mode = modeSel.value;
+    const keepRaw = keepIn.value.trim();
+    const keepN = Number(keepRaw === "" ? "10" : keepRaw);
+    if (mode !== "all" && (!Number.isInteger(keepN) || keepN < 1 || keepN > 1000)){
+      fieldProblem("ret-keep", "Enter a whole number from 1 to 1000.");
+      keepIn.focus();
+      return;
+    }
+    return saveSection($("ret-save"), "Saving…", "Retention",
+      () => api("PUT", "/settings/retention", { mode, keep: keepN })).then(saved => {
+        if (!saved) return;
+        retentionUsage(saved.usage);
+      });
+  };
+  const planHtml = (p, ran) => {
+    const versions = p.versions || [], blobs = p.blobs || [];
+    const head = ran
+      ? "Removed " + versions.length + " version" + (versions.length === 1 ? "" : "s") + " and " +
+        blobs.length + " stored file" + (blobs.length === 1 ? "" : "s") + " · " + bytes(p.bytes_freed) + " freed" +
+        (p.storage_errors ? " · " + p.storage_errors + " storage delete" + (p.storage_errors === 1 ? "" : "s") + " failed (logged on the server)" : "") +
+        "."
+      : "The run would remove " + versions.length + " version" + (versions.length === 1 ? "" : "s") +
+        " and " + blobs.length + " stored file" + (blobs.length === 1 ? "" : "s") + " · " +
+        bytes(p.bytes_freed) + ".";
+    const list = versions.slice(0, 50).map(v =>
+      "<li><span class='mono'>" + esc(v.part_number) + "</span> v" + esc(v.seq) +
+      " (" + esc(fmtDate(v.committed_at)) + ")</li>").join("");
+    return "<p style='margin:8px 0'>" + esc(head) + "</p>" +
+      (list ? "<ul style='margin:0;padding-left:18px;max-height:16rem;overflow:auto'>" + list + "</ul>" +
+        (versions.length > 50 ? "<p class='dim'>…and " + (versions.length - 50) + " more.</p>" : "") : "") +
+      (ran ? "" : "<p class='dim' style='margin-top:8px'>Nothing was removed. Prune now runs it for good.</p>");
+  };
+  $("ret-preview").onclick = async () => {
+    const btn = $("ret-preview"), plan = $("ret-plan");
+    btn.disabled = true; btn.textContent = "Reading…";
+    try {
+      const p = await api("POST", "/settings/retention/prune", { dry_run: true });
+      plan.innerHTML = planHtml(p, false);
+    } catch(e){ toast("Pruning preview failed: " + e.message, "err"); }
+    finally { btn.disabled = false; btn.textContent = "Preview pruning"; }
+  };
+  $("ret-prune").onclick = async () => {
+    const ok = await openModal("Prune now?", [], {
+      label:"Prune", busyLabel:"Pruning…", danger:true,
+      onSubmit: async () => await api("POST", "/settings/retention/prune", { dry_run: false }),
+    }, "<p class='modal-note'>Removes the versions the policy does not keep and deletes the stored files nothing references anymore. " +
+      "Released versions and versions still referenced are never removed. This cannot be undone.</p>");
+    if (!ok) return;
+    $("ret-plan").innerHTML = planHtml(ok, true);
+    try { retentionUsage((await api("GET", "/settings/retention")).usage); } catch(e){}
+    toast("Pruning finished: " + (ok.versions || []).length + " versions, " + bytes(ok.bytes_freed), "ok");
+  };
+}
+// The usage line of the retention card after a change, so the numbers on screen are the saved ones.
+function retentionUsage(usage){
+  if (!usage) return;
+  const card = $("ret-mode") && $("ret-mode").closest(".card");
+  if (!card) return;
+  const p = card.querySelector("p.dim");
+  if (!p) return;
+  const reclaim = usage.unreferenced_bytes
+    ? " · <b>" + bytes(usage.unreferenced_bytes) + "</b> reclaimable (" +
+      (usage.unreferenced_blobs || 0) + " stored files nothing references)"
+    : "";
+  p.innerHTML = "Storage used: <b>" + bytes(usage.bytes) + "</b> in " + (usage.blobs || 0) +
+    " stored files · " + (usage.versions || 0) + " versions" + reclaim + ".";
+}
+
 function genPassword(){
   const c = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789";
   let s = "";
@@ -8579,6 +8709,7 @@ async function viewSettings(v){
     "</div>" +
     (isHostAdmin() ? "<div class='row' style='margin-top:10px'><button id='task-lim-save'>Save task limits</button>" + unsavedHTML() + "</div>" : "") +
     hostOnlyNote() + "</div>" +
+    "<div id='retention-section'></div>" +
     "<h2 class='sec'>Mail server</h2>" +
     mailCardHTML(mail, canEdit) +
     "<h2 class='sec'>Onshape</h2>" +
@@ -8638,6 +8769,7 @@ async function viewSettings(v){
   const cpBtn = $("changepw");
   if (cpBtn) cpBtn.onclick = () => changePassword();
   releaseApprovalCard($("release-approval"), canEdit);
+  retentionCard($("retention-section"), canEdit);
   wireFontPicker(v);
   wireThemePicker(v);
   if (canEdit) mountBrandingCard(v);
@@ -9490,12 +9622,22 @@ async function projectSettingsTab(box){
     "<p id='os-import-status' role='status' aria-live='polite' style='white-space:pre-wrap'></p>" +
     "</div>"
     : "") +
+    (isRole("editor")
+      ? "<div style='margin-top:14px;border-top:1px solid var(--line);padding-top:14px'>" +
+        "<h2 class='sec'>Restore from history</h2>" +
+        "<p class='dim' style='font-size:var(--fs-sm)'>Put this project (or one folder) back to the versions it held at a chosen time, as new check-ins — after a bad change or a corruption. " +
+        "Items already at that time, items made after it and items someone has checked out are skipped and reported. Nothing is deleted: the history stays.</p>" +
+        "<div class='row'><button id='rs-open' class='cta'>Restore as of a date…</button></div>" +
+        "</div>"
+      : "") +
     "<p class='dim' style='font-size:var(--fs-sm);margin-top:12px'>Part-number prefixes and release approval apply to the whole organization. Set them in Settings. Use the project menu (⋮) to archive or delete this project.</p>" +
     "</div>";
   const setBtn = $("ma-set"), chg = $("ma-change"), clr = $("ma-clear");
   if (setBtn) setBtn.onclick = () => chooseMainAssembly(pid);
   if (chg) chg.onclick = () => chooseMainAssembly(pid);
   if (clr) clr.onclick = () => setMainAssembly(pid, null);
+  const rsOpen = $("rs-open");
+  if (rsOpen) rsOpen.onclick = () => restoreAsOfDialog(pid);
   attachThumbs(box);
   const section = $("onshape-folder-section");
   try {
@@ -9593,6 +9735,63 @@ async function projectSettingsTab(box){
       if (osGo.isConnected) { osGo.disabled = false; osGo.textContent = "Import"; }
     }
   };
+}
+
+// Puts a project (or one folder of it) back to the versions it held at a chosen time, as new
+// check-ins. The date and the scope come first; a dry run shows the plan before anything is
+// written; the result names every item, restored and skipped.
+const RESTORE_SKIP_TEXT = {
+  already_current: "already at that date",
+  no_version_at_date: "made after that date (no version at it)",
+  checked_out: "checked out",
+};
+async function restoreAsOfDialog(pid){
+  const folders = ROUTE._folders || [];
+  const asked = await openModal("Restore as of a date", [
+    { id:"date", label:"Date and time (UTC)", placeholder:"2026-12-01T14:30", required:true },
+    { id:"folder", label:"Restore", type:"select", value:"",
+      options:[{value:"",label:"Entire project"}]
+        .concat(folders.map(x => ({ value:x.id, label:x.name }))) },
+  ], {
+    label:"Preview", busyLabel:"Reading history…",
+    onSubmit: async f => {
+      const plan = await api("POST", "/projects/" + pid + "/restore-as-of",
+        { as_of: f.date.trim(), folder_id: f.folder || null, dry_run: true });
+      if (!plan.restored)
+        throw new Error("Nothing to restore: every item in scope is already at that date, or was made after it.");
+      return { date: f.date.trim(), folder: f.folder || null, plan };
+    },
+  }, "<div class='modal-note' style='margin-bottom:10px'>Every item whose head is not the version it held at that time gets that version checked in again, as a new version, with its references and preview. " +
+    "Items already at the time, items made after it and items someone has checked out are skipped and reported. The history stays; nothing is deleted.</div>");
+  if (!asked) return;
+  const { date, folder, plan } = asked;
+  const items = plan.items || [];
+  const restored = items.filter(x => x.action === "restored");
+  const skipped = items.filter(x => x.action !== "restored");
+  const listHtml = list => list.length
+    ? "<ul style='margin:6px 0;padding-left:18px'>" + list.map(x =>
+        "<li><span class='mono'>" + esc(x.part_number) + "</span> " +
+        (x.action === "restored"
+          ? "v" + esc(x.from_seq) + " → new version"
+          : "skipped: " + esc(RESTORE_SKIP_TEXT[x.reason] || x.reason || "unknown reason")) + "</li>").join("") + "</ul>"
+    : "";
+  const go2 = await openModal("Restore " + restored.length + " item" + (restored.length === 1 ? "" : "s") + "?", [], {
+    label:"Restore", busyLabel:"Restoring…", danger:true,
+    onSubmit: async () => await api("POST", "/projects/" + pid + "/restore-as-of",
+      { as_of: date, folder_id: folder, dry_run: false }),
+  }, "<div class='modal-note'>Back to <b>" + esc(fmtDate(plan.as_of)) + "</b>:</div>" +
+    "<p style='margin:6px 0'><b>Restore (" + restored.length + ")</b></p>" + listHtml(restored) +
+    (skipped.length ? "<p style='margin:6px 0'><b>Skip (" + skipped.length + ")</b></p>" + listHtml(skipped) : ""));
+  if (!go2) return;
+  const done = go2.items || [];
+  const okN = done.filter(x => x.action === "restored").length;
+  const skipN = done.length - okN;
+  await openModal("Restore finished", [], { label:"Done" },
+    "<p>Restored " + okN + " item" + (okN === 1 ? "" : "s") + " to " + esc(fmtDate(go2.as_of)) +
+    (skipN ? "; skipped " + skipN + "." : ".") + "</p>" +
+    (skipN ? listHtml(done.filter(x => x.action !== "restored")) : ""));
+  toast("Restored " + okN + " item" + (okN === 1 ? "" : "s"), "ok");
+  render(false);
 }
 
 // A project's external IDs (its external_ids object from the API) as [system, id] pairs, by system.
@@ -11709,7 +11908,7 @@ async function tabVersions(box){
           "<button class='small' data-rs='" + vv.id + "' title='Check in this version again as the new current version'>↺ Restore</button>" : "") +
       "</td></tr>").join("") +
     "</tbody></table>" +
-    "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>Tick two versions to compare their details. " +
+    "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>Tick two versions to compare them: type, size, hash, properties, the versions and files each uses, and the previews side by side. " +
     "A version never changes. Restore adds a new version and keeps the history.</div>";
   await attachThumbs(box);
   box.querySelectorAll("[data-cmp]").forEach(cb => cb.addEventListener("change", () => {
@@ -11731,36 +11930,100 @@ async function tabVersions(box){
   wireNativeActions(box);
   updateCompare(box, vs);
 }
-function updateCompare(box, vs){
+// The two checked versions side by side, from `GET /items/{id}/versions/compare`: their type,
+// size, hash, author and note, the item's properties at each version's check-in time, and the
+// versions and files each uses. The last request wins; a refusal stays in the box.
+let CMP_REQ = 0;
+async function updateCompare(box, vs){
   const cbox = box.querySelector("#cmpbox");
   if (!cbox) return;
   const ids = [...DETAIL.cmp];
   if (ids.length !== 2){ cbox.innerHTML = ""; return; }
-  const a = vs.find(x => x.id === ids[0]), b = vs.find(x => x.id === ids[1]);
-  if (!a || !b){ cbox.innerHTML = ""; return; }
+  const req = ++CMP_REQ;
+  cbox.innerHTML = "<div class='card dim'>Comparing…</div>";
+  let d;
+  try {
+    d = await api("GET", "/items/" + DETAIL.id + "/versions/compare?a=" + ids[0] + "&b=" + ids[1]);
+  } catch(e){
+    if (req === CMP_REQ) cbox.innerHTML = "<div class='card err'>Compare: " + esc(e.message) + "</div>";
+    return;
+  }
+  if (req !== CMP_REQ) return;
+  cbox.innerHTML = compareHtml(d);
+  attachThumbs(cbox);
+}
+// One side of the comparison table. A value that differs from the other side is bold and the row
+// says "Changed", not only coloured. `props` is a list of [key, value] pairs from the audit log.
+function compareHtml(d){
+  const va = d.a, vb = d.b;
   // A changed row is marked by a word and bold values, not only by its background.
   const cmpRow = (name, ha, hb, diff) =>
     "<tr" + (diff ? " style='background:var(--active)'" : "") + "><td class='dim'>" + name + "</td>" +
     "<td>" + (diff ? "<b>" + ha + "</b>" : ha) + "</td><td>" + (diff ? "<b>" + hb + "</b>" : hb) + "</td>" +
     "<td>" + (diff ? "<b>Changed</b>" : "") + "</td></tr>";
-  const row = (name, va, vb) => {
-    const sa = String(va != null ? va : ""), sb = String(vb != null ? vb : "");
+  const row = (name, va2, vb2) => {
+    const sa = String(va2 != null ? va2 : ""), sb = String(vb2 != null ? vb2 : "");
     return cmpRow(name, esc(sa), esc(sb), sa !== sb);
   };
-  const ka = kindInfo(a.mime_type, ""), kb = kindInfo(b.mime_type, "");
+  const ka = kindInfo(va.mime_type, va.filename || ""), kb = kindInfo(vb.mime_type, vb.filename || "");
   const typeRow = cmpRow("Type", ka.icon + " " + esc(ka.label), kb.icon + " " + esc(kb.label), ka.label !== kb.label);
-  cbox.innerHTML =
-    "<div class='card' style='margin-bottom:10px'>" +
-    "<b style='font-size:var(--fs-base)'>Comparing v" + a.seq + " ↔ v" + b.seq + "</b>" +
-    "<table style='margin-top:8px'><thead><tr><th></th><th>v" + a.seq + "</th><th>v" + b.seq + "</th>" +
+  const propText = v => typeof v === "object" && v !== null ? JSON.stringify(v) : String(v != null ? v : "");
+  // The properties of both sides, one row per key: a key only one side has shows on the other as
+  // "—" and counts as changed.
+  const keys = [...new Set([...(va.properties || []), ...(vb.properties || [])].map(p => p[0]))].sort();
+  const propOf = (side, k) => {
+    const found = (side.properties || []).find(p => p[0] === k);
+    return found ? propText(found[1]) : "";
+  };
+  const propRows = keys.length
+    ? keys.map(k => row(k, propOf(va, k) || "—", propOf(vb, k) || "—")).join("")
+    : "<tr><td class='dim' colspan='4'>No properties at either version.</td></tr>";
+  // The versions each side uses, by version id and kind: a version only one side uses says so,
+  // and the kind and the count changes mark the row too.
+  const refKey = r => r.version_id + "|" + r.kind;
+  const refsOf = side => side.references || [];
+  const aIds = new Set(refsOf(va).map(refKey)), bIds = new Set(refsOf(vb).map(refKey));
+  const refLabel = r => "<a href='#/items/" + esc(r.item_id) + "'>" + esc(r.item_number) + "</a> v" +
+    esc(r.version) + (r.kind && r.kind !== "model" ? " (" + esc(r.kind) + ")" : "") +
+    (r.occurrences > 1 ? " ×" + esc(r.occurrences) : "");
+  const refCell = (side, otherIds) => {
+    const list = refsOf(side);
+    if (!list.length) return "<span class='dim'>Uses nothing.</span>";
+    return "<ul style='margin:4px 0;padding-left:16px'>" + list.map(r =>
+      "<li>" + refLabel(r) + (otherIds.has(refKey(r)) ? "" :
+        " <span class='dim'>(only in v" + esc(side.seq) + ")</span>") + "</li>").join("") + "</ul>";
+  };
+  const unresolvedCell = side => (side.unresolved_references || []).length
+    ? "<ul style='margin:4px 0;padding-left:16px'>" + side.unresolved_references.map(r =>
+        "<li>" + esc(r.name) + (r.occurrences > 1 ? " ×" + esc(r.occurrences) : "") + "</li>").join("") + "</ul>"
+    : "<span class='dim'>None.</span>";
+  const previewCell = side => side.thumbnail_sha256
+    ? "<span class='thumb-sm pcov' data-thumb='/versions/" + side.id + "/thumbnail'></span>"
+    : "<span class='dim'>No preview stored.</span>";
+  const sameRefs = [...aIds].sort().join("|") === [...bIds].sort().join("|");
+  const usesRow = cmpRow("Uses", refCell(va, bIds), refCell(vb, aIds), !sameRefs);
+  const unresolvedRow = cmpRow("Unresolved files", unresolvedCell(va), unresolvedCell(vb),
+    JSON.stringify(va.unresolved_references || []) !== JSON.stringify(vb.unresolved_references || []));
+  return "<div class='card' style='margin-bottom:10px'>" +
+    "<b style='font-size:var(--fs-base)'>Comparing v" + esc(va.seq) + " ↔ v" + esc(vb.seq) + "</b>" +
+    "<div class='grid2' style='margin-top:10px'>" +
+      "<div><div class='dim' style='font-size:var(--fs-sm)'>v" + esc(va.seq) + " preview</div>" + previewCell(va) + "</div>" +
+      "<div><div class='dim' style='font-size:var(--fs-sm)'>v" + esc(vb.seq) + " preview</div>" + previewCell(vb) + "</div>" +
+    "</div>" +
+    "<table style='margin-top:8px'><thead><tr><th></th><th>v" + esc(va.seq) + "</th><th>v" + esc(vb.seq) + "</th>" +
     "<th></th></tr></thead><tbody>" +
     typeRow +
-    row("Size", bytes(a.size_bytes), bytes(b.size_bytes)) +
-    row("File hash", a.sha256 || "", b.sha256 || "") +
-    row("Author", a.author_name || "", b.author_name || "") +
-    row("Checked in", fmtDate(a.committed_at), fmtDate(b.committed_at)) +
-    row("Check-in note", a.commit_message || "", b.commit_message || "") +
-    "</tbody></table></div>";
+    row("Size", bytes(va.size_bytes), bytes(vb.size_bytes)) +
+    row("File hash", va.sha256 || "", vb.sha256 || "") +
+    row("Author", va.author_name || "", vb.author_name || "") +
+    row("Checked in", fmtDate(va.committed_at), fmtDate(vb.committed_at)) +
+    row("Check-in note", va.commit_message || "", vb.commit_message || "") +
+    usesRow + unresolvedRow +
+    "</tbody></table>" +
+    "<h3 class='dim' style='margin:12px 0 4px;font-size:var(--fs-sm)'>Properties at each version</h3>" +
+    "<p class='dim' style='font-size:var(--fs-sm);margin:0 0 6px'>" + esc(d.properties_note || "") + "</p>" +
+    "<table><thead><tr><th></th><th>v" + esc(va.seq) + "</th><th>v" + esc(vb.seq) + "</th><th></th></tr></thead><tbody>" +
+    propRows + "</tbody></table></div>";
 }
 async function restoreVersion(vv){
   const id = DETAIL.id;

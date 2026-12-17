@@ -32,7 +32,7 @@ for (const folderState of ["disabled", "enabled", "unavailable"]) {
     const box = { isConnected:true };
     const context = loadFunctions(["projectSettingsTab"], {
       ROUTE:{ pid:"project", _items:[], _folders:[], _ptab:"settings" }, PMAP:{},
-      $:element, esc:String, fmtDate:() => "", attachThumbs(){},
+      $:element, esc:String, fmtDate:() => "", attachThumbs(){}, isRole: () => true,
       // The bundle import section is offered while Dutchman is on (Settings › System).
       toolOn: () => true,
       api:async (method, url, body) => {
@@ -145,7 +145,7 @@ test("native Onshape failures remain visible with their job ID and offer STEP fa
   element("os-import-url").value = onshapeUrl;
   const context = loadFunctions(["projectSettingsTab"], {
     ROUTE:{ pid:"project", _items:[], _folders:[] }, PMAP:{}, $:element,
-    esc:String, fmtDate:() => "", attachThumbs(){}, toast(){},
+    esc:String, fmtDate:() => "", attachThumbs(){}, toast(){}, isRole: () => true,
     toolOn: () => true,
     api:async (method, url) => url.endsWith("/onshape-folder") ? { enabled:false } : { item:{ id:"item" }, job:{ id:"failed-job" } },
     waitForVersionJob:async () => { throw new Error("unrecognized subcommand 'onshape'"); },

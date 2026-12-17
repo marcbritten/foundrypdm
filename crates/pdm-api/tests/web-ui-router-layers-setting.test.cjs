@@ -60,7 +60,7 @@ async function settingsWith(savedDefaults){
     NEST_LEN_FIELDS: constValue("NEST_LEN_FIELDS"),
     toast(){}, render(){},
     addPrefix(){}, changePassword(){}, editPrefix(){}, deletePrefix(){}, applyTheme(){},
-    releaseApprovalCard(){}, mountBrandingCard(){},
+    releaseApprovalCard(){}, retentionCard(){}, mountBrandingCard(){},
     keyRefusal: (refusals => e => !!e && refusals.includes(e.reason))(constValue("KEY_REFUSALS")),
     MAIL_MODES: constValue("MAIL_MODES"), MAIL_NOTE: "", MAIL_ANSWER: null,
     fontPickerHTML: () => "", wireFontPicker(){},

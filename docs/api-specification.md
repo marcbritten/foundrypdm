@@ -575,6 +575,23 @@ The audit rows keep the endpoint URL without its query and fragment, because eve
   → `{ job: Job }` queues the export again; the version carries `model_sha256`, `model_size_bytes`,
   `model_format` and `model_error` in its version rows.
 
+- `POST /projects/{id}/restore-as-of` (editor) `{ as_of, folder_id?, dry_run?, commit_message? }` — puts the
+  project (or one folder of it, with its sub-folders) back to the versions it held at `as_of`, as new
+  check-ins: every item whose head does not hold the content of the version current at the date gets that
+  version checked in again, with its references, preview and derived files. `as_of` is RFC 3339, a date
+  alone (its start in UTC) or `YYYY-MM-DDTHH:MM` (UTC); anything else gives `400`. Items already at the
+  date, items made after it (no version at the date) and items with a live checkout are skipped and
+  reported. The answer is `{ as_of, dry_run, restored, skipped, items: [{ item_id, part_number, action,
+  reason?, from_version_id?, from_seq?, new_version_id?, new_seq? }] }`. `dry_run: true` works out the
+  plan without writing. Each restored item records `item.restored`; the run records `project.restored`.
+- `GET /items/{id}/versions/compare?a={version}&b={version}` → `{ item_id, a, b, properties_note }`: two
+  versions of one item side by side. Each side is the version (the fields of `GET /versions/{id}`) with
+  `references` and `references_total`, `unresolved_references` and `unresolved_references_total`, and
+  `properties`: the item's properties at that version's check-in time, as `[[key, value], …]` sorted by
+  key. The properties are rebuilt from the audit log (`item.property_set`, `item.property_deleted`); a
+  property an import set without an audit row is not rewound, and `properties_note` says so. A version
+  that is not one of the item's gives `404`; the same version twice gives `400`.
+
 ### Part documents (issue #83)
 
 A part's documents come in two kinds. An **owned** document is stored under the part: it is an item
@@ -744,6 +761,20 @@ the part (owned and shared) in the same transaction as the revision.
   the caller's organization. Any other id gets `400`, with the same message for another
   organization's user, a deactivated user and an unknown id. Lists and decisions name only users
   of the caller's organization.
+- Version retention (admin): `GET /settings/retention` → `{ mode, keep, usage }`, where `mode` is
+  `all` (the default), `last_n` or `released_plus_last_n`, `keep` is the count a counting mode keeps
+  per item (1 to 1000, default 10), and `usage` is `{ blobs, bytes, versions, unreferenced_blobs,
+  unreferenced_bytes }` — what the vault holds and how much of it nothing references anymore.
+  `PUT /settings/retention` `{ mode, keep? }` saves the policy (a bad mode or a `keep` out of range
+  gives `400`) and answers the `GET` shape; it records `settings.retention`. `POST
+  /settings/retention/prune` `{ dry_run? }` removes the versions the policy does not keep, then
+  deletes the blobs nothing references anymore, and answers `{ dry_run, mode, keep, versions, blobs,
+  bytes_freed, storage_errors }` — every version and blob removed (`versions` with `item_id`,
+  `part_number`, `seq`, `committed_at`; `blobs` with `blob_id`, `sha256`, `storage_key`, `size_bytes`).
+  A dry run answers the plan without deleting. Never removed, whatever the mode: a released version,
+  the head of an item, a version a surviving version uses, one a manufacturing record pins (an NC
+  program, a nest, a flat pattern, a CAM event, a sheet-metal spec, an NC input) or one an open
+  checkout or a pending approval names. The run records `settings.retention_pruned`.
 
 ### Outside accounts (`crates/pdm-api/src/outside.rs`)
 An outside account is a designer or customer from outside the company. Its `users.kind` is

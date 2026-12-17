@@ -5,6 +5,28 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Added
+- **History tools: restore a project as of a date, compare two versions, and retention** (issue #185).
+  - `POST /projects/{id}/restore-as-of` (editor) puts a project — or one folder of it, with its
+    sub-folders — back to the versions it held at a chosen time, as new check-ins: every item whose
+    head does not hold the content of the version current at the date gets that version checked in
+    again, with its references, preview and derived files. Items already at the date, items made
+    after it and items with a live checkout are skipped and reported; `dry_run` works out the plan
+    first. Each restored item records `item.restored`, the run `project.restored`. The portal's
+    project settings gain a **Restore from history** section that previews the plan and confirms it
+    before anything is written.
+  - `GET /items/{id}/versions/compare?a=&b=` answers two versions of one item side by side: their
+    type, size, hash, author and note, the versions and files each uses, and the item's properties
+    at each version's check-in time (rebuilt from the audit log). The item's Versions tab compares
+    the two ticked versions with all of it, previews side by side.
+  - Version retention (admin): `GET`/`PUT /settings/retention` saves the policy — keep every
+    version, the last N of every item, or the released versions plus the last N — and shows the
+    storage the vault holds (`usage`, including what nothing references anymore). `POST
+    /settings/retention/prune` (admin, `dry_run` first) removes the versions the policy does not
+    keep and deletes the blobs nothing references anymore, naming every version and blob it removes.
+    Pruning never removes a released version, the head of an item, a version a surviving version
+    uses, one a manufacturing record pins, one an open checkout names or one a pending approval
+    names. The Settings page gains a **History & retention** card with the usage, the policy and
+    the preview-and-run pruning.
 - **Search filters by property, date and where-used.** `GET /search` (and the portal's Search
   page) now filter by a property's value — `property_key` with `property_value`, read as a JSON
   literal when it parses (`6061`, `true`), otherwise as text, so `material=6061` matches a
