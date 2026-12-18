@@ -608,9 +608,21 @@ impl PdmTools<'_, '_> {
                 let earlier = pdm_agent_core::cam::check_floor_dest(self.workspace, &p, &dest, false).map_err(|e| e.to_string())?;
                 let replacing = if earlier.is_some() { ", replacing this job's program pulled before" } else { "" };
                 let released_by = p.release_by.as_deref().map(|b| format!(", released by {b}")).unwrap_or_default();
-                self.ask(format!("Pull the released program {} ({}{released_by}) to {}{replacing}?", p.file_name(), p.job, dest.display()), by)?;
+                let sheet = pdm_agent_core::cam::router_setup_sheet_of(&p.job).map(|s| format!(", with its setup sheet {} beside it", s.file_name())).unwrap_or_default();
+                self.ask(format!("Pull the released program {} ({}{released_by}) to {}{sheet}{replacing}?", p.file_name(), p.job, dest.display()), by)?;
                 let pulled = pdm_agent_core::cam::pull_program(self.workspace, record, &dest, false).map_err(|e| e.to_string())?;
-                Ok(json!({"pulled": pulled.program, "job": pulled.job, "file": pulled.file, "sha256": pulled.sha256, "read_only": true}))
+                // The program is pulled. A setup sheet problem is reported, never a failed pull.
+                let (setup_sheet, setup_note) = match pdm_agent_core::cam::pull_router_setup_sheet(self.workspace, &p, &dir, false) {
+                    Ok(Some(pdm_agent_core::cam::SetupSheetPull::Pulled(file))) => (Some(file.display().to_string()), None),
+                    Ok(Some(pdm_agent_core::cam::SetupSheetPull::Note(note))) => (None, Some(note)),
+                    Ok(None) => (None, None),
+                    Err(e) => (None, Some(e.to_string())),
+                };
+                let mut answer = json!({"pulled": pulled.program, "job": pulled.job, "file": pulled.file, "sha256": pulled.sha256, "read_only": true, "setup_sheet": setup_sheet});
+                if let Some(note) = setup_note {
+                    answer["setup_sheet_note"] = json!(note);
+                }
+                Ok(answer)
             })(),
             "pdm_cam_push" => self.path(args).and_then(|p| {
                 let jobs_dir = self.cam_jobs_dir.clone().ok_or("no cam_jobs_dir in the agent's configuration")?;
@@ -915,7 +927,7 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         tool(
             "pdm_cam_pull",
-            "Pull a released CAM program (by its record id) into the floor folder, read-only. Never overwrites a file changed on this PC or another job's program. Asks the user.",
+            "Pull a released CAM program (by its record id) into the floor folder, read-only. Never overwrites a file changed on this PC or another job's program. A router program also brings its setup sheet (the program order and the hold-down steps) into the same folder. Asks the user.",
             schema(json!({"record": {"type": "string"}, "name": {"type": "string"}}), &["record"]),
             false,
         ),

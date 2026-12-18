@@ -1886,6 +1886,104 @@ pub fn pull_program(ws: &Workspace, record: &str, dest: &Path, replace: bool) ->
     Ok(pulled)
 }
 
+/// The setup sheet of a router stage program: `<job folder>/<base stem>-setup.md`, where the job
+/// is `<base stem>-<stage>.camproj` for a stage in [`ROUTER_STAGES`]. `None` for any other job.
+pub fn router_setup_sheet_of(job: &str) -> Option<ProjectPath> {
+    let path = ProjectPath::new(job).ok()?;
+    let name = path.file_name();
+    let split = name.len().checked_sub(".camproj".len())?;
+    let (stem, ext) = (name.get(..split)?, name.get(split..)?);
+    if !ext.eq_ignore_ascii_case(".camproj") {
+        return None;
+    }
+    for stage in ROUTER_STAGES {
+        let Some(base) = stem.strip_suffix(stage).and_then(|s| s.strip_suffix('-')) else {
+            continue;
+        };
+        if base.is_empty() {
+            return None;
+        }
+        let setup = format!("{base}-setup.md");
+        let text = match path.as_str().rsplit_once('/') {
+            Some((folder, _)) => format!("{folder}/{setup}"),
+            None => setup,
+        };
+        return ProjectPath::new(&text).ok();
+    }
+    None
+}
+
+/// What [`pull_router_setup_sheet`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupSheetPull {
+    /// The setup sheet is at this file, read-only: written now, or already there with the same bytes.
+    Pulled(PathBuf),
+    /// Not pulled, with the reason for the operator.
+    Note(String),
+}
+
+/// Pull the setup sheet of a released router program into `dir`, beside the program: the current
+/// version of `<base stem>-setup.md` (see [`router_setup_sheet_of`]), checked against its hash and
+/// written read-only. The three programs of one job share it, so a file there with the same bytes
+/// is kept as it is. A different file there is replaced only with `replace`. `None` when the program
+/// is not a router stage program. The setup sheet is not added to [`CamRecords`] and gets no
+/// floor-edit tracking.
+pub fn pull_router_setup_sheet(
+    ws: &Workspace,
+    program: &CamProgram,
+    dir: &Path,
+    replace: bool,
+) -> Result<Option<SetupSheetPull>, CamError> {
+    if !program.released() {
+        return Err(CamError::Pull(format!(
+            "{} ({}) isn't released to the floor{}; only programs the PE released bring a setup sheet",
+            program.program,
+            program.job,
+            program
+                .release_state
+                .as_deref()
+                .map(|s| format!(" (it is {s})"))
+                .unwrap_or_default()
+        )));
+    }
+    let Some(path) = router_setup_sheet_of(&program.job) else {
+        return Ok(None);
+    };
+    let name = plain_program_name(path.file_name())?;
+    let dest = dir.join(name);
+    let server = ws.server();
+    let Some(item) = server.find(&path)? else {
+        return Ok(Some(SetupSheetPull::Note(format!(
+            "the setup sheet {path} is not in the PDM, so only the program was pulled"
+        ))));
+    };
+    let bytes = server.download(&item.current.id)?;
+    let sha = sha256_bytes(&bytes);
+    if sha != item.current.sha256 {
+        return Err(ServerError::HashMismatch {
+            expected: item.current.sha256.clone(),
+            actual: sha,
+        }
+        .into());
+    }
+    if dest.exists() {
+        if sha256_file(&dest).map(|(s, _)| s).ok().as_deref() == Some(sha.as_str()) {
+            return Ok(Some(SetupSheetPull::Pulled(dest)));
+        }
+        if !replace {
+            return Ok(Some(SetupSheetPull::Note(format!(
+                "{} differs from the setup sheet in the PDM, so it was kept; pull again with --replace to overwrite it",
+                dest.display()
+            ))));
+        }
+        set_read_only(&dest, false)?;
+    }
+    std::fs::create_dir_all(dir)?;
+    write_atomic(&dest, &bytes)?;
+    set_read_only(&dest, true)?;
+    Ok(Some(SetupSheetPull::Pulled(dest)))
+}
+
 /// What a pulled program's file is now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PulledState {
@@ -2215,6 +2313,29 @@ pub fn log_floor_edits(ws: &Workspace, settle: std::time::Duration) -> Result<Ve
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_router_stage_job_names_its_setup_sheet_and_no_other_job_does() {
+        let want = Some("CAM/Nests/Panels/Sheet 1 0b9e-setup.md");
+        for stage in ["1-mount", "2-inside", "3-outside"] {
+            let job = format!("CAM/Nests/Panels/Sheet 1 0b9e-{stage}.camproj");
+            assert_eq!(
+                router_setup_sheet_of(&job)
+                    .map(|p| p.as_str().to_string())
+                    .as_deref(),
+                want,
+                "{job}"
+            );
+        }
+        for job in [
+            "CAM/Nests/Panels/Sheet 1.camproj",
+            "CAM/Jobs/Cube.camproj",
+            "CAM/Nests/Panels/-3-outside.camproj",
+            "CAM/Nests/Panels/Sheet 1 0b9e-3-outside.sbp",
+        ] {
+            assert!(router_setup_sheet_of(job).is_none(), "{job}");
+        }
+    }
 
     #[test]
     fn a_windows_drive_path_keeps_only_its_file_name_on_every_platform() {

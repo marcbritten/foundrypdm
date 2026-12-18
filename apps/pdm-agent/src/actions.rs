@@ -443,16 +443,32 @@ fn pull_programs(tools: &mut PdmTools<'_, '_>) -> Outcome {
     let n = todo.len();
     let mut lines = Vec::new();
     let mut pulled_count = 0;
+    let mut sheets_listed: HashSet<String> = HashSet::new();
     for p in &todo {
         match call(tools, "pdm_cam_pull", json!({"record": p.id})) {
             Ok(v) => {
                 pulled_count += 1;
-                lines.push(format!("{}: pulled", show(&v, "file")));
+                lines.extend(pull_lines(&v, &mut sheets_listed));
             }
             Err(why) => lines.push(format!("{}: {why}", p.file_name())),
         }
     }
     Outcome { ok: pulled_count == n, title: format!("Pulled {pulled_count} of {n} programs"), text: lines.join("\n") }
+}
+
+/// The lines for one answer of `pdm_cam_pull`. The programs of one router job share a setup
+/// sheet, so each sheet is named once per call (`sheets_listed` keeps the names already listed).
+fn pull_lines(v: &Value, sheets_listed: &mut HashSet<String>) -> Vec<String> {
+    let mut lines = vec![format!("{}: pulled", show(v, "file"))];
+    if let Some(sheet) = v["setup_sheet"].as_str()
+        && sheets_listed.insert(sheet.to_string())
+    {
+        lines.push(format!("{sheet}: setup sheet pulled"));
+    }
+    if let Some(note) = v["setup_sheet_note"].as_str() {
+        lines.push(format!("{}: setup sheet: {note}", show(v, "file")));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -477,6 +493,36 @@ mod tests {
             with_properties("Hinge.sc is in the PDM as version 1.".into(), &v),
             "Hinge.sc is in the PDM as version 1. Part number A-1 is another item's. The agent added Parts/Pin.sc to the PDM first, because the design links it."
         );
+    }
+
+    #[test]
+    fn the_pull_lines_name_each_setup_sheet_once_and_each_note() {
+        let mut listed = HashSet::new();
+        let first =
+            json!({"file": "Sheet 1 0b9e-1-mount.sbp", "setup_sheet": "Sheet 1 0b9e-setup.md"});
+        assert_eq!(
+            pull_lines(&first, &mut listed),
+            vec![
+                "Sheet 1 0b9e-1-mount.sbp: pulled",
+                "Sheet 1 0b9e-setup.md: setup sheet pulled"
+            ]
+        );
+        let second =
+            json!({"file": "Sheet 1 0b9e-3-outside.sbp", "setup_sheet": "Sheet 1 0b9e-setup.md"});
+        assert_eq!(
+            pull_lines(&second, &mut listed),
+            vec!["Sheet 1 0b9e-3-outside.sbp: pulled"]
+        );
+        let noted = json!({"file": "Sheet 2 7c1d-1-mount.sbp", "setup_sheet": null, "setup_sheet_note": "the setup sheet CAM/Nests/Panels/Sheet 2 7c1d-setup.md is not in the PDM, so only the program was pulled"});
+        assert_eq!(
+            pull_lines(&noted, &mut listed),
+            vec![
+                "Sheet 2 7c1d-1-mount.sbp: pulled",
+                "Sheet 2 7c1d-1-mount.sbp: setup sheet: the setup sheet CAM/Nests/Panels/Sheet 2 7c1d-setup.md is not in the PDM, so only the program was pulled"
+            ]
+        );
+        let plain = json!({"file": "Cube.sbp", "setup_sheet": null});
+        assert_eq!(pull_lines(&plain, &mut listed), vec!["Cube.sbp: pulled"]);
     }
 
     #[test]

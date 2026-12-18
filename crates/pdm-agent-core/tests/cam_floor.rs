@@ -7,7 +7,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use pdm_agent_core::cam::{CamError, CamRecords, PulledState, check_job, post_job, pull_program, pulled_status, push_to_cam, refresh_pinned, withdrawn_pulls};
+use pdm_agent_core::cam::{
+    CamError, CamRecords, PulledState, SetupSheetPull, check_job, post_job, pull_program,
+    pull_router_setup_sheet, pulled_status, push_to_cam, refresh_pinned, withdrawn_pulls,
+};
 use pdm_agent_core::fsutil::set_read_only;
 use pdm_agent_core::hash::sha256_bytes;
 use pdm_agent_core::paths::ProjectPath;
@@ -270,4 +273,168 @@ fn a_newer_release_of_the_same_job_replaces_its_own_pull() {
     let records = CamRecords::load(root.path()).unwrap();
     assert_eq!(records.pulled.len(), 1);
     assert_eq!(records.pulled[0].record, new);
+}
+
+/// The setup sheet of the sheet `Sheet 1 0b9e`, as the PDM holds it.
+const SHEET: &str = "CAM/Nests/Panels/Sheet 1 0b9e-setup.md";
+
+/// A router stage job of the sheet `Sheet 1 0b9e`.
+fn router_job(stage: &str) -> String {
+    format!("CAM/Nests/Panels/Sheet 1 0b9e-{stage}.camproj")
+}
+
+#[test]
+fn a_router_program_brings_its_setup_sheet_beside_it() {
+    let root = tempfile::tempdir().unwrap();
+    let server = MemoryServer::new();
+    let floor_dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::open(root.path(), &server, floor()).unwrap();
+    let sheet_bytes = b"# Setup\n1. Mount the sheet.\n";
+    server.add(&p(SHEET), sheet_bytes, &floor(), &[]).unwrap();
+    let mount = posted(
+        &server,
+        &router_job("1-mount"),
+        "Sheet 1 0b9e-1.sbp",
+        b"G0 X1",
+    );
+    let outside = posted(
+        &server,
+        &router_job("3-outside"),
+        "Sheet 1 0b9e-3.sbp",
+        b"G0 X3",
+    );
+    server.set_released(&mount, true).unwrap();
+    server.set_released(&outside, true).unwrap();
+    server.set_role(Some("viewer"));
+
+    let dir = floor_dir.path().join("Panels");
+    pull_program(&ws, &mount, &dir.join("Sheet 1 0b9e-1.sbp"), false).unwrap();
+    let first = server.cam_program(&mount).unwrap();
+    let sheet = dir.join("Sheet 1 0b9e-setup.md");
+    let pulled = Some(SetupSheetPull::Pulled(sheet.clone()));
+    assert_eq!(
+        pull_router_setup_sheet(&ws, &first, &dir, false).unwrap(),
+        pulled
+    );
+    assert_eq!(std::fs::read(&sheet).unwrap(), sheet_bytes);
+    assert!(
+        std::fs::metadata(&sheet).unwrap().permissions().readonly(),
+        "the setup sheet is read-only"
+    );
+
+    pull_program(&ws, &outside, &dir.join("Sheet 1 0b9e-3.sbp"), false).unwrap();
+    let third = server.cam_program(&outside).unwrap();
+    assert_eq!(
+        pull_router_setup_sheet(&ws, &third, &dir, false).unwrap(),
+        pulled
+    );
+    assert_eq!(std::fs::read(&sheet).unwrap(), sheet_bytes);
+}
+
+#[test]
+fn a_plain_program_brings_no_setup_sheet() {
+    let root = tempfile::tempdir().unwrap();
+    let server = MemoryServer::new();
+    let floor_dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::open(root.path(), &server, floor()).unwrap();
+    let cube = posted(&server, "CAM/Jobs/Cube.camproj", "Cube.sbp", b"G0 X0");
+    server.set_released(&cube, true).unwrap();
+    server.set_role(Some("viewer"));
+    let program = server.cam_program(&cube).unwrap();
+    pull_program(&ws, &cube, &floor_dir.path().join("Cube.sbp"), false).unwrap();
+    assert_eq!(
+        pull_router_setup_sheet(&ws, &program, floor_dir.path(), false).unwrap(),
+        None
+    );
+    assert!(!floor_dir.path().join("Cube-setup.md").exists());
+}
+
+#[test]
+fn a_missing_setup_sheet_leaves_the_program_pulled_with_a_note() {
+    let root = tempfile::tempdir().unwrap();
+    let server = MemoryServer::new();
+    let floor_dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::open(root.path(), &server, floor()).unwrap();
+    let mount = posted(
+        &server,
+        &router_job("1-mount"),
+        "Sheet 1 0b9e-1.sbp",
+        b"G0 X1",
+    );
+    server.set_released(&mount, true).unwrap();
+    server.set_role(Some("viewer"));
+    let program = server.cam_program(&mount).unwrap();
+    let dest = floor_dir.path().join("Sheet 1 0b9e-1.sbp");
+    pull_program(&ws, &mount, &dest, false).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"G0 X1");
+    match pull_router_setup_sheet(&ws, &program, floor_dir.path(), false).unwrap() {
+        Some(SetupSheetPull::Note(note)) => {
+            assert!(note.contains("Sheet 1 0b9e-setup.md"), "{note}");
+        }
+        other => panic!("expected a note, got {other:?}"),
+    }
+    assert!(!floor_dir.path().join("Sheet 1 0b9e-setup.md").exists());
+}
+
+#[test]
+fn a_different_setup_sheet_on_the_floor_is_replaced_only_when_asked() {
+    let root = tempfile::tempdir().unwrap();
+    let server = MemoryServer::new();
+    let floor_dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::open(root.path(), &server, floor()).unwrap();
+    server
+        .add(&p(SHEET), b"server sheet", &floor(), &[])
+        .unwrap();
+    let mount = posted(
+        &server,
+        &router_job("1-mount"),
+        "Sheet 1 0b9e-1.sbp",
+        b"G0 X1",
+    );
+    server.set_released(&mount, true).unwrap();
+    server.set_role(Some("viewer"));
+    let program = server.cam_program(&mount).unwrap();
+    pull_program(
+        &ws,
+        &mount,
+        &floor_dir.path().join("Sheet 1 0b9e-1.sbp"),
+        false,
+    )
+    .unwrap();
+    let sheet = floor_dir.path().join("Sheet 1 0b9e-setup.md");
+    std::fs::write(&sheet, b"the floor's own sheet").unwrap();
+
+    match pull_router_setup_sheet(&ws, &program, floor_dir.path(), false).unwrap() {
+        Some(SetupSheetPull::Note(note)) => {
+            assert!(note.contains("--replace"), "{note}");
+        }
+        other => panic!("expected a note, got {other:?}"),
+    }
+    assert_eq!(std::fs::read(&sheet).unwrap(), b"the floor's own sheet");
+
+    let replaced = pull_router_setup_sheet(&ws, &program, floor_dir.path(), true).unwrap();
+    assert_eq!(replaced, Some(SetupSheetPull::Pulled(sheet.clone())));
+    assert_eq!(std::fs::read(&sheet).unwrap(), b"server sheet");
+}
+
+#[test]
+fn an_unreleased_program_brings_no_setup_sheet() {
+    let root = tempfile::tempdir().unwrap();
+    let server = MemoryServer::new();
+    let floor_dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::open(root.path(), &server, floor()).unwrap();
+    server
+        .add(&p(SHEET), b"server sheet", &floor(), &[])
+        .unwrap();
+    let mount = posted(
+        &server,
+        &router_job("1-mount"),
+        "Sheet 1 0b9e-1.sbp",
+        b"G0 X1",
+    );
+    // The PE (an editor) reads the unreleased record; the floor never sees it.
+    server.set_role(Some("editor"));
+    let program = server.cam_program(&mount).unwrap();
+    assert!(pull_router_setup_sheet(&ws, &program, floor_dir.path(), false).is_err());
+    assert!(!floor_dir.path().join("Sheet 1 0b9e-setup.md").exists());
 }

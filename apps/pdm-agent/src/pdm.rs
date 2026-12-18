@@ -411,6 +411,9 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
         }
         Some("cam-pull") if args.len() == 2 => {
             let record = &args[1];
+            let program = server
+                .cam_program(record)
+                .map_err(|e| Failure::Other(e.to_string()))?;
             let dest = match out_file {
                 Some(f) => f,
                 None => {
@@ -418,8 +421,10 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                         .floor_dir
                         .clone()
                         .ok_or_else(|| Failure::Other("cam-pull needs --out FILE, or floor_dir in the configuration".into()))?;
-                    let p = server.cam_program(record).map_err(|e| Failure::Other(e.to_string()))?;
-                    dir.join(pdm_agent_core::cam::plain_program_name(p.file_name()).map_err(|e| Failure::Other(e.to_string()))?)
+                    dir.join(
+                        pdm_agent_core::cam::plain_program_name(program.file_name())
+                            .map_err(|e| Failure::Other(e.to_string()))?,
+                    )
                 }
             };
             if replace {
@@ -429,6 +434,19 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
             }
             let pulled = pdm_agent_core::cam::pull_program(&ws, record, &dest, replace).map_err(|e| Failure::Other(e.to_string()))?;
             println!("pulled {} ({}) to {} (read-only)", pulled.program, pulled.job, pulled.file);
+            // A router program also brings its setup sheet. A problem with it does not fail the pull.
+            if let Some(dir) = dest.parent() {
+                match pdm_agent_core::cam::pull_router_setup_sheet(&ws, &program, dir, replace) {
+                    Ok(Some(pdm_agent_core::cam::SetupSheetPull::Pulled(file))) => {
+                        println!("setup sheet: {} (read-only)", file.display())
+                    }
+                    Ok(Some(pdm_agent_core::cam::SetupSheetPull::Note(note))) => {
+                        println!("setup sheet: {note}")
+                    }
+                    Ok(None) => {}
+                    Err(e) => println!("setup sheet not pulled: {e}"),
+                }
+            }
         }
         Some("items") if args.len() == 1 => {
             for item in server.items().map_err(|e| Failure::Other(e.to_string()))? {

@@ -24,7 +24,7 @@
 //!     | cam-programs [<job>]               posted programs this account may see (the floor:
 //!                                          released ones), and the copies pulled to this PC
 //!     | cam-pull <record> [--out FILE] [--replace]
-//!                                          pull a released program (into floor_dir), read-only
+//!                                          pull a released program (into floor_dir), read-only. A router program also brings its setup sheet.
 //!     | split <design>                     split a design's checked-in version into part DXF items
 //!
 //! Add and checkin also send the files a design links as the version's references, and add the linked files that are not in the PDM yet.
