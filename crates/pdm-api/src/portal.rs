@@ -192,6 +192,21 @@ const PAGE: &str = r##"<!DOCTYPE html>
           <span class="mono">pdm-cli create-token</span>.</p>
         <div id="authbuild" class="muted" style="font-size:11px; margin-top:12px;"></div>
       </div>
+      <div class="auth-card hidden" id="setupcard">
+        <div class="auth-logo"><span class="mark">⬢</span>Foundry PDM</div>
+        <p class="auth-sub">Welcome! Let's set up your workspace. This only happens once.</p>
+        <h3>First run</h3>
+        <div class="f"><input id="setup_org" placeholder="organization name" autocomplete="organization"></div>
+        <div class="f"><input id="setup_name" placeholder="your name" autocomplete="name"></div>
+        <div class="f"><input id="setup_email" placeholder="email" autocomplete="email"></div>
+        <div class="f"><input id="setup_password" type="password" placeholder="password" autocomplete="new-password"></div>
+        <div class="f"><input id="setup_project" placeholder="first project (optional)"></div>
+        <div class="f hidden" id="setup_code_f"><input id="setup_code" placeholder="setup code (printed in the server log)" autocomplete="off"></div>
+        <div id="setup_err" class="err hidden"></div>
+        <button id="setup_go" class="primary">Finish setup</button>
+        <p class="auth-help">You become the administrator: you can add people and change anything.
+          Everything else is in the portal once you're in.</p>
+      </div>
     </div>
   </div>
 
@@ -1055,7 +1070,54 @@ $("itemkebab").onclick = e => {
   ]);
 };
 
+// First-run setup (card:64): a server with no accounts yet shows this card instead of sign-in.
+// It makes the organization, the first admin and an optional first project, then signs in.
+function setupFail(m){ const b = $("setup_err"); b.textContent = m; b.classList.remove("hidden"); }
+
+async function setupCheck(){
+  try {
+    const r = await fetch("/setup/status");
+    if (!r.ok) return;
+    const d = await r.json();
+    if (!d.setup_needed) return;
+    document.querySelector("#conn .auth-card").classList.add("hidden");
+    $("setupcard").classList.remove("hidden");
+    $("setup_password").placeholder = "password (at least " + (d.password_min_length || 4) + " characters)";
+    if (d.code_required) $("setup_code_f").classList.remove("hidden");
+  } catch(e){ /* stay on sign-in */ }
+}
+
+async function setupGo(){
+  const body = {
+    org: $("setup_org").value.trim(),
+    name: $("setup_name").value.trim(),
+    email: $("setup_email").value.trim(),
+    password: $("setup_password").value,
+    project: $("setup_project").value.trim() || null,
+  };
+  if (!$("setup_code_f").classList.contains("hidden")) body.code = $("setup_code").value.trim();
+  if (!body.org || !body.name || !body.email || !body.password){ setupFail("Please fill in every field."); return; }
+  $("setup_go").disabled = true;
+  try {
+    const r = await fetch("/setup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok){
+      if (r.status === 409){ location.reload(); return; }  // someone else set it up first
+      throw new Error((d.error && d.error.message) || ("HTTP " + r.status));
+    }
+    TOKEN = d.token;
+    localStorage.setItem("pdm_token", TOKEN);
+    ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full" };
+    showApp();
+  } catch(e){
+    $("setup_go").disabled = false;
+    setupFail(e.message);
+  }
+}
+
+$("setup_go").onclick = setupGo;
 loadBuild();
+setupCheck();
 if (TOKEN) connect();
 </script>
 </body>

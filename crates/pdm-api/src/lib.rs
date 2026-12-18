@@ -48,6 +48,7 @@ pub mod secrets;
 mod security;
 mod scopes;
 mod session;
+mod setup;
 mod state;
 mod units;
 
@@ -61,6 +62,7 @@ pub use events::{EventHub, spawn_listener as spawn_event_listener};
 pub use routes::version_info;
 pub use security::AuthPolicy;
 pub use session::SessionLimits;
+pub use setup::announce_first_run;
 pub use state::AppState;
 
 /// Resolve the portal static directory. Uses PDM_PORTAL_DIR if set, otherwise the

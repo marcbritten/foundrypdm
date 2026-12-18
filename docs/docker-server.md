@@ -32,6 +32,18 @@ curl http://localhost:8080/healthz   # → ok
 
 ### First org and admin
 
+Open http://localhost:8080/ (or the dev stack's address). A server with no accounts yet shows a
+**setup page** instead of sign-in: organization name, your name, email and password, and an
+optional first project. **Finish setup** signs you in as the first administrator, and the setup
+page closes itself once any account exists.
+
+The server prints a one-time **setup code** in its log while it has no accounts; the setup page
+asks for it (`docker compose … logs pdm | grep "setup page"`). It works once, and the log prints
+it again at every start until the setup is done. `PDM_SETUP_CODE=off` opens the setup page
+without a code.
+
+The command line still works, and stays the way to set up a server you reach only over SSH:
+
 ```sh
 docker compose -f solidcraft-pdm/docker/pdm-dev.yml exec pdm pdm-cli create-org --name "Acme"
 docker compose -f solidcraft-pdm/docker/pdm-dev.yml exec pdm pdm-cli create-user \
@@ -64,6 +76,7 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | Variable | Example | Meaning |
 |----------|---------|---------|
 | `PDM_DATABASE_URL` | `postgresql://pdm:pdm@postgres:5432/pdm` | Postgres connection string |
+| `PDM_SETUP_CODE` | unset | The first-run setup page (the browser makes the org and first admin while the server has no accounts) asks for a one-time code printed in the log. `off` opens the page without a code. |
 | `PDM_S3_ENDPOINT` | `http://minio:9000` | S3-compatible API |
 | `PDM_S3_BUCKET` | `pdm` | Bucket name (create it first) |
 | `PDM_S3_ACCESS_KEY` | `pdm` | S3 access key |

@@ -257,6 +257,16 @@ Foundry PDM server. Dates are UTC.
   runtime, and give up after 30 s on a folder that does not answer, leaving the stored report
   and any write block in place. The same checks run before a deployment with
   `pdm-cli vault-check [FOLDER] [--json]`. The probes clean up after themselves.
+- **First-run setup in the browser.** A fresh server (no accounts yet) opens a setup page at `/`
+  instead of sign-in: organization name, the first admin's name, email and password, and an
+  optional first project — no command line. `Finish setup` makes the organization, the admin (who
+  is also the server's first host admin) and the project in one transaction, signs the new admin
+  straight in, and closes the page for good: once any account exists, `GET /setup/status` says the
+  setup is not needed and `POST /setup` answers `409`. A one-time setup code, printed in the server
+  log at every start while the server has no accounts, guards the page (`PDM_SETUP_CODE=off` opens
+  it without a code); the code is spent with the setup. The same job on the command line stays
+  available (`pdm-cli create-org` / `create-user`). README and the Docker server guide describe
+  the browser path first.
 - **Quick preview in the vault browser.** An item's right-click and ⋮ menus (Items, Search and
   the project explorer) gain a **Preview** entry: it opens the stored file in a dialog without
   leaving the list. Images pan and zoom, PDFs open in the browser's viewer, DXFs draw in CADCraft

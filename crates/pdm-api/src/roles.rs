@@ -64,6 +64,9 @@ use Need::{Admin, Editor, Operator, Public, Viewer};
 pub const POLICY: &[(&str, &str, Need)] = &[
     // Signing in and out, and one's own account.
     ("POST", "/auth/login", Public),
+    // First-run setup: the server has no accounts yet, so no one is signed in. The handler
+    // checks the one-time setup code itself and locks itself after the first admin (setup.rs).
+    ("POST", "/setup", Public),
     // Company sign-in: the config, the start, the provider's return and the collect. No one is signed in yet.
     ("GET", "/auth/oidc/config", Public),
     ("POST", "/auth/oidc/start", Public),
