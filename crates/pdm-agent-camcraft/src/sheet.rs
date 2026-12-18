@@ -1122,10 +1122,15 @@ impl Features {
 
     /// Give every OUTLINE and THROUGH contour its geometry from the sheet DXF: the DXF's rings
     /// (each contour as the connected LINE, ARC, CIRCLE and LWPOLYLINE entities the nest writes
-    /// on its layer) matched to the read's contours on their boxes. A contour whose ring can't be
-    /// matched or built gets none, and the screw check does not run without every contour's ring.
+    /// on its layer) matched to the read's contours on their boxes. The read is centred on the
+    /// stock, but the nest DXF starts at the stock corner. So the rings are first moved into the
+    /// read's frame by the STOCK border (see [`stock_shift`]), and the rings kept are in that
+    /// frame. A contour whose ring can't be matched or built gets none, and the screw check does
+    /// not run without every contour's ring.
     pub fn match_dxf_contours(&mut self, dxf: &str) {
-        let rings = rings_by_layer(dxf);
+        let rings: Vec<Ring> = rings_by_layer(dxf).into_values().flatten().collect();
+        let [dx, dy] = stock_shift(&self.chains, &rings);
+        let rings: Vec<Ring> = rings.iter().map(|r| r.translated(dx, dy)).collect();
         self.contour_rings.clear();
         for c in &self.chains {
             let role = layer_role(&c.layer);
@@ -1133,8 +1138,7 @@ impl Features {
                 continue;
             }
             let matched: Vec<&Ring> = rings
-                .values()
-                .flatten()
+                .iter()
                 .filter(|r| layer_role(&r.layer) == role)
                 .filter(|r| {
                     (0..2).all(|k| (r.min[k] - c.min[k]).abs() <= TOL && (r.max[k] - c.max[k]).abs() <= TOL)
@@ -1147,6 +1151,28 @@ impl Features {
             }
         }
     }
+}
+
+/// The shift, mm, that moves the sheet DXF's frame onto the read's frame. The read is centred on
+/// the stock and the DXF starts at the stock corner, so the shift takes the DXF's STOCK border
+/// corner to the read's STOCK chain corner. There is no shift unless the DXF has exactly one
+/// STOCK ring, the read has exactly one STOCK chain, and both are the same size.
+fn stock_shift(chains: &[Chain], rings: &[Ring]) -> [f64; 2] {
+    let dxf_stock: Vec<&Ring> = rings
+        .iter()
+        .filter(|r| layer_role(&r.layer) == Role::Stock)
+        .collect();
+    let read_stock: Vec<&Chain> = chains
+        .iter()
+        .filter(|c| layer_role(&c.layer) == Role::Stock)
+        .collect();
+    let (ring, chain) = match (dxf_stock.as_slice(), read_stock.as_slice()) {
+        ([ring], [chain]) => (ring, chain),
+        _ => return [0.0, 0.0],
+    };
+    let d = [chain.min[0] - ring.min[0], chain.min[1] - ring.min[1]];
+    let same_size = (0..2).all(|k| ((chain.max[k] - ring.max[k]) - d[k]).abs() <= TOL);
+    if same_size { d } else { [0.0, 0.0] }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1180,6 +1206,18 @@ pub struct Ring {
 }
 
 impl Ring {
+    /// This ring moved by (`dx`, `dy`), mm: its box and every one of its points. Its layer and
+    /// area stay the same.
+    fn translated(&self, dx: f64, dy: f64) -> Ring {
+        Ring {
+            layer: self.layer.clone(),
+            min: [self.min[0] + dx, self.min[1] + dy],
+            max: [self.max[0] + dx, self.max[1] + dy],
+            flat: self.flat.iter().map(|&(x, y)| (x + dx, y + dy)).collect(),
+            area: self.area,
+        }
+    }
+
     /// The least distance, mm, from `p` to the ring.
     fn distance(&self, p: (f64, f64)) -> f64 {
         let n = self.flat.len();
@@ -4531,17 +4569,17 @@ mod tests {
             ],
         });
         let mut f = Features::from_answer(&answer, &SHEET).unwrap();
-        // The outline as four LINEs (chained into its ring), the hole as a CIRCLE; the stock
-        // border and the mount hole are matched to nothing (the check reads outlines and
-        // through contours only).
+        // The outline as four LINEs (chained into its ring), the hole as a CIRCLE, both in the
+        // nest frame (the read's centred frame plus (1219.2, 609.6)). The stock border and the
+        // mount hole are matched to nothing (the check reads outlines and through contours only).
         f.match_dxf_contours(&dxf_doc(&[
-            dxf_line("OUTLINE", (-1200.0, -600.0), (-600.0, -600.0)),
-            dxf_line("OUTLINE", (-600.0, -600.0), (-600.0, -200.0)),
-            dxf_line("OUTLINE", (-600.0, -200.0), (-1200.0, -200.0)),
-            dxf_line("OUTLINE", (-1200.0, -200.0), (-1200.0, -600.0)),
-            dxf_circle("THROUGH", -1100.0, -400.0, 17.5),
+            dxf_line("OUTLINE", (19.2, 9.6), (619.2, 9.6)),
+            dxf_line("OUTLINE", (619.2, 9.6), (619.2, 409.6)),
+            dxf_line("OUTLINE", (619.2, 409.6), (19.2, 409.6)),
+            dxf_line("OUTLINE", (19.2, 409.6), (19.2, 9.6)),
+            dxf_circle("THROUGH", 119.2, 209.6, 17.5),
             dxf_lwpolyline("STOCK", &[(0.0, 0.0), (2438.4, 0.0), (2438.4, 1219.2), (0.0, 1219.2)]),
-            dxf_circle("MOUNT", 0.0, 10.0, 5.0),
+            dxf_circle("MOUNT", 1219.2, 619.6, 5.0),
         ]));
         assert_eq!(f.contour_rings.len(), 2, "the outline (four chained lines) and the hole");
         assert!(f.contour_rings.contains_key("sketch_chain:outA"));
@@ -4555,6 +4593,146 @@ mod tests {
             dxf_line("OUTLINE", (0.0, 50.0), (0.0, 0.0)),
         ]));
         assert!(g.contour_rings.is_empty(), "a ring on another box matches no contour");
+    }
+
+    /// The centred read of a 600 x 400 mm part with two 8 mm through holes, on a sheet of
+    /// the SHEET size: the STOCK chain runs from (-L/2, -W/2) to (L/2, W/2).
+    fn centred_read() -> Value {
+        json!({
+            "tools": [],
+            "chains": [
+                chain("sketch_chain:stock", "STOCK", [-1219.2, -609.6], [1219.2, 609.6], 4, 7315.2),
+                chain("sketch_chain:outline", "OUTLINE", [-300.0, -200.0], [300.0, 200.0], 4, 2000.0),
+                circle("sketch_chain:h1", "THROUGH", -150.0, 0.0, 8.0),
+                circle("sketch_chain:h2", "THROUGH", 150.0, 0.0, 8.0),
+            ],
+        })
+    }
+
+    #[test]
+    fn match_dxf_contours_moves_a_nest_dxf_into_the_reads_frame() {
+        let mut f = Features::from_answer(&centred_read(), &SHEET).unwrap();
+        // The same geometry in the nest frame: the sheet starts at its corner, so every
+        // point moves by (+1219.2, +609.6).
+        f.match_dxf_contours(&dxf_doc(&[
+            dxf_lwpolyline(
+                "STOCK",
+                &[(0.0, 0.0), (2438.4, 0.0), (2438.4, 1219.2), (0.0, 1219.2)],
+            ),
+            dxf_lwpolyline(
+                "OUTLINE",
+                &[
+                    (919.2, 409.6),
+                    (1519.2, 409.6),
+                    (1519.2, 809.6),
+                    (919.2, 809.6),
+                ],
+            ),
+            dxf_circle("THROUGH", 1069.2, 609.6, 4.0),
+            dxf_circle("THROUGH", 1369.2, 609.6, 4.0),
+        ]));
+        assert_eq!(
+            f.contour_rings.len(),
+            3,
+            "the outline and both holes get a ring"
+        );
+        for c in f.chains.iter().filter(|c| c.id != "sketch_chain:stock") {
+            assert!(f.contour_rings.contains_key(&c.id), "{} has no ring", c.id);
+            let ring = &f.contour_rings[&c.id];
+            for k in 0..2 {
+                assert!(
+                    (ring.min[k] - c.min[k]).abs() <= TOL,
+                    "{} min[{k}]: ring {} read {}",
+                    c.id,
+                    ring.min[k],
+                    c.min[k]
+                );
+                assert!(
+                    (ring.max[k] - c.max[k]).abs() <= TOL,
+                    "{} max[{k}]: ring {} read {}",
+                    c.id,
+                    ring.max[k],
+                    c.max[k]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_screw_check_screws_a_part_matched_in_the_nest_frame() {
+        let mut f = Features::from_answer(&centred_read(), &SHEET).unwrap();
+        f.match_dxf_contours(&dxf_doc(&[
+            dxf_lwpolyline(
+                "STOCK",
+                &[(0.0, 0.0), (2438.4, 0.0), (2438.4, 1219.2), (0.0, 1219.2)],
+            ),
+            dxf_lwpolyline(
+                "OUTLINE",
+                &[
+                    (919.2, 409.6),
+                    (1519.2, 409.6),
+                    (1519.2, 809.6),
+                    (919.2, 809.6),
+                ],
+            ),
+            dxf_circle("THROUGH", 1069.2, 609.6, 4.0),
+            dxf_circle("THROUGH", 1369.2, 609.6, 4.0),
+        ]));
+        let outline = f
+            .chains
+            .iter()
+            .find(|c| c.id == "sketch_chain:outline")
+            .unwrap();
+        // The shop test values: a 4.826 mm screw, a 9.906 mm head, two positions, 3.048 mm of
+        // safety. The 9.525 mm outside tool sets the clearance from the outline.
+        let screw = ScrewSettings {
+            screw_diameter: 4.826,
+            head_diameter: 9.906,
+            min_positions: 2,
+            large_when: None,
+            safety_margin: 3.048,
+        };
+        let ps = part_screw(outline, &f, &screw, Some(9.525));
+        assert!(ps.screwed, "{:?}", ps.why);
+        assert!(
+            ps.positions.contains(&"sketch_chain:h1".to_string()),
+            "{:?}",
+            ps.positions
+        );
+        assert!(
+            ps.positions.contains(&"sketch_chain:h2".to_string()),
+            "{:?}",
+            ps.positions
+        );
+    }
+
+    #[test]
+    fn a_dxf_with_no_stock_border_is_taken_as_drawn_in_the_reads_frame() {
+        let mut f = Features::from_answer(&centred_read(), &SHEET).unwrap();
+        f.match_dxf_contours(&dxf_doc(&[
+            dxf_lwpolyline(
+                "OUTLINE",
+                &[
+                    (-300.0, -200.0),
+                    (300.0, -200.0),
+                    (300.0, 200.0),
+                    (-300.0, 200.0),
+                ],
+            ),
+            dxf_circle("THROUGH", -150.0, 0.0, 4.0),
+            dxf_circle("THROUGH", 150.0, 0.0, 4.0),
+        ]));
+        assert_eq!(
+            f.contour_rings.len(),
+            3,
+            "no STOCK border means no shift: the centred DXF matches the read"
+        );
+        let outline = &f.contour_rings["sketch_chain:outline"];
+        assert!(
+            (outline.min[0] + 300.0).abs() < TOL && (outline.min[1] + 200.0).abs() < TOL,
+            "{:?}",
+            outline.min
+        );
     }
 
     #[test]
