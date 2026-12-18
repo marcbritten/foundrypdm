@@ -640,7 +640,12 @@ pub async fn system_info(
         let mut pdm = version_info();
         pdm["latest"] = serde_json::json!(update.latest);
         pdm["update_available"] = serde_json::json!(update.update_available);
-        pdm["releases_url"] = serde_json::json!(pdm_update::releases_page_url());
+        if host {
+            pdm["releases_url"] =
+                serde_json::json!(pdm_update::releases_page_url_for(&update.effective_repo()));
+            pdm["repo_override"] = serde_json::json!(update.repo_override);
+            pdm["default_repo"] = serde_json::json!(pdm_update::repo());
+        }
         pdm
     };
 
@@ -649,11 +654,6 @@ pub async fn system_info(
         .unwrap_or_else(|_| "auto".into());
 
     if !host {
-        // The update source may be a private host; only host admins act on updates.
-        let mut pdm = pdm;
-        if let Some(o) = pdm.as_object_mut() {
-            o.remove("releases_url");
-        }
         let version = cli["version"].as_str().and_then(plain_version);
         return Ok(serde_json::json!({
             "host_details": false,
@@ -726,6 +726,37 @@ pub async fn system_info(
         }
     }
 
+    // The worker registry (issue #135): which worker processes claim jobs —
+    // including ones on another server or container — what kinds each claims
+    // and how many jobs it holds. A worker beats every 20 s, so a beat older
+    // than a minute means it is not running (the same minute after which the
+    // workers put its jobs back in the queue).
+    let workers = match pdm_db::list_workers(&state.pool).await {
+        Ok(list) => {
+            let running =
+                pdm_db::running_job_counts(&state.pool).await.unwrap_or_default();
+            let now = chrono::Utc::now();
+            list.iter()
+                .map(|w| {
+                    serde_json::json!({
+                        "name": w.name,
+                        "kinds": w.kinds,
+                        "build": w.build,
+                        "host": w.host,
+                        "last_seen": w.last_seen.to_rfc3339(),
+                        "online": (now - w.last_seen).num_seconds()
+                            < pdm_db::STALE_WORKER_AFTER_SECS.into(),
+                        "running": running.get(&w.name).copied().unwrap_or(0),
+                    })
+                })
+                .collect::<Vec<_>>()
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "worker registry not read");
+            vec![]
+        }
+    };
+
     Ok(serde_json::json!({
         "host_details": true,
         "pdm": pdm,
@@ -739,6 +770,7 @@ pub async fn system_info(
             "local_path": storage_local,
             "vault_check": vault_check
         },
+        "workers": workers,
         "uptime_seconds": state.started_at.elapsed().as_secs(),
         "counts": {
             "organizations": orgs, "users": users,
@@ -2042,6 +2074,50 @@ pub async fn update_artcraft(
         "skipped": skipped,
     })
     .into())
+}
+
+/// PUT /settings/pdm-release-repo — change the server-wide PDM release repository.
+#[derive(serde::Deserialize)]
+pub struct PdmReleaseRepoReq {
+    repo: String,
+}
+
+pub async fn save_pdm_release_repo(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Json(body): Json<PdmReleaseRepoReq>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_host_admin(&authed)?;
+    let repo = if body.repo.trim().is_empty() {
+        None
+    } else {
+        Some(
+            pdm_update::parse_repo_input(&body.repo, &pdm_update::base_url()).ok_or_else(|| {
+                AppError(PdmError::BadRequest(
+                    "Enter owner/repo or a repository URL on the configured Gitea server.".into(),
+                ))
+            })?,
+        )
+    };
+    {
+        let mut update = state.update.write().await;
+        pdm_db::set_host_pdm_update_repo(&state.pool, repo).await?;
+        let previous = update.effective_repo();
+        update.repo_override = repo.map(str::to_owned);
+        if update.effective_repo() != previous {
+            update.latest = None;
+            update.update_available = false;
+        }
+    }
+    if !pdm_update::check_disabled() {
+        let build = version_info();
+        let current = build["build"]
+            .as_str()
+            .or_else(|| build["version"].as_str())
+            .unwrap_or_default();
+        pdm_update::boot_check(state.update, None, current).await;
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /// PUT /settings/auto-update — the host-admin auto-update switch for one
@@ -5071,7 +5147,7 @@ pub async fn claim_agent_job_handler(
     let lease = check_agent_lease(body.lease_seconds)?;
     let settled = pdm_db::settle_expired_agent_leases(&state.pool, Some(org)).await?;
     for job in &settled {
-        pdm_db::record_lease_settle_event(&state.pool, job, Some(user.id)).await;
+        pdm_db::record_settle_event(&state.pool, job, Some(user.id), "lease_expired").await;
     }
     let job = pdm_db::claim_agent_job(&state.pool, org, user.id, &body.pool, &body.kinds, lease)
         .await?;
@@ -5147,7 +5223,7 @@ pub async fn finish_agent_job_handler(
             pdm_db::record_agent_job_event(&state.pool, &job, Some(user.id), "job.cancelled", serde_json::json!({}))
                 .await
         }
-        _ => pdm_db::record_lease_settle_event(&state.pool, &job, Some(user.id)).await,
+        _ => pdm_db::record_settle_event(&state.pool, &job, Some(user.id), "lease_expired").await,
     }
     Ok(Json(serde_json::json!({"job": job})))
 }
@@ -10201,6 +10277,41 @@ pub async fn generate_item_flat_pattern(
     Ok(serde_json::json!({ "job": job, "item_id": item_id }).into())
 }
 
+// ── Export units for flat-pattern DXF (Settings › Units) ─────────────────
+
+/// The export unit the requester gets: their own override where they set one,
+/// the organization default otherwise (`pdm_core::units`). A caller without a
+/// user identity (a token with no user behind it) gets the organization default.
+async fn effective_export_unit(
+    state: &AppState,
+    authed: &Authed,
+) -> Result<pdm_core::units::LengthUnit, AppError> {
+    let org = pdm_db::get_org_units(&state.pool, authed.org_id).await?;
+    let user = match authed.user_id() {
+        Some(id) => pdm_db::get_user_unit_prefs(&state.pool, id).await?,
+        None => pdm_core::units::UserUnitPrefs::default(),
+    };
+    Ok(org.with_user_overrides(&user).export)
+}
+
+/// Rescale a stored flat-pattern DXF into the requester's export unit: the
+/// geometry and the `$INSUNITS` header follow the unit, so a CAD program reads
+/// the file at the right size. `None` means the stored bytes are what the
+/// requester gets: millimetres, or a file that cannot be read as DXF (an
+/// unsupported entity) — it stays a valid file, in its own units.
+fn dxf_rescaled_for_export(data: &[u8], unit: pdm_core::units::LengthUnit) -> Option<Vec<u8>> {
+    if unit != pdm_core::units::LengthUnit::Inch {
+        return None;
+    }
+    match pdm_nesting::dxf::convert_units(
+        &String::from_utf8_lossy(data),
+        pdm_nesting::dxf::Unit::Inch,
+    ) {
+        Ok(out) => Some(out.into_bytes()),
+        Err(_) => None,
+    }
+}
+
 /// GET /items/{item_id}/flat-pattern — download the item's flat-pattern DXF.
 pub async fn download_item_flat_pattern(
     State(state): State<AppState>,
@@ -10226,11 +10337,22 @@ pub async fn download_item_flat_pattern(
         .get_by_sha(&blob.sha256)
         .await
         .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+    // The stored flat pattern is rescaled into the requester's export unit
+    // (Settings › Units); a file that cannot be rescaled is served as stored.
+    let unit = effective_export_unit(&state, &authed).await?;
+    let data = dxf_rescaled_for_export(&data, unit).unwrap_or(data);
+    // The digest describes the bytes this response serves, converted or not.
+    let digest = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(&data);
+        hex::encode(h.finalize())
+    };
     axum::http::Response::builder()
         .status(200)
         .header("content-type", "application/dxf")
         .header("content-length", data.len().to_string())
-        .header("content-digest", format!("sha-256={}", blob.sha256))
+        .header("content-digest", format!("sha-256={digest}"))
         .header(
             "content-disposition",
             format!(
@@ -11094,8 +11216,34 @@ async fn package_queue_generation(
     })
 }
 
+/// Rescale a packaged flat-pattern DXF into the export unit and store the result
+/// as its own content-addressed blob, so the manifest can name the file the ZIP
+/// actually holds. `None` means the stored file goes in as it is (millimetres,
+/// or a file that cannot be read as DXF).
+async fn package_dxf_rescaled(
+    state: &AppState,
+    bytes: &mut std::collections::HashMap<String, Vec<u8>>,
+    sha: &str,
+    unit: pdm_core::units::LengthUnit,
+) -> Result<Option<(String, i64)>, AppError> {
+    let Some(data) = bytes.get(sha) else {
+        return Ok(None);
+    };
+    let Some(rescaled) = dxf_rescaled_for_export(data, unit) else {
+        return Ok(None);
+    };
+    let (new_sha, len) = state
+        .store
+        .put_content_addressed(&rescaled)
+        .await
+        .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+    bytes.insert(new_sha.clone(), rescaled);
+    Ok(Some((new_sha, len as i64)))
+}
+
 /// Resolve one format of one packaged item to a file, a queued generation or
 /// a missing output with its reason.
+#[allow(clippy::too_many_arguments)]
 async fn package_resolve_format(
     state: &AppState,
     org: Uuid,
@@ -11103,6 +11251,7 @@ async fn package_resolve_format(
     format: &'static str,
     can_generate: bool,
     cli_block: Option<&str>,
+    export_unit: pdm_core::units::LengthUnit,
     bytes: &mut std::collections::HashMap<String, Vec<u8>>,
 ) -> Result<PackageOutcome, AppError> {
     let Some(version) = &entry.version else {
@@ -11249,14 +11398,32 @@ async fn package_resolve_format(
             }) {
                 match read_package_blob(state, bytes, &o.sha256).await {
                     Ok(_) => {
+                        // Rescale into the requester's export unit (Settings ›
+                        // Units): the rescaled DXF becomes its own blob and the
+                        // manifest points at it, still naming the recorded
+                        // output. A file that cannot be rescaled goes in as it
+                        // is.
+                        let rescaled =
+                            package_dxf_rescaled(state, bytes, &o.sha256, export_unit).await?;
+                        let (sha_out, size_out, note) = match rescaled {
+                            Some((sha_new, size_new)) => (
+                                sha_new,
+                                size_new,
+                                Some(format!(
+                                    "rescaled to the export unit (in); source flat pattern {}",
+                                    o.sha256.get(..12).unwrap_or(&o.sha256)
+                                )),
+                            ),
+                            None => (o.sha256.clone(), o.size_bytes, None),
+                        };
                         return Ok(PackageOutcome::File {
                             format,
-                            sha256: o.sha256.clone(),
-                            size_bytes: o.size_bytes,
+                            sha256: sha_out,
+                            size_bytes: size_out,
                             name: format!("{part}-flat.dxf"),
                             output_id: Some(o.id),
                             origin: Some(o.origin.clone()),
-                            note: None,
+                            note,
                         })
                     }
                     Err(BlobRead::Tampered) => tampered = true,
@@ -11271,14 +11438,28 @@ async fn package_resolve_format(
                 && let Some(sha) = &spec.flat_pattern_sha
                 && let Ok(size) = read_package_blob(state, bytes, sha).await
             {
+                let rescaled = package_dxf_rescaled(state, bytes, sha, export_unit).await?;
+                let (sha_out, size_out, note) = match rescaled {
+                    Some((sha_new, size_new)) => (
+                        sha_new,
+                        size_new,
+                        "the item's current flat pattern, rescaled to the export unit (in)"
+                            .to_string(),
+                    ),
+                    None => (
+                        sha.clone(),
+                        size as i64,
+                        "the item's current flat pattern".to_string(),
+                    ),
+                };
                 return Ok(PackageOutcome::File {
                     format,
-                    sha256: sha.clone(),
-                    size_bytes: size as i64,
+                    sha256: sha_out,
+                    size_bytes: size_out,
                     name: format!("{part}-flat.dxf"),
                     output_id: None,
                     origin: None,
-                    note: Some("the item's current flat pattern".into()),
+                    note: Some(note),
                 });
             }
             if tampered {
@@ -11439,6 +11620,10 @@ pub async fn create_package(
         .as_ref()
         .is_some_and(|u| role_level(&u.role) >= role_level("editor"));
     let cli_block = package_cli_block(&state).await;
+    // Flat-pattern DXFs are rescaled into the requester's export unit
+    // (Settings › Units): their own override where they set one, the
+    // organization default otherwise.
+    let export_unit = effective_export_unit(&state, &authed).await?;
     let mut bytes: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
     let mut all_outcomes: Vec<Vec<PackageOutcome>> = Vec::with_capacity(entries.len());
     for entry in &entries {
@@ -11452,6 +11637,7 @@ pub async fn create_package(
                     format,
                     can_generate,
                     cli_block.as_deref(),
+                    export_unit,
                     &mut bytes,
                 )
                 .await?,
@@ -11690,6 +11876,9 @@ pub async fn export_flat_patterns(
     let entries = pdm_db::list_flat_patterns(&state.pool, org, &ids).await?;
     let by_item: std::collections::HashMap<Uuid, _> =
         entries.iter().map(|e| (e.item_id, e)).collect();
+    // Every DXF in the ZIP is rescaled into this unit (Settings › Units); the
+    // manifest records what each file actually holds.
+    let export_unit = effective_export_unit(&state, &authed).await?;
 
     let mut included = Vec::new();
     let mut missing = Vec::new();
@@ -11732,6 +11921,28 @@ pub async fn export_flat_patterns(
                             continue;
                         }
                     };
+                    // Rescale into the export unit; the manifest then records
+                    // the rescaled file and names the stored one it came from.
+                    let (data, sha_out, size_out, rescaled_note) =
+                        match dxf_rescaled_for_export(&data, export_unit) {
+                            Some(rescaled) => {
+                                use sha2::{Digest, Sha256};
+                                let mut h = Sha256::new();
+                                h.update(&rescaled);
+                                let sha_new = hex::encode(h.finalize());
+                                let size_new = rescaled.len() as i64;
+                                (
+                                    rescaled,
+                                    sha_new,
+                                    Some(size_new),
+                                    Some(serde_json::json!({
+                                        "export_units": "in",
+                                        "source_sha256": sha,
+                                    })),
+                                )
+                            }
+                            None => (data, sha.clone(), e.flat_pattern_size, None),
+                        };
                     let safe_part: String = e
                         .part_number
                         .chars()
@@ -11752,14 +11963,24 @@ pub async fn export_flat_patterns(
                         .map_err(|err| AppError(PdmError::Internal(format!("zip: {err}"))))?;
                     std::io::Write::write_all(&mut zip, &data)
                         .map_err(|err| AppError(PdmError::Internal(format!("zip: {err}"))))?;
-                    included.push(serde_json::json!({
+                    let mut included_entry = serde_json::json!({
                         "item_id": e.item_id,
                         "part_number": e.part_number,
                         "revision": e.revision,
                         "file": name,
-                        "sha256": sha,
-                        "size_bytes": e.flat_pattern_size,
-                    }));
+                        "sha256": sha_out,
+                        "size_bytes": size_out,
+                    });
+                    if let (Some(extra), Some(obj)) =
+                        (rescaled_note.as_ref(), included_entry.as_object_mut())
+                    {
+                        if let Some(fields) = extra.as_object() {
+                            for (k, v) in fields {
+                                obj.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    included.push(included_entry);
                 }
             },
         }
@@ -13865,6 +14086,8 @@ pub fn api_router() -> Router<AppState> {
             "/settings/reading-font",
             crate::reading_font::method_router(),
         )
+        .route("/settings/units", crate::units::method_router())
+        .route("/me/units", crate::units::me_router())
         .route(
             "/settings/preview-style",
             get(get_preview_style).put(put_preview_style),
@@ -13902,6 +14125,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/settings/tools/{tool}/files", delete(remove_tool_files))
         .route("/settings/tools/{tool}", put(save_tool_setting))
         .route("/settings/auto-update", put(save_auto_update))
+        .route("/settings/pdm-release-repo", put(save_pdm_release_repo))
         .route(
             "/settings/mail",
             get(get_mail_settings).put(put_mail_settings),
@@ -14286,6 +14510,9 @@ pub fn api_router() -> Router<AppState> {
             get(download_laser_nest_package),
         )
         .route("/auth/login", post(login))
+        // First-run setup: the browser makes the organization and the first admin (setup.rs).
+        .route("/setup", post(crate::setup::complete))
+        .route("/setup/status", get(crate::setup::status))
         .route("/auth/oidc/config", get(oidc_routes::config))
         .route("/auth/oidc/start", post(oidc_routes::start))
         .route("/auth/oidc/callback", get(oidc_routes::callback))

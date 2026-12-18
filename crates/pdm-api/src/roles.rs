@@ -64,6 +64,9 @@ use Need::{Admin, Editor, Operator, Public, Viewer};
 pub const POLICY: &[(&str, &str, Need)] = &[
     // Signing in and out, and one's own account.
     ("POST", "/auth/login", Public),
+    // First-run setup: the server has no accounts yet, so no one is signed in. The handler
+    // checks the one-time setup code itself and locks itself after the first admin (setup.rs).
+    ("POST", "/setup", Public),
     // Company sign-in: the config, the start, the provider's return and the collect. No one is signed in yet.
     ("GET", "/auth/oidc/config", Public),
     ("POST", "/auth/oidc/start", Public),
@@ -96,6 +99,8 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("PUT", "/me/settings", Viewer),
     ("PUT", "/me/menu", Viewer),
     ("DELETE", "/me/menu", Viewer),
+    // A user's own unit overrides (Settings › Units): the caller writes their own row.
+    ("PUT", "/me/units", Viewer),
     // Calculations that store nothing.
     ("POST", "/gcode/parse", Viewer),
     ("POST", "/laser-nests/validate", Viewer),
@@ -246,6 +251,7 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("PUT", "/settings/retention", Admin),
     ("POST", "/settings/retention/prune", Admin),
     ("PUT", "/settings/reading-font", Admin),
+    ("PUT", "/settings/units", Admin),
     ("POST", "/settings/cad-cli/update", Admin),
     ("PUT", "/settings/dutchman", Admin),
     ("POST", "/settings/dutchman/update", Admin),
@@ -259,6 +265,7 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("PUT", "/settings/tools/{tool}", Admin),
     ("POST", "/settings/tools/{tool}/install", Admin),
     ("DELETE", "/settings/tools/{tool}/files", Admin),
+    ("PUT", "/settings/pdm-release-repo", Admin),
     ("PUT", "/settings/mail", Admin),
     ("POST", "/settings/mail/test", Admin),
     ("DELETE", "/settings/mail/oauth", Admin),
@@ -330,7 +337,7 @@ pub async fn role_middleware(req: Request, next: Next) -> Result<Response, AppEr
 
 /// Every `.route(...)` in `routes::api_router` and `branding::router`, as (method, path): read
 /// from the source, so a route added there without a policy fails the test. A route built by a
-/// module's `method_router()` (menu, reading font) is read from that module. Any other route
+/// module's method router (menu, reading font, units) is read from that module. Any other route
 /// whose methods cannot be read fails the test.
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
@@ -361,10 +368,13 @@ fn methods_in(text: &str) -> Vec<String> {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
 fn routes_in(src: &str, start_marker: &str) -> Vec<(String, String)> {
-    // Modules whose `method_router()` a route names, with their source.
-    const MODULES: &[(&str, &str)] = &[
-        ("crate::menu::method_router()", include_str!("menu.rs")),
-        ("crate::reading_font::method_router()", include_str!("reading_font.rs")),
+    // Modules whose method router a route names: the router call as routes.rs writes it, the
+    // module's source, and the function that builds the router.
+    const MODULES: &[(&str, &str, &str)] = &[
+        ("crate::menu::method_router()", include_str!("menu.rs"), "pub fn method_router()"),
+        ("crate::reading_font::method_router()", include_str!("reading_font.rs"), "pub fn method_router()"),
+        ("crate::units::method_router()", include_str!("units.rs"), "pub fn method_router()"),
+        ("crate::units::me_router()", include_str!("units.rs"), "pub fn me_router()"),
     ];
     let src = src.replace("\r\n", "\n");
     let start = src.find(start_marker).expect("the router function");
@@ -391,11 +401,11 @@ fn routes_in(src: &str, start_marker: &str) -> Vec<(String, String)> {
         let call = &rest[..end];
         let path = call.split('"').nth(1).expect("a route path").to_string();
         let after = &call[call.find(',').expect("a method router")..];
-        let methods = match MODULES.iter().find(|(name, _)| after.contains(name)) {
-            Some((name, module)) => {
+        let methods = match MODULES.iter().find(|(name, _, _)| after.contains(name)) {
+            Some((_, module, func)) => {
                 let module = module.replace("\r\n", "\n");
-                let body = &module[module.find("pub fn method_router()").expect(name)..];
-                methods_in(&body[..body.find("\n}\n").expect("the end of method_router")])
+                let body = &module[module.find(func).expect(func)..];
+                methods_in(&body[..body.find("\n}\n").expect("the end of the router function")])
             }
             None => methods_in(after),
         };

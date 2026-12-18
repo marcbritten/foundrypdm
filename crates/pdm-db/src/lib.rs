@@ -46,6 +46,13 @@ pub async fn create_org(pool: &PgPool, name: &str) -> Result<Organization, PdmEr
 /// Seed the "Standard" lifecycle (wip -> in_review -> released -> obsolete) for one org.
 /// Idempotent: safe to call where the migration's org-wide seed has not run for this org.
 pub async fn seed_standard_lifecycle(pool: &PgPool, org_id: Uuid) -> Result<(), PdmError> {
+    let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
+    seed_standard_lifecycle_in(&mut conn, org_id).await
+}
+
+/// The same seed inside a transaction, so the first-run setup can seed the organization it
+/// makes in the same transaction that makes it.
+async fn seed_standard_lifecycle_in(conn: &mut sqlx::PgConnection, org_id: Uuid) -> Result<(), PdmError> {
     let def_id: Uuid = match sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO lifecycle_definitions (org_id, name)
          SELECT $1, 'Standard'
@@ -53,7 +60,7 @@ pub async fn seed_standard_lifecycle(pool: &PgPool, org_id: Uuid) -> Result<(), 
          RETURNING id",
     )
     .bind(org_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(PdmError::Db)?
     {
@@ -62,7 +69,7 @@ pub async fn seed_standard_lifecycle(pool: &PgPool, org_id: Uuid) -> Result<(), 
             "SELECT id FROM lifecycle_definitions WHERE org_id = $1 AND name = 'Standard'",
         )
         .bind(org_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *conn)
         .await
         .map_err(PdmError::Db)?,
     };
@@ -83,7 +90,7 @@ pub async fn seed_standard_lifecycle(pool: &PgPool, org_id: Uuid) -> Result<(), 
         .bind(name)
         .bind(is_released)
         .bind(is_terminal)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .map_err(PdmError::Db)?;
     }
@@ -107,7 +114,7 @@ pub async fn seed_standard_lifecycle(pool: &PgPool, org_id: Uuid) -> Result<(), 
         .bind(from)
         .bind(to)
         .bind(org_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await
         .map_err(PdmError::Db)?;
     }
@@ -691,6 +698,84 @@ pub async fn set_worker_limits(
     })
 }
 
+// ── Worker registry (issue #135: remote servers / containers) ────────────
+
+/// A worker process registered in the `workers` table: the machine it runs
+/// on, the job kinds it claims (empty = every server job kind), its build and
+/// when it last beat. A worker on another server or container shows up here
+/// like any other, so the System panel can tell what runs where.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct WorkerInfo {
+    pub name: String,
+    pub kinds: Vec<String>,
+    pub build: String,
+    pub host: String,
+    pub last_seen: chrono::DateTime<chrono::Utc>,
+    pub registered_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Heartbeat: register this worker or refresh its row. `kinds` empty means the
+/// worker claims every server job kind (what a worker without a kind filter
+/// does). The row keeps the registration time, so a restart does not lose it.
+/// Every beat also prunes the rows a worker has not beaten for 30 days, so
+/// the registry stays small without a write in the read path (`GET
+/// /system-info` only reads).
+pub async fn upsert_worker(
+    pool: &PgPool,
+    name: &str,
+    kinds: &[String],
+    build: &str,
+    host: &str,
+) -> Result<(), PdmError> {
+    sqlx::query("DELETE FROM workers WHERE last_seen < now() - interval '30 days'")
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    sqlx::query(
+        "INSERT INTO workers (name, kinds, build, host, last_seen)
+         VALUES ($1, $2, $3, $4, now())
+         ON CONFLICT (name) DO UPDATE
+            SET kinds = EXCLUDED.kinds, build = EXCLUDED.build,
+                host = EXCLUDED.host, last_seen = now()",
+    )
+    .bind(name)
+    .bind(kinds)
+    .bind(build)
+    .bind(host)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// Every registered worker, most recent heartbeat first. A stale worker keeps
+/// its row until a heartbeat prunes it (30 days), so the panel can show it as
+/// offline with its last beat.
+pub async fn list_workers(pool: &PgPool) -> Result<Vec<WorkerInfo>, PdmError> {
+    sqlx::query_as::<_, WorkerInfo>(
+        "SELECT name, kinds, build, host, last_seen, registered_at
+         FROM workers ORDER BY last_seen DESC, name",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The running jobs per worker, keyed by the name the claim stored in
+/// `jobs.locked_by`. Workers registered before a job was claimed keep an
+/// absent count until they claim one.
+pub async fn running_job_counts(pool: &PgPool) -> Result<std::collections::HashMap<String, i64>, PdmError> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT locked_by, count(*)::bigint FROM jobs
+         WHERE status = 'running' AND runner = 'server' AND locked_by <> ''
+         GROUP BY locked_by",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(rows.into_iter().collect())
+}
+
 // ── Server-wide settings (host_settings) ────────────────────────────────
 
 const HOST_GPU_POLICY: &str = "gpu_policy";
@@ -718,6 +803,18 @@ async fn set_host_setting_str(pool: &PgPool, key: &str, value: &str) -> Result<(
     .await
     .map_err(PdmError::Db)?;
     Ok(())
+}
+
+const HOST_PDM_UPDATE_REPO: &str = "pdm_update_repo";
+
+pub async fn host_pdm_update_repo(pool: &PgPool) -> Result<Option<String>, PdmError> {
+    Ok(get_host_setting_str(pool, HOST_PDM_UPDATE_REPO)
+        .await?
+        .filter(|repo| !repo.is_empty()))
+}
+
+pub async fn set_host_pdm_update_repo(pool: &PgPool, repo: Option<&str>) -> Result<(), PdmError> {
+    set_host_setting_str(pool, HOST_PDM_UPDATE_REPO, repo.unwrap_or_default()).await
 }
 
 /// The server-wide Dutchman release channel (`None` until a host admin picks
@@ -7333,12 +7430,20 @@ pub async fn active_job_for_version(
 }
 
 /// Claim up to `limit` queued jobs, but never more than `max_running` jobs in
-/// `running` across every worker. Anything past that stays `queued`. An
-/// advisory lock keeps two workers from both reading the same running count
-/// and starting too much work.
+/// `running` **for this worker**: every worker — on this machine or another
+/// one — runs up to that many at once, so a remote worker adds capacity
+/// instead of eating the server box's slots. Anything past that stays
+/// `queued`. An advisory lock keeps two claims from both reading the same
+/// running count and starting too much work.
+///
+/// `kinds` restricts the claim to those job kinds (`None` claims every server
+/// kind): a worker configured for some kinds — a remote server or container
+/// taking the heavy ones — claims only what it lists, and the rest stay queued
+/// for the workers that list them.
 pub async fn claim_jobs(
     pool: &PgPool,
     worker_id: &str,
+    kinds: Option<&[String]>,
     limit: i64,
     max_running: i64,
 ) -> Result<Vec<Job>, PdmError> {
@@ -7351,8 +7456,10 @@ pub async fn claim_jobs(
     // Folder sync runs in the API and does not occupy a worker slot.
     // Agent jobs run on desktop agents, so they take no worker slot.
     let running: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM jobs WHERE status = 'running' AND runner = 'server' AND kind <> 'onshape.folder-sync'",
+        "SELECT count(*) FROM jobs WHERE status = 'running' AND runner = 'server'
+           AND kind <> 'onshape.folder-sync' AND locked_by = $1",
     )
+    .bind(worker_id)
     .fetch_one(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
@@ -7367,6 +7474,7 @@ pub async fn claim_jobs(
              WHERE id IN (
                  SELECT id FROM jobs
                  WHERE status = 'queued' AND runner = 'server' AND run_after <= now()
+                   AND ($3::text[] IS NULL OR kind = ANY($3))
                  ORDER BY run_after, created_at
                  LIMIT $2
                  FOR UPDATE SKIP LOCKED
@@ -7375,12 +7483,54 @@ pub async fn claim_jobs(
     ))
     .bind(worker_id)
     .bind(room)
+    .bind(kinds)
     .fetch_all(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
     tx.commit().await.map_err(PdmError::Db)?;
     Ok(jobs)
 }
+
+/// A worker that died — or lost its connection — leaves its `running` jobs
+/// behind, holding slots forever. Put them back: a server job goes back to the
+/// queue, or fails when its attempts are used up, when the worker named in
+/// `locked_by` is in the registry and has not beaten for over a minute (a
+/// healthy worker beats every 20 s, so that is three missed beats). Jobs of a
+/// worker the registry does not know — an older build that claimed as
+/// `inline`, a worker that died before its first beat — are left alone:
+/// requeueing them blindly could run the same job twice. Returns the jobs it
+/// changed, so the caller can record their events.
+pub async fn settle_stale_worker_jobs(pool: &PgPool) -> Result<Vec<Job>, PdmError> {
+    sqlx::query_as::<_, Job>(&format!(
+        "UPDATE jobs SET
+           attempts = attempts + 1,
+           status = CASE WHEN cancel_requested THEN 'cancelled'
+                         WHEN attempts + 1 >= max_attempts THEN 'failed'
+                         ELSE 'queued' END,
+           last_error = CASE WHEN cancel_requested THEN ''
+                             ELSE 'the worker stopped reporting, and its beat ran out' END,
+           locked_by = '', cancel_requested = false, lease_until = NULL, progress = NULL,
+           progress_note = CASE WHEN cancel_requested THEN 'Ended'
+                                WHEN attempts + 1 >= max_attempts THEN 'Failed'
+                                ELSE 'Waiting for a worker' END,
+           updated_at = now()
+         WHERE runner = 'server' AND status = 'running'
+           AND kind <> 'onshape.folder-sync'
+           AND EXISTS (SELECT 1 FROM workers w
+                        WHERE w.name = jobs.locked_by
+                          AND w.last_seen < now() - make_interval(secs => $1))
+         RETURNING {JOB_COLS}"
+    ))
+    .bind(STALE_WORKER_AFTER_SECS)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// How long a worker may go without a beat before its running jobs are put
+/// back in the queue (`settle_stale_worker_jobs`). The `/system-info` Workers
+/// card reads a worker offline past the same minute.
+pub const STALE_WORKER_AFTER_SECS: i32 = 60;
 
 /// Record how far a running task is. Ignored once the job has left `running`,
 /// so a late update cannot paint over a finished task.
@@ -7701,9 +7851,9 @@ pub async fn settle_expired_agent_leases(
     .map_err(PdmError::Db)
 }
 
-/// Record an audit event for an agent job. Best effort: a failed write only logs,
+/// Record an audit event for a background job. Best effort: a failed write only logs,
 /// because the job's own status is what counts. `actor` is the signed-in user for
-/// a route call, and `None` for the worker's lease settle.
+/// a route call, and `None` for the worker's settles.
 pub async fn record_agent_job_event(
     pool: &PgPool,
     job: &Job,
@@ -7732,14 +7882,16 @@ pub async fn record_agent_job_event(
     )
     .await
     {
-        tracing::warn!(job = %job.id, error = %e, "agent job event not recorded");
+        tracing::warn!(job = %job.id, error = %e, "job event not recorded");
     }
 }
 
-/// Record the event for a job that `settle_expired_agent_leases` changed. A job put
-/// back in the queue records `job.queued` with the reason, a failed job
+/// Record the event for a job a settle put back in the queue, failed or
+/// ended: an agent job whose lease ran out (`settle_expired_agent_leases`) or
+/// a server job whose worker stopped beating (`settle_stale_worker_jobs`). A
+/// job put back in the queue records `job.queued` with `reason`, a failed job
 /// `job.failed`, and an ended job `job.cancelled`.
-pub async fn record_lease_settle_event(pool: &PgPool, job: &Job, actor: Option<Uuid>) {
+pub async fn record_settle_event(pool: &PgPool, job: &Job, actor: Option<Uuid>, reason: &str) {
     match job.status.as_str() {
         "queued" => {
             record_agent_job_event(
@@ -7747,7 +7899,7 @@ pub async fn record_lease_settle_event(pool: &PgPool, job: &Job, actor: Option<U
                 job,
                 actor,
                 "job.queued",
-                serde_json::json!({ "reason": "lease_expired" }),
+                serde_json::json!({ "reason": reason }),
             )
             .await
         }
@@ -14454,6 +14606,101 @@ pub async fn put_client_settings(
     Ok(())
 }
 
+// ── Organization units and per-user overrides ──────────────────────────
+
+/// The org's default units (`settings->'units'`); unset or unreadable fields read as the
+/// defaults (see `pdm_core::units::UnitSettings::from_stored`).
+pub async fn get_org_units(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<pdm_core::units::UnitSettings, PdmError> {
+    let v: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT settings->'units' FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?
+            .flatten();
+    Ok(pdm_core::units::UnitSettings::from_stored(v.as_ref()))
+}
+
+/// Apply a partial update to the org's default units (`UnitSettings::apply_patch`) and store it,
+/// holding the organization row locked from read to write so two admins' saves cannot overwrite
+/// each other. Returns the stored settings.
+pub async fn update_org_units(
+    pool: &PgPool,
+    org_id: Uuid,
+    patch: &serde_json::Value,
+) -> Result<pdm_core::units::UnitSettings, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let row: Option<Option<serde_json::Value>> = sqlx::query_scalar(
+        "SELECT settings->'units' FROM organizations WHERE id = $1 FOR UPDATE",
+    )
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let Some(current) = row else {
+        return Err(PdmError::NotFound("organization".into()));
+    };
+    let mut settings = pdm_core::units::UnitSettings::from_stored(current.as_ref());
+    settings.apply_patch(patch)?;
+    let json = serde_json::to_value(&settings).map_err(|e| PdmError::Internal(e.to_string()))?;
+    sqlx::query(
+        "UPDATE organizations SET settings = jsonb_set(COALESCE(settings, '{}'::jsonb), '{units}', $1, true) WHERE id = $2",
+    )
+    .bind(json)
+    .bind(org_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(settings)
+}
+
+/// A user's own unit overrides (`None` fields follow the organization default). No row: none.
+pub async fn get_user_unit_prefs(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<pdm_core::units::UserUnitPrefs, PdmError> {
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT display, export FROM user_unit_prefs WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    Ok(match row {
+        Some((display, export)) => pdm_core::units::UserUnitPrefs {
+            display: display
+                .as_deref()
+                .and_then(|s| pdm_core::units::LengthUnit::parse(s).ok()),
+            export: export
+                .as_deref()
+                .and_then(|s| pdm_core::units::LengthUnit::parse(s).ok()),
+        },
+        None => pdm_core::units::UserUnitPrefs::default(),
+    })
+}
+
+/// Upsert a user's unit overrides (one row per user; a `None` field follows the organization).
+pub async fn set_user_unit_prefs(
+    pool: &PgPool,
+    user_id: Uuid,
+    prefs: &pdm_core::units::UserUnitPrefs,
+) -> Result<(), PdmError> {
+    sqlx::query(
+        "INSERT INTO user_unit_prefs (user_id, display, export) VALUES ($1, $2, $3)
+         ON CONFLICT (user_id) DO UPDATE SET display = EXCLUDED.display, export = EXCLUDED.export, updated_at = now()",
+    )
+    .bind(user_id)
+    .bind(prefs.display.map(|u| u.label().to_string()))
+    .bind(prefs.export.map(|u| u.label().to_string()))
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
 // ── Each person's own menu ──────────────────────────────────────────────
 
 /// A user's own sidebar menu (`None`: the default) and whether opening a group closes the others.
@@ -14527,6 +14774,108 @@ pub async fn set_user_menu_close_others(
     Ok(())
 }
 
+// ── First-run setup ───────────────────────────────────────────────────────
+
+/// Whether the server has any account at all. While it has none, the portal offers the
+/// first-run setup page instead of sign-in (see the `setup` module of pdm-api).
+pub async fn any_users(pool: &PgPool) -> Result<bool, PdmError> {
+    sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM users LIMIT 1)")
+        .fetch_one(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// The lock that keeps two first-run setups — a browser and a `pdm-cli` run at the same time —
+/// from both making accounts. A fixed key, like [`HOST_ADMIN_LOCK`].
+const FIRST_RUN_LOCK: i64 = 0x4652_5331; // "FRS1"
+
+/// What a completed first-run setup made.
+pub struct FirstRunMade {
+    pub org: Organization,
+    pub user: User,
+    pub project: Option<Project>,
+}
+
+/// The first-run setup in one transaction: while the server has no accounts at all, make the
+/// organization, its first admin and an optional first project. The admin is also the server's
+/// first host admin, the way `pdm-cli create-user --role admin` on a new server makes one.
+///
+/// The organization is the oldest one that already exists (an org made with
+/// `pdm-cli create-org` but no user yet); `org_name` names a new one only when none exists.
+/// Returns `None` when the server already has accounts: the setup locks itself after the
+/// first admin, so a second call changes nothing.
+pub async fn complete_first_run(
+    pool: &PgPool,
+    org_name: &str,
+    email: &str,
+    display_name: &str,
+    password_hash: &str,
+    project_name: Option<&str>,
+) -> Result<Option<FirstRunMade>, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(FIRST_RUN_LOCK)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let has_users: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users LIMIT 1)")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+    if has_users {
+        tx.rollback().await.map_err(PdmError::Db)?;
+        return Ok(None);
+    }
+    let org = match sqlx::query_as::<_, Organization>(
+        "SELECT id, name, created_at FROM organizations ORDER BY created_at, id LIMIT 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?
+    {
+        Some(org) => org,
+        None => {
+            let org = sqlx::query_as::<_, Organization>(
+                "INSERT INTO organizations (name) VALUES ($1) RETURNING id, name, created_at",
+            )
+            .bind(org_name)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+            seed_standard_lifecycle_in(&mut tx, org.id).await?;
+            org
+        }
+    };
+    let user = sqlx::query_as::<_, User>(
+        "INSERT INTO users (org_id, email, display_name, role, password_hash, is_host_admin)
+         VALUES ($1, $2, $3, 'admin', $4, true)
+         RETURNING id, org_id, email, display_name, role, active, is_host_admin, created_at, password_hash",
+    )
+    .bind(org.id)
+    .bind(email)
+    .bind(display_name)
+    .bind(password_hash)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let project = match project_name {
+        Some(name) => Some(
+            sqlx::query_as::<_, Project>(&format!(
+                "INSERT INTO projects (org_id, name, description) VALUES ($1, $2, '') RETURNING {PROJECT_COLS}"
+            ))
+            .bind(org.id)
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?,
+        ),
+        None => None,
+    };
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(Some(FirstRunMade { org, user, project }))
+}
+
 // ── Server secrets ──────────────────────────────────────────────────────
 
 /// The server-wide secret `name`: `len` random bytes, made by whichever process asks first and
@@ -14549,6 +14898,39 @@ pub async fn server_secret(pool: &PgPool, name: &str, len: usize) -> Result<Vec<
         .fetch_one(pool)
         .await
         .map_err(PdmError::Db)
+}
+
+/// The stored secret `name`, without making one when it is missing (unlike [`server_secret`]).
+pub async fn server_secret_value(pool: &PgPool, name: &str) -> Result<Option<Vec<u8>>, PdmError> {
+    sqlx::query_scalar("SELECT secret FROM server_secrets WHERE name = $1")
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .map_err(PdmError::Db)
+}
+
+/// Store the secret `name` when it is not stored yet. Returns whether a new one was stored,
+/// so two processes asking at once agree on the value the first one stored.
+pub async fn store_server_secret(pool: &PgPool, name: &str, secret: &[u8]) -> Result<bool, PdmError> {
+    let done = sqlx::query(
+        "INSERT INTO server_secrets (name, secret) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING",
+    )
+    .bind(name)
+    .bind(secret)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Delete the stored secret `name`, so the next start makes a new one (the one-time setup code).
+pub async fn delete_server_secret(pool: &PgPool, name: &str) -> Result<(), PdmError> {
+    sqlx::query("DELETE FROM server_secrets WHERE name = $1")
+        .bind(name)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -14731,6 +15113,157 @@ mod tests {
         .await;
         assert!(matches!(r, Err(PdmError::NotFound(_))), "write across orgs");
         assert_eq!(property_audit_rows(&pool, org.id, item.id).await?.len(), 4);
+        Ok(())
+    }
+
+    /// The host's task limit is per worker: a worker at its limit claims no
+    /// more, and another worker still has its own budget — a remote worker
+    /// adds capacity instead of eating the server box's slots (issue #135
+    /// review). The worker names carry this run's stamp: jobs an earlier run
+    /// left behind lock under their own names and must not shrink this run's
+    /// budget.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn worker_task_cap_is_per_worker() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("cap-{stamp}")).await?;
+        let worker_a = format!("cap-a-{stamp}");
+        let worker_b = format!("cap-b-{stamp}");
+        // The claim stays inside this test's kind: the queue is shared with
+        // the other tests, and an unfiltered claim could take their jobs.
+        let kinds = vec!["e2e.test.cap".to_string()];
+
+        for _ in 0..3 {
+            enqueue_job(&pool, org.id, "e2e.test.cap", &serde_json::json!({})).await?;
+        }
+        // Worker A claims up to its cap of 2 …
+        let a1 = claim_jobs(&pool, &worker_a, Some(&kinds), 5, 2).await?;
+        assert_eq!(a1.len(), 2, "A claims up to its cap: {a1:?}");
+        // … and stays at the cap while its jobs run …
+        let a2 = claim_jobs(&pool, &worker_a, Some(&kinds), 5, 2).await?;
+        assert!(a2.is_empty(), "A is at its cap: {a2:?}");
+        // … but worker B has its own budget, so the third job is claimable.
+        let b1 = claim_jobs(&pool, &worker_b, Some(&kinds), 5, 2).await?;
+        assert_eq!(b1.len(), 1, "B has its own cap: {b1:?}");
+        let b_ids: Vec<Uuid> = b1.iter().map(|j| j.id).collect();
+        let locked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE id = ANY($1) AND locked_by = $2",
+        )
+        .bind(&b_ids)
+        .bind(&worker_b)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(locked, 1, "B's job is locked by B");
+
+        sqlx::query("DELETE FROM jobs WHERE org_id = $1 AND kind = 'e2e.test.cap'")
+            .bind(org.id)
+            .execute(&pool)
+            .await?;
+        Ok(())
+    }
+
+    /// A worker that stopped beating has its running jobs put back in the
+    /// queue (or failed when the attempts run out); a beating worker's jobs
+    /// and jobs of a worker the registry does not know are left alone.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn stale_worker_jobs_return_to_the_queue() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("sweep-{stamp}")).await?;
+        let kinds = vec!["e2e.test.sweep".to_string()];
+        // Stamp-unique names: a job an earlier run left behind locks under
+        // its own name and must not shrink this run's budgets.
+        let stale_worker = format!("sweep-stale-{stamp}");
+        let live_worker = format!("sweep-live-{stamp}");
+
+        // A registered worker that stopped beating two minutes ago, and one
+        // beating now.
+        upsert_worker(&pool, &stale_worker, &kinds, "b", "h").await?;
+        sqlx::query(
+            "UPDATE workers SET last_seen = now() - interval '120 seconds'
+             WHERE name = $1",
+        )
+        .bind(&stale_worker)
+        .execute(&pool)
+        .await?;
+        upsert_worker(&pool, &live_worker, &kinds, "b", "h").await?;
+
+        for _ in 0..3 {
+            enqueue_job(&pool, org.id, "e2e.test.sweep", &serde_json::json!({})).await?;
+        }
+        let stale = claim_jobs(&pool, &stale_worker, Some(&kinds), 5, 2).await?;
+        assert_eq!(stale.len(), 2, "the stale worker holds two jobs: {stale:?}");
+        let live = claim_jobs(&pool, &live_worker, Some(&kinds), 5, 2).await?;
+        assert_eq!(live.len(), 1, "the live worker holds one: {live:?}");
+        // One of the stale worker's jobs has used up its attempts except one.
+        sqlx::query("UPDATE jobs SET attempts = 2 WHERE id = $1")
+            .bind(stale[0].id)
+            .execute(&pool)
+            .await?;
+        // A job of a worker the registry does not know (an older build claimed
+        // as `inline`): the sweep must leave it alone.
+        let legacy: Uuid = sqlx::query_scalar(
+            "INSERT INTO jobs (org_id, kind, payload, status, locked_by)
+             VALUES ($1, 'e2e.test.sweep', '{}', 'running', 'inline') RETURNING id",
+        )
+        .bind(org.id)
+        .fetch_one(&pool)
+        .await?;
+
+        let settled = settle_stale_worker_jobs(&pool).await?;
+        assert_eq!(settled.len(), 2, "only the stale worker's jobs go back: {settled:?}");
+        assert!(
+            settled.iter().all(|j| stale.iter().any(|s| s.id == j.id)),
+            "the settled jobs are the stale worker's: {settled:?}"
+        );
+
+        // The requeued job counts its attempt and waits for a worker again;
+        // the one out of attempts fails.
+        let (status, attempts, locked): (String, i32, String) =
+            sqlx::query_as("SELECT status, attempts, locked_by FROM jobs WHERE id = $1")
+                .bind(stale[1].id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!((status.as_str(), attempts, locked.as_str()), ("queued", 1, ""));
+        let (status, locked): (String, String) =
+            sqlx::query_as("SELECT status, locked_by FROM jobs WHERE id = $1")
+                .bind(stale[0].id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!((status.as_str(), locked.as_str()), ("failed", ""));
+        // The live worker's job and the unknown worker's job are untouched.
+        let (status, locked): (String, String) =
+            sqlx::query_as("SELECT status, locked_by FROM jobs WHERE id = $1")
+                .bind(live[0].id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(status.as_str(), "running");
+        assert_eq!(locked, live_worker, "the live worker keeps its job");
+        let (status, locked): (String, String) =
+            sqlx::query_as("SELECT status, locked_by FROM jobs WHERE id = $1")
+                .bind(legacy)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!((status.as_str(), locked.as_str()), ("running", "inline"));
+
+        sqlx::query("DELETE FROM jobs WHERE org_id = $1 AND kind = 'e2e.test.sweep'")
+            .bind(org.id)
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM workers WHERE name = ANY($1)")
+            .bind(&[stale_worker, live_worker])
+            .execute(&pool)
+            .await?;
         Ok(())
     }
 

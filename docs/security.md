@@ -40,8 +40,9 @@
   everyone) and the GPU policy of the shared preview renderer. Only a host admin
   (`users.is_host_admin`, an active admin) changes them; org admins see them read-only and get
   `403` from the API. Org admins keep everything scoped to their own organization.
-  - The first admin made with `pdm-cli create-user --role admin` on a server with no host admin
-    becomes one. On upgrade (migration 0029), the earliest-created active admin of the
+  - The first admin made on a server with no host admin becomes one — whether by the browser
+    first-run setup or by `pdm-cli create-user --role admin`. On upgrade (migration 0029), the
+    earliest-created active admin of the
     organization created first does (any organization's, if that one has none), and the channel
     and GPU policy start from that organization. After upgrading, check with
     `pdm-cli host-admin list` and grant or revoke as needed.

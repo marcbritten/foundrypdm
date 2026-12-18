@@ -5,6 +5,26 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Added
+- **Settings: default units for display, export and DXF (mm / inches)** (issue #203). A new
+  **Units** section in Settings: the organization's default display unit (what the 3D preview's
+  overlay labels, the Dimensions panel, Measure, sheet-metal thicknesses and item tooltips read
+  in), the export / DXF unit, the nesting default unit, and the decimal places shown per unit.
+  A member can override the display and export units for themselves; clearing an override follows
+  the organization again. Lengths stay stored in millimetres — only display and export convert.
+  Flat-pattern DXF downloads, the multi-item DXF export and production packages rescale the
+  geometry into the export unit and write the matching `$INSUNITS` header (`1` for inches); a
+  file that cannot be rescaled is served as stored, and the manifests name the rescaled file and
+  the stored one it came from. A fresh nest panel starts in the nesting default unit. New routes:
+  `GET/PUT /settings/units` (PUT is admin; audited `org.units_updated`), `GET/PUT /me/units` (a
+  member's own overrides). Migration 0069 adds `user_unit_prefs`.
+- **System › PDM server: host admins can change the release repository.** The server's own
+  update check can point at another repository on the configured Gitea server: a host admin
+  enters an `owner/repo` or a repository URL under **System › PDM server → Change repository**
+  (blank restores the deployment default). The choice is saved server-wide, survives restarts,
+  and a change re-checks releases right away; the 24 h check marker records which repository it
+  came from, so a new repository never reuses the old one's answer. New route:
+  `PUT /settings/pdm-release-repo` (host admin). `GET /system-info` reports `releases_url`,
+  `repo_override` and `default_repo` to host admins only.
 - **Package for production: STEP, PDF and DXF for a list of items or an assembly** (issue #187).
   `POST /packages` builds one ZIP — the chosen formats (`native`, `step`, `pdf`, `dxf`) of the
   selected items or of an assembly and its children (the versions' recorded references, followed
@@ -114,6 +134,22 @@ Foundry PDM server. Dates are UTC.
   producing anything — when the CAD CLI is missing or turned off. The item page gains an
   **Outputs** tab with the provenance, the state and the regenerate action.
   `flat_pattern_artifacts` (0021) stays the nesting resolution's table.
+- **Remote workers: run the tools on another server or container** (issue #135). Background jobs
+  run on worker processes that claim the Postgres queue, so a worker on any machine that can reach
+  the server's Postgres and S3/MinIO store can take the heavy tools off the server box. A worker
+  names itself (`PDM_WORKER_NAME`) and claims the job kinds it lists (`PDM_WORKER_KINDS`; unset
+  claims every kind, as before): disjoint lists route each kind to one side, overlapping lists
+  share the load, and a kind no online worker lists stays queued instead of falling back silently.
+  Migration 0070 adds the `workers` registry — every worker beats into it — and the
+  System panel's new Workers card (host admins) shows each worker's name, kinds, build, host,
+  online state and running job count. The panel's task limit is per worker, so a remote worker
+  adds capacity instead of eating the server box's slots, and the jobs of a worker that stops
+  beating go back to the queue after a minute instead of holding slots forever. The tool routing
+  is documented in `docs/remote-workers.md`
+  (Dutchman → `cad.solidcraft`, `onshape.import`; the SolidCraft CAD CLI → analysis, previews,
+  model export, conversion and flat patterns; nesting → `laser.nest`; CamCraft jobs already run on
+  the desktop agents' pools; the ArtCraft and SolidCraft web editors run in the browser). Leases,
+  cancel, progress, retries and the audit trail work unchanged.
 - **Vault folder tree: design and pilot** (issue #84). The folder-backed vault makes the mounted
   directory tree authoritative: projects, folders and items are directories; an item is a folder
   holding a schema-versioned `item.toml` (stable id, part number, properties, tooling, links);
@@ -221,6 +257,16 @@ Foundry PDM server. Dates are UTC.
   runtime, and give up after 30 s on a folder that does not answer, leaving the stored report
   and any write block in place. The same checks run before a deployment with
   `pdm-cli vault-check [FOLDER] [--json]`. The probes clean up after themselves.
+- **First-run setup in the browser.** A fresh server (no accounts yet) opens a setup page at `/`
+  instead of sign-in: organization name, the first admin's name, email and password, and an
+  optional first project — no command line. `Finish setup` makes the organization, the admin (who
+  is also the server's first host admin) and the project in one transaction, signs the new admin
+  straight in, and closes the page for good: once any account exists, `GET /setup/status` says the
+  setup is not needed and `POST /setup` answers `409`. A one-time setup code, printed in the server
+  log at every start while the server has no accounts, guards the page (`PDM_SETUP_CODE=off` opens
+  it without a code); the code is spent with the setup. The same job on the command line stays
+  available (`pdm-cli create-org` / `create-user`). README and the Docker server guide describe
+  the browser path first.
 - **Quick preview in the vault browser.** An item's right-click and ⋮ menus (Items, Search and
   the project explorer) gain a **Preview** entry: it opens the stored file in a dialog without
   leaving the list. Images pan and zoom, PDFs open in the browser's viewer, DXFs draw in CADCraft

@@ -143,13 +143,39 @@ pub fn parse_release(body: &[u8]) -> Result<Release, Error> {
 
 /// The URL a release check asks.
 pub fn latest_api_url(base: &str) -> String {
-    format!("{base}/api/v1/repos/{}/releases/latest", repo())
+    latest_api_url_for(base, &repo())
+}
+
+fn latest_api_url_for(base: &str, repo: &str) -> String {
+    format!("{base}/api/v1/repos/{repo}/releases/latest")
 }
 
 /// The release history page (what the web "Update" row links to).
 pub fn releases_page_url() -> String {
-    let full = base_url();
-    format!("{full}/{}/releases", repo())
+    releases_page_url_for(&repo())
+}
+
+pub fn releases_page_url_for(repo: &str) -> String {
+    format!("{}/{repo}/releases", base_url())
+}
+
+/// Accept a repository slug or a link on the configured Gitea server.
+pub fn parse_repo_input<'a>(input: &'a str, base: &str) -> Option<&'a str> {
+    let input = input.trim().trim_end_matches('/');
+    let prefix = format!("{}/", base.trim_end_matches('/'));
+    let path = match input.strip_prefix(&prefix) {
+        Some(path) => path.strip_suffix("/releases").unwrap_or(path),
+        None => input,
+    };
+    let (owner, name) = path.split_once('/')?;
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 100
+            && part != "."
+            && part != ".."
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    (valid(owner) && valid(name)).then_some(path)
 }
 
 /// Repository path on the configured Gitea server.
@@ -184,8 +210,12 @@ pub fn check_disabled() -> bool {
 
 /// Fetch the latest release. `base` without trailing slash; `token` = bearer value.
 pub async fn fetch_latest(base: &str, token: Option<&str>) -> Result<Release, Error> {
+    fetch_latest_for(base, &repo(), token).await
+}
+
+async fn fetch_latest_for(base: &str, repo: &str, token: Option<&str>) -> Result<Release, Error> {
     let client = reqwest::Client::new();
-    let url = latest_api_url(base.trim_end_matches('/'));
+    let url = latest_api_url_for(base.trim_end_matches('/'), repo);
     let mut req = client.get(&url).timeout(REQUEST_TIMEOUT);
     if let Some(t) = token.filter(|t| !t.is_empty()) {
         req = req.bearer_auth(t);
@@ -480,6 +510,8 @@ pub fn extract_cli(bytes: &[u8], dest: &Path) -> Result<std::path::PathBuf, Erro
 /// data dir (one JSON line: when, what it found).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Marker {
+    #[serde(default)]
+    pub source: String,
     pub ts: u64,
     pub latest: Option<String>,
     pub available: bool,
@@ -509,19 +541,24 @@ pub fn check_due(marker: Option<&Marker>) -> bool {
     now.saturating_sub(m.ts) >= CHECK_INTERVAL.as_secs()
 }
 
-/// The server's boot-time check: at most once every 24 h, in the background,
-/// silent on failure. Refreshes [`UpdateState`] and, when a newer release
-/// exists, logs it.
+/// Refresh the server's update status. Boot can reuse a recent marker for
+/// the same source. A settings change passes no marker to check immediately.
 pub async fn boot_check(
     state: Arc<tokio::sync::RwLock<UpdateState>>,
     marker: Option<&Path>,
     current: &str,
 ) {
+    let repo = state.read().await.effective_repo();
+    let base = base_url();
+    let source = latest_api_url_for(&base, &repo);
     if let Some(path) = marker
-        && let Some(m) = read_marker(path).filter(|m| !check_due(Some(m)))
+        && let Some(m) = read_marker(path).filter(|m| m.source == source && !check_due(Some(m)))
     {
         if m.latest.is_some() {
             let mut s = state.write().await;
+            if s.effective_repo() != repo {
+                return;
+            }
             s.latest = m.latest.clone();
             s.update_available =
                 m.available && is_newer(m.latest.as_deref().unwrap_or_default(), current);
@@ -533,17 +570,18 @@ pub async fn boot_check(
         tracing::debug!("release check skipped: PDM_UPDATE_TOKEN not set");
         return;
     };
-    let base = base_url();
-    match fetch_latest(&base, Some(&tok)).await {
+    match fetch_latest_for(&base, &repo, Some(&tok)).await {
         Ok(rel) => {
             let available = is_newer(&rel.tag_name, current);
-            {
-                let mut s = state.write().await;
-                s.latest = Some(rel.tag_name.clone());
-                s.update_available = available;
+            let mut s = state.write().await;
+            if s.effective_repo() != repo {
+                return;
             }
+            s.latest = Some(rel.tag_name.clone());
+            s.update_available = available;
             if let Some(path) = marker {
                 let m = Marker {
+                    source,
                     ts: SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_secs())
@@ -555,6 +593,7 @@ pub async fn boot_check(
                     tracing::debug!(%e, "could not write the update-check marker");
                 }
             }
+            drop(s);
             if available {
                 tracing::info!(
                     latest = %rel.tag_name,
@@ -2098,15 +2137,44 @@ pub async fn boot_craft_update_for(app: &str, dest: &Path, repo: &str, version: 
 /// The release-check result the server exposes on `/version` and `/system-info`.
 #[derive(Debug, Clone, Default)]
 pub struct UpdateState {
+    pub repo_override: Option<String>,
     /// The newest published release tag (`None` = not checked yet / no releases).
     pub latest: Option<String>,
     /// Whether that release is newer than this build.
     pub update_available: bool,
 }
 
+impl UpdateState {
+    pub fn effective_repo(&self) -> String {
+        self.repo_override.clone().unwrap_or_else(repo)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_input_is_scoped_to_the_configured_forge() {
+        let base = "https://git.example/forge";
+        for input in [
+            " team/pdm-next ",
+            "https://git.example/forge/team/pdm-next",
+            "https://git.example/forge/team/pdm-next/releases/",
+        ] {
+            assert_eq!(parse_repo_input(input, base), Some("team/pdm-next"));
+        }
+        for input in [
+            "https://other.example/forge/team/pdm-next",
+            "https://git.example/team/pdm-next",
+            "team/..",
+            "team/%2e%2e",
+            "team/pdm-next?ref=main",
+            "team/pdm-next/releases",
+        ] {
+            assert_eq!(parse_repo_input(input, base), None, "{input}");
+        }
+    }
 
     // ── version compare ─────────────────────────────────────────────────
 
@@ -2377,6 +2445,7 @@ mod tests {
         write_marker(
             &p,
             &Marker {
+                source: String::new(),
                 ts: now,
                 latest: Some("V.01-35".into()),
                 available: true,

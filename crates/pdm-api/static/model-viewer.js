@@ -431,10 +431,13 @@ function uniforms(gl, prog, names) {
 }
 
 // mount(container, opts) → { dispose, load, fit, dims } | null (no WebGL).
-// opts: { text, onStatus(msg), onDims(dims), onMeasures(list) }.
+// opts: { text, onStatus(msg), onDims(dims), onMeasures(list), fmtLen(mm) }.
+// fmtLen formats a millimetre length for the overlay labels (the portal passes
+// its Settings › Units formatter); without it the labels read millimetres.
 function mount(container, opts) {
   opts = opts || {};
   const status = opts.onStatus || (() => {});
+  const fmtLabel = (mm) => (typeof opts.fmtLen === "function" ? opts.fmtLen(mm) : fmtDim(mm) + " mm");
   const canvas = document.createElement("canvas");
   canvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none";
   canvas.tabIndex = 0;
@@ -846,7 +849,7 @@ function mount(container, opts) {
       const p = projectPoint(edgeMids[i], projView, screen);
       if (!p) { el.style.display = "none"; continue; }
       el.style.display = "";
-      el.textContent = fmtDim(b.extents[i]) + " mm";
+      el.textContent = fmtLabel(b.extents[i]);
       el.style.transform = "translate(" + (p[0] - 26) + "px," + (p[1] - 10) + "px)";
     }
     // Keep the measurement labels in step with the list (one per measurement).
@@ -859,7 +862,7 @@ function mount(container, opts) {
       const p = projectPoint(mid, projView, screen);
       if (!p) { el.style.display = "none"; continue; }
       el.style.display = "";
-      el.textContent = fmtDim(m.dist) + " mm";
+      el.textContent = fmtLabel(m.dist);
       el.style.transform = "translate(" + (p[0] - 26) + "px," + (p[1] - 24) + "px)";
     }
   }

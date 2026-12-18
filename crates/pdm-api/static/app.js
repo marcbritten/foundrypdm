@@ -106,6 +106,99 @@ async function api(method, path, body, rawBody, retried){
   }
   return data;
 }
+// ── Units (Settings › Units) ─────────────────────────────────────────────
+// Lengths are stored in millimetres; these settings choose the unit the portal
+// displays and the unit flat-pattern DXF exports are written in. The org
+// defaults and this member's overrides come from the server (GET
+// /settings/units) and are kept in localStorage so the next page load starts
+// with them. The nest panel's own selector and the org's nest defaults still
+// override the nesting unit per job. The views read the units through the
+// guarded helpers below (displayUnit, unitsPrecision), so a view sliced into a
+// test sandbox without UNITS keeps its built-in defaults.
+const UNITS_DEFAULT_ORG = { display: "mm", export: "mm", nest: "in", precision: { mm: 2, in: 3 } };
+// The effective units: the member's overrides where set, the org defaults otherwise.
+let UNITS = {
+  org: UNITS_DEFAULT_ORG,
+  user: { display: null, export: null },
+  display: "mm", export: "mm", nest: "in", precision: { mm: 2, in: 3 },
+};
+function unitsState(){ return (typeof UNITS !== "undefined" && UNITS) ? UNITS : null; }
+// The unit lengths are displayed in, until the settings say otherwise.
+function displayUnit(){ const s = unitsState(); return (s && s.display) || "mm"; }
+// Decimal places for one unit, from the precision setting (default mm 2, in 3).
+function unitsPrecision(unit){
+  const s = unitsState();
+  const n = s && s.precision ? (unit === "in" ? s.precision.in : s.precision.mm) : null;
+  return (typeof n === "number" && n >= 0 && n <= 6) ? Math.round(n) : (unit === "in" ? 3 : 2);
+}
+// Apply a server answer { org, user } (or the localStorage cache): the effective
+// units are recomputed from it.
+function unitsApply(d){
+  const org = Object.assign({}, UNITS_DEFAULT_ORG, (d && d.org) || {});
+  if (!org.precision || typeof org.precision !== "object") org.precision = { mm: 2, in: 3 };
+  const user = Object.assign({ display: null, export: null }, (d && d.user) || {});
+  UNITS = {
+    org, user,
+    display: user.display || org.display || "mm",
+    export: user.export || org.export || "mm",
+    nest: org.nest || "in",
+    precision: org.precision,
+  };
+  return UNITS;
+}
+function unitsCacheRead(){
+  try {
+    const v = JSON.parse(localStorage.getItem("pdm_units"));
+    return v && v.org ? v : null;
+  } catch (e){ return null; }
+}
+// Keep a server answer { org, user } (a save's response, or the fetch's) as the
+// current units, for this page and the next load.
+function unitsRemember(d){
+  unitsApply(d);
+  try {
+    localStorage.setItem("pdm_units", JSON.stringify({ org: (d && d.org) || null, user: (d && d.user) || null }));
+  } catch (e){}
+}
+// Fetch the org defaults and this member's overrides, keep them for the next
+// page load and apply them now. A failed fetch leaves the cached value (or the
+// built-in defaults) in place.
+async function refreshUnits(){
+  try {
+    unitsRemember(await api("GET", "/settings/units"));
+  } catch (e){
+    const c = unitsCacheRead();
+    if (c) unitsApply(c);
+  }
+}
+// The cached units, applied before the first render.
+(function(){ const c = unitsCacheRead(); if (c) unitsApply(c); })();
+
+// The number part of a stored millimetre length in the display unit (or `unit`
+// when given), without the unit suffix: for "W × L × H unit" rows.
+function lenNum(mm, unit){
+  const u = (unit === "in" || unit === "mm") ? unit : displayUnit();
+  const n = Number(mm) / (u === "in" ? 25.4 : 1);
+  if (!isFinite(n)) return "—";
+  return String(+n.toFixed(unitsPrecision(u)));
+}
+// A stored volume in mm³, in the display unit's cubic unit (mm³ or in³).
+function fmtVol(mm3){
+  const n = Number(mm3);
+  if (!isFinite(n)) return "—";
+  if (displayUnit() === "in") return fmtNum(n / 16387.064) + " in³";
+  return fmtNum(n) + " mm³";
+}
+// A measured mass: grams and kilograms stay as measured in millimetre display;
+// inch display reads pounds. An unknown unit is shown as it came.
+function fmtMass(v, unit){
+  const n = Number(v);
+  if (!isFinite(n)) return "—";
+  if (displayUnit() === "in" && (unit === "g" || unit === "kg")){
+    return fmtNum((unit === "kg" ? n * 1000 : n) / 453.59237) + " lb";
+  }
+  return fmtNum(n) + (unit ? " " + unit : "");
+}
 function apiErrorText(status, data){
   let detail = "", code = "", reason = "";
   if (data && typeof data === "object" && data.error){
@@ -1124,6 +1217,63 @@ async function signin(){
   } catch(e){ authBusy(false); toast("Sign in failed: " + e.message, "err"); }
 }
 
+// ── first-run setup ───────────────────────────────────────────────────────
+// A server with no accounts yet shows a setup page instead of sign-in (card:64): it makes the
+// organization, the first admin (you) and an optional first project, then signs you in. Once
+// an account exists the server closes it — GET /setup/status says so — and this never shows.
+async function setupStatusCheck(){
+  try { return await api("GET", "/setup/status"); }
+  catch(e){ return null; }
+}
+
+function showSetupView(d){
+  $("login-view").classList.add("hidden");
+  $("setup-view").classList.remove("hidden");
+  const min = (d && d.password_min_length) || 4;
+  $("setup_password_label").textContent = "Password (at least " + min + " characters)";
+  $("setup_code_f").hidden = !(d && d.code_required);
+  $("setup_org").focus();
+}
+
+function setupShowError(msg){
+  const b = $("setup-msg");
+  b.textContent = msg;
+  b.hidden = false;
+}
+
+async function setupSubmit(){
+  const body = {
+    org: $("setup_org").value.trim(),
+    name: $("setup_name").value.trim(),
+    email: $("setup_email").value.trim(),
+    password: $("setup_password").value,
+    project: $("setup_project").value.trim() || null,
+  };
+  if (!$("setup_code_f").hidden) body.code = $("setup_code").value.trim();
+  if (!body.org || !body.name || !body.email || !body.password){
+    setupShowError("Please fill in every field.");
+    return;
+  }
+  const btn = $("setup-go");
+  btn.disabled = true;
+  try {
+    const d = await api("POST", "/setup", body);
+    TOKEN = d.token;
+    localStorage.setItem("pdm_token", TOKEN);
+    ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", password_min_length: d.password_min_length };
+    enterWorkspace();
+  } catch(e){
+    btn.disabled = false;
+    if (e.status === 409){
+      // Someone else finished the setup first (another browser, or the CLI): back to sign-in.
+      toast("This server is already set up. Opening the sign-in page…", "err", 6000);
+      setTimeout(() => location.reload(), 1500);
+      return;
+    }
+    setupShowError(e.message);
+  }
+}
+
 // Desktop app sign-in. A desktop app opens /?device=CODE. Once the user is signed in, the portal
 // shows the app's name and code, and the user approves or refuses. Nothing is approved on load.
 function deviceSignInFromAddress(){
@@ -1394,11 +1544,15 @@ async function enterWorkspace(){
   document.querySelectorAll(".sb-admin").forEach(a => a.hidden = !(u && u.role === "admin"));
   refreshOrgFont();
   loadTools();
+  // The units the views format lengths with; awaited before the first render so
+  // the first view already reads them (the cached units cover a failed fetch).
+  const unitsReady = refreshUnits();
   try {
     const d = await api("GET", "/version");
     const parts = [d.version ? "v" + d.version : null, d.build, d.commit].filter(Boolean);
     if (parts.length) $("buildinfo").textContent = parts.join(" · ");
   } catch(e){}
+  await unitsReady;
   loadOrgBranding();
   loadNavMenu();
   syncNav();
@@ -2376,6 +2530,7 @@ function feedIcon(action){
     "release_endpoint.created":"ic-settings", "release_endpoint.updated":"ic-settings",
     "release_endpoint.deleted":"ic-settings", "release_endpoint.secret_changed":"ic-settings",
     "release_endpoint.tested":"ic-settings", "release_delivery.retried":"ic-settings",
+    "setup.complete":"ic-settings",
     "item.created":"ic-plus", "item.updated":"ic-plus", "item.archived":"ic-warning",
     "item.unarchived":"ic-warning", "item.deleted":"ic-warning",
     "item.property_set":"ic-plus", "item.property_deleted":"ic-warning",
@@ -2425,6 +2580,7 @@ const EVENT_LABELS = {
   "onshape.send":"sent {t} from Onshape",
   "user.created":"added user {t}", "user.invited":"invited {t}", "user.updated":"updated user {t}",
   "user.login":"signed in", "user.password_changed":"changed their password",
+  "setup.complete":"set up this server",
   "user.password_set":"set a new password for {t}",
   "user.password_link_made":"made a password link for {t}", "user.password_set_by_link":"chose a password with a link",
   "user.sign_in_cleared":"unlocked the sign-in of {t}",
@@ -2453,6 +2609,7 @@ const EVENT_LABELS = {
   "org.branding_updated":"changed the branding colors", "org.branding_reset":"reset the branding",
   "org.branding_logo_set":"uploaded a new logo", "org.branding_logo_cleared":"removed the logo",
   "org.reading_font_updated":"changed the organization's default font",
+  "org.units_updated":"changed the organization's default units",
   // Server-wide settings a host admin changes (System › System).
   "host.tool_setting_updated":"changed the install settings of a bundled tool",
   "host.tool_files_removed":"removed the installed files of a bundled tool",
@@ -2733,7 +2890,7 @@ function smBadge(it){
   if (!it.sheet_metal) return "";
   const tip = ["Sheet metal part"];
   if (it.sheet_metal_material) tip.push(it.sheet_metal_material);
-  if (it.sheet_metal_thickness_mm != null) tip.push(it.sheet_metal_thickness_mm + " mm");
+  if (it.sheet_metal_thickness_mm != null) tip.push(fmtLen(it.sheet_metal_thickness_mm));
   if (it.sheet_metal_flat_pattern) tip.push("flat pattern available");
   else tip.push("no flat pattern attached yet");
   return "<span class='badge sm' title='" + esc(tip.join(" · ")) + "'>SM" +
@@ -3541,7 +3698,9 @@ async function openPackageDialog(ids, opts){
 function ncDefaultState(){
   return {
     cands: [], lines: [], active: false, tab: "sheets", selPart: 0, selSheet: 0,
-    units: "in",
+    // The org's nesting default (Settings › Units) starts the panel; the org's
+    // nest defaults and the panel's own selector override it per job.
+    units: (typeof UNITS !== "undefined" && UNITS && UNITS.nest) || "in",
     // Sheet-size definitions, in the current unit; the worker works through
     // them in order. quantity null = as many as needed.
     sheets: [ { width: 48, length: 96, asNeeded: true, quantity: 1 } ],
@@ -3774,8 +3933,13 @@ function lenText(v, unit){
   return String(+n.toFixed(unit === "in" ? 3 : 2));
 }
 // A stored millimetre length in the reader's unit ("mm" or "in"), with the unit.
+// Without `unit` it reads in the display unit from Settings › Units. This is the
+// portal's one length formatter: every length view goes through it.
 function fmtLen(mm, unit){
-  return lenText(unit === "in" ? Number(mm) / 25.4 : Number(mm), unit) + " " + (unit === "in" ? "in" : "mm");
+  const u = (unit === "in" || unit === "mm") ? unit : displayUnit();
+  const n = Number(mm) / (u === "in" ? 25.4 : 1);
+  if (!isFinite(n)) return "—";
+  return String(+n.toFixed(unitsPrecision(u))) + " " + u;
 }
 // "W × L unit" for two stored millimetre lengths.
 function fmtSize(wMm, lMm, unit){
@@ -4502,7 +4666,9 @@ function editNestAsNew(n, parts){
     });
     return l;
   });
-  if (smDisp() === "in") ncConvertUnits("in");
+  // The run's values are stored in millimetres; the panel opens in the org's
+  // nesting default unit (Settings › Units), like a fresh panel.
+  if ((typeof UNITS !== "undefined" && UNITS && UNITS.nest) === "in") ncConvertUnits("in");
   NC.active = true; NC.tab = "sheets"; NC.selPart = 0;
   go("laser-nests");
 }
@@ -6786,7 +6952,13 @@ async function itemsById(ids){
 // ── sheet-metal standards library (MFG reference data) ──────────────────
 function smNum(x){ const n = Number(x); return (x === "" || isNaN(n)) ? "—" : n; }
 function smUnit(){ return localStorage.getItem("pdm_sm_unit") === "saes" ? "saes" : "metric"; }
-function smDisp(){ return localStorage.getItem("pdm_display_unit") === "in" ? "in" : "mm"; }
+// The sheet-metal view's own Display control wins when it has been used; until
+// then the lengths read in the organization's display unit (Settings › Units).
+function smDisp(){
+  const v = localStorage.getItem("pdm_display_unit");
+  if (v === "in" || v === "mm") return v;
+  return displayUnit();
+}
 function smLen(x, disp){
   if (disp === "in"){
     const i = Number(x) / 25.4;
@@ -8024,6 +8196,12 @@ function vaultCheckDetails(rep){
     "</div>";
 }
 
+
+// A short "how long ago" for timestamps already subtracted from now, in seconds.
+function fmtAgo(sec){
+  if (sec == null || !isFinite(sec) || sec < 0) return "—";
+  return fmtUptime(sec);
+}
 function viewSystem(v){
   v.innerHTML =
     "<div class='head'><h2>System</h2>" +
@@ -8113,7 +8291,8 @@ function viewSystem(v){
           "<button id='" + key + "-remove-btn'" + hostDis + ">Remove installed files</button></div>";
       };
       const pdm = d.pdm || {}, cli = d.solidcraft_cli || {}, pg = d.postgres || {},
-            st = d.storage || {}, c = d.counts || {}, gpu = d.gpu || {};
+            st = d.storage || {}, c = d.counts || {}, gpu = d.gpu || {},
+            workers = Array.isArray(d.workers) ? d.workers : [];
       const survey = gpu.survey || {};
       const chosen = survey.chosen || {};
       const lands = survey.lands_on || survey.renderer || chosen.name || null;
@@ -8130,7 +8309,8 @@ function viewSystem(v){
           // The PDM's own release host (private): host admins only, so the row appears for them only.
           (pdm.releases_url
             ? "<tr><td class='dim'>Repository</td><td class='mono'><a href='" + esc(pdm.releases_url) +
-              "' target='_blank' rel='noopener'>" + esc(pdm.releases_url) + "</a></td></tr>"
+              "' target='_blank' rel='noopener'>" + esc(pdm.releases_url) + "</a>" +
+              (host ? " <button id='pdm-repo-edit'>Change repository</button>" : "") + "</td></tr>"
             : "") +
           "<tr><td class='dim'>Update</td><td class='mono'>" +
             (pdm.update_available
@@ -8224,6 +8404,35 @@ function viewSystem(v){
           "</table>" +
           (host ? "" : hostSeeNote("which hardware the renderer uses")) +
           (gpu.error ? "<p class='dim errtext'>" + esc(gpu.error) + "</p>" : "") + "</div>" +
+        // Workers (issue #135): who claims the job queue — a worker on another
+        // server or container registers itself here. Host admins only.
+        "<div class='card'><h2 class='sec'>Workers</h2>" +
+          (host
+            ? (workers.length
+                ? "<table>" + workers.map(w => {
+                    const ago = w.last_seen
+                      ? fmtAgo((Date.now() - Date.parse(w.last_seen)) / 1000)
+                      : "—";
+                    const kinds = Array.isArray(w.kinds) && w.kinds.length
+                      ? w.kinds.join(", ")
+                      : "every job kind";
+                    return "<tr><td class='dim'>" + esc(String(w.name || "?")) +
+                      (w.online === false ? " <span class='dim'>(last beat " + esc(ago) + ")</span>" : "") +
+                      "</td><td class='mono'>" +
+                      (w.online === false ? "<span class='dim'>offline</span>" : "<span style='color:var(--ok)'>online</span>") +
+                      " · " + esc(kinds) +
+                      " · " + (w.running || 0) + " running" +
+                      (w.build ? " · " + esc(String(w.build)) : "") +
+                      (w.host ? " · " + esc(String(w.host)) : "") +
+                      "</td></tr>";
+                  }).join("") + "</table>"
+                : "<p class='dim'>No worker has checked in yet.</p>")
+            : hostSeeNote("which workers claim jobs and where they run")) +
+          "<p class='dim'>Background jobs run on workers. A worker on another server or " +
+          "container checks in here (PDM_WORKER_NAME) and can take chosen job kinds " +
+          "(PDM_WORKER_KINDS), so heavy work such as Dutchman conversions runs away from the " +
+          "server — see docs/remote-workers.md.</p>" +
+          "</div>" +
         "<div class='card'><h2 class='sec'>Infrastructure</h2>" +
           (host
             ? "<table>" +
@@ -8248,6 +8457,18 @@ function viewSystem(v){
           (host ? "" : hostSeeNote("the server-wide counts")) + "</div>" +
         "</div>";
       $("sys-refresh").onclick = load;
+      if (host && pdm.releases_url) $("pdm-repo-edit").onclick = async () => {
+        const saved = await openModal("PDM release repository", [
+          { id:"repo", label:"Owner/repo or repository URL on this Gitea server",
+            value:pdm.repo_override || "", placeholder:pdm.default_repo }
+        ], { label:"Save repository", busyLabel:"Saving…",
+          onSubmit: fields => api("PUT", "/settings/pdm-release-repo", { repo:fields.repo })
+        }, "<p class='dim'>Applies to the whole server. Leave blank to use the deployment default.</p>");
+        if (saved) {
+          toast("PDM release repository saved", "ok");
+          load();
+        }
+      };
       const vchk = $("vault-check");
       if (vchk) vchk.onclick = async () => {
         vchk.disabled = true; vchk.textContent = "Checking…";
@@ -8769,7 +8990,7 @@ function nestBlankHint(key, unit){
 
 async function viewSettings(v){
   const canEdit = isRole("admin");
-  const [d, gp, mail, osh, proj, preview, nestDef, taskLim] = await Promise.all([
+  const [d, gp, mail, osh, proj, preview, nestDef, taskLim, unitsD] = await Promise.all([
     api("GET", "/settings/part-number-prefixes").catch(() => ({ prefixes: [] })),
     api("GET", "/settings/gpu-policy").catch(() => ({ gpu_policy: "auto" })),
     mailSettingsRead().catch(() => ({})),
@@ -8777,13 +8998,25 @@ async function viewSettings(v){
     api("GET", "/projects").catch(() => ({ projects: [] })),
     api("GET", "/settings/preview-style").catch(() => ({preview_style:"transparent"})),
     api("GET", "/settings/nest-defaults").catch(() => ({ defaults: null })),
-    api("GET", "/settings/worker-limits").catch(() => ({ max_tasks: null, cpu_cores: null, cpu_count: null }))
+    api("GET", "/settings/worker-limits").catch(() => ({ max_tasks: null, cpu_cores: null, cpu_count: null })),
+    api("GET", "/settings/units").catch(() => null)
   ]);
   const nd = nestDef.defaults || {};
   const prefixes = d.prefixes || [];
   const gpuPolicy = gp.gpu_policy || "auto";
   const ro = { canEdit };
   const ndUnits = nd.units === "mm" ? "mm" : "in";
+  // Units (Settings › Units): the org defaults and this member's overrides. A
+  // failed fetch falls back to what the portal already has (the cached units).
+  const uState = (typeof UNITS !== "undefined" && UNITS) ? UNITS : null;
+  const uOrg = (unitsD && unitsD.org) || (uState && uState.org)
+    || { display: "mm", export: "mm", nest: "in", precision: { mm: 2, in: 3 } };
+  const uUser = (unitsD && unitsD.user) || (uState && uState.user)
+    || { display: null, export: null };
+  const uPrecision = uOrg.precision || { mm: 2, in: 3 };
+  const UNIT_OPTS = [["mm", "Millimetres (mm)"], ["in", "Inches (in)"]];
+  const MY_DISPLAY_OPTS = [["", "Use organization default (" + uOrg.display + ")"]].concat(UNIT_OPTS);
+  const MY_EXPORT_OPTS = [["", "Use organization default (" + uOrg.export + ")"]].concat(UNIT_OPTS);
   v.innerHTML =
     "<div class='head'><h2>Settings</h2>" +
     "<span class='dim muted'>organization settings · shared by the web workspace and the desktop app</span>" +
@@ -8791,6 +9024,32 @@ async function viewSettings(v){
     "<h2 class='sec'>Appearance</h2>" +
     "<div class='card'><p class='dim'>Colour theme for this browser. Stored locally.</p>" +
     themePickerHTML() + fontPickerHTML() + "</div>" +
+    "<h2 class='sec'>Units</h2>" +
+    "<div class='card' data-section='units'><p class='dim'>Lengths are stored in millimetres; these settings choose the unit the portal shows and the unit exports write. " +
+    "They apply to the 3D preview's labels, the dimensions panel, Measure, sheet-metal thicknesses and item tooltips. " +
+    "Flat-pattern DXF downloads, the multi-item DXF export and production packages are rescaled into the export unit " +
+    "(the file's $INSUNITS header follows it). STEP and PDF exports keep the units their CAD tool wrote.</p>" +
+    "<div class='grid2'>" +
+      setSelect("u-display", "Display units", UNIT_OPTS, uOrg.display,
+        Object.assign({ hint:"Default: Millimetres." }, ro)) +
+      setSelect("u-export", "Export / DXF units", UNIT_OPTS, uOrg.export,
+        Object.assign({ hint:"Default: Millimetres." }, ro)) +
+      setSelect("u-nest", "Nesting default", UNIT_OPTS, uOrg.nest,
+        Object.assign({ hint:"A fresh nest panel starts in this unit. The Nesting defaults form's own unit and the panel's selector still override it per job. Default: Inches." }, ro)) +
+      setInput("u-prec-mm", "Decimal places (mm)", uPrecision.mm,
+        Object.assign({ inputmode:"numeric", hint:"0 to 6. Default: 2 (0.01 mm)." }, ro)) +
+      setInput("u-prec-in", "Decimal places (in)", uPrecision.in,
+        Object.assign({ inputmode:"numeric", hint:"0 to 6. Default: 3 (0.001 in)." }, ro)) +
+    "</div>" +
+    (canEdit ? "<div class='row' style='margin-top:10px'><button id='u-save'>Save units</button>" + unsavedHTML() + "</div>" : "") +
+    "</div>" +
+    "<div class='card' data-section='units-me'><p class='dim'>Your own units, for yourself only. Clearing an override follows the organization again.</p>" +
+    "<div class='grid2'>" +
+      setSelect("u-my-display", "Display units", MY_DISPLAY_OPTS, uUser.display || "", {}) +
+      setSelect("u-my-export", "Export / DXF units", MY_EXPORT_OPTS, uUser.export || "", {}) +
+    "</div>" +
+    "<div class='row' style='margin-top:10px'><button id='u-my-save'>Save my unit preferences</button></div>" +
+    "</div>" +
     "<h2 class='sec'>Preview renderer</h2>" +
     "<div class='card'><p class='dim'>Transparent product renders use the CPU product-image renderer, with no grid or axes. " +
     "Viewport snapshots retain the original background and use the GPU policy below. Regenerate an existing preview to apply a new style.</p>" +
@@ -8802,12 +9061,12 @@ async function viewSettings(v){
     gpuPickerHTML(gpuPolicy, isHostAdmin()) + hostOnlyNote() + "</div>" +
     "<h2 class='sec'>Background tasks</h2>" +
     "<div class='card' data-section='tasks'><p class='dim'>Nests, previews, conversions and imports run in the background. " +
-    "Only this many run at once; the rest wait in the queue, in the order they were added. " +
+    "Each worker runs only this many at once; the rest wait in the queue, in the order they were added. " +
     "Each running task is asked to use at most this many CPU cores.</p>" +
     "<div class='grid2'>" +
       setInput("task-max", "Tasks at once", taskLim.max_tasks == null ? "" : taskLim.max_tasks,
         Object.assign({ inputmode:"numeric", placeholder:"2",
-          hint:"From 1 to 64. Blank saves 2. Until you save, the worker uses PDM_WORKER_CONCURRENCY (built-in 2)." },
+          hint:"From 1 to 64, per worker. Blank saves 2. Until you save, each worker uses PDM_WORKER_CONCURRENCY (built-in 2)." },
           { canEdit: isHostAdmin() })) +
       setInput("task-cores", "CPU cores per task", taskLim.cpu_cores == null ? "" : taskLim.cpu_cores,
         Object.assign({ inputmode:"numeric", placeholder:"0",
@@ -8888,6 +9147,34 @@ async function viewSettings(v){
   if ($("preview-style-save")) $("preview-style-save").onclick = () =>
     saveSection($("preview-style-save"), "Saving…", "Preview style",
       () => api("PUT", "/settings/preview-style", { preview_style: $("preview-style").value }));
+  const uSave = $("u-save");
+  if (uSave) uSave.onclick = () => {
+    // Decimal places: whole numbers 0 to 6; a blank or bad value is flagged.
+    const places = id => {
+      const raw = $(id).value.trim();
+      const n = Number(raw);
+      if (raw === "" || !Number.isInteger(n) || n < 0 || n > 6){
+        fieldProblem(id, "Enter a whole number from 0 to 6.");
+        $(id).focus();
+        return null;
+      }
+      return n;
+    };
+    const precMm = places("u-prec-mm"), precIn = places("u-prec-in");
+    if (precMm === null || precIn === null) return;
+    return saveSection(uSave, "Saving…", "Units", () => api("PUT", "/settings/units", {
+      display: $("u-display").value,
+      export: $("u-export").value,
+      nest: $("u-nest").value,
+      precision: { mm: precMm, in: precIn },
+    })).then(saved => { if (saved) unitsRemember(saved); });
+  };
+  const uMySave = $("u-my-save");
+  if (uMySave) uMySave.onclick = () =>
+    saveSection(uMySave, "Saving…", "My unit preferences", () => api("PUT", "/me/units", {
+      display: $("u-my-display").value || null,
+      export: $("u-my-export").value || null,
+    })).then(saved => { if (saved) unitsRemember(saved); });
   if ($("task-lim-save")) $("task-lim-save").onclick = () => {
     const maxRaw = $("task-max").value.trim();
     const coresRaw = $("task-cores").value.trim();
@@ -11614,13 +11901,6 @@ const MODEL_EXPORT_EXTS = [
 function modelExportable(vv, d){
   return MODEL_EXPORT_EXTS.includes(extOf(sourceFilename(vv, d) || (d.file && d.file.filename) || ""));
 }
-// A dimension in millimetres, trimmed like the viewer's own labels.
-function fmtMM(v){
-  if (!Number.isFinite(v)) return "?";
-  const a = Math.abs(v);
-  const s = a >= 100 ? v.toFixed(0) : a >= 10 ? v.toFixed(1) : v.toFixed(2);
-  return s.includes(".") ? s.replace(/0+$/, "").replace(/\.$/, "") : s;
-}
 // A measured quantity (volume, mass): grouped thousands, sensible decimals.
 function fmtNum(v){
   if (!Number.isFinite(v)) return "?";
@@ -11649,18 +11929,21 @@ function measurementFacts(m){
 }
 // The dimensions panel: the mesh's bounding box and triangle count (from the
 // viewer), then whatever design.analyze measured (volume, mass, body count).
+// Lengths, volume and mass read in the display unit from Settings › Units; the
+// viewer's own labels go through the same fmtLen.
 function renderDimsPanel(box, vv, d, dims){
   if (!box) return;
   const rows = [];
   if (dims && Array.isArray(dims.extents)){
     const e = dims.extents;
-    rows.push(["Bounding box (X × Y × Z)", fmtMM(e[0]) + " × " + fmtMM(e[1]) + " × " + fmtMM(e[2]) + " mm"]);
+    rows.push(["Bounding box (X × Y × Z)", lenNum(e[0]) + " × " + lenNum(e[1]) + " × " +
+      lenNum(e[2]) + " " + displayUnit()]);
     if (dims.triangles != null) rows.push(["Mesh", fmtNum(dims.triangles) + " triangles"]);
   }
   const facts = measurementFacts(vv && vv.measurements);
   if (facts){
-    if (facts.vol !== null) rows.push(["Volume", fmtNum(facts.vol) + " mm³"]);
-    if (facts.mass) rows.push(["Mass", fmtNum(facts.mass.v) + (facts.mass.u ? " " + facts.mass.u : "")]);
+    if (facts.vol !== null) rows.push(["Volume", fmtVol(facts.vol)]);
+    if (facts.mass) rows.push(["Mass", fmtMass(facts.mass.v, facts.mass.u)]);
     if (facts.bodies !== null) rows.push(["Bodies", String(facts.bodies)]);
   }
   if (!rows.length){ box.innerHTML = ""; return; }
@@ -11715,6 +11998,9 @@ async function mountModelViewer(host, vv, d){
   let lastDims = null;
   const viewer = window.PdmModelViewer.mount(canvas, {
     text,
+    // The overlay labels (bounding box, measure) read in the display unit from
+    // Settings › Units, through the portal's one length formatter.
+    fmtLen: mm => fmtLen(mm),
     onStatus: msg => { if (host.hint) host.hint.textContent = msg || ""; },
     // The viewer reports its bounding box as soon as the mesh is parsed (that
     // happens inside mount); measurements keep the panel in step with it.
@@ -13027,6 +13313,7 @@ function liveBarHide(){
   $("sbuserbtn").onclick = showUserMenu;
   $("userkebab").onclick = showUserMenu;
   $("signin-form").onsubmit = e => { e.preventDefault(); signin(); };
+  $("setup-form").onsubmit = e => { e.preventDefault(); setupSubmit(); };
   $("token-form").onsubmit = e => { e.preventDefault(); connectFromToken(); };
   $("sso-start").onclick = () => { if (SSO_CFG && !ssoHopToPublic(SSO_CFG)) ssoBegin(); };
   $("globsearch").addEventListener("keydown", e => {
@@ -13054,10 +13341,14 @@ function liveBarHide(){
   startPolling();
   const ssoCfg = ssoLoadConfig();
   if (mailFrag) mailConnectOnLoad(mailFrag);
-  if (linkToken){ $("login-view").classList.remove("hidden"); passwordLinkPage(linkToken); }
-  // The company sign-in fragment takes the start-up, so a saved token cannot race its collect.
-  else if (ssoOnLoad(sso, ssoCfg)){ /* the company sign-in runs the start-up */ }
-  else if (TOKEN) connectFromToken();
-  else $("login-view").classList.remove("hidden");
+  // First-run: a server with no accounts shows the setup page instead of sign-in (card:64).
+  setupStatusCheck().then(d => {
+    if (d && d.setup_needed){ showSetupView(d); return; }
+    if (linkToken){ $("login-view").classList.remove("hidden"); passwordLinkPage(linkToken); }
+    // The company sign-in fragment takes the start-up, so a saved token cannot race its collect.
+    else if (ssoOnLoad(sso, ssoCfg)){ /* the company sign-in runs the start-up */ }
+    else if (TOKEN) connectFromToken();
+    else $("login-view").classList.remove("hidden");
+  });
 })();
 })();

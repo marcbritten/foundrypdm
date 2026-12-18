@@ -58,6 +58,9 @@ fn is_public(path: &str) -> bool {
         // A one-time password link is used before any sign-in (see routes::password_link_use).
         || path == "/auth/password-link/check"
         || path == "/auth/password-link"
+        // First-run setup: the server has no accounts yet, so nobody can be signed in (see setup.rs).
+        || path == "/setup"
+        || path == "/setup/status"
         // Desktop client sign-in: starting a request and collecting its token. Exact paths only.
         // Approving and refusing need a signed-in user.
         || path == "/auth/device/start"
@@ -191,6 +194,8 @@ mod tests {
             "/auth/login",
             "/auth/password-link",
             "/auth/password-link/check",
+            "/setup",
+            "/setup/status",
             "/auth/device/start",
             "/auth/device/token",
             "/static/app.js",
@@ -214,6 +219,8 @@ mod tests {
             "/public",
             "/me",
             "/auth/logout",
+            "/setupx",
+            "/setup/status/x",
             "/auth/password-link/checkx",
             "/auth/password-linkx",
             "/auth/device/start/x",

@@ -15,6 +15,7 @@ const BRANDING_RS: &str = include_str!("../../../../crates/pdm-api/src/branding.
 const SCIM_RS: &str = include_str!("../../../../crates/pdm-api/src/scim.rs");
 const MENU_RS: &str = include_str!("../../../../crates/pdm-api/src/menu.rs");
 const READING_FONT_RS: &str = include_str!("../../../../crates/pdm-api/src/reading_font.rs");
+const UNITS_RS: &str = include_str!("../../../../crates/pdm-api/src/units.rs");
 const ROLES_RS: &str = include_str!("../../../../crates/pdm-api/src/roles.rs");
 const OUTSIDE_RS: &str = include_str!("../../../../crates/pdm-api/src/outside.rs");
 const AUTH_RS: &str = include_str!("../../../../crates/pdm-api/src/auth.rs");
@@ -211,11 +212,15 @@ fn methods_in(text: &str) -> Vec<String> {
 }
 
 /// The (method, path) pairs of each `.route(...)` call after `start`. Routes that take a
-/// module's `method_router()` are read from that module.
+/// module's method router are read from that module.
 fn routes_in(src: &str, start: &str) -> Vec<(String, String)> {
+    // Each entry: the router call as routes.rs writes it, the module's source, and the
+    // function that builds the router.
     let modules = [
-        ("crate::menu::method_router()", MENU_RS),
-        ("crate::reading_font::method_router()", READING_FONT_RS),
+        ("crate::menu::method_router()", MENU_RS, "pub fn method_router()"),
+        ("crate::reading_font::method_router()", READING_FONT_RS, "pub fn method_router()"),
+        ("crate::units::method_router()", UNITS_RS, "pub fn method_router()"),
+        ("crate::units::me_router()", UNITS_RS, "pub fn me_router()"),
     ];
     let src = src.replace("\r\n", "\n");
     let mut rest = &src[src.find(start).expect("the router function")..];
@@ -241,11 +246,11 @@ fn routes_in(src: &str, start: &str) -> Vec<(String, String)> {
         let call = &rest[..end];
         let path = call.split('"').nth(1).expect("a route path").to_string();
         let after = &call[call.find(',').expect("a method router")..];
-        let methods = match modules.iter().find(|(name, _)| after.contains(name)) {
-            Some((name, module)) => {
+        let methods = match modules.iter().find(|(name, _, _)| after.contains(name)) {
+            Some((_, module, func)) => {
                 let module = module.replace("\r\n", "\n");
-                let body = &module[module.find("pub fn method_router()").expect(name)..];
-                methods_in(&body[..body.find("\n}\n").expect("the end of method_router")])
+                let body = &module[module.find(func).expect(func)..];
+                methods_in(&body[..body.find("\n}\n").expect("the end of the router function")])
             }
             None => methods_in(after),
         };

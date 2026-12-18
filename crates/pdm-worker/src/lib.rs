@@ -57,6 +57,45 @@ use uuid::Uuid;
 
 use pdm_storage::BlobStore;
 
+/// The job kinds a worker can claim. `PDM_WORKER_KINDS` entries outside this
+/// list are a spelling mistake — nothing would ever claim them — so the worker
+/// says so at start. (`onshape.folder-sync` is a job kind too, but the API
+/// process runs it; no worker claims it.)
+const CLAIMABLE_KINDS: &[&str] = &[
+    "design.analyze",
+    "preview.render",
+    "preview.model",
+    "cad.convert",
+    "cad.solidcraft",
+    "sheet.flat-pattern",
+    "onshape.import",
+    "laser.nest",
+];
+const API_RUN_KINDS: &[&str] = &["onshape.folder-sync"];
+
+/// How long a worker may go without a registry beat before another worker
+/// puts its running jobs back in the queue (`pdm_db::settle_stale_worker_jobs`
+/// treats a minute without a beat as gone). The beat goes on this timer
+/// instead of every poll, so a poll-second does not write the database.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(20);
+
+/// The machine's name for the registry: the `HOSTNAME` environment variable,
+/// else the kernel's hostname — what `hostname(1)` prints, and what a shell
+/// or container does not always export as `HOSTNAME`. `None` only where
+/// neither exists; the caller then falls back to `worker`.
+fn default_hostname() -> Option<String> {
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
 /// Configuration for the worker loop.
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -64,9 +103,10 @@ pub struct WorkerConfig {
     pub poll_interval: Duration,
     /// Maximum number of jobs claimed per poll.
     pub batch_size: i64,
-    /// Maximum number of concurrently running jobs when the host has not saved
-    /// a limit (`PDM_WORKER_CONCURRENCY`, default 2). A saved host setting
-    /// replaces this on each poll.
+    /// Maximum number of this worker's jobs running at once when the host has
+    /// not saved a limit (`PDM_WORKER_CONCURRENCY`, default 2). The limit is
+    /// per worker: every worker runs up to it, so a remote worker adds
+    /// capacity. A saved host setting replaces this on each poll.
     pub concurrency: usize,
     /// CPU cores one task may use. `0` means no limit. A saved host setting
     /// replaces this on each poll (`WorkerConfig::cpu_cores` on the clone
@@ -91,6 +131,17 @@ pub struct WorkerConfig {
     /// (`pdm_nesting::cnc_layers`), nests keep each contour's own layer through
     /// to the sheet DXF, and a part with blind features is never mirrored.
     pub router_layers: bool,
+    /// Registry name of this worker (`PDM_WORKER_NAME`; default: the `HOSTNAME`
+    /// environment variable, else the kernel's hostname, else `worker`). Stored
+    /// in `jobs.locked_by` when a job is claimed and in the `workers` table, so
+    /// the System panel shows which worker holds what.
+    pub name: String,
+    /// The job kinds this worker claims (`PDM_WORKER_KINDS`, comma-separated).
+    /// `None` claims every server job kind — what a worker without the
+    /// variable does. A worker on another server or container lists the kinds
+    /// it should take (the heavy ones, e.g.); the local worker lists the rest,
+    /// which is how a tool's work is offloaded away from the server box.
+    pub kinds: Option<Vec<String>>,
 }
 
 impl WorkerConfig {
@@ -119,6 +170,21 @@ impl WorkerConfig {
             router_layers: pdm_core::env_flag_set(
                 std::env::var("PDM_ROUTER_LAYERS").ok().as_deref(),
             ),
+            name: std::env::var("PDM_WORKER_NAME")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(default_hostname)
+                .unwrap_or_else(|| "worker".to_string()),
+            kinds: std::env::var("PDM_WORKER_KINDS")
+                .ok()
+                .map(|s| {
+                    s.split(',')
+                        .map(|k| k.trim().to_string())
+                        .filter(|k| !k.is_empty())
+                        .collect::<Vec<String>>()
+                })
+                .filter(|k| !k.is_empty()),
         }
     }
 }
@@ -136,18 +202,60 @@ impl Worker {
 
     /// Run the worker loop until the task is cancelled (process shutdown).
     ///
-    /// Each poll reads the host's task limit. Jobs stay `queued` until a slot
-    /// under that limit is free, then run immediately — a claimed job is not
-    /// left sitting in `running` while it waits for a permit.
+    /// Each poll reads the host's task limit and claims queued jobs — only the
+    /// kinds this worker lists, when `PDM_WORKER_KINDS` restricts it. The
+    /// limit is this worker's own: every worker runs up to it at once, so a
+    /// remote worker adds capacity. Jobs stay `queued` until a slot is free,
+    /// then run immediately — a claimed job is not left sitting in `running`
+    /// while it waits for a permit. The registry beat goes on a slower timer,
+    /// and each poll puts back the jobs of workers that stopped beating.
     pub async fn run_forever(&self) {
         info!(
             poll_ms = self.cfg.poll_interval.as_millis() as u64,
             batch = self.cfg.batch_size,
             concurrency = self.cfg.concurrency,
             cli = ?self.cfg.solve_cli,
+            name = %self.cfg.name,
+            kinds = ?self.cfg.kinds,
             "worker started"
         );
+        if let Some(kinds) = &self.cfg.kinds {
+            for kind in kinds {
+                if API_RUN_KINDS.contains(&kind.as_str()) {
+                    warn!(
+                        kind = %kind,
+                        "PDM_WORKER_KINDS names a kind the API process runs; no worker claims it"
+                    );
+                } else if !CLAIMABLE_KINDS.contains(&kind.as_str()) {
+                    warn!(
+                        kind = %kind,
+                        "PDM_WORKER_KINDS names an unknown kind; check the spelling (claimable kinds: {})",
+                        CLAIMABLE_KINDS.join(", ")
+                    );
+                }
+            }
+        }
+        let build = std::env::var("PDM_BUILD_TAG").unwrap_or_default();
+        let host = default_hostname().unwrap_or_default();
+        let mut last_beat: Option<std::time::Instant> = None;
         loop {
+            // Heartbeat: register (or refresh) this worker so the System panel
+            // shows it. A beat goes on its own timer, not on every poll; a
+            // failed beat is retried on the next poll.
+            if last_beat.map(|t| t.elapsed() >= HEARTBEAT_EVERY).unwrap_or(true) {
+                match pdm_db::upsert_worker(
+                    &self.pool,
+                    &self.cfg.name,
+                    self.cfg.kinds.as_deref().unwrap_or(&[]),
+                    &build,
+                    &host,
+                )
+                .await
+                {
+                    Ok(()) => last_beat = Some(std::time::Instant::now()),
+                    Err(e) => warn!(error = %e, "worker heartbeat not written"),
+                }
+            }
             let limits = match pdm_db::get_worker_limits(&self.pool).await {
                 Ok(l) => l,
                 Err(e) => {
@@ -172,12 +280,30 @@ impl Worker {
             match pdm_db::settle_expired_agent_leases(&self.pool, None).await {
                 Ok(settled) => {
                     for job in &settled {
-                        pdm_db::record_lease_settle_event(&self.pool, job, None).await;
+                        pdm_db::record_settle_event(&self.pool, job, None, "lease_expired").await;
                     }
                 }
                 Err(e) => warn!(error = %e, "agent job leases not settled"),
             }
-            let claimed = match pdm_db::claim_jobs(&self.pool, "inline", cfg.batch_size, max_tasks).await
+            // Server jobs of a worker that stopped beating (a remote worker
+            // that died, say) go back to the queue or fail instead of holding
+            // slots forever. Record each change.
+            match pdm_db::settle_stale_worker_jobs(&self.pool).await {
+                Ok(settled) => {
+                    for job in &settled {
+                        pdm_db::record_settle_event(&self.pool, job, None, "worker_stopped").await;
+                    }
+                }
+                Err(e) => warn!(error = %e, "stale worker jobs not settled"),
+            }
+            let claimed = match pdm_db::claim_jobs(
+                &self.pool,
+                &self.cfg.name,
+                self.cfg.kinds.as_deref(),
+                cfg.batch_size,
+                max_tasks,
+            )
+            .await
             {
                 Ok(j) => j,
                 Err(e) => {
@@ -3393,6 +3519,8 @@ exit 4
             dutchman_timeout: Duration::from_secs(120),
             sparrow_cli: None,
             router_layers: false,
+            name: "test-worker".to_string(),
+            kinds: None,
         }
     }
 

@@ -128,8 +128,9 @@ function previewHarness(answer, extra){
   const ctx = loadFunctions(["quickPreview", "renderVersionPreview", "setupPanzoom", "kindInfo", "kindSvg",
     "kindBadge", "sourceFilename", "versionDownloadName", "extOf", "convertibleByName", "nativeConversionAllowed",
     "isNativeDesign", "solidcraftWebOpenable", "itemName", "bytes", "fmtTime", "esc",
-    "fillPreviewSide", "renderDimsPanel", "measurementFacts", "fmtMM", "fmtNum", "modelExportable",
-    "modelExportPanel", "mountModelViewer", "regenerateVersionModel"], globals,
+    "fillPreviewSide", "renderDimsPanel", "measurementFacts", "fmtNum", "modelExportable",
+    "modelExportPanel", "mountModelViewer", "regenerateVersionModel",
+    "unitsState", "displayUnit", "unitsPrecision", "lenNum", "fmtVol", "fmtMass", "fmtLen"], globals,
     ["CONVERTIBLE_EXTS", "CAD_EXTS", "GCODE_EXTS", "MODEL_EXPORT_EXTS"]);
   const dialog = () => document.body.children.find(c => c.tagName === "DIALOG") || null;
   return { ctx, document, opener, calls, revoked, toasts, downloads, opened, scWebs, disposed, dialog };
@@ -169,8 +170,9 @@ function renderHarness(vv, d){
   const hint = document.createElement("div");
   const calls = [], revoked = [], urls = [];
   const ctx = loadFunctions(["renderVersionPreview", "setupPanzoom", "kindInfo", "kindSvg",
-    "sourceFilename", "esc", "fillPreviewSide", "renderDimsPanel", "measurementFacts", "fmtMM", "fmtNum",
-    "modelExportable", "modelExportPanel", "mountModelViewer", "regenerateVersionModel"], {
+    "sourceFilename", "esc", "fillPreviewSide", "renderDimsPanel", "measurementFacts", "fmtNum",
+    "modelExportable", "modelExportPanel", "mountModelViewer", "regenerateVersionModel",
+    "unitsState", "displayUnit", "unitsPrecision", "lenNum", "fmtVol", "fmtMass", "fmtLen"], {
       document, TOKEN:"t", Blob: class { constructor(p, o){ this.type = (o || {}).type; } },
       URL: { createObjectURL: () => "blob:r" + (urls.length + 1), revokeObjectURL: u => revoked.push(u) },
       api: async (m, u) => { calls.push(m + " " + u); return new Uint8Array([1]); },

@@ -116,6 +116,31 @@ try { if (/[?&]nobrand(?:[=&]|$)/.test(location.search)) document.getElementById
   </div>
 </div>
 
+<div id="setup-view" class="hidden">
+  <div class="auth-card">
+    <div class="auth-logo"><span class="mark" data-brand-mark>⬢</span><span data-brand-name>Foundry PDM</span></div>
+    <p class="auth-sub">Welcome! Let's set up your workspace. This only happens once.</p>
+    <form id="setup-form">
+      <div class="f"><label for="setup_org">Organization name</label>
+        <input id="setup_org" required autocomplete="organization" spellcheck="false" placeholder="e.g. Acme"></div>
+      <div class="f"><label for="setup_name">Your name</label>
+        <input id="setup_name" required autocomplete="name" placeholder="e.g. Sam Lee"></div>
+      <div class="f"><label for="setup_email">Email</label>
+        <input id="setup_email" type="email" required autocomplete="username" spellcheck="false"></div>
+      <div class="f"><label id="setup_password_label" for="setup_password">Password</label>
+        <input id="setup_password" type="password" required autocomplete="new-password"></div>
+      <div class="f"><label for="setup_project">First project <span class="dim">(optional)</span></label>
+        <input id="setup_project" placeholder="e.g. Frame redesign"></div>
+      <div class="f" id="setup_code_f" hidden><label for="setup_code">Setup code</label>
+        <input id="setup_code" autocomplete="off" spellcheck="false">
+        <div class="auth-note dim">Printed in the server log when it started. If you lost it, restart the server and look again.</div></div>
+      <div id="setup-msg" class="errbox" role="alert" hidden></div>
+      <button id="setup-go" type="submit" class="primary">Finish setup</button>
+    </form>
+    <p class="auth-note dim">You become the administrator: you can add people and change anything. Everything else is in the portal once you're in.</p>
+  </div>
+</div>
+
 <div id="ws" class="hidden">
   <a id="skiplink" class="skip-link" href="#view">Skip to content</a>
   <nav id="sidebar" aria-label="Sections">
