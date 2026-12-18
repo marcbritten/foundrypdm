@@ -1702,6 +1702,10 @@ enum CutHold {
     /// through its inside cuts (the shop's `hold.screw` thresholds); a part that can't be
     /// held that way is held by the shop's `hold` settings instead, and named.
     ScrewCheck,
+    /// The outside cut with no hold in the plan and no `hold.screw` thresholds: a part with an inside
+    /// cut is held as screwed down through it, not verified; a part with no inside cut can't be, so
+    /// it gets the shop's `hold` settings when the shop has them.
+    InsideCutsOrShop,
 }
 
 /// A contour's longest side, mm (its bounding box).
@@ -1889,8 +1893,11 @@ fn shop_hold_for(c: &Chain, settings: &SheetSettings) -> Option<(HoldKind, Optio
 /// per-part check: the plan's hold for all its parts, else the shop's (tabs by size, or the
 /// default). A part the check can't screw is held by the shop's hold; when the shop has none,
 /// the refusal (`why`) names it. `screw` is the shop's check, set when the rule is the check.
+/// Under `InsideCutsOrShop`, `inside_cuts` gives each part's candidate inside cuts: a part with
+/// none is held by the shop's hold and named, a part with some keeps the screwed-through hold.
 fn part_hold(
     c: &Chain, rule: CutHold, features: &Features, settings: &SheetSettings, screw: Option<&ScrewSettings>, outside_tool: Option<f64>,
+    inside_cuts: Option<&BTreeMap<&str, Vec<&str>>>,
 ) -> (HoldKind, Option<u32>, Option<PartScrew>, Option<String>) {
     match rule {
         CutHold::One(h) => (h, if h == HoldKind::Tabs { settings.hold.tab_count } else { None }, None, None),
@@ -1898,6 +1905,28 @@ fn part_hold(
             Some(n) => (HoldKind::Tabs, Some(n), None, None),
             None => (HoldKind::Vacuum, None, None, None),
         },
+        CutHold::InsideCutsOrShop => {
+            let has_inside_cut = inside_cuts
+                .and_then(|m| m.get(c.id.as_str()))
+                .is_some_and(|v| !v.is_empty());
+            match shop_hold_for(c, settings) {
+                Some((hold, tabs)) if !has_inside_cut => (
+                    hold,
+                    tabs,
+                    Some(PartScrew {
+                        part: c.id.clone(),
+                        screwed: false,
+                        positions: vec![],
+                        why: Some(NO_INSIDE_CUT.into()),
+                        hold,
+                        tabs,
+                    }),
+                    None,
+                ),
+                // A part with an inside cut, or a shop with no hold to give: the old hold stands.
+                _ => (HoldKind::ScrewedThroughInsideCuts, None, None, None),
+            }
+        }
         CutHold::ScrewCheck => match screw {
             // The rule is the check only when the shop has set hold.screw (see `rule` in plan_stage).
             None => unreachable!("the screw check runs only when the shop has set hold.screw"),
@@ -1926,6 +1955,8 @@ fn part_hold(
         }
     }
 }
+
+const NO_INSIDE_CUT: &str = "the part has no inside cut, so it can't be screwed down through one";
 
 /// Why a part can't be screwed down through its inside cuts, as the check found it. `sized` are
 /// the part's own inside cuts that take a screw; `held` of the cuts that would take one hold
@@ -2148,13 +2179,50 @@ pub fn router_programs(plan: &SheetPlan, features: &Features, settings: &SheetSe
     if problems.is_empty() { Ok(programs) } else { Err(problems) }
 }
 
+/// Each part's candidate inside cuts (THROUGH contour ids), by its OUTLINE id: the cuts the part
+/// owns on the DXF's real outlines when every outline's and through contour's geometry is there,
+/// else by bounding box (a cut inside this part's box and no other part's box).
+fn inside_cuts_by_part(features: &Features) -> BTreeMap<&str, Vec<&str>> {
+    let outlines: Vec<&Chain> = features.chains.iter().filter(|c| layer_role(&c.layer) == Role::Outline).collect();
+    let throughs: Vec<&Chain> = features.chains.iter().filter(|c| layer_role(&c.layer) == Role::Feature(Depth::Through)).collect();
+    let by_geometry = outlines.iter().all(|o| features.contour_rings.contains_key(&o.id)) && throughs.iter().all(|c| features.contour_rings.contains_key(&c.id));
+    let owner_outlines = outlined_rings(features);
+    let contains = |outer: &Chain, inner: &Chain| (0..2).all(|axis| {
+        outer.min[axis] < inner.min[axis] && inner.max[axis] < outer.max[axis]
+    });
+    let mut by_part: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for outline in &outlines {
+        let candidates: Vec<&str> = if by_geometry {
+            throughs
+                .iter()
+                .filter(|c| contour_owner(c, &features.contour_rings, &owner_outlines).is_some_and(|o| o.id == outline.id))
+                .map(|c| c.id.as_str())
+                .collect()
+        } else {
+            features
+                .chains
+                .iter()
+                .filter(|c| {
+                    layer_role(&c.layer) == Role::Feature(Depth::Through)
+                        && contains(outline, c)
+                        && outlines.iter().filter(|other| contains(other, c)).count() == 1
+                })
+                .map(|c| c.id.as_str())
+                .collect()
+        };
+        by_part.insert(outline.id.as_str(), candidates);
+    }
+    by_part
+}
+
 /// The setup instructions use the same contour IDs and sheet coordinates as the feature read.
 /// `programs` are the built programs in run order, each with its stage and its job file. The steps
 /// are numbered in run order, so a skipped stage leaves no step and the programs renumber.
-/// `screws` is each part checked for screwing down through its inside cuts (the outside cut);
-/// when it is empty the check did not run — the plan says how the parts are held, or the shop
-/// set no `hold.screw` thresholds — so the sheet lists each part's candidate inside cuts and
-/// says the parts were not verified.
+/// `screws` is each part checked for screwing down through its inside cuts (the outside cut).
+/// With `hold.screw` set, the check ran and `screws` lists every part. With no `hold.screw`,
+/// `screws` holds the records of the parts with no inside cut, which the shop's hold holds; the
+/// other parts are not verified, so the sheet lists each part's candidate inside cuts. When
+/// `screws` is empty, the plan says how the parts are held, or the shop set no thresholds.
 pub fn router_setup_sheet(features: &Features, programs: &[(usize, std::path::PathBuf)], screws: &[PartScrew], settings: &SheetSettings) -> String {
     let name = |stage: usize| {
         programs
@@ -2183,7 +2251,7 @@ pub fn router_setup_sheet(features: &Features, programs: &[(usize, std::path::Pa
     // whatever stages the nest has: a nest of plain parts has no inside program, and its parts
     // still need their hold — or the warning that it wasn't verified — named before they're cut free.
     if has(2) || !screws.is_empty() {
-        if !screws.is_empty() {
+        if settings.hold.screw.is_some() && !screws.is_empty() {
             let lead = if has(1) { "Clear any retained inside slugs, then screw" } else { "Screw" };
             text.push_str(&say(format!("{lead} each part down where it is checked below; the parts that are not are held as marked.")));
             for p in screws {
@@ -2210,38 +2278,35 @@ pub fn router_setup_sheet(features: &Features, programs: &[(usize, std::path::Pa
                 "not verified: the agent's configuration sets no sheet.hold.screw thresholds"
             };
             let lead = if has(1) { "Clear any retained inside slugs and screw each part down through its inside cuts" } else { "Screw each part down through its inside cuts" };
-            text.push_str(&say(format!("{lead} — {why}. Verify each screw and clamp clears the outside toolpath.")));
-            // Each part's candidate inside cuts: the ones the part owns on the DXF's real outlines
-            // when every contour's geometry is there, else by bounding box (the read alone, which a
-            // nested or neighbouring part's cuts can fool).
             let outlines: Vec<&Chain> = features.chains.iter().filter(|c| layer_role(&c.layer) == Role::Outline).collect();
-            let throughs: Vec<&Chain> = features.chains.iter().filter(|c| layer_role(&c.layer) == Role::Feature(Depth::Through)).collect();
-            let by_geometry = outlines.iter().all(|o| features.contour_rings.contains_key(&o.id)) && throughs.iter().all(|c| features.contour_rings.contains_key(&c.id));
-            let owner_outlines = outlined_rings(features);
-            let contains = |outer: &Chain, inner: &Chain| (0..2).all(|axis| {
-                outer.min[axis] < inner.min[axis] && inner.max[axis] < outer.max[axis]
-            });
+            // The parts with no inside cut are held by the shop's hold, as their records say.
+            let shop_held = outlines
+                .iter()
+                .any(|o| screws.iter().any(|p| p.part == o.id));
+            let shop_note = if shop_held {
+                " A part with no inside cut is held by the shop's hold, as marked."
+            } else {
+                ""
+            };
+            text.push_str(&say(format!("{lead} — {why}. Verify each screw and clamp clears the outside toolpath.{shop_note}")));
+            let inside = inside_cuts_by_part(features);
             for outline in &outlines {
-                let candidates: Vec<&str> = if by_geometry {
-                    throughs
-                        .iter()
-                        .filter(|c| contour_owner(c, &features.contour_rings, &owner_outlines).is_some_and(|o| o.id == outline.id))
-                        .map(|c| c.id.as_str())
-                        .collect()
+                if let Some(p) = screws.iter().find(|p| p.part == outline.id) {
+                    let tabs = p.tabs.map(|t| format!(" ({t} tabs)")).unwrap_or_default();
+                    text.push_str(&format!(
+                        "   - Outline {} — not screwed down ({}); held by {}{}.\n",
+                        p.part,
+                        p.why.as_deref().unwrap_or("no reason given"),
+                        p.hold.name(),
+                        tabs
+                    ));
                 } else {
-                    features
-                        .chains
-                        .iter()
-                        .filter(|c| {
-                            layer_role(&c.layer) == Role::Feature(Depth::Through)
-                                && contains(outline, c)
-                                && outlines.iter().filter(|other| contains(other, c)).count() == 1
-                        })
-                        .map(|c| c.id.as_str())
-                        .collect()
-                };
-                let cuts = if candidates.is_empty() { "confirm hold-down on this part".to_string() } else { candidates.join(", ") };
-                text.push_str(&format!("   - Outline {} — {cuts}\n", outline.id));
+                    let cuts = match inside.get(outline.id.as_str()) {
+                        Some(candidates) if !candidates.is_empty() => candidates.join(", "),
+                        _ => "confirm hold-down on this part".to_string(),
+                    };
+                    text.push_str(&format!("   - Outline {} — {cuts}\n", outline.id));
+                }
             }
         }
     }
@@ -2443,14 +2508,16 @@ fn plan_stage(
         }
         // A cut-out's hold: the plan's for all its parts; else, in the outside cut, each part is
         // checked for screwing down through its inside cuts (when the shop has given the check its
-        // thresholds), else tabs by size when the shop has size bands, else the shop default.
+        // thresholds; without them, a part with an inside cut is held as screwed down through it, not
+        // verified, and a part with none gets the shop's hold), else tabs by size when the shop has
+        // size bands, else the shop default.
         let rule = if op.kind.cuts_out() {
             op.hold.map(CutHold::One).or_else(|| {
                 if stage == Some(2) {
                     Some(if settings.hold.screw.is_some() {
                         CutHold::ScrewCheck
                     } else {
-                        CutHold::One(HoldKind::ScrewedThroughInsideCuts)
+                        CutHold::InsideCutsOrShop
                     })
                 } else if !settings.hold.by_size.is_empty() {
                     Some(CutHold::BySize)
@@ -2575,13 +2642,23 @@ fn plan_stage(
         }
         // One operation per hold, each part checked for screwing down in the outside cut.
         let mut groups: Vec<HoldGroup> = Vec::new();
+        let inside_cuts =
+            (rule == CutHold::InsideCutsOrShop).then(|| inside_cuts_by_part(features));
         for c in outlines {
-            let (hold, tabs, ps, why) = part_hold(c, rule, features, settings, settings.hold.screw.as_ref(), tool_d);
+            let (hold, tabs, ps, why) = part_hold(
+                c,
+                rule,
+                features,
+                settings,
+                settings.hold.screw.as_ref(),
+                tool_d,
+                inside_cuts.as_ref(),
+            );
             if let Some(e) = why {
                 bad(e);
             }
             // The shop hold the check fell back to needs its own settings.
-            if rule == CutHold::ScrewCheck {
+            if matches!(rule, CutHold::ScrewCheck | CutHold::InsideCutsOrShop) {
                 match hold {
                     HoldKind::Tabs if tabs.is_none() || settings.hold.tab_size.is_none() => bad("the outside cut's fallback to tabs needs sheet.hold.tabs width, height and count in the agent's configuration".into()),
                     HoldKind::OnionSkin if settings.hold.onion_skin.is_none() => bad("the outside cut's fallback to an onion skin needs sheet.hold.onion_skin in the agent's configuration".into()),
@@ -3637,19 +3714,58 @@ mod tests {
     }
 
     #[test]
-    fn without_screw_thresholds_the_check_is_not_run_and_says_so() {
+    fn without_screw_thresholds_a_part_with_no_inside_cut_gets_the_shop_hold() {
         let f = screw_features();
         let p = screw_plan();
         let hold = HoldSettings { default: Some(HoldKind::Vacuum), ..HoldSettings::default() };
         let programs = router_programs(&p, &f, &settings(hold.clone()), PocketRoute::Pocket).unwrap();
-        let [cut]: &[BuiltOp; 1] = programs[2].operations.as_slice().try_into().unwrap();
-        assert_eq!(cut.hold, Some(HoldKind::ScrewedThroughInsideCuts), "no thresholds: the old hold stands, unchanged");
-        assert!(cut.screws.is_empty());
-        let sheet = router_setup_sheet(&f, &setup_programs(), &[], &settings(hold));
+        let ops = &programs[2].operations;
+        assert_eq!(
+            ops.len(),
+            2,
+            "no thresholds: the parts with inside cuts and the part without one are held apart"
+        );
+        let through = ops
+            .iter()
+            .find(|o| o.hold == Some(HoldKind::ScrewedThroughInsideCuts))
+            .unwrap();
+        assert_eq!(
+            through.chains.len(),
+            4,
+            "a, b, d and e have inside cuts: {:?}",
+            through.chains
+        );
+        assert!(!through.chains.contains(&"sketch_chain:c".to_string()));
+        assert!(through.screws.is_empty());
+        let shop = ops
+            .iter()
+            .find(|o| o.hold == Some(HoldKind::Vacuum))
+            .unwrap();
+        assert_eq!(shop.chains, vec!["sketch_chain:c".to_string()]);
+        assert_eq!(
+            shop.screws.len(),
+            1,
+            "one record for part c: {:?}",
+            shop.screws
+        );
+        let ps = &shop.screws[0];
+        assert_eq!(ps.part, "sketch_chain:c");
+        assert!(!ps.screwed);
+        assert_eq!(ps.why.as_deref(), Some(NO_INSIDE_CUT));
+        assert_eq!(ps.hold, HoldKind::Vacuum);
+        let screws: Vec<PartScrew> = ops.iter().flat_map(|o| o.screws.clone()).collect();
+        let sheet = router_setup_sheet(&f, &setup_programs(), &screws, &settings(hold));
         assert!(sheet.contains("not verified: the agent's configuration sets no sheet.hold.screw thresholds"), "{sheet}");
         assert!(sheet.contains("Outline sketch_chain:a — sketch_chain:ah1, sketch_chain:ah2"), "{sheet}");
         assert!(sheet.contains("Outline sketch_chain:b — sketch_chain:bh1"), "{sheet}");
-        assert!(sheet.contains("Outline sketch_chain:c — confirm hold-down on this part"), "{sheet}");
+        assert!(
+            sheet.contains("Outline sketch_chain:c — not screwed down (the part has no inside cut, so it can't be screwed down through one); held by vacuum."),
+            "{sheet}"
+        );
+        assert!(
+            sheet.contains("A part with no inside cut is held by the shop's hold, as marked."),
+            "{sheet}"
+        );
         // A partly filled hold.screw table is not the same as no table: the setup sheet names
         // the incomplete table instead of claiming the shop set no thresholds.
         let (partial, problems) = SheetSettings::parse(Some(&json!({"hold": {"screw": {"screw_diameter": 8}}})));
@@ -4014,13 +4130,94 @@ mod tests {
         let vacuum = HoldSettings { default: Some(HoldKind::Vacuum), ..HoldSettings::default() };
         let programs = router_programs(&p, &f, &settings(vacuum.clone()), PocketRoute::Pocket).unwrap();
         let outside = programs.iter().find(|pr| pr.stage == 2).unwrap();
-        assert!(outside.operations.iter().all(|o| o.screws.is_empty()));
+        // Part p has no inside cut, so the shop's hold (vacuum) holds it, and its record says why.
+        let screws: Vec<PartScrew> = outside
+            .operations
+            .iter()
+            .flat_map(|o| o.screws.clone())
+            .collect();
+        assert_eq!(screws.len(), 1);
+        assert_eq!(screws[0].why.as_deref(), Some(NO_INSIDE_CUT));
         let built: Vec<(usize, std::path::PathBuf)> = programs.iter().map(|pr| (pr.stage, all[pr.stage].clone())).collect();
-        let sheet = router_setup_sheet(&f, &built, &[], &settings(vacuum));
-        assert!(sheet.contains("Screw each part down through its inside cuts — not verified: the agent's configuration sets no sheet.hold.screw thresholds. Verify each screw and clamp clears the outside toolpath."), "{sheet}");
-        assert!(sheet.contains("Outline sketch_chain:p — confirm hold-down on this part"), "{sheet}");
-        assert!(sheet.find("Outline sketch_chain:p — confirm hold-down on this part").unwrap() < sheet.find("Run program 2 — Sheet 1-3-outside.").unwrap(), "{sheet}");
+        let sheet = router_setup_sheet(&f, &built, &screws, &settings(vacuum));
+        assert!(
+            sheet.contains("Screw each part down through its inside cuts — not verified: the agent's configuration sets no sheet.hold.screw thresholds. Verify each screw and clamp clears the outside toolpath. A part with no inside cut is held by the shop's hold, as marked."),
+            "{sheet}"
+        );
+        assert!(
+            sheet.contains("Outline sketch_chain:p — not screwed down (the part has no inside cut, so it can't be screwed down through one); held by vacuum."),
+            "{sheet}"
+        );
+        assert!(
+            sheet
+                .find("Outline sketch_chain:p — not screwed down")
+                .unwrap()
+                < sheet.find("Run program 2 — Sheet 1-3-outside.").unwrap(),
+            "{sheet}"
+        );
         assert!(!sheet.contains("program 3"), "the skipped stage leaves no step: {sheet}");
+    }
+
+    #[test]
+    fn without_screw_thresholds_and_no_shop_hold_the_old_hold_stands() {
+        let f = screw_features();
+        let mut p = screw_plan();
+        // The inside cut-outs take their own hold: with no default, a plan's cut-out with no hold is refused.
+        p.operations[1].hold = Some(HoldKind::Vacuum);
+        let hold = HoldSettings::default();
+        let programs =
+            router_programs(&p, &f, &settings(hold.clone()), PocketRoute::Pocket).unwrap();
+        let [cut]: &[BuiltOp; 1] = programs[2].operations.as_slice().try_into().unwrap();
+        assert_eq!(
+            cut.hold,
+            Some(HoldKind::ScrewedThroughInsideCuts),
+            "no shop hold to give part c: the old hold stands"
+        );
+        assert_eq!(cut.chains.len(), 5);
+        assert!(cut.screws.is_empty());
+        let sheet = router_setup_sheet(&f, &setup_programs(), &[], &settings(hold));
+        assert!(
+            sheet.contains("Outline sketch_chain:c — confirm hold-down on this part"),
+            "{sheet}"
+        );
+    }
+
+    #[test]
+    fn without_screw_thresholds_a_part_with_no_inside_cut_gets_tabs_by_size() {
+        let f = screw_features();
+        let p = screw_plan();
+        let hold = HoldSettings {
+            tab_count: Some(4),
+            tab_size: Some((8.0, 3.0)),
+            by_size: vec![(250.0, 2), (500.0, 6)],
+            ..HoldSettings::default()
+        };
+        let programs =
+            router_programs(&p, &f, &settings(hold.clone()), PocketRoute::Pocket).unwrap();
+        let ops = &programs[2].operations;
+        let shop = ops
+            .iter()
+            .find(|o| o.chains.contains(&"sketch_chain:c".to_string()))
+            .unwrap();
+        assert_eq!(
+            shop.hold,
+            Some(HoldKind::Tabs),
+            "part c is 300 mm long: the 500 mm band"
+        );
+        assert_eq!(shop.tabs, Some(6));
+        assert_eq!(shop.chains, vec!["sketch_chain:c".to_string()]);
+        for o in ops
+            .iter()
+            .filter(|o| !o.chains.contains(&"sketch_chain:c".to_string()))
+        {
+            assert_eq!(
+                o.hold,
+                Some(HoldKind::ScrewedThroughInsideCuts),
+                "{:?}",
+                o.chains
+            );
+            assert!(o.screws.is_empty());
+        }
     }
 
     #[test]
