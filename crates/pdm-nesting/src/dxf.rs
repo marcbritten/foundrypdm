@@ -34,10 +34,34 @@ impl Unit {
         }
     }
 
+    /// Millimetres per one unit of this unit (1 for mm, 25.4 for inches). An unknown unit reads
+    /// as millimetres, matching [`Unit::to_mm`].
+    pub fn mm_per(self) -> f64 {
+        match self {
+            Unit::Mm => 1.0,
+            Unit::Inch => 25.4,
+            Unit::Unknown => 1.0,
+        }
+    }
+
+    /// The DXF `$INSUNITS` group-70 code this unit is written as (4 millimetres, 1 inch). An
+    /// unknown unit reads as millimetres, like the writer's default.
+    pub fn insunits(self) -> i32 {
+        match self {
+            Unit::Inch => 1,
+            _ => 4,
+        }
+    }
+
     fn from_insunits(code: i32) -> Option<Self> {
-        // $INSUNITS group-70 values: 1..9 metric, 10..21 imperial, 22 nanometres, ...
+        // The DXF reference: $INSUNITS group-70 value 1 is inches (2 feet, 3 miles,
+        // 4 millimetres, 5 centimetres, …). This reader only tells millimetres from
+        // inches, so code 1 reads as inches and the other metric codes of 2..=9 as
+        // millimetres; 10..=21 keep reading as inches (files from the CAD tools this
+        // PDM feeds declare inches that way), 22 nanometres and the rest are unknown.
         Some(match code {
-            1..=9 => Unit::Mm,
+            1 => Unit::Inch,
+            2..=9 => Unit::Mm,
             10..=21 => Unit::Inch,
             _ => Unit::Unknown,
         })
@@ -122,7 +146,7 @@ fn parse_unit(s: &str) -> Option<Unit> {
 }
 
 /// Scale all coordinates (and radii) of a primitive by `f`.
-fn scale_primitive(p: &Primitive, f: f64) -> Primitive {
+pub fn scale_primitive(p: &Primitive, f: f64) -> Primitive {
     let spt = |pt: &Point| Point::new(pt.x * f, pt.y * f);
     match p {
         Primitive::Line { layer, start, end } => Primitive::Line {
@@ -686,16 +710,33 @@ fn transform_primitive(mut prim: Primitive, f: &impl Fn(Point) -> Point) -> Prim
 }
 
 // ---------------------------------------------------------------------------
-// DXF writer (R12-compatible, millimetres, $INSUNITS=4).
+// DXF writer (R12-compatible; millimetres by default, $INSUNITS matches the unit).
 // ---------------------------------------------------------------------------
 
 /// Write primitives to a DXF string in millimetres. A leading stock rectangle,
 /// if given, is emitted on `stock_layer`.
 pub fn write(primitives: &[Primitive], stock: Option<(f64, f64)>, stock_layer: &str) -> String {
+    write_units(primitives, stock, stock_layer, Unit::Mm)
+}
+
+/// As [`write`], but the geometry is emitted in `target`'s units: the coordinates,
+/// radii and the stock rectangle are scaled from millimetres into the unit, and
+/// the header's `$INSUNITS` matches, so a CAD program reads the file at the right
+/// size. An unknown target reads as millimetres.
+pub fn write_units(
+    primitives: &[Primitive],
+    stock: Option<(f64, f64)>,
+    stock_layer: &str,
+    target: Unit,
+) -> String {
+    // Millimetres in, target unit out: 1/25.4 for inches, 1 otherwise.
+    let f = 1.0 / target.mm_per();
     let mut s = String::new();
     s.push_str("0\nSECTION\n2\nHEADER\n");
     s.push_str("9\n$ACADVER\n1\nAC1009\n");
-    s.push_str("9\n$INSUNITS\n70\n4\n");
+    s.push_str("9\n$INSUNITS\n70\n");
+    s.push_str(&target.insunits().to_string());
+    s.push('\n');
     s.push_str("0\nENDSEC\n");
     let mut layers: Vec<String> = Vec::new();
     if stock.is_some() {
@@ -721,17 +762,42 @@ pub fn write(primitives: &[Primitive], stock: Option<(f64, f64)>, stock_layer: &
     if let Some((w, h)) = stock {
         let pts = [
             Point::new(0.0, 0.0),
-            Point::new(w, 0.0),
-            Point::new(w, h),
-            Point::new(0.0, h),
+            Point::new(w * f, 0.0),
+            Point::new(w * f, h * f),
+            Point::new(0.0, h * f),
         ];
         push_polyline(&mut s, stock_layer, &pts, &vec![None; pts.len()], true);
     }
     for p in primitives {
-        write_primitive(&mut s, p);
+        if f == 1.0 {
+            write_primitive(&mut s, p);
+        } else {
+            write_primitive(&mut s, &scale_primitive(p, f));
+        }
     }
     s.push_str("0\nENDSEC\n0\nEOF\n");
     s
+}
+
+/// Rewrite a DXF document's geometry into `target`'s units: the primitives are
+/// read as millimetres first (the file's own `$INSUNITS`, millimetres when it
+/// declares none), then scaled into the target unit, and the writer emits the
+/// matching `$INSUNITS` header. The input comes back unchanged when it already
+/// is in `target`'s units.
+pub fn convert_units(text: &str, target: Unit) -> Result<String> {
+    let d = parse(text)?;
+    let source = match d.units {
+        Unit::Unknown => Unit::Mm,
+        other => other,
+    };
+    if source == target {
+        return Ok(text.to_string());
+    }
+    // to_mm reads the file as millimetres (its own $INSUNITS, millimetres when it
+    // declares none); write_units scales the millimetres into the target unit and
+    // declares the matching $INSUNITS.
+    let mm = to_mm(&d, "unknown", "mm");
+    Ok(write_units(&mm, None, "", target))
 }
 
 fn push_polyline(s: &mut String, layer: &str, pts: &[Point], bulges: &[Option<f64>], closed: bool) {
@@ -979,6 +1045,107 @@ mod tests {
         let back = parse(&out).unwrap();
         assert_eq!(back.primitives.len(), 2); // stock + circle
         assert_eq!(back.units, Unit::Mm);
+    }
+
+    #[test]
+    fn write_units_emits_inches_scaled_geometry() {
+        // A 25.4 × 50.8 mm line and a 12.7 mm radius circle, written in inches.
+        let src = parse(
+            "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
+             0\nSECTION\n2\nENTITIES\n\
+             0\nLINE\n8\ncut\n10\n0.0\n20\n0.0\n11\n25.4\n21\n50.8\n\
+             0\nCIRCLE\n8\ncut\n10\n25.4\n20\n25.4\n30\n0.0\n40\n12.7\n\
+             0\nENDSEC\n0\nEOF\n",
+        )
+        .unwrap();
+        let out = write_units(&src.primitives, Some((254.0, 127.0)), "STOCK", Unit::Inch);
+        assert!(out.contains("$INSUNITS\n70\n1\n"), "header must declare inches");
+        let back = parse(&out).unwrap();
+        assert_eq!(back.units, Unit::Inch);
+        // The stock rectangle comes first, then the line, then the circle.
+        match &back.primitives[0] {
+            Primitive::Polyline { points, .. } => {
+                // 254 × 127 mm of stock is 10 × 5 in.
+                let max_x = points.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+                let max_y = points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+                assert!((max_x - 10.0).abs() < 1e-9, "stock x: {max_x}");
+                assert!((max_y - 5.0).abs() < 1e-9, "stock y: {max_y}");
+            }
+            other => panic!("expected the stock polyline, got {other:?}"),
+        }
+        match &back.primitives[1] {
+            Primitive::Line { start, end, .. } => {
+                assert!((end.x - start.x - 1.0).abs() < 1e-9, "x: {}", end.x);
+                assert!((end.y - start.y - 2.0).abs() < 1e-9, "y: {}", end.y);
+            }
+            other => panic!("expected line, got {other:?}"),
+        }
+        match &back.primitives[2] {
+            Primitive::Circle { radius, .. } => {
+                assert!((radius - 0.5).abs() < 1e-9, "r: {radius}");
+            }
+            other => panic!("expected circle, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn convert_units_mm_to_inches_and_back() {
+        let mm_src = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
+             0\nSECTION\n2\nENTITIES\n\
+             0\nLINE\n8\ncut\n10\n0.0\n20\n0.0\n11\n25.4\n21\n50.8\n\
+             0\nENDSEC\n0\nEOF\n";
+        let inch = convert_units(mm_src, Unit::Inch).unwrap();
+        assert!(inch.contains("$INSUNITS\n70\n1\n"));
+        let back = parse(&inch).unwrap();
+        assert_eq!(back.units, Unit::Inch);
+        match &back.primitives[0] {
+            Primitive::Line { start, end, .. } => {
+                assert!((end.x - start.x - 1.0).abs() < 1e-9);
+                assert!((end.y - start.y - 2.0).abs() < 1e-9);
+            }
+            other => panic!("expected line, got {other:?}"),
+        }
+        // Back to millimetres: the original geometry.
+        let mm = convert_units(&inch, Unit::Mm).unwrap();
+        let back2 = parse(&mm).unwrap();
+        assert_eq!(back2.units, Unit::Mm);
+        match &back2.primitives[0] {
+            Primitive::Line { start, end, .. } => {
+                assert!((end.x - start.x - 25.4).abs() < 1e-9);
+                assert!((end.y - start.y - 50.8).abs() < 1e-9);
+            }
+            other => panic!("expected line, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn convert_units_reads_an_inch_file_and_leaves_it_alone() {
+        let inch_src = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n10\n0\nENDSEC\n\
+             0\nSECTION\n2\nENTITIES\n\
+             0\nLINE\n8\ncut\n10\n0.0\n20\n0.0\n11\n1.0\n21\n2.0\n\
+             0\nENDSEC\n0\nEOF\n";
+        // Already inches: the file comes back unchanged.
+        assert_eq!(convert_units(inch_src, Unit::Inch).unwrap(), inch_src);
+        // An inch file exported as millimetres scales up by 25.4.
+        let mm = convert_units(inch_src, Unit::Mm).unwrap();
+        assert!(mm.contains("$INSUNITS\n70\n4\n"));
+        let back = parse(&mm).unwrap();
+        match &back.primitives[0] {
+            Primitive::Line { start, end, .. } => {
+                assert!((end.x - start.x - 25.4).abs() < 1e-9);
+            }
+            other => panic!("expected line, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn convert_units_rejects_unreadable_geometry() {
+        // An unsupported entity cannot be rescaled: the caller keeps the stored file.
+        let r = convert_units(
+            "0\nSECTION\n2\nENTITIES\n0\nSPLINE\n8\ncut\n0\nENDSEC\n0\nEOF\n",
+            Unit::Inch,
+        );
+        assert!(r.is_err());
     }
 
     #[test]

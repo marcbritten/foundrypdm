@@ -44,7 +44,7 @@ function loadNest(globals = {}){
     api: async () => ({}), fetch: () => Promise.reject(new Error("no previews")),
     ...globals,
   });
-  loadFunctions(["esc"], ctx);
+  loadFunctions(["esc", "unitsState", "displayUnit", "unitsPrecision"], ctx);
   const start = app.indexOf("function ncDefaultState(){");
   const end = app.indexOf("async function downloadLatest(");
   assert(start >= 0 && end > start, "nest block found");
@@ -311,7 +311,7 @@ for (const status of ["failed", "cancelled"]) test("a " + status + " nest offers
   if (status === "failed") assert.match(ctx.nestErrorText(nest.error), /^1 copy did not fit\. Add a sheet size/);
 });
 
-test("Edit and re-run fills the panel from the run, in the display unit", () => {
+test("Edit and re-run fills the panel from the run, in the organization's nesting unit", () => {
   const nest = { name: "Nest A", stock_width_mm: 1219.2, stock_height_mm: 2438.4, edge_margin_mm: 10,
     spacing_x_mm: 5.08, spacing_y_mm: 5.08, sheet_defs: [{ widthMm: 1219.2, lengthMm: 2438.4, quantity: null },
       { widthMm: 609.6, lengthMm: 1219.2, quantity: 2 }], grain_direction: "any", nesting_corner: "upper_left",
@@ -319,7 +319,9 @@ test("Edit and re-run fills the panel from the run, in the display unit", () => 
   const parts = [{ item_id: "b", quantity: 2, ordinal: 1, allow_mirror: true, part_grain: "any", step_angle: 45 },
     { item_id: "a", quantity: 3, ordinal: 0, mirror: true, part_grain: "along_width", common_edge: true }];
   const routes = [];
-  const ctx = loadNest({ smDisp: () => "in", go: r => routes.push(r) });
+  // The run's values are stored in millimetres; the panel opens in the org's
+  // nesting default unit (Settings › Units), here inches.
+  const ctx = loadNest({ UNITS: { nest: "in" }, go: r => routes.push(r) });
   ctx.editNestAsNew(nest, parts);
   const NC = ctx.nc();
   assert.equal(NC.units, "in");

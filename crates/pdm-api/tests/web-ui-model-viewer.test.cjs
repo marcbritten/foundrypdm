@@ -167,8 +167,11 @@ test("standardViews cover both up axes", () => {
 
 // ── the portal's side of the 3D preview ────────────────────────────────────
 const RENDER_FNS = ["renderVersionPreview", "setupPanzoom", "kindInfo", "kindSvg", "sourceFilename", "extOf",
-  "esc", "fillPreviewSide", "renderDimsPanel", "measurementFacts", "fmtMM", "fmtNum", "modelExportable",
-  "modelExportPanel", "mountModelViewer", "regenerateVersionModel", "waitForVersionJob"];
+  "esc", "fillPreviewSide", "renderDimsPanel", "measurementFacts", "fmtNum", "modelExportable",
+  "modelExportPanel", "mountModelViewer", "regenerateVersionModel", "waitForVersionJob",
+  // The shared length formatting (Settings › Units): the dims panel and the
+  // viewer's overlay labels go through them.
+  "unitsState", "displayUnit", "unitsPrecision", "lenNum", "fmtVol", "fmtMass", "fmtLen"];
 const RENDER_CONSTS = ["CAD_EXTS", "GCODE_EXTS", "CONVERTIBLE_EXTS", "MODEL_EXPORT_EXTS"];
 
 function renderHarness(vv, d, extra){
@@ -241,7 +244,8 @@ test("measurementFacts read the design.analyze JSON leniently", () => {
 test("the dimensions panel shows the box, the mesh and the analysis facts", () => {
   const document = fakeDocument();
   const box = document.createElement("div");
-  const ctx = loadFunctions(["renderDimsPanel", "measurementFacts", "fmtMM", "fmtNum", "esc"], { document }, RENDER_CONSTS);
+  const ctx = loadFunctions(["renderDimsPanel", "measurementFacts", "fmtNum", "esc",
+    "unitsState", "displayUnit", "unitsPrecision", "lenNum", "fmtVol", "fmtMass"], { document }, RENDER_CONSTS);
   const vv = scVv({ measurements:{ total:{ volume_mm3:98765 }, mass_g:432, body_count:1 } });
   ctx.renderDimsPanel(box, vv, {}, { extents:[120, 45.5, 62], triangles:1234 });
   assert.match(box.innerHTML, /Dimensions/);
@@ -260,6 +264,29 @@ test("the dimensions panel shows the box, the mesh and the analysis facts", () =
   assert.doesNotMatch(onlyFacts.innerHTML, /Bounding box/);
 });
 
+test("the dimensions panel reads inches when the display unit is inches", () => {
+  const document = fakeDocument();
+  const box = document.createElement("div");
+  // The units a member gets: inches to display (Settings › Units or their own
+  // override); the helpers read them through UNITS.
+  const ctx = loadFunctions(["renderDimsPanel", "measurementFacts", "fmtNum", "esc",
+    "unitsState", "displayUnit", "unitsPrecision", "lenNum", "fmtVol", "fmtMass"],
+    { document, UNITS: { display: "in", precision: { mm: 2, in: 3 } } }, RENDER_CONSTS);
+  const vv = scVv({ measurements:{ total:{ volume_mm3:16387.064 }, mass_g:453.59237 } });
+  ctx.renderDimsPanel(box, vv, {}, { extents:[25.4, 50.8, 2.54], triangles:8 });
+  assert.match(box.innerHTML, /1 × 2 × 0\.1 in/, "lengths read in inches");
+  assert.match(box.innerHTML, /1 in³/, "volume reads in cubic inches");
+  assert.match(box.innerHTML, /1 lb/, "mass reads in pounds");
+  assert.doesNotMatch(box.innerHTML, /mm/, "no millimetre strings remain");
+  // One decimal place for inches, as the precision setting says.
+  const box2 = document.createElement("div");
+  const ctx2 = loadFunctions(["renderDimsPanel", "measurementFacts", "fmtNum", "esc",
+    "unitsState", "displayUnit", "unitsPrecision", "lenNum", "fmtVol", "fmtMass"],
+    { document, UNITS: { display: "in", precision: { mm: 2, in: 1 } } }, RENDER_CONSTS);
+  ctx2.renderDimsPanel(box2, scVv(), {}, { extents:[25.4, 25.4, 25.4] });
+  assert.match(box2.innerHTML, /1 × 1 × 1 in/);
+});
+
 test("a version with a model mounts the 3D viewer and fills the dimensions panel", async () => {
   const mounted = [];
   const h = renderHarness(scVv({ model_sha256:"aa", thumbnail_sha256:"bb" }), null, {
@@ -275,6 +302,10 @@ test("a version with a model mounts the 3D viewer and fills the dimensions panel
   assert(h.fetches.includes("/versions/v1/model"), "the model comes from its route");
   assert.equal(mounted.length, 1, "the viewer mounts once");
   assert.match(mounted[0].opts.text, /^v 0 0 0/, "the OBJ text is handed to the viewer");
+  // The overlay labels (bounding box, measure) read the portal's display unit
+  // through its one length formatter.
+  assert.equal(typeof mounted[0].opts.fmtLen, "function", "the viewer gets a length formatter");
+  assert.equal(mounted[0].opts.fmtLen(25.4), "25.4 mm", "the formatter reads the display unit");
   assert(h.ctlGroup._classes.has("hidden"), "the 3D viewer brings its own controls");
   assert.match(h.dimsBox.innerHTML, /120 × 45 × 62 mm/, "the dimensions panel follows the mesh");
   const toggle = byText(h.sideBox, /Show rendered image/);

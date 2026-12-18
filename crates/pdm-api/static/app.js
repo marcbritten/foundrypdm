@@ -106,6 +106,99 @@ async function api(method, path, body, rawBody, retried){
   }
   return data;
 }
+// ── Units (Settings › Units) ─────────────────────────────────────────────
+// Lengths are stored in millimetres; these settings choose the unit the portal
+// displays and the unit flat-pattern DXF exports are written in. The org
+// defaults and this member's overrides come from the server (GET
+// /settings/units) and are kept in localStorage so the next page load starts
+// with them. The nest panel's own selector and the org's nest defaults still
+// override the nesting unit per job. The views read the units through the
+// guarded helpers below (displayUnit, unitsPrecision), so a view sliced into a
+// test sandbox without UNITS keeps its built-in defaults.
+const UNITS_DEFAULT_ORG = { display: "mm", export: "mm", nest: "in", precision: { mm: 2, in: 3 } };
+// The effective units: the member's overrides where set, the org defaults otherwise.
+let UNITS = {
+  org: UNITS_DEFAULT_ORG,
+  user: { display: null, export: null },
+  display: "mm", export: "mm", nest: "in", precision: { mm: 2, in: 3 },
+};
+function unitsState(){ return (typeof UNITS !== "undefined" && UNITS) ? UNITS : null; }
+// The unit lengths are displayed in, until the settings say otherwise.
+function displayUnit(){ const s = unitsState(); return (s && s.display) || "mm"; }
+// Decimal places for one unit, from the precision setting (default mm 2, in 3).
+function unitsPrecision(unit){
+  const s = unitsState();
+  const n = s && s.precision ? (unit === "in" ? s.precision.in : s.precision.mm) : null;
+  return (typeof n === "number" && n >= 0 && n <= 6) ? Math.round(n) : (unit === "in" ? 3 : 2);
+}
+// Apply a server answer { org, user } (or the localStorage cache): the effective
+// units are recomputed from it.
+function unitsApply(d){
+  const org = Object.assign({}, UNITS_DEFAULT_ORG, (d && d.org) || {});
+  if (!org.precision || typeof org.precision !== "object") org.precision = { mm: 2, in: 3 };
+  const user = Object.assign({ display: null, export: null }, (d && d.user) || {});
+  UNITS = {
+    org, user,
+    display: user.display || org.display || "mm",
+    export: user.export || org.export || "mm",
+    nest: org.nest || "in",
+    precision: org.precision,
+  };
+  return UNITS;
+}
+function unitsCacheRead(){
+  try {
+    const v = JSON.parse(localStorage.getItem("pdm_units"));
+    return v && v.org ? v : null;
+  } catch (e){ return null; }
+}
+// Keep a server answer { org, user } (a save's response, or the fetch's) as the
+// current units, for this page and the next load.
+function unitsRemember(d){
+  unitsApply(d);
+  try {
+    localStorage.setItem("pdm_units", JSON.stringify({ org: (d && d.org) || null, user: (d && d.user) || null }));
+  } catch (e){}
+}
+// Fetch the org defaults and this member's overrides, keep them for the next
+// page load and apply them now. A failed fetch leaves the cached value (or the
+// built-in defaults) in place.
+async function refreshUnits(){
+  try {
+    unitsRemember(await api("GET", "/settings/units"));
+  } catch (e){
+    const c = unitsCacheRead();
+    if (c) unitsApply(c);
+  }
+}
+// The cached units, applied before the first render.
+(function(){ const c = unitsCacheRead(); if (c) unitsApply(c); })();
+
+// The number part of a stored millimetre length in the display unit (or `unit`
+// when given), without the unit suffix: for "W × L × H unit" rows.
+function lenNum(mm, unit){
+  const u = (unit === "in" || unit === "mm") ? unit : displayUnit();
+  const n = Number(mm) / (u === "in" ? 25.4 : 1);
+  if (!isFinite(n)) return "—";
+  return String(+n.toFixed(unitsPrecision(u)));
+}
+// A stored volume in mm³, in the display unit's cubic unit (mm³ or in³).
+function fmtVol(mm3){
+  const n = Number(mm3);
+  if (!isFinite(n)) return "—";
+  if (displayUnit() === "in") return fmtNum(n / 16387.064) + " in³";
+  return fmtNum(n) + " mm³";
+}
+// A measured mass: grams and kilograms stay as measured in millimetre display;
+// inch display reads pounds. An unknown unit is shown as it came.
+function fmtMass(v, unit){
+  const n = Number(v);
+  if (!isFinite(n)) return "—";
+  if (displayUnit() === "in" && (unit === "g" || unit === "kg")){
+    return fmtNum((unit === "kg" ? n * 1000 : n) / 453.59237) + " lb";
+  }
+  return fmtNum(n) + (unit ? " " + unit : "");
+}
 function apiErrorText(status, data){
   let detail = "", code = "", reason = "";
   if (data && typeof data === "object" && data.error){
@@ -1394,11 +1487,15 @@ async function enterWorkspace(){
   document.querySelectorAll(".sb-admin").forEach(a => a.hidden = !(u && u.role === "admin"));
   refreshOrgFont();
   loadTools();
+  // The units the views format lengths with; awaited before the first render so
+  // the first view already reads them (the cached units cover a failed fetch).
+  const unitsReady = refreshUnits();
   try {
     const d = await api("GET", "/version");
     const parts = [d.version ? "v" + d.version : null, d.build, d.commit].filter(Boolean);
     if (parts.length) $("buildinfo").textContent = parts.join(" · ");
   } catch(e){}
+  await unitsReady;
   loadOrgBranding();
   loadNavMenu();
   syncNav();
@@ -2453,6 +2550,7 @@ const EVENT_LABELS = {
   "org.branding_updated":"changed the branding colors", "org.branding_reset":"reset the branding",
   "org.branding_logo_set":"uploaded a new logo", "org.branding_logo_cleared":"removed the logo",
   "org.reading_font_updated":"changed the organization's default font",
+  "org.units_updated":"changed the organization's default units",
   // Server-wide settings a host admin changes (System › System).
   "host.tool_setting_updated":"changed the install settings of a bundled tool",
   "host.tool_files_removed":"removed the installed files of a bundled tool",
@@ -2733,7 +2831,7 @@ function smBadge(it){
   if (!it.sheet_metal) return "";
   const tip = ["Sheet metal part"];
   if (it.sheet_metal_material) tip.push(it.sheet_metal_material);
-  if (it.sheet_metal_thickness_mm != null) tip.push(it.sheet_metal_thickness_mm + " mm");
+  if (it.sheet_metal_thickness_mm != null) tip.push(fmtLen(it.sheet_metal_thickness_mm));
   if (it.sheet_metal_flat_pattern) tip.push("flat pattern available");
   else tip.push("no flat pattern attached yet");
   return "<span class='badge sm' title='" + esc(tip.join(" · ")) + "'>SM" +
@@ -3541,7 +3639,9 @@ async function openPackageDialog(ids, opts){
 function ncDefaultState(){
   return {
     cands: [], lines: [], active: false, tab: "sheets", selPart: 0, selSheet: 0,
-    units: "in",
+    // The org's nesting default (Settings › Units) starts the panel; the org's
+    // nest defaults and the panel's own selector override it per job.
+    units: (typeof UNITS !== "undefined" && UNITS && UNITS.nest) || "in",
     // Sheet-size definitions, in the current unit; the worker works through
     // them in order. quantity null = as many as needed.
     sheets: [ { width: 48, length: 96, asNeeded: true, quantity: 1 } ],
@@ -3774,8 +3874,13 @@ function lenText(v, unit){
   return String(+n.toFixed(unit === "in" ? 3 : 2));
 }
 // A stored millimetre length in the reader's unit ("mm" or "in"), with the unit.
+// Without `unit` it reads in the display unit from Settings › Units. This is the
+// portal's one length formatter: every length view goes through it.
 function fmtLen(mm, unit){
-  return lenText(unit === "in" ? Number(mm) / 25.4 : Number(mm), unit) + " " + (unit === "in" ? "in" : "mm");
+  const u = (unit === "in" || unit === "mm") ? unit : displayUnit();
+  const n = Number(mm) / (u === "in" ? 25.4 : 1);
+  if (!isFinite(n)) return "—";
+  return String(+n.toFixed(unitsPrecision(u))) + " " + u;
 }
 // "W × L unit" for two stored millimetre lengths.
 function fmtSize(wMm, lMm, unit){
@@ -4502,7 +4607,9 @@ function editNestAsNew(n, parts){
     });
     return l;
   });
-  if (smDisp() === "in") ncConvertUnits("in");
+  // The run's values are stored in millimetres; the panel opens in the org's
+  // nesting default unit (Settings › Units), like a fresh panel.
+  if ((typeof UNITS !== "undefined" && UNITS && UNITS.nest) === "in") ncConvertUnits("in");
   NC.active = true; NC.tab = "sheets"; NC.selPart = 0;
   go("laser-nests");
 }
@@ -6786,7 +6893,13 @@ async function itemsById(ids){
 // ── sheet-metal standards library (MFG reference data) ──────────────────
 function smNum(x){ const n = Number(x); return (x === "" || isNaN(n)) ? "—" : n; }
 function smUnit(){ return localStorage.getItem("pdm_sm_unit") === "saes" ? "saes" : "metric"; }
-function smDisp(){ return localStorage.getItem("pdm_display_unit") === "in" ? "in" : "mm"; }
+// The sheet-metal view's own Display control wins when it has been used; until
+// then the lengths read in the organization's display unit (Settings › Units).
+function smDisp(){
+  const v = localStorage.getItem("pdm_display_unit");
+  if (v === "in" || v === "mm") return v;
+  return displayUnit();
+}
 function smLen(x, disp){
   if (disp === "in"){
     const i = Number(x) / 25.4;
@@ -8782,7 +8895,7 @@ function nestBlankHint(key, unit){
 
 async function viewSettings(v){
   const canEdit = isRole("admin");
-  const [d, gp, mail, osh, proj, preview, nestDef, taskLim] = await Promise.all([
+  const [d, gp, mail, osh, proj, preview, nestDef, taskLim, unitsD] = await Promise.all([
     api("GET", "/settings/part-number-prefixes").catch(() => ({ prefixes: [] })),
     api("GET", "/settings/gpu-policy").catch(() => ({ gpu_policy: "auto" })),
     mailSettingsRead().catch(() => ({})),
@@ -8790,13 +8903,25 @@ async function viewSettings(v){
     api("GET", "/projects").catch(() => ({ projects: [] })),
     api("GET", "/settings/preview-style").catch(() => ({preview_style:"transparent"})),
     api("GET", "/settings/nest-defaults").catch(() => ({ defaults: null })),
-    api("GET", "/settings/worker-limits").catch(() => ({ max_tasks: null, cpu_cores: null, cpu_count: null }))
+    api("GET", "/settings/worker-limits").catch(() => ({ max_tasks: null, cpu_cores: null, cpu_count: null })),
+    api("GET", "/settings/units").catch(() => null)
   ]);
   const nd = nestDef.defaults || {};
   const prefixes = d.prefixes || [];
   const gpuPolicy = gp.gpu_policy || "auto";
   const ro = { canEdit };
   const ndUnits = nd.units === "mm" ? "mm" : "in";
+  // Units (Settings › Units): the org defaults and this member's overrides. A
+  // failed fetch falls back to what the portal already has (the cached units).
+  const uState = (typeof UNITS !== "undefined" && UNITS) ? UNITS : null;
+  const uOrg = (unitsD && unitsD.org) || (uState && uState.org)
+    || { display: "mm", export: "mm", nest: "in", precision: { mm: 2, in: 3 } };
+  const uUser = (unitsD && unitsD.user) || (uState && uState.user)
+    || { display: null, export: null };
+  const uPrecision = uOrg.precision || { mm: 2, in: 3 };
+  const UNIT_OPTS = [["mm", "Millimetres (mm)"], ["in", "Inches (in)"]];
+  const MY_DISPLAY_OPTS = [["", "Use organization default (" + uOrg.display + ")"]].concat(UNIT_OPTS);
+  const MY_EXPORT_OPTS = [["", "Use organization default (" + uOrg.export + ")"]].concat(UNIT_OPTS);
   v.innerHTML =
     "<div class='head'><h2>Settings</h2>" +
     "<span class='dim muted'>organization settings · shared by the web workspace and the desktop app</span>" +
@@ -8804,6 +8929,32 @@ async function viewSettings(v){
     "<h2 class='sec'>Appearance</h2>" +
     "<div class='card'><p class='dim'>Colour theme for this browser. Stored locally.</p>" +
     themePickerHTML() + fontPickerHTML() + "</div>" +
+    "<h2 class='sec'>Units</h2>" +
+    "<div class='card' data-section='units'><p class='dim'>Lengths are stored in millimetres; these settings choose the unit the portal shows and the unit exports write. " +
+    "They apply to the 3D preview's labels, the dimensions panel, Measure, sheet-metal thicknesses and item tooltips. " +
+    "Flat-pattern DXF downloads, the multi-item DXF export and production packages are rescaled into the export unit " +
+    "(the file's $INSUNITS header follows it). STEP and PDF exports keep the units their CAD tool wrote.</p>" +
+    "<div class='grid2'>" +
+      setSelect("u-display", "Display units", UNIT_OPTS, uOrg.display,
+        Object.assign({ hint:"Default: Millimetres." }, ro)) +
+      setSelect("u-export", "Export / DXF units", UNIT_OPTS, uOrg.export,
+        Object.assign({ hint:"Default: Millimetres." }, ro)) +
+      setSelect("u-nest", "Nesting default", UNIT_OPTS, uOrg.nest,
+        Object.assign({ hint:"A fresh nest panel starts in this unit. The Nesting defaults form's own unit and the panel's selector still override it per job. Default: Inches." }, ro)) +
+      setInput("u-prec-mm", "Decimal places (mm)", uPrecision.mm,
+        Object.assign({ inputmode:"numeric", hint:"0 to 6. Default: 2 (0.01 mm)." }, ro)) +
+      setInput("u-prec-in", "Decimal places (in)", uPrecision.in,
+        Object.assign({ inputmode:"numeric", hint:"0 to 6. Default: 3 (0.001 in)." }, ro)) +
+    "</div>" +
+    (canEdit ? "<div class='row' style='margin-top:10px'><button id='u-save'>Save units</button>" + unsavedHTML() + "</div>" : "") +
+    "</div>" +
+    "<div class='card' data-section='units-me'><p class='dim'>Your own units, for yourself only. Clearing an override follows the organization again.</p>" +
+    "<div class='grid2'>" +
+      setSelect("u-my-display", "Display units", MY_DISPLAY_OPTS, uUser.display || "", {}) +
+      setSelect("u-my-export", "Export / DXF units", MY_EXPORT_OPTS, uUser.export || "", {}) +
+    "</div>" +
+    "<div class='row' style='margin-top:10px'><button id='u-my-save'>Save my unit preferences</button></div>" +
+    "</div>" +
     "<h2 class='sec'>Preview renderer</h2>" +
     "<div class='card'><p class='dim'>Transparent product renders use the CPU product-image renderer, with no grid or axes. " +
     "Viewport snapshots retain the original background and use the GPU policy below. Regenerate an existing preview to apply a new style.</p>" +
@@ -8901,6 +9052,34 @@ async function viewSettings(v){
   if ($("preview-style-save")) $("preview-style-save").onclick = () =>
     saveSection($("preview-style-save"), "Saving…", "Preview style",
       () => api("PUT", "/settings/preview-style", { preview_style: $("preview-style").value }));
+  const uSave = $("u-save");
+  if (uSave) uSave.onclick = () => {
+    // Decimal places: whole numbers 0 to 6; a blank or bad value is flagged.
+    const places = id => {
+      const raw = $(id).value.trim();
+      const n = Number(raw);
+      if (raw === "" || !Number.isInteger(n) || n < 0 || n > 6){
+        fieldProblem(id, "Enter a whole number from 0 to 6.");
+        $(id).focus();
+        return null;
+      }
+      return n;
+    };
+    const precMm = places("u-prec-mm"), precIn = places("u-prec-in");
+    if (precMm === null || precIn === null) return;
+    return saveSection(uSave, "Saving…", "Units", () => api("PUT", "/settings/units", {
+      display: $("u-display").value,
+      export: $("u-export").value,
+      nest: $("u-nest").value,
+      precision: { mm: precMm, in: precIn },
+    })).then(saved => { if (saved) unitsRemember(saved); });
+  };
+  const uMySave = $("u-my-save");
+  if (uMySave) uMySave.onclick = () =>
+    saveSection(uMySave, "Saving…", "My unit preferences", () => api("PUT", "/me/units", {
+      display: $("u-my-display").value || null,
+      export: $("u-my-export").value || null,
+    })).then(saved => { if (saved) unitsRemember(saved); });
   if ($("task-lim-save")) $("task-lim-save").onclick = () => {
     const maxRaw = $("task-max").value.trim();
     const coresRaw = $("task-cores").value.trim();
@@ -11627,13 +11806,6 @@ const MODEL_EXPORT_EXTS = [
 function modelExportable(vv, d){
   return MODEL_EXPORT_EXTS.includes(extOf(sourceFilename(vv, d) || (d.file && d.file.filename) || ""));
 }
-// A dimension in millimetres, trimmed like the viewer's own labels.
-function fmtMM(v){
-  if (!Number.isFinite(v)) return "?";
-  const a = Math.abs(v);
-  const s = a >= 100 ? v.toFixed(0) : a >= 10 ? v.toFixed(1) : v.toFixed(2);
-  return s.includes(".") ? s.replace(/0+$/, "").replace(/\.$/, "") : s;
-}
 // A measured quantity (volume, mass): grouped thousands, sensible decimals.
 function fmtNum(v){
   if (!Number.isFinite(v)) return "?";
@@ -11662,18 +11834,21 @@ function measurementFacts(m){
 }
 // The dimensions panel: the mesh's bounding box and triangle count (from the
 // viewer), then whatever design.analyze measured (volume, mass, body count).
+// Lengths, volume and mass read in the display unit from Settings › Units; the
+// viewer's own labels go through the same fmtLen.
 function renderDimsPanel(box, vv, d, dims){
   if (!box) return;
   const rows = [];
   if (dims && Array.isArray(dims.extents)){
     const e = dims.extents;
-    rows.push(["Bounding box (X × Y × Z)", fmtMM(e[0]) + " × " + fmtMM(e[1]) + " × " + fmtMM(e[2]) + " mm"]);
+    rows.push(["Bounding box (X × Y × Z)", lenNum(e[0]) + " × " + lenNum(e[1]) + " × " +
+      lenNum(e[2]) + " " + displayUnit()]);
     if (dims.triangles != null) rows.push(["Mesh", fmtNum(dims.triangles) + " triangles"]);
   }
   const facts = measurementFacts(vv && vv.measurements);
   if (facts){
-    if (facts.vol !== null) rows.push(["Volume", fmtNum(facts.vol) + " mm³"]);
-    if (facts.mass) rows.push(["Mass", fmtNum(facts.mass.v) + (facts.mass.u ? " " + facts.mass.u : "")]);
+    if (facts.vol !== null) rows.push(["Volume", fmtVol(facts.vol)]);
+    if (facts.mass) rows.push(["Mass", fmtMass(facts.mass.v, facts.mass.u)]);
     if (facts.bodies !== null) rows.push(["Bodies", String(facts.bodies)]);
   }
   if (!rows.length){ box.innerHTML = ""; return; }
@@ -11728,6 +11903,9 @@ async function mountModelViewer(host, vv, d){
   let lastDims = null;
   const viewer = window.PdmModelViewer.mount(canvas, {
     text,
+    // The overlay labels (bounding box, measure) read in the display unit from
+    // Settings › Units, through the portal's one length formatter.
+    fmtLen: mm => fmtLen(mm),
     onStatus: msg => { if (host.hint) host.hint.textContent = msg || ""; },
     // The viewer reports its bounding box as soon as the mesh is parsed (that
     // happens inside mount); measurements keep the panel in step with it.

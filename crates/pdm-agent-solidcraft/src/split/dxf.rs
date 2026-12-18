@@ -35,9 +35,14 @@ impl Unit {
     }
 
     fn from_insunits(code: i32) -> Option<Self> {
-        // $INSUNITS group-70 values: 1..9 metric, 10..21 imperial, 22 nanometres, ...
+        // The DXF reference: $INSUNITS group-70 value 1 is inches (2 feet, 3 miles,
+        // 4 millimetres, 5 centimetres, …). This reader only tells millimetres from
+        // inches, so code 1 reads as inches and the other metric codes of 2..=9 as
+        // millimetres; 10..=21 keep reading as inches (files from the CAD tools this
+        // PDM feeds declare inches that way), 22 nanometres and the rest are unknown.
         Some(match code {
-            1..=9 => Unit::Mm,
+            1 => Unit::Inch,
+            2..=9 => Unit::Mm,
             10..=21 => Unit::Inch,
             _ => Unit::Unknown,
         })

@@ -994,6 +994,32 @@ writes are admin-only (403 otherwise) and are audited (`org.reading_font_updated
   required; any other face or field returns **400** and nothing is saved. The role is checked before
   the body is read (a non-admin always gets 403); bodies over 4 KiB get **413**.
 
+### Units (`crates/pdm-api/src/units.rs`)
+The organization's default units for the web portal, and each member's own overrides. Lengths are
+always stored in millimetres; these settings choose the unit the portal displays and the unit
+exported flat-pattern DXF is written in. Reads are open to any signed-in caller; organization
+writes are admin-only (403 otherwise) and are audited (`org.units_updated`, object type
+`organization`). Every answer is `{ org, user, effective }`: the organization defaults, the
+caller's overrides, and the units the caller gets (their overrides where set, the organization
+default otherwise). A caller without a user identity has no overrides of its own.
+- `GET /settings/units` → the three views above. `org` is `{ display, export, nest, precision }`:
+  `display` and `export` are `mm` (the default) or `in`; `nest` is the unit a fresh nest panel
+  starts in (`in` by default — the panel's own selector and the org's nest defaults still override
+  it per job); `precision` is `{ mm, in }`, the decimal places shown per unit (defaults 2 and 3).
+- `PUT /settings/units` (admin) — a partial update: only the fields the body carries change (`display`,
+  `export`, `nest`, `precision`); an unknown field or a bad value returns **400** and nothing is saved.
+  The role is checked before the body is read; bodies over 4 KiB get **413**.
+- `GET /me/units` → the same three views for the caller.
+- `PUT /me/units` `{ display, export }` — the caller's own overrides, each `mm`, `in` or `null`
+  (a missing or null field clears that override, so the caller follows the organization again).
+  An unknown field or a bad value returns **400**.
+
+The export unit applies where flat patterns leave the server: `GET /items/{id}/flat-pattern`,
+the multi-item `GET /sheet-metal/flat-patterns` ZIP and the `dxf` format of `POST /packages`
+rescale the stored geometry into the unit and write the matching `$INSUNITS` header (`1` for
+inches); a file that cannot be rescaled is served as stored. The export ZIP's manifest and the
+package manifest name the rescaled file and the stored file it came from.
+
 ### Background jobs
 Background work (CAD conversion, SolidCraft import, previews, 3D model exports, design analysis, flat
 patterns, laser nests, Onshape import) runs as a row in the `jobs` table, driven by the worker. The worker

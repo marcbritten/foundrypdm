@@ -18,6 +18,7 @@ pub mod branding;
 pub mod gcode;
 pub mod reading_font;
 pub mod revision;
+pub mod units;
 
 // ── Error ────────────────────────────────────────────────────────────────
 

@@ -14466,6 +14466,101 @@ pub async fn put_client_settings(
     Ok(())
 }
 
+// ── Organization units and per-user overrides ──────────────────────────
+
+/// The org's default units (`settings->'units'`); unset or unreadable fields read as the
+/// defaults (see `pdm_core::units::UnitSettings::from_stored`).
+pub async fn get_org_units(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<pdm_core::units::UnitSettings, PdmError> {
+    let v: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT settings->'units' FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?
+            .flatten();
+    Ok(pdm_core::units::UnitSettings::from_stored(v.as_ref()))
+}
+
+/// Apply a partial update to the org's default units (`UnitSettings::apply_patch`) and store it,
+/// holding the organization row locked from read to write so two admins' saves cannot overwrite
+/// each other. Returns the stored settings.
+pub async fn update_org_units(
+    pool: &PgPool,
+    org_id: Uuid,
+    patch: &serde_json::Value,
+) -> Result<pdm_core::units::UnitSettings, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let row: Option<Option<serde_json::Value>> = sqlx::query_scalar(
+        "SELECT settings->'units' FROM organizations WHERE id = $1 FOR UPDATE",
+    )
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let Some(current) = row else {
+        return Err(PdmError::NotFound("organization".into()));
+    };
+    let mut settings = pdm_core::units::UnitSettings::from_stored(current.as_ref());
+    settings.apply_patch(patch)?;
+    let json = serde_json::to_value(&settings).map_err(|e| PdmError::Internal(e.to_string()))?;
+    sqlx::query(
+        "UPDATE organizations SET settings = jsonb_set(COALESCE(settings, '{}'::jsonb), '{units}', $1, true) WHERE id = $2",
+    )
+    .bind(json)
+    .bind(org_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(settings)
+}
+
+/// A user's own unit overrides (`None` fields follow the organization default). No row: none.
+pub async fn get_user_unit_prefs(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<pdm_core::units::UserUnitPrefs, PdmError> {
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT display, export FROM user_unit_prefs WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(PdmError::Db)?;
+    Ok(match row {
+        Some((display, export)) => pdm_core::units::UserUnitPrefs {
+            display: display
+                .as_deref()
+                .and_then(|s| pdm_core::units::LengthUnit::parse(s).ok()),
+            export: export
+                .as_deref()
+                .and_then(|s| pdm_core::units::LengthUnit::parse(s).ok()),
+        },
+        None => pdm_core::units::UserUnitPrefs::default(),
+    })
+}
+
+/// Upsert a user's unit overrides (one row per user; a `None` field follows the organization).
+pub async fn set_user_unit_prefs(
+    pool: &PgPool,
+    user_id: Uuid,
+    prefs: &pdm_core::units::UserUnitPrefs,
+) -> Result<(), PdmError> {
+    sqlx::query(
+        "INSERT INTO user_unit_prefs (user_id, display, export) VALUES ($1, $2, $3)
+         ON CONFLICT (user_id) DO UPDATE SET display = EXCLUDED.display, export = EXCLUDED.export, updated_at = now()",
+    )
+    .bind(user_id)
+    .bind(prefs.display.map(|u| u.label().to_string()))
+    .bind(prefs.export.map(|u| u.label().to_string()))
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
 // ── Each person's own menu ──────────────────────────────────────────────
 
 /// A user's own sidebar menu (`None`: the default) and whether opening a group closes the others.

@@ -39,7 +39,7 @@ function loadNest(globals = {}){
     fetch: () => Promise.reject(new Error("no previews")),
     ...globals,
   });
-  loadFunctions(["esc"], ctx);
+  loadFunctions(["esc", "unitsState", "displayUnit", "unitsPrecision"], ctx);
   const start = app.indexOf("function ncDefaultState(){");
   const end = app.indexOf("async function downloadLatest(");
   assert(start >= 0 && end > start, "nest block found");

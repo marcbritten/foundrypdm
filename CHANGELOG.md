@@ -5,6 +5,18 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Added
+- **Settings: default units for display, export and DXF (mm / inches)** (issue #203). A new
+  **Units** section in Settings: the organization's default display unit (what the 3D preview's
+  overlay labels, the Dimensions panel, Measure, sheet-metal thicknesses and item tooltips read
+  in), the export / DXF unit, the nesting default unit, and the decimal places shown per unit.
+  A member can override the display and export units for themselves; clearing an override follows
+  the organization again. Lengths stay stored in millimetres — only display and export convert.
+  Flat-pattern DXF downloads, the multi-item DXF export and production packages rescale the
+  geometry into the export unit and write the matching `$INSUNITS` header (`1` for inches); a
+  file that cannot be rescaled is served as stored, and the manifests name the rescaled file and
+  the stored one it came from. A fresh nest panel starts in the nesting default unit. New routes:
+  `GET/PUT /settings/units` (PUT is admin; audited `org.units_updated`), `GET/PUT /me/units` (a
+  member's own overrides). Migration 0069 adds `user_unit_prefs`.
 - **System › PDM server: host admins can change the release repository.** The server's own
   update check can point at another repository on the configured Gitea server: a host admin
   enters an `owner/repo` or a repository URL under **System › PDM server → Change repository**
