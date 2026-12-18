@@ -134,6 +134,22 @@ Foundry PDM server. Dates are UTC.
   producing anything — when the CAD CLI is missing or turned off. The item page gains an
   **Outputs** tab with the provenance, the state and the regenerate action.
   `flat_pattern_artifacts` (0021) stays the nesting resolution's table.
+- **Remote workers: run the tools on another server or container** (issue #135). Background jobs
+  run on worker processes that claim the Postgres queue, so a worker on any machine that can reach
+  the server's Postgres and S3/MinIO store can take the heavy tools off the server box. A worker
+  names itself (`PDM_WORKER_NAME`) and claims the job kinds it lists (`PDM_WORKER_KINDS`; unset
+  claims every kind, as before): disjoint lists route each kind to one side, overlapping lists
+  share the load, and a kind no online worker lists stays queued instead of falling back silently.
+  Migration 0070 adds the `workers` registry — every worker beats into it — and the
+  System panel's new Workers card (host admins) shows each worker's name, kinds, build, host,
+  online state and running job count. The panel's task limit is per worker, so a remote worker
+  adds capacity instead of eating the server box's slots, and the jobs of a worker that stops
+  beating go back to the queue after a minute instead of holding slots forever. The tool routing
+  is documented in `docs/remote-workers.md`
+  (Dutchman → `cad.solidcraft`, `onshape.import`; the SolidCraft CAD CLI → analysis, previews,
+  model export, conversion and flat patterns; nesting → `laser.nest`; CamCraft jobs already run on
+  the desktop agents' pools; the ArtCraft and SolidCraft web editors run in the browser). Leases,
+  cancel, progress, retries and the audit trail work unchanged.
 - **Vault folder tree: design and pilot** (issue #84). The folder-backed vault makes the mounted
   directory tree authoritative: projects, folders and items are directories; an item is a folder
   holding a schema-versioned `item.toml` (stable id, part number, properties, tooling, links);

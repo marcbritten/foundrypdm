@@ -71,6 +71,7 @@ const MIGRATION_0065: &str = include_str!("../migrations/0065_release_approval_l
 const MIGRATION_0067: &str = include_str!("../migrations/0067_release_messages.sql");
 const MIGRATION_0068: &str = include_str!("../migrations/0068_item_outputs.sql");
 const MIGRATION_0069: &str = include_str!("../migrations/0069_unit_settings.sql");
+const MIGRATION_0070: &str = include_str!("../migrations/0070_worker_registry.sql");
 
 pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
@@ -164,6 +165,7 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
         (67, MIGRATION_0067),
         (68, MIGRATION_0068),
         (69, MIGRATION_0069),
+        (70, MIGRATION_0070),
     ];
     for (version, sql) in migrations {
         if !applied.contains(version) {

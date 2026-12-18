@@ -52,6 +52,12 @@ const answers = {
         { name:"writes", status:"fail", detail:"writing a probe file failed: read-only file system" },
         { name:"sync_compat", status:"warn", detail:"2 cloud-sync trace(s) among 40 entries" } ] } },
     uptime_seconds:90,
+    // The worker registry: the local worker takes every kind; a remote one
+    // (another server or container) took the two heavy kinds and stopped beating.
+    workers:[
+      { name:"pdm-worker", kinds:[], build:"V.01-101", host:"orion", last_seen:new Date(Date.now() - 2000).toISOString(), online:true, running:2 },
+      { name:"spark-worker", kinds:["cad.solidcraft", "onshape.import"], build:"V.01-101", host:"spark", last_seen:new Date(Date.now() - 120000).toISOString(), online:false, running:0 },
+    ],
     counts:{ organizations:4, users:12, ...own },
   },
 };
@@ -88,7 +94,7 @@ function toolAnswers(kind, locked){
 async function renderSystem(kind, meHost, locked, overrides = {}){
   const v = { innerHTML:"" }, els = {}, calls = [];
   const tools = toolAnswers(kind, locked);
-  const ctx = loadFunctions(["viewSystem", "vaultCheckLine", "vaultCheckDetails", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime"], {
+  const ctx = loadFunctions(["viewSystem", "vaultCheckLine", "vaultCheckDetails", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime", "fmtAgo"], {
     ME:{ host_admin:meHost === undefined ? kind === "host" : meHost, user:{ role:"admin", active:true } }, esc, toast(){},
     confirm: () => true,
     $:id => (els[id] = els[id] || {}),
@@ -126,6 +132,7 @@ test("an org admin, editor or viewer sees the build and own counts, not the serv
     "no PDM release-host row without the host admin's releases_url");
   assert.match(html, /Infrastructure<\/h2><p class='dim host-only'>Only a host admin can see this\.<\/p>/);
   assert.match(html, /Only a host admin can see which hardware the renderer uses\./);
+  assert.match(html, /Only a host admin can see which workers claim jobs and where they run\./);
   assert.match(html, /Only a host admin can see the server-wide counts\./);
   // The tool controls are there but read-only: no repo save/reset (host admin
   // controls), and the install/remove buttons are disabled.
@@ -134,6 +141,8 @@ test("an org admin, editor or viewer sees the build and own counts, not the serv
     assert.ok(!html.includes("id='" + id + "'"), "org admin has no " + id);
   for (const id of ["cli-install-btn", "cli-remove-btn"])
     assert.match(html, new RegExp("id='" + id + "'[^>]* disabled"), id + " disabled");
+  // The registry itself stays out of the org view, even the worker names.
+  assert.ok(!html.includes("pdm-worker") && !html.includes("spark-worker"), "no worker rows for an org admin");
 });
 
 test("a host admin sees everything and no 'can see' notes", async () => {
@@ -148,6 +157,16 @@ test("a host admin sees everything and no 'can see' notes", async () => {
                        "[FAIL] writes — writing a probe file failed: read-only file system",
                        "[WARN] sync_compat", "Check vault folder"])
     assert.ok(html.includes(shown), "shows " + shown);
+  // The worker registry: the local worker with every kind, the remote one with
+  // its two kinds, its build and host, and the stopped one marked offline.
+  assert.ok(html.includes("Workers"), "has the Workers card");
+  assert.ok(html.includes("pdm-worker") && html.includes("spark-worker"), "lists both workers");
+  assert.ok(html.includes("every job kind"), "an empty kind list reads as every job kind");
+  assert.ok(html.includes("cad.solidcraft, onshape.import"), "lists the remote worker's kinds");
+  assert.ok(html.includes("2 running"), "shows the running count");
+  assert.ok(html.includes(">online<") && html.includes(">offline<"), "shows the online state");
+  assert.ok(html.includes("V.01-101") && html.includes("spark"), "shows the build and the host");
+  assert.doesNotMatch(html, /id='(cli-upd|dm-upd|scweb-upd)' class='primary' disabled/);
   assert.doesNotMatch(html, /Only a host admin can see/);
   // The Install switch, repository field and version menu of every tool.
   for (const key of ["cli", "dm", "scweb", "craft-pdfcraft", "craft-cadcraft"]){
@@ -221,7 +240,7 @@ test("an env opt-out keeps the saved Install state visible and blocks the downlo
   tools["/settings/cad-cli"] = Object.assign({}, tools["/settings/cad-cli"], {
     auto_update_env_off: true, update_env: "PDM_CLI_UPDATE",
   });
-  const ctx = loadFunctions(["viewSystem", "vaultCheckLine", "vaultCheckDetails", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime"], {
+  const ctx = loadFunctions(["viewSystem", "vaultCheckLine", "vaultCheckDetails", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime", "fmtAgo"], {
     ME:{ host_admin:true, user:{ role:"admin", active:true } }, esc, toast(){},
     confirm: () => true,
     $:id => (els[id] = els[id] || {}),
@@ -284,7 +303,7 @@ test("the Install switch and the version menu PUT their field", async () => {
 test("a refused repo keeps the typed value and shows the error", async () => {
   const v = { innerHTML:"" }, els = {};
   let refused = false;
-  const ctx = loadFunctions(["viewSystem", "vaultCheckLine", "vaultCheckDetails", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime"], {
+  const ctx = loadFunctions(["viewSystem", "vaultCheckLine", "vaultCheckDetails", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime", "fmtAgo"], {
     ME:{ host_admin:true, user:{ role:"admin", active:true } }, esc, toast(){}, confirm: () => true,
     $:id => (els[id] = els[id] || {}),
     api: async (method, url, body) => {

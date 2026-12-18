@@ -8137,6 +8137,12 @@ function vaultCheckDetails(rep){
     "</div>";
 }
 
+
+// A short "how long ago" for timestamps already subtracted from now, in seconds.
+function fmtAgo(sec){
+  if (sec == null || !isFinite(sec) || sec < 0) return "—";
+  return fmtUptime(sec);
+}
 function viewSystem(v){
   v.innerHTML =
     "<div class='head'><h2>System</h2>" +
@@ -8226,7 +8232,8 @@ function viewSystem(v){
           "<button id='" + key + "-remove-btn'" + hostDis + ">Remove installed files</button></div>";
       };
       const pdm = d.pdm || {}, cli = d.solidcraft_cli || {}, pg = d.postgres || {},
-            st = d.storage || {}, c = d.counts || {}, gpu = d.gpu || {};
+            st = d.storage || {}, c = d.counts || {}, gpu = d.gpu || {},
+            workers = Array.isArray(d.workers) ? d.workers : [];
       const survey = gpu.survey || {};
       const chosen = survey.chosen || {};
       const lands = survey.lands_on || survey.renderer || chosen.name || null;
@@ -8338,6 +8345,35 @@ function viewSystem(v){
           "</table>" +
           (host ? "" : hostSeeNote("which hardware the renderer uses")) +
           (gpu.error ? "<p class='dim errtext'>" + esc(gpu.error) + "</p>" : "") + "</div>" +
+        // Workers (issue #135): who claims the job queue — a worker on another
+        // server or container registers itself here. Host admins only.
+        "<div class='card'><h2 class='sec'>Workers</h2>" +
+          (host
+            ? (workers.length
+                ? "<table>" + workers.map(w => {
+                    const ago = w.last_seen
+                      ? fmtAgo((Date.now() - Date.parse(w.last_seen)) / 1000)
+                      : "—";
+                    const kinds = Array.isArray(w.kinds) && w.kinds.length
+                      ? w.kinds.join(", ")
+                      : "every job kind";
+                    return "<tr><td class='dim'>" + esc(String(w.name || "?")) +
+                      (w.online === false ? " <span class='dim'>(last beat " + esc(ago) + ")</span>" : "") +
+                      "</td><td class='mono'>" +
+                      (w.online === false ? "<span class='dim'>offline</span>" : "<span style='color:var(--ok)'>online</span>") +
+                      " · " + esc(kinds) +
+                      " · " + (w.running || 0) + " running" +
+                      (w.build ? " · " + esc(String(w.build)) : "") +
+                      (w.host ? " · " + esc(String(w.host)) : "") +
+                      "</td></tr>";
+                  }).join("") + "</table>"
+                : "<p class='dim'>No worker has checked in yet.</p>")
+            : hostSeeNote("which workers claim jobs and where they run")) +
+          "<p class='dim'>Background jobs run on workers. A worker on another server or " +
+          "container checks in here (PDM_WORKER_NAME) and can take chosen job kinds " +
+          "(PDM_WORKER_KINDS), so heavy work such as Dutchman conversions runs away from the " +
+          "server — see docs/remote-workers.md.</p>" +
+          "</div>" +
         "<div class='card'><h2 class='sec'>Infrastructure</h2>" +
           (host
             ? "<table>" +
@@ -8966,12 +9002,12 @@ async function viewSettings(v){
     gpuPickerHTML(gpuPolicy, isHostAdmin()) + hostOnlyNote() + "</div>" +
     "<h2 class='sec'>Background tasks</h2>" +
     "<div class='card' data-section='tasks'><p class='dim'>Nests, previews, conversions and imports run in the background. " +
-    "Only this many run at once; the rest wait in the queue, in the order they were added. " +
+    "Each worker runs only this many at once; the rest wait in the queue, in the order they were added. " +
     "Each running task is asked to use at most this many CPU cores.</p>" +
     "<div class='grid2'>" +
       setInput("task-max", "Tasks at once", taskLim.max_tasks == null ? "" : taskLim.max_tasks,
         Object.assign({ inputmode:"numeric", placeholder:"2",
-          hint:"From 1 to 64. Blank saves 2. Until you save, the worker uses PDM_WORKER_CONCURRENCY (built-in 2)." },
+          hint:"From 1 to 64, per worker. Blank saves 2. Until you save, each worker uses PDM_WORKER_CONCURRENCY (built-in 2)." },
           { canEdit: isHostAdmin() })) +
       setInput("task-cores", "CPU cores per task", taskLim.cpu_cores == null ? "" : taskLim.cpu_cores,
         Object.assign({ inputmode:"numeric", placeholder:"0",

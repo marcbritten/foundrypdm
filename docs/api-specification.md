@@ -78,7 +78,11 @@ Base URL in the dev image: `http://<host>:8080`.
   CLI `path` and `error`, and the GPU `survey` and `error` (only their request runs it).
   `storage` holds `kind` (`local` or `minio/s3`), `endpoint`, `bucket`, and for local storage
   `local_path` (the vault folder) and `vault_check` — the latest validation report of that
-  folder (see `POST /host/vault-check`), `null` before the first check.
+  folder (see `POST /host/vault-check`), `null` before the first check. `workers` is the worker
+  registry (issue #135): one `{ name, kinds, build, host, last_seen, online, running }` per worker
+  that beat into the `workers` table, most recent beat first. `kinds` empty means the worker
+  claims every server job kind; `online` is a beat within the last minute; `running` counts the
+  jobs it holds. See [Remote workers](remote-workers.md).
   `host_details` says which. For everyone but host admins, `GET /settings/cad-cli`,
   `/settings/dutchman` and `/settings/solidcraft-web` return `path` / `dir` and `latest` as
   `null`, list only the current Dutchman channel, and make no release lookup on GitHub.

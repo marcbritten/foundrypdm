@@ -199,7 +199,7 @@ test("the shared layout rules take their spacing from the scale with no change i
 
 test("the System page names the product beside its version (B5)", async () => {
   const v = { innerHTML:"" };
-  const ctx = loadFunctions(["viewSystem", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime"], {
+  const ctx = loadFunctions(["viewSystem", "isHostAdmin", "hostOnlyNote", "hostSeeNote", "fmtUptime", "fmtAgo"], {
     ME:{ host_admin:false, user:{ role:"admin", active:true } }, esc, toast(){}, $:() => ({}),
     api:async (method, url) => url === "/system-info"
       ? { host_details:false, pdm:{ version:"9.9.9", build:"T-1" }, solidcraft_cli:{ present:false }, gpu:{ policy:"auto" }, counts:{} }

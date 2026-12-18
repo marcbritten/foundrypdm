@@ -95,7 +95,9 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_DUTCHMAN_REPO` | — | Host-level repo override for Dutchman (`owner/repo`); the server's System › Dutchman repository otherwise wins |
 | `PDM_IMAGE_EXCLUDED_TOOLS` | — | Comma-separated tool API names (`dutchman`, `solidcraft-web`, `pdfcraft`, `cadcraft`) the image was built without; they start off in Settings › System, once per database. The image's own `/etc/pdm/excluded-tools` file (written by the `WITH_*` build args) works the same. See [Image build](#image-build) |
 | `PDM_WORKER` | `0` on API, `1` on worker | Whether this process claims jobs |
-| `PDM_WORKER_CONCURRENCY` | `4` | Parallel jobs on the worker |
+| `PDM_WORKER_CONCURRENCY` | `4` | Parallel jobs this worker runs (per worker) |
+| `PDM_WORKER_NAME` | `HOSTNAME`, else the machine hostname, else `worker` | The worker's name in the System panel's Workers list |
+| `PDM_WORKER_KINDS` | unset — every kind | Comma-separated job kinds this worker claims; a remote worker takes the heavy ones. See [Remote workers](remote-workers.md) |
 | `PDM_LOCK_LEASE_HOURS` | `24` | Check-out lease |
 | `PDM_FEED_HOLD_BACK_SECS` | `30` | The release feed (`GET /releases`) holds back releases newer than this many seconds, so a release that commits late can never sort before a cursor the consumer already holds (`0` to `3600`; `0` = no hold-back). `GET /releases/{id}` is never held back. See [ERP release feed](api-specification.md) |
 | `PDM_HARD_DELETE_ROLE` | `editor` | The role that may hard-delete a project or an item: `editor` or `admin`. Another value keeps `editor` and logs a warning. |
