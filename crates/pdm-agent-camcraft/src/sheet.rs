@@ -92,8 +92,10 @@ pub struct HoldSettings {
     /// `None` when the shop set no `hold.screw`: the check is not run, and the parts are held by
     /// the `hold` settings instead, named in the answer and the setup sheet.
     pub screw: Option<ScrewSettings>,
-    /// A `hold.screw` table was given, even if incomplete or invalid: tells the setup sheet the
-    /// check is off because the table has problems, not because the shop set none.
+    /// A `hold.screw` table was given, even if incomplete or invalid. An incomplete or invalid
+    /// table refuses the outside cut of a router plan that sets no hold of its own. The setup sheet
+    /// names the table when a plan's own hold is used, so the check is off because of the table,
+    /// not because the shop set none.
     pub screw_named: bool,
 }
 
@@ -2441,6 +2443,17 @@ fn plan_stage(
                 _ => {}
             }
         }
+        // A shop that gave a hold.screw table wants the outside cut's screw check. When the table
+        // is incomplete or invalid, the check can't run, and the old hold would hold every part as
+        // screwed, with no tabs. So the outside cut is refused until the table is fixed.
+        if op.kind.cuts_out()
+            && op.hold.is_none()
+            && stage == Some(2)
+            && settings.hold.screw.is_none()
+            && settings.hold.screw_named
+        {
+            bad("the outside cut checks each part for screwing down through its inside cuts, but the sheet.hold.screw table is incomplete or invalid (its problems are in the agent's configuration errors): fix the table, or remove it".into());
+        }
         // A cut-out's hold: the plan's for all its parts; else, in the outside cut, each part is
         // checked for screwing down through its inside cuts (when the shop has given the check its
         // thresholds), else tabs by size when the shop has size bands, else the shop default.
@@ -3659,6 +3672,34 @@ mod tests {
         let sheet = router_setup_sheet(&f, &setup_programs(), &[], &partial);
         assert!(sheet.contains("not verified: the sheet.hold.screw table is incomplete or invalid"), "{sheet}");
         assert!(!sheet.contains("sets no sheet.hold.screw thresholds"), "{sheet}");
+    }
+
+    #[test]
+    fn an_incomplete_screw_table_refuses_the_outside_cut() {
+        let f = screw_features();
+        let (incomplete, problems) = SheetSettings::parse(Some(
+            &json!({"hold": {"default": "vacuum", "screw": {"screw_diameter": 8}}}),
+        ));
+        assert!(!problems.is_empty());
+        assert_eq!(incomplete.hold.screw, None);
+        assert!(incomplete.hold.screw_named);
+        let mut s = settings(HoldSettings::default());
+        s.hold = incomplete.hold.clone();
+        // No hold of its own: the outside cut would screw every part down, so the plan is refused.
+        let errors = router_programs(&screw_plan(), &f, &s, PocketRoute::Pocket)
+            .err()
+            .unwrap();
+        let text = errors.join("\n");
+        assert!(
+            text.contains("the sheet.hold.screw table is incomplete or invalid"),
+            "{text}"
+        );
+        // A plan whose outside cut sets its own hold is not refused.
+        let mut own = screw_plan();
+        own.operations[0].hold = Some(HoldKind::Vacuum);
+        let programs = router_programs(&own, &f, &s, PocketRoute::Pocket).unwrap();
+        let [cut]: &[BuiltOp; 1] = programs[2].operations.as_slice().try_into().unwrap();
+        assert_eq!(cut.hold, Some(HoldKind::Vacuum));
     }
 
     /// A router plan in the nest's form: every contour covered, one op per stage.
