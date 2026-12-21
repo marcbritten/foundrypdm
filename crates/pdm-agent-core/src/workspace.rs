@@ -745,6 +745,67 @@ impl<'s> Workspace<'s> {
         }
     }
 
+    /// The first check-out of a design with no part number writes the item's part number into it,
+    /// with the rule of the add. Never fails: each problem goes into `note`.
+    fn number_at_check_out(&mut self, path: &ProjectPath, note: &mut PropertyNote) {
+        let Some(p) = self.props_for(path) else { return };
+        let Some(lf) = self.state.get(path).cloned() else { return };
+        if !lf.checked_out {
+            return;
+        }
+        // The user's edit is never written over. The agent's own pull is not an edit.
+        match self.local_sha(path) {
+            Ok(Some(sha)) if !Self::user_edit(&lf, &sha) => {}
+            _ => return,
+        }
+        let local = self.local_path(path);
+        let Ok(bytes) = std::fs::read(&local) else { return };
+        let Ok(design) = p.read(&bytes) else { return };
+        if !design.get(PART_NUMBER).is_empty() || design.part_number_expression {
+            return;
+        }
+        let Ok(fields) = self.server.item_fields(&lf.item) else { return };
+        let Some(number) = fields.part_number.filter(|n| !n.is_empty()) else { return };
+        if let Some(by) = self.open_by(path) {
+            note.notes.push(format!(
+                "The design is open ({by}), so the agent did not write the item's part number {number} into it. The agent writes it at the next check-out."
+            ));
+            return;
+        }
+        let values = BTreeMap::from([(PART_NUMBER.to_string(), number.clone())]);
+        let written = p.write(&local, &values, None).and_then(|()| {
+            let bytes = std::fs::read(&local).map_err(|e| e.to_string())?;
+            if p.read(&bytes)?.get(PART_NUMBER) == number.as_str() {
+                Ok(())
+            } else {
+                Err("the part number did not read back after the write".to_string())
+            }
+        });
+        let result = written.and_then(|()| std::fs::read(&local).map(|b| sha256_bytes(&b)).map_err(|e| e.to_string()));
+        match result {
+            Ok(new_sha) => {
+                if let Some(mut lf) = self.state.get(path).cloned() {
+                    lf.properties.pulled_sha = Some(new_sha);
+                    self.state.put(lf);
+                }
+                note.notes.push(format!("The design had no part number. The agent wrote the item's part number {number} into it at this check-out."));
+            }
+            Err(why) => {
+                let changed = !matches!(self.local_sha(path), Ok(Some(sha)) if !Self::user_edit(&lf, &sha));
+                if changed {
+                    let restored = match self.server.version_of(&lf.item, &lf.version) {
+                        Ok(version) => self.download_to(path, &version, false),
+                        Err(e) => Err(e.into()),
+                    };
+                    if let Err(r) = restored {
+                        note.notes.push(format!("The agent could not put the version back: {r}."));
+                    }
+                }
+                note.notes.push(format!("The agent could not write the item's part number {number} into the design: {why}. The check-out is done without it."));
+            }
+        }
+    }
+
     /// The first check-out of an item with no PDM stamp writes one into the local file, so that a
     /// check-in of another design over it is refused. Never fails: each problem goes into `note`.
     fn stamp_at_check_out(&mut self, path: &ProjectPath, note: &mut PropertyNote) {
@@ -1299,6 +1360,7 @@ impl<'s> Workspace<'s> {
             }
         }
         let mut properties = self.after_check_out(path, existing.as_ref().is_some_and(|lf| lf.checked_out));
+        self.number_at_check_out(path, &mut properties);
         self.stamp_at_check_out(path, &mut properties);
         self.save_state()?;
         self.fetch_links(&item.current, &mut BTreeSet::new())?;
