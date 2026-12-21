@@ -1038,10 +1038,8 @@ impl<'s> Workspace<'s> {
         if bytes.is_empty() {
             return Err(WorkspaceError::Empty(path.clone()));
         }
-        match self.server.path_check(path)? {
-            PathCheck::Ok => {}
-            PathCheck::NoProject(project) => return Err(WorkspaceError::NoProject { path: path.clone(), project }),
-            PathCheck::Refused(why) => return Err(WorkspaceError::PathRefused { path: path.clone(), why }),
+        if let Some(refused) = path_refusal(path, self.server.path_check(path)?) {
+            return Err(refused);
         }
         self.ensure_not_open(path)
     }
@@ -1541,10 +1539,39 @@ fn recovered_path(root: &Path, stamp: &str, path: &ProjectPath) -> PathBuf {
     }
 }
 
+/// The refusal for what `Server::path_check` answered about `path`, or `None` when the server can take it.
+/// A file in the local root itself is in no project. The server refuses its path, and the agent says why in its own words.
+pub(super) fn path_refusal(path: &ProjectPath, check: PathCheck) -> Option<WorkspaceError> {
+    match check {
+        PathCheck::Ok => None,
+        PathCheck::NoProject(project) => Some(WorkspaceError::NoProject { path: path.clone(), project }),
+        PathCheck::Refused(_) if !path.as_str().contains('/') => Some(WorkspaceError::NoProject { path: path.clone(), project: String::new() }),
+        PathCheck::Refused(why) => Some(WorkspaceError::PathRefused { path: path.clone(), why }),
+    }
+}
+
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_refusal_says_why_the_path_is_refused() {
+        let loose = ProjectPath::new("Loose.dsg").unwrap();
+        let nested = ProjectPath::new("A/x.dsg").unwrap();
+        assert!(path_refusal(&nested, PathCheck::Ok).is_none());
+        match path_refusal(&nested, PathCheck::NoProject("A".into())) {
+            Some(WorkspaceError::NoProject { project, .. }) => assert_eq!(project, "A"),
+            other => panic!("{other:?}"),
+        }
+        let root = path_refusal(&loose, PathCheck::Refused("bad".into())).unwrap();
+        assert!(matches!(&root, WorkspaceError::NoProject { project, .. } if project.is_empty()), "{root}");
+        assert!(root.to_string().contains("the local root"), "{root}");
+        match path_refusal(&nested, PathCheck::Refused("bad".into())) {
+            Some(WorkspaceError::PathRefused { why, .. }) => assert_eq!(why, "bad"),
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     fn an_existing_kept_file_gets_a_suffixed_folder() {
