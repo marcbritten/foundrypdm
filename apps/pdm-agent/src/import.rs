@@ -622,6 +622,33 @@ fn agent_running(ep: &Endpoint) -> Result<bool, Failure> {
     }
 }
 
+/// Whether two paths name the same folder. Two paths that canonicalize name the same folder when
+/// their real paths are equal. When one does not canonicalize, the paths must be equal as text.
+pub fn same_folder(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// The running agent must work in `root`. Its paths are project paths in its own local root, so a
+/// check in another root would act on other files. Nothing is checked when the roots differ, or
+/// when the agent's root cannot be read.
+fn check_agent_root(ep: &Endpoint, root: &Path) -> Result<(), Failure> {
+    let status = daemon::control(ep, "status")
+        .map_err(|why| Failure::Other(format!("the running PDM agent's status cannot be read ({why}). Nothing was checked")))?;
+    let agent_root = status["root"].as_str().filter(|r| !r.is_empty()).ok_or_else(|| {
+        Failure::Other("the running PDM agent's status gives no local root. Nothing was checked".into())
+    })?;
+    if same_folder(Path::new(agent_root), root) {
+        return Ok(());
+    }
+    Err(Failure::Other(format!(
+        "the running PDM agent works in {agent_root}, not in {}. Import a folder of the agent's local root, or stop the agent first",
+        root.display()
+    )))
+}
+
 /// The local folder of the command's `<folder>`: an absolute path, or a project path under the
 /// local root (`.` is the root itself).
 fn folder_of(root: &Path, text: &str) -> Result<PathBuf, Failure> {
@@ -658,7 +685,11 @@ pub fn cli(config: &AgentConfig, root: &Path, dev_server: Option<PathBuf>, rest:
     let entries = walk(root, &folder, &config.import_skip, &fixed, &sidecars, &is_lock).map_err(Failure::Other)?;
 
     let ep = pipe::Endpoint::from_env().map_err(|e| Failure::Other(format!("the PDM agent's data folder: {e}")))?;
-    let (rows, stopped) = if agent_running(&ep)? {
+    let running = agent_running(&ep)?;
+    if running {
+        check_agent_root(&ep, root)?;
+    }
+    let (rows, stopped) = if running {
         dry_run(&entries, &mut PipeDoer { ep: &ep })
     } else {
         // The same set-up as the other commands, so that both doers decide the same way. Renewal
@@ -710,6 +741,27 @@ mod tests {
                 format!("{} => {kind}", e.path)
             })
             .collect()
+    }
+
+    #[test]
+    fn same_folder_compares_real_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::create_dir_all(dir.path().join("other")).unwrap();
+        assert!(same_folder(&dir.path().join("sub/.."), dir.path()));
+        assert!(!same_folder(&dir.path().join("sub"), &dir.path().join("other")));
+        // Paths that do not exist are compared as text.
+        assert!(same_folder(&dir.path().join("missing"), &dir.path().join("missing")));
+        assert!(!same_folder(&dir.path().join("missing"), &dir.path().join("other-missing")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_folder_follows_a_symlink_to_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("alias")).unwrap();
+        assert!(same_folder(&dir.path().join("alias"), &dir.path().join("real")));
     }
 
     fn no_lock(_: &Path) -> bool {
