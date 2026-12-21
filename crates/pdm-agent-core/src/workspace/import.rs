@@ -39,7 +39,11 @@ pub struct FileCheck {
 /// Whether an error stops the whole import. The import stops on these, because every later file
 /// would fail the same way.
 pub fn stops_run(e: &WorkspaceError) -> bool {
-    matches!(e, WorkspaceError::Server(ServerError::Unavailable(_) | ServerError::SignInRefused))
+    match e {
+        WorkspaceError::Server(ServerError::Unavailable(_) | ServerError::SignInRefused) => true,
+        WorkspaceError::AfterAdding { error, .. } => stops_run(error),
+        _ => false,
+    }
 }
 
 /// The paths as text, comma separated.

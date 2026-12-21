@@ -343,6 +343,15 @@ fn the_check_changes_nothing() {
 }
 
 #[test]
+fn an_add_that_failed_after_its_links_stops_the_run_when_the_server_is_lost() {
+    let lost = WorkspaceError::Server(ServerError::Unavailable("down".into()));
+    let after = |error: WorkspaceError| WorkspaceError::AfterAdding { path: p("Proj/asm.lk"), added: Vec::new(), error: Box::new(error) };
+    assert!(stops_run(&after(lost)));
+    assert!(stops_run(&after(WorkspaceError::Server(ServerError::SignInRefused))));
+    assert!(!stops_run(&after(WorkspaceError::Server(ServerError::Other("one file".into())))));
+}
+
+#[test]
 fn only_a_lost_server_or_a_refused_sign_in_stops_the_run() {
     assert!(stops_run(&WorkspaceError::Server(ServerError::Unavailable("down".into()))));
     assert!(stops_run(&WorkspaceError::Server(ServerError::SignInRefused)));

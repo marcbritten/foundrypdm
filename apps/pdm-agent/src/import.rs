@@ -101,13 +101,14 @@ pub fn skip_matches(pattern: &str, name: &str) -> bool {
     // Where the last `*` was, and the name position it has matched up to.
     let (mut star, mut mark) = (None, 0);
     while ni < n.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            pi += 1;
-            ni += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        // A `*` in the pattern is always a wildcard, even where the name has a `*`.
+        if pi < p.len() && p[pi] == '*' {
             star = Some(pi);
             mark = ni;
             pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
         } else if let Some(s) = star {
             pi = s + 1;
             mark += 1;
@@ -159,9 +160,21 @@ fn project_part(root: &Path, folder: &Path) -> Result<Vec<String>, String> {
         }
     }
     if !same_names(&typed, &real) {
-        return Err(format!("{} is a link to {}. Import the real folder", folder.display(), real_folder.display()));
+        return Err(format!("{} is a link to {}. Import the real folder", folder.display(), shown(&real_folder)));
     }
     Ok(real)
+}
+
+/// The path as text for a message. A Windows `\\?\` prefix is removed, and `\\?\UNC\` becomes `\\`.
+fn shown(p: &Path) -> String {
+    let text = p.display().to_string();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text
+    }
 }
 
 /// What the walk checks for each name.
@@ -335,6 +348,9 @@ fn answer(path: &str, got: Result<Value, String>) -> Answer {
         Err(text) => return Answer::Stopped(text),
     };
     let text = v["text"].as_str().unwrap_or("the PDM agent gave no reason").to_string();
+    if v["busy"] == true {
+        return Answer::Stopped("the PDM agent is busy with other work. Try the import again later".into());
+    }
     if v["ok"] != true {
         return if v["stop"] == true { Answer::Stopped(text) } else { Answer::Refused(text) };
     }
@@ -465,6 +481,10 @@ pub fn dry_run(entries: &[Entry], doer: &mut dyn Doer) -> (Vec<Row>, bool) {
             Answer::Stopped(text) => {
                 stopped = true;
                 rows.push(Row::new(&path, "not run", with_reason(&prefix, &text)));
+                // The files still waiting in the queue are not checked.
+                for (waiting, waiting_linker) in queue.drain(..) {
+                    rows.push(Row::new(&waiting, "not run", format!("linked by {waiting_linker}, outside the import folder")));
+                }
                 break 'outside;
             }
         }
@@ -790,6 +810,51 @@ mod tests {
         for pattern in defaults() {
             assert!(!skip_matches(&pattern, "Plate.sc"), "{pattern} matched Plate.sc");
         }
+    }
+
+    #[test]
+    fn a_star_in_the_pattern_is_a_wildcard_even_where_the_name_has_a_star() {
+        assert!(skip_matches("~$*", "~$*x"));
+        assert!(skip_matches("a*b", "a*xb"));
+        assert!(skip_matches("*", "*"));
+        assert!(!skip_matches("a*b", "a*x"));
+    }
+
+    #[test]
+    fn a_windows_prefix_is_not_shown_in_a_message() {
+        assert_eq!(shown(Path::new(r"\\?\C:\Lib\far.txt")), r"C:\Lib\far.txt");
+        assert_eq!(shown(Path::new(r"\\?\UNC\srv\share\a.txt")), r"\\srv\share\a.txt");
+        assert_eq!(shown(Path::new("/home/a.txt")), "/home/a.txt");
+    }
+
+    #[test]
+    fn a_busy_agent_stops_the_run() {
+        let entries = vec![entry("P/a.sc"), entry("P/b.sc")];
+        let mut doer = fake(vec![("P/a.sc", Ok(json!({"ok": false, "busy": true, "stop": false, "text": "still busy"})))]);
+        let (rows, stopped) = dry_run(&entries, &mut doer);
+        assert!(stopped);
+        assert_eq!(rows[0].result, "not run");
+        assert_eq!(rows[0].reason, "the PDM agent is busy with other work. Try the import again later");
+        assert_eq!(rows[1].result, "not run");
+        assert_eq!(doer.calls, vec!["P/a.sc"]);
+    }
+
+    #[test]
+    fn a_stop_outside_the_folder_gives_each_queued_file_a_not_run_row() {
+        let entries = vec![entry("P/asm.lk")];
+        let mut doer = fake(vec![
+            ("P/asm.lk", Ok(plan_json("add", "", &["Lib/bolt.lk", "Lib/nut.lk"]))),
+            ("Lib/bolt.lk", Ok(json!({"ok": false, "stop": true, "text": "signed out"}))),
+        ]);
+        let (rows, stopped) = dry_run(&entries, &mut doer);
+        assert!(stopped);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].path, "Lib/bolt.lk");
+        assert_eq!(rows[1].result, "not run");
+        assert_eq!(rows[2].path, "Lib/nut.lk");
+        assert_eq!(rows[2].result, "not run");
+        assert_eq!(rows[2].reason, "linked by P/asm.lk, outside the import folder");
+        assert_eq!(doer.calls, vec!["P/asm.lk", "Lib/bolt.lk"]);
     }
 
     #[test]
