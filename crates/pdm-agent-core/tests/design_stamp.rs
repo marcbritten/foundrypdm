@@ -199,3 +199,158 @@ fn a_design_open_in_its_program_isnt_stamped_and_no_key_stamps_nothing() {
     ws.add(&p("Open.dsg")).unwrap();
     assert_eq!(writes.load(Ordering::SeqCst), 0, "no key, no stamp");
 }
+
+/// No stamp key: the design is added with no stamp. The record says `Unknown` until a check-out reads the file with a key.
+fn unstamped(ws: &mut Workspace, writes: &Arc<AtomicUsize>) {
+    ws.set_design_stamp(None, vec![Arc::new(Fake { writes: Arc::clone(writes) })]);
+}
+
+fn stamp_id(ws: &Workspace, path: &str) -> String {
+    match &ws.state().get(&p(path)).unwrap().design {
+        DesignRecord::Stamped(id) => id.clone(),
+        other => panic!("{path} is not stamped: {other:?}"),
+    }
+}
+
+#[test]
+fn the_first_check_out_of_an_unstamped_design_writes_its_stamp() {
+    let (root, server, writes) = (tempfile::tempdir().unwrap(), MemoryServer::new(), Arc::new(AtomicUsize::new(0)));
+    let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+    unstamped(&mut ws, &writes);
+    write(root.path(), "A/Bracket.dsg", "bracket v1");
+    ws.add(&p("A/Bracket.dsg")).unwrap();
+    assert_eq!(writes.load(Ordering::SeqCst), 0, "added with no key, so no stamp");
+    assert_eq!(ws.state().get(&p("A/Bracket.dsg")).unwrap().design, DesignRecord::Unknown, "added with no key, so the record reads no stamp");
+
+    stamped(&mut ws, &writes);
+    let out = ws.check_out(&p("A/Bracket.dsg")).unwrap();
+    assert_eq!(writes.load(Ordering::SeqCst), 1, "the first check-out writes one stamp");
+    let id = stamp_of(&std::fs::read_to_string(&out.path).unwrap()).expect("the local file is stamped");
+    assert_eq!(stamp_id(&ws, "A/Bracket.dsg"), id);
+    assert!(out.properties.notes.iter().any(|n| n.starts_with("The design had no PDM stamp.")), "{:?}", out.properties.notes);
+
+    assert!(matches!(check_in(&mut ws, "A/Bracket.dsg").unwrap(), CheckIn::NewVersion(v) if v.number == 2));
+    let v2 = String::from_utf8(server.download(&server.find(&p("A/Bracket.dsg")).unwrap().unwrap().current.id).unwrap()).unwrap();
+    assert_eq!(stamp_of(&v2).as_deref(), Some(id.as_str()));
+}
+
+#[test]
+fn after_the_stamp_is_written_another_design_over_the_file_is_refused() {
+    let (root, server, writes) = (tempfile::tempdir().unwrap(), MemoryServer::new(), Arc::new(AtomicUsize::new(0)));
+    let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+    unstamped(&mut ws, &writes);
+    write(root.path(), "A/Bracket.dsg", "bracket v1");
+    ws.add(&p("A/Bracket.dsg")).unwrap();
+    stamped(&mut ws, &writes);
+    write(root.path(), "A/Plate.dsg", "plate v1");
+    ws.add(&p("A/Plate.dsg")).unwrap();
+    let plate_id = stamp_id(&ws, "A/Plate.dsg");
+
+    ws.check_out(&p("A/Bracket.dsg")).unwrap();
+    let bracket_id = stamp_id(&ws, "A/Bracket.dsg");
+    assert_ne!(bracket_id, plate_id);
+
+    write(root.path(), "A/Bracket.dsg", &format!("STAMP {plate_id}\nplate v1"));
+    let e = check_in(&mut ws, "A/Bracket.dsg").unwrap_err();
+    assert!(matches!(&e, WorkspaceError::OtherDesign { why, .. } if why.contains("stamped as the design of A/Plate.dsg")), "{e}");
+
+    write(root.path(), "A/Bracket.dsg", "a design from outside the PDM");
+    let e = check_in(&mut ws, "A/Bracket.dsg").unwrap_err();
+    assert!(matches!(&e, WorkspaceError::OtherDesign { .. }), "{e}");
+
+    write(root.path(), "A/Bracket.dsg", &format!("STAMP {bracket_id}\nbracket v1, edited"));
+    assert!(matches!(check_in(&mut ws, "A/Bracket.dsg").unwrap(), CheckIn::NewVersion(v) if v.number == 2));
+}
+
+#[test]
+fn a_design_open_in_its_program_at_check_out_is_not_stamped_and_its_later_edit_checks_in() {
+    let (root, server, writes) = (tempfile::tempdir().unwrap(), MemoryServer::new(), Arc::new(AtomicUsize::new(0)));
+    let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+    unstamped(&mut ws, &writes);
+    write(root.path(), "A/Bracket.dsg", "bracket v1");
+    ws.add(&p("A/Bracket.dsg")).unwrap();
+
+    stamped(&mut ws, &writes);
+    ws.set_lock_conventions(vec![Arc::new(AllOpen)]);
+    let out = ws.check_out(&p("A/Bracket.dsg")).unwrap();
+    assert_eq!(writes.load(Ordering::SeqCst), 0, "no stamp write while the design is open");
+    assert!(ws.state().get(&p("A/Bracket.dsg")).unwrap().checked_out, "the lease is held");
+    assert!(server.find(&p("A/Bracket.dsg")).unwrap().unwrap().lease.is_some());
+    assert_eq!(ws.state().get(&p("A/Bracket.dsg")).unwrap().design, DesignRecord::Unstamped);
+    assert!(out.properties.notes.iter().any(|n| n.starts_with("The design is open (")), "{:?}", out.properties.notes);
+
+    ws.set_lock_conventions(Vec::new());
+    write(root.path(), "A/Bracket.dsg", "bracket v1, edited");
+    assert!(matches!(check_in(&mut ws, "A/Bracket.dsg").unwrap(), CheckIn::NewVersion(v) if v.number == 2));
+}
+
+#[test]
+fn an_undo_right_after_the_stamp_write_puts_the_version_back_and_the_next_check_out_stamps_again() {
+    let (root, server, writes) = (tempfile::tempdir().unwrap(), MemoryServer::new(), Arc::new(AtomicUsize::new(0)));
+    let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+    unstamped(&mut ws, &writes);
+    write(root.path(), "A/Bracket.dsg", "bracket v1");
+    ws.add(&p("A/Bracket.dsg")).unwrap();
+    stamped(&mut ws, &writes);
+    ws.check_out(&p("A/Bracket.dsg")).unwrap();
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+    let kept = ws.undo_check_out(&p("A/Bracket.dsg"), false).expect("no local changes error");
+    assert_eq!(kept, None, "no recovered copy");
+    assert!(!root.path().join(".pdm-agent").join("recovered").exists(), "no recovered folder");
+    assert_eq!(std::fs::read(p("A/Bracket.dsg").to_local(root.path())).unwrap(), b"bracket v1");
+    assert_eq!(ws.state().get(&p("A/Bracket.dsg")).unwrap().design, DesignRecord::Unstamped);
+
+    ws.check_out(&p("A/Bracket.dsg")).unwrap();
+    assert_eq!(writes.load(Ordering::SeqCst), 2, "the next check-out writes a new stamp");
+    stamp_id(&ws, "A/Bracket.dsg");
+}
+
+#[test]
+fn a_held_design_with_a_users_edit_is_not_stamped_at_its_next_check_out() {
+    let (root, server, writes) = (tempfile::tempdir().unwrap(), MemoryServer::new(), Arc::new(AtomicUsize::new(0)));
+    let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+    unstamped(&mut ws, &writes);
+    write(root.path(), "A/Bracket.dsg", "bracket v1");
+    ws.add(&p("A/Bracket.dsg")).unwrap();
+    stamped(&mut ws, &writes);
+    ws.set_lock_conventions(vec![Arc::new(AllOpen)]);
+    ws.check_out(&p("A/Bracket.dsg")).unwrap();
+    write(root.path(), "A/Bracket.dsg", "bracket v1, my edit");
+
+    ws.set_lock_conventions(Vec::new());
+    ws.check_out(&p("A/Bracket.dsg")).unwrap();
+    assert_eq!(writes.load(Ordering::SeqCst), 0, "a user's edit is not stamped over");
+    assert_eq!(ws.state().get(&p("A/Bracket.dsg")).unwrap().design, DesignRecord::Unstamped);
+    assert_eq!(std::fs::read_to_string(p("A/Bracket.dsg").to_local(root.path())).unwrap(), "bracket v1, my edit");
+}
+
+#[test]
+fn a_design_added_with_the_key_is_not_stamped_again_at_check_out() {
+    let (root, server, writes) = (tempfile::tempdir().unwrap(), MemoryServer::new(), Arc::new(AtomicUsize::new(0)));
+    let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+    stamped(&mut ws, &writes);
+    write(root.path(), "A/Bracket.dsg", "bracket v1");
+    ws.add(&p("A/Bracket.dsg")).unwrap();
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    let id = stamp_id(&ws, "A/Bracket.dsg");
+
+    let out = ws.check_out(&p("A/Bracket.dsg")).unwrap();
+    assert_eq!(writes.load(Ordering::SeqCst), 1, "the check-out writes nothing");
+    assert_eq!(stamp_id(&ws, "A/Bracket.dsg"), id);
+    assert!(!out.properties.notes.iter().any(|n| n.contains("PDM stamp")), "{:?}", out.properties.notes);
+}
+
+#[test]
+fn with_no_stamp_key_the_check_out_writes_nothing() {
+    let (root, server, writes) = (tempfile::tempdir().unwrap(), MemoryServer::new(), Arc::new(AtomicUsize::new(0)));
+    let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+    unstamped(&mut ws, &writes);
+    write(root.path(), "A/Bracket.dsg", "bracket v1");
+    ws.add(&p("A/Bracket.dsg")).unwrap();
+
+    let out = ws.check_out(&p("A/Bracket.dsg")).unwrap();
+    assert_eq!(writes.load(Ordering::SeqCst), 0, "no key, no stamp");
+    assert_eq!(ws.state().get(&p("A/Bracket.dsg")).unwrap().design, DesignRecord::Unknown);
+    assert!(!out.properties.notes.iter().any(|n| n.contains("PDM stamp")), "{:?}", out.properties.notes);
+}

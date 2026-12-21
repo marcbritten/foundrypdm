@@ -745,6 +745,71 @@ impl<'s> Workspace<'s> {
         }
     }
 
+    /// The first check-out of an item with no PDM stamp writes one into the local file, so that a
+    /// check-in of another design over it is refused. Never fails: each problem goes into `note`.
+    fn stamp_at_check_out(&mut self, path: &ProjectPath, note: &mut PropertyNote) {
+        let Some((key, stamp)) = self.stamper(path) else { return };
+        if self.sidecar_for(path).is_some_and(|s| s.design_field.is_some()) {
+            return;
+        }
+        let Some(lf) = self.state.get(path).cloned() else { return };
+        if !lf.checked_out || lf.design != DesignRecord::Unstamped {
+            return;
+        }
+        // The user's edit is never stamped over. The agent's own pull is not an edit.
+        match self.local_sha(path) {
+            Ok(Some(sha)) if !Self::user_edit(&lf, &sha) => {}
+            _ => return,
+        }
+        if let Some(by) = self.open_by(path) {
+            note.notes.push(format!(
+                "The design is open ({by}), so the agent did not write its PDM stamp. The agent writes it at the next check-out."
+            ));
+            return;
+        }
+        let id = crate::stamp::new_design_id();
+        let written = match self.stamp_local(path, &key, &stamp, &id) {
+            Ok(()) => std::fs::read(self.local_path(path)).map(|b| sha256_bytes(&b)).map_err(WorkspaceError::from),
+            Err(e) => Err(e),
+        };
+        match written {
+            Ok(new_sha) => {
+                let mut lf = lf;
+                lf.design = DesignRecord::Stamped(id);
+                lf.properties.pulled_sha = Some(new_sha);
+                self.state.put(lf);
+                note.notes.push(
+                    "The design had no PDM stamp. The agent wrote one at this check-out, so a check-in of another design over this file is refused.".into(),
+                );
+            }
+            Err(e) => {
+                let changed = !matches!(self.local_sha(path), Ok(Some(sha)) if !Self::user_edit(&lf, &sha));
+                if changed {
+                    let restored = match self.server.version_of(&lf.item, &lf.version) {
+                        Ok(version) => self.download_to(path, &version, false),
+                        Err(e) => Err(e.into()),
+                    };
+                    if let Err(r) = restored {
+                        note.notes.push(format!("The agent could not put the version back: {r}."));
+                    }
+                }
+                note.notes.push(format!("The agent could not write the PDM stamp: {e}. The check-out is done without it."));
+            }
+        }
+    }
+
+    /// After the agent put a version's bytes back, the record's design is the design of the local copy.
+    fn design_after_undo(&mut self, path: &ProjectPath) {
+        if self.stamper(path).is_none() || self.sidecar_for(path).is_some_and(|s| s.design_field.is_some()) {
+            return;
+        }
+        let design = self.design_of_local(path);
+        if let Some(mut lf) = self.state.get(path).cloned() {
+            lf.design = design;
+            self.state.put(lf);
+        }
+    }
+
     /// Refuse a check-in of a file that isn't the design its base version is: stamped as another
     /// design, or with no stamp when the base had one, or with a stamp that doesn't read.
     fn check_design(&self, path: &ProjectPath, lf: &LocalFile, bytes: &[u8]) -> Result<()> {
@@ -1233,7 +1298,8 @@ impl<'s> Workspace<'s> {
                 self.record(path, &item.current, true);
             }
         }
-        let properties = self.after_check_out(path, existing.as_ref().is_some_and(|lf| lf.checked_out));
+        let mut properties = self.after_check_out(path, existing.as_ref().is_some_and(|lf| lf.checked_out));
+        self.stamp_at_check_out(path, &mut properties);
         self.save_state()?;
         self.fetch_links(&item.current, &mut BTreeSet::new())?;
         self.save_state()?;
@@ -1368,6 +1434,7 @@ impl<'s> Workspace<'s> {
                 let version = self.server.version_of(&lf.item, &lf.version)?;
                 self.download_to(path, &version, true)?;
                 self.placed_again(path);
+                self.design_after_undo(path);
                 None
             }
             Some(_) if !discard => return Err(WorkspaceError::LocalChanges(path.clone())),
@@ -1385,12 +1452,14 @@ impl<'s> Workspace<'s> {
                     return Err(e.into());
                 }
                 self.placed_again(path);
+                self.design_after_undo(path);
                 Some(keep_to)
             }
             None => {
                 let version = self.server.version_of(&lf.item, &lf.version)?;
                 self.download_to(path, &version, true)?;
                 self.placed_again(path);
+                self.design_after_undo(path);
                 None
             }
         };
