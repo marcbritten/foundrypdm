@@ -354,3 +354,28 @@ fn with_no_stamp_key_the_check_out_writes_nothing() {
     assert_eq!(ws.state().get(&p("A/Bracket.dsg")).unwrap().design, DesignRecord::Unknown);
     assert!(!out.properties.notes.iter().any(|n| n.contains("PDM stamp")), "{:?}", out.properties.notes);
 }
+
+#[test]
+fn a_second_check_out_refused_by_the_server_leaves_no_stale_stamp_in_the_record() {
+    let (root, server, writes) = (tempfile::tempdir().unwrap(), MemoryServer::new(), Arc::new(AtomicUsize::new(0)));
+    let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
+    unstamped(&mut ws, &writes);
+    write(root.path(), "A/Bracket.dsg", "bracket v1");
+    let item = ws.add(&p("A/Bracket.dsg")).unwrap();
+    stamped(&mut ws, &writes);
+    ws.check_out(&p("A/Bracket.dsg")).unwrap();
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+    // Another holder takes the lease, so the server refuses the next check-out.
+    let other = Holder { user: "other".into(), host: "PC2".into() };
+    server.release(&item.id, &me()).unwrap();
+    server.check_out(&item.id, &other).unwrap();
+    assert!(ws.check_out(&p("A/Bracket.dsg")).is_err(), "the server refuses the check-out");
+    assert_eq!(ws.state().get(&p("A/Bracket.dsg")).unwrap().design, DesignRecord::Unstamped);
+    assert_eq!(std::fs::read(p("A/Bracket.dsg").to_local(root.path())).unwrap(), b"bracket v1");
+
+    server.release(&item.id, &other).unwrap();
+    ws.check_out(&p("A/Bracket.dsg")).unwrap();
+    assert_eq!(writes.load(Ordering::SeqCst), 2, "the next good check-out writes a new stamp");
+    stamp_id(&ws, "A/Bracket.dsg");
+}

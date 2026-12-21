@@ -797,8 +797,9 @@ impl<'s> Workspace<'s> {
                         Ok(version) => self.download_to(path, &version, false),
                         Err(e) => Err(e.into()),
                     };
-                    if let Err(r) = restored {
-                        note.notes.push(format!("The agent could not put the version back: {r}."));
+                    match restored {
+                        Ok(()) => self.placed_again(path),
+                        Err(r) => note.notes.push(format!("The agent could not put the version back: {r}.")),
                     }
                 }
                 note.notes.push(format!("The agent could not write the item's part number {number} into the design: {why}. The check-out is done without it."));
@@ -844,14 +845,22 @@ impl<'s> Workspace<'s> {
                 );
             }
             Err(e) => {
-                let changed = !matches!(self.local_sha(path), Ok(Some(sha)) if !Self::user_edit(&lf, &sha));
+                // The user's edits were left alone before the writes, so any other bytes are this
+                // check-out's own writes, such as the part number, and they go back with the version.
+                let changed = !matches!(self.local_sha(path), Ok(Some(sha)) if sha == lf.sha256);
                 if changed {
                     let restored = match self.server.version_of(&lf.item, &lf.version) {
                         Ok(version) => self.download_to(path, &version, false),
                         Err(e) => Err(e.into()),
                     };
-                    if let Err(r) = restored {
-                        note.notes.push(format!("The agent could not put the version back: {r}."));
+                    match restored {
+                        Ok(()) => {
+                            self.placed_again(path);
+                            note.notes.push(
+                                "The agent put the checked-out version back, so the design has neither the stamp nor the part number of this check-out.".into(),
+                            );
+                        }
+                        Err(r) => note.notes.push(format!("The agent could not put the version back: {r}.")),
                     }
                 }
                 note.notes.push(format!("The agent could not write the PDM stamp: {e}. The check-out is done without it."));
@@ -1317,6 +1326,7 @@ impl<'s> Workspace<'s> {
             && self.download_to(path, &version, !lf.checked_out).is_ok()
         {
             self.placed_again(path);
+            self.design_after_undo(path);
         }
         let existing = self.state.get(path).cloned();
         let local_sha = self.local_sha(path)?;

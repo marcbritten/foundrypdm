@@ -37,6 +37,7 @@ fn split(bytes: &[u8]) -> Result<(Value, String), String> {
 struct Fake {
     writes: Arc<AtomicUsize>,
     fail: Arc<AtomicBool>,
+    stamp_fail: Arc<AtomicBool>,
 }
 
 impl DesignProperties for Fake {
@@ -105,6 +106,9 @@ impl DesignStamp for Fake {
     }
 
     fn write(&self, file: &Path, key: &str, id: &str) -> Result<(), String> {
+        if self.stamp_fail.load(Ordering::SeqCst) {
+            return Err("the test stamp write fails".into());
+        }
         self.edit(file, &BTreeMap::new(), Some((key, id)))
     }
 }
@@ -170,6 +174,7 @@ struct Lab {
     writes: Arc<AtomicUsize>,
     open: Arc<AtomicBool>,
     fail: Arc<AtomicBool>,
+    stamp_fail: Arc<AtomicBool>,
     path: ProjectPath,
     id: String,
 }
@@ -186,6 +191,7 @@ impl Lab {
             writes: Arc::new(AtomicUsize::new(0)),
             open: Arc::new(AtomicBool::new(false)),
             fail: Arc::new(AtomicBool::new(false)),
+            stamp_fail: Arc::new(AtomicBool::new(false)),
             path,
             id: item.id,
         }
@@ -199,6 +205,7 @@ impl Lab {
             writes: Arc::new(AtomicUsize::new(0)),
             open: Arc::new(AtomicBool::new(false)),
             fail: Arc::new(AtomicBool::new(false)),
+            stamp_fail: Arc::new(AtomicBool::new(false)),
             path: p("A/New.dsn"),
             id: String::new(),
         }
@@ -207,7 +214,7 @@ impl Lab {
     /// [`Lab::ws`], with the design stamp on under [`KEY`].
     fn ws_stamped(&self) -> Workspace<'_> {
         let mut ws = self.ws();
-        let stamp: Arc<dyn DesignStamp> = Arc::new(Fake { writes: Arc::clone(&self.writes), fail: Arc::clone(&self.fail) });
+        let stamp: Arc<dyn DesignStamp> = Arc::new(Fake { writes: Arc::clone(&self.writes), fail: Arc::clone(&self.fail), stamp_fail: Arc::clone(&self.stamp_fail) });
         ws.set_design_stamp(Some(KEY.into()), vec![stamp]);
         ws
     }
@@ -215,7 +222,7 @@ impl Lab {
     /// This computer's workspace, with the design property step on.
     fn ws(&self) -> Workspace<'_> {
         let mut ws = Workspace::open(self.root.path(), &self.server, me()).unwrap();
-        let fake = Fake { writes: Arc::clone(&self.writes), fail: Arc::clone(&self.fail) };
+        let fake = Fake { writes: Arc::clone(&self.writes), fail: Arc::clone(&self.fail), stamp_fail: Arc::clone(&self.stamp_fail) };
         ws.set_design_properties(vec![Arc::new(fake)]);
         ws.set_lock_conventions(vec![Arc::new(Open(Arc::clone(&self.open)))]);
         ws
@@ -1204,4 +1211,29 @@ fn a_first_check_out_writes_the_number_and_the_stamp_and_the_check_in_works() {
     assert!(matches!(done.result, CheckIn::NewVersion(ref v) if v.number == 2), "{:?}", done.result);
     let v2 = lab.server.download(&lab.server.find(&lab.path).unwrap().unwrap().current.id).unwrap();
     assert_eq!(stamp_in(&v2), stamp_in(&local));
+}
+
+#[test]
+fn a_failed_stamp_write_after_the_number_write_puts_the_version_back() {
+    let lab = new_design(json!({"description": "Plate"}));
+    let mut plain = lab.plain_ws(lab.root.path());
+    let item = plain.add(&lab.path).unwrap();
+    drop(plain);
+
+    lab.stamp_fail.store(true, Ordering::SeqCst);
+    let mut ws = lab.ws_stamped();
+    let out = ws.check_out(&lab.path).unwrap();
+    assert_eq!(lab.writes(), 1, "the number is written, the stamp write fails");
+    assert!(out.properties.notes.iter().any(|n| n.starts_with("The agent could not write the PDM stamp")), "{:?}", out.properties.notes);
+    assert!(out.properties.notes.iter().any(|n| n.starts_with("The agent put the checked-out version back")), "{:?}", out.properties.notes);
+
+    let v1 = lab.server.download(&item.current.id).unwrap();
+    let local = std::fs::read(lab.file()).unwrap();
+    assert_eq!(local, v1);
+    let rec = ws.state().get(&lab.path).unwrap();
+    assert!(rec.properties.pulled_sha.is_none(), "the put-back is not the agent's own pull");
+    let fake = Fake { writes: Arc::clone(&lab.writes), fail: Arc::clone(&lab.fail), stamp_fail: Arc::clone(&lab.stamp_fail) };
+    let d = DesignProperties::read(&fake, &local).unwrap();
+    let expected: BTreeMap<String, String> = SYNCED.iter().filter_map(|k| d.values.get(*k).map(|v| ((*k).to_string(), v.clone()))).collect();
+    assert_eq!(rec.properties.placed, Some(expected));
 }
