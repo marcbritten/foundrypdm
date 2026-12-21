@@ -36,7 +36,7 @@ mod design_links;
 mod design_props;
 mod import;
 pub use design_links::{LinkPlan, ReferenceNote};
-pub use import::{FileCheck, Plan, Skip, stops_run};
+pub use import::{FileCheck, Imported, Plan, Skip, stops_run};
 pub use design_props::{KeyView, PropertiesView, PropertyNote};
 
 /// The folder under `.pdm-agent/` that keeps the changed files a discard moved aside.
@@ -238,6 +238,21 @@ pub struct CheckedIn {
     pub properties: PropertyNote,
     /// The references of the new version (the default when no new version was made).
     pub references: ReferenceNote,
+}
+
+/// How an add treats the design it adds.
+///
+/// With `design_writes` false, the add reads the design's values and sends them, and writes nothing
+/// into the design (no stamp, no part number).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AddMode {
+    pub design_writes: bool,
+}
+
+impl Default for AddMode {
+    fn default() -> Self {
+        Self { design_writes: true }
+    }
 }
 
 /// What [`Workspace::add_noting`] did.
@@ -1004,12 +1019,18 @@ impl<'s> Workspace<'s> {
     /// [`Workspace::add`], with what the design property and reference steps did. The files the
     /// design links are added first, and the new version links them.
     pub fn add_noting(&mut self, path: &ProjectPath) -> Result<Added> {
-        self.add_inner(path, &mut BTreeSet::new())
+        self.add_inner(path, &mut BTreeSet::new(), AddMode::default())
+    }
+
+    /// [`Workspace::add_noting`] with `mode`. With `design_writes` false, nothing is written into
+    /// the design.
+    pub fn add_with(&mut self, path: &ProjectPath, mode: AddMode) -> Result<Added> {
+        self.add_inner(path, &mut BTreeSet::new(), mode)
     }
 
     /// The add of [`Workspace::add_noting`]. `adding` holds the files that the add of a file
     /// further up is adding (a link cycle is cut there). Nothing of this file stays in `adding`.
-    pub(super) fn add_inner(&mut self, path: &ProjectPath, adding: &mut BTreeSet<String>) -> Result<Added> {
+    pub(super) fn add_inner(&mut self, path: &ProjectPath, adding: &mut BTreeSet<String>, mode: AddMode) -> Result<Added> {
         if self.state.get(path).is_some() {
             return Err(WorkspaceError::AlreadyInPdm(path.clone()));
         }
@@ -1028,8 +1049,8 @@ impl<'s> Workspace<'s> {
         let link_plan = self.plan_ready(path, &bytes, adding)?;
         adding.insert(path.key());
         let mut references = ReferenceNote::default();
-        let uses = self.add_linked(link_plan, adding, &mut references);
-        let outcome = self.add_upload(path, &uses);
+        let uses = self.add_linked(link_plan, adding, &mut references, mode);
+        let outcome = self.add_upload(path, &uses, mode);
         adding.remove(&path.key());
         match outcome {
             Ok((item, properties)) => {
@@ -1051,19 +1072,19 @@ impl<'s> Workspace<'s> {
 
     /// The upload of an add, after its linked files are in the PDM: the design property path, or
     /// the plain one. A design is stamped first, so version 1 carries the stamp.
-    fn add_upload(&mut self, path: &ProjectPath, uses: &Uses) -> Result<(Item, PropertyNote)> {
+    fn add_upload(&mut self, path: &ProjectPath, uses: &Uses, mode: AddMode) -> Result<(Item, PropertyNote)> {
         let mut note = PropertyNote::default();
         if let Some(p) = self.props_for(path) {
             // A design whose properties don't read is added as before, without them.
             let bytes = std::fs::read(self.local_path(path))?;
             match p.read(&bytes) {
-                Ok(_) => return self.add_copying(path, p, uses),
+                Ok(_) => return self.add_copying(path, p, uses, mode),
                 Err(why) => note.notes.push(format!("The design properties don't read ({why}). The design was added without them.")),
             }
         }
         // A new item is a new design: a new stamp, replacing any a Save As copied in. Written
         // before the upload, so version 1 carries it.
-        if let Some((key, stamp)) = self.stamper(path) {
+        if let Some((key, stamp)) = self.stamper(path).filter(|_| mode.design_writes) {
             self.stamp_local(path, &key, &stamp, &crate::stamp::new_design_id())?;
         }
         let local = self.local_path(path);
@@ -1350,7 +1371,7 @@ impl<'s> Workspace<'s> {
         };
         let mut references = ReferenceNote::default();
         let mut adding = BTreeSet::from([path.key()]);
-        let uses = self.add_linked(link_plan, &mut adding, &mut references);
+        let uses = self.add_linked(link_plan, &mut adding, &mut references, AddMode::default());
         match self.upload_check_in(path, &lf, &bytes, &uses, keep, plan, &mut references) {
             Ok((version, properties)) => Ok(CheckedIn { result: CheckIn::NewVersion(version), properties, references }),
             Err(e) => Err(after_adding(path, &references, e)),

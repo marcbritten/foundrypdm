@@ -1,7 +1,7 @@
 //! The design property step of the workspace flows ([`crate::props`]): which side changed, the
 //! writes into the design, and what the user sees.
 
-use super::{Chooser, Item, Result, Workspace, WorkspaceError};
+use super::{AddMode, Chooser, Item, Result, Workspace, WorkspaceError};
 use crate::hash::sha256_bytes;
 use crate::paths::ProjectPath;
 use crate::props::{self, Agreed, Conflict, DESCRIPTION, DesignProperties, DesignValues, PART_NUMBER, SYNCED, Side, Step};
@@ -714,6 +714,7 @@ impl Workspace<'_> {
         path: &ProjectPath,
         p: Arc<dyn DesignProperties>,
         uses: &Uses,
+        mode: AddMode,
     ) -> Result<(Item, PropertyNote)> {
         self.ensure_not_open(path)?;
         let local = self.local_path(path);
@@ -721,7 +722,9 @@ impl Workspace<'_> {
         let design = p
             .read(&bytes)
             .map_err(|why| WorkspaceError::Io(format!("{path}: the design properties don't read ({why}), so it was not added")))?;
-        let stamp: Option<(String, Arc<dyn DesignStamp>, String)> = self.stamper(path).map(|(key, s)| (key, s, crate::stamp::new_design_id()));
+        let writes = mode.design_writes;
+        let stamp: Option<(String, Arc<dyn DesignStamp>, String)> =
+            self.stamper(path).filter(|_| writes).map(|(key, s)| (key, s, crate::stamp::new_design_id()));
         let mut note = PropertyNote::default();
         let mut fields = ItemFields::default();
         let description = design.get(DESCRIPTION);
@@ -732,10 +735,14 @@ impl Workspace<'_> {
         let own = design.get(PART_NUMBER).to_string();
         // Whether the server's number goes into the design with the stamp.
         let mut write_number = false;
+        // With writes off, a taken own number is left out of the create call, and the note names
+        // the number the server gave after the add.
+        let mut taken_own: Option<String> = None;
         if own.is_empty() {
-            write_number = !expression;
+            write_number = writes && !expression;
         } else {
             match self.server.part_number_taken(&own) {
+                Ok(true) if !writes => taken_own = Some(own),
                 Ok(true) if expression => return Err(WorkspaceError::PartNumberTaken { path: path.clone(), number: own }),
                 Ok(true) => {
                     write_number = true;
@@ -760,18 +767,26 @@ impl Workspace<'_> {
                 if matches!(e, ServerError::Exists(_)) || !matches!(self.server.part_number_taken(&number), Ok(true)) {
                     return Err(e.into());
                 }
-                if expression {
+                if expression && writes {
                     return Err(WorkspaceError::PartNumberTaken { path: path.clone(), number });
                 }
-                note.notes.push(format!("Part number {number} is another item's, so the server numbered this item."));
+                if writes {
+                    note.notes.push(format!("Part number {number} is another item's, so the server numbered this item."));
+                } else {
+                    taken_own = Some(number);
+                }
                 fields.part_number = None;
                 // The retry writes its own number, so a failure of the first try no longer counts.
                 failed = None;
-                self.add_once(path, &p, uses, &fields, true, &mut failed, &mut sent)?
+                self.add_once(path, &p, uses, &fields, writes, &mut failed, &mut sent)?
             }
         };
         self.record(path, &item.current, false);
         set_read_only(&self.local_path(path), true)?;
+        if let Some(own) = taken_own {
+            let server_number = self.server.item_fields(&item.id).ok().and_then(|f| f.part_number).filter(|n| !n.is_empty()).unwrap_or_else(|| sent.clone());
+            note.notes.push(format!("Part number {own} is another item's, so the server numbered this item {server_number}."));
+        }
         let after = std::fs::read(&local)?;
         let number = p.read(&after).ok().map(|d| d.get(PART_NUMBER).to_string()).unwrap_or_default();
         if write_number {

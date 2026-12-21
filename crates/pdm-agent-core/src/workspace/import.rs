@@ -2,9 +2,25 @@
 //!
 //! [`Workspace::import_check`] reads only. It writes no file, no record and nothing on the server.
 
-use super::{Result, Workspace, WorkspaceError};
+use super::{AddMode, Added, Result, Workspace, WorkspaceError};
+use crate::fsutil::set_read_only;
 use crate::paths::ProjectPath;
 use crate::server::ServerError;
+
+/// What the import did with one file.
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum Imported {
+    /// The file is version 1 of a new item now.
+    Added(Added),
+    /// The file was in the PDM with the same bytes, and this computer had no record of it.
+    /// The local file is recorded now as that version, and it is read-only.
+    Recorded { item: String, number: u32 },
+    /// Nothing was done, for this reason.
+    Skipped(String),
+    /// The import does not add the file, for this reason.
+    Refused(String),
+}
 
 /// What an import does with one file, decided before anything changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,5 +131,38 @@ impl Workspace<'_> {
             return Ok(check(Plan::Refuse(text), Vec::new()));
         }
         Ok(check(Plan::Add, plan.files_to_add()))
+    }
+
+    /// The import of the file at `path`. The plan is decided again first, because an earlier file
+    /// of the run can change the state. Then the plan is done:
+    ///
+    /// - `Add`: the file is added with `mode`.
+    /// - `Same` with no record: the file is recorded as the item's current version, and it becomes
+    ///   read-only. No version is made and no lease is kept.
+    /// - `Same` with a record, and `OtherBytes`: nothing is done.
+    /// - `Refuse`: nothing is done.
+    pub fn import_file(&mut self, path: &ProjectPath, mode: AddMode) -> Result<Imported> {
+        let check = self.import_check(path)?;
+        match check.plan {
+            Plan::Add => self.add_with(path, mode).map(Imported::Added),
+            Plan::Skip(Skip::Same { recorded: false, .. }) => {
+                let Some(item) = self.server.find(path)? else {
+                    return Ok(Imported::Refused("the file is no longer in the PDM, so it is not recorded".into()));
+                };
+                let sha = self.local_sha(path)?;
+                if sha.as_deref() != Some(item.current.sha256.as_str()) {
+                    return Ok(Imported::Refused("the file changed during the import, so it is not recorded".into()));
+                }
+                self.record(path, &item.current, false);
+                set_read_only(&self.local_path(path), true)?;
+                self.save_state()?;
+                Ok(Imported::Recorded { item: item.id.clone(), number: item.current.number })
+            }
+            Plan::Skip(Skip::Same { recorded: true, number, .. }) => Ok(Imported::Skipped(format!("in the PDM as version {number}"))),
+            Plan::Skip(Skip::OtherBytes { number, .. }) => {
+                Ok(Imported::Skipped(format!("in the PDM with other bytes (version {number}). The import makes no new version")))
+            }
+            Plan::Refuse(why) => Ok(Imported::Refused(why)),
+        }
     }
 }
