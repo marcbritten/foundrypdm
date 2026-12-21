@@ -4,7 +4,7 @@
 
 use super::{Result, Workspace, WorkspaceError};
 use crate::paths::ProjectPath;
-use crate::server::{PathCheck, ServerError};
+use crate::server::ServerError;
 
 /// What an import does with one file, decided before anything changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,11 +54,11 @@ impl Workspace<'_> {
     /// 2. An empty file: refused.
     /// 3. A record for the path: a skip. It is `Same` when the local file holds no edit of the
     ///    user's, else `OtherBytes`.
-    /// 4. No record, and an item is at the path: a skip. It is `Same` when the local SHA-256 is
+    /// 4. The server refuses the path, or its project is not on the server: refused. The import
+    ///    refuses the files of a top folder with no project.
+    /// 5. No record, and an item is at the path: a skip. It is `Same` when the local SHA-256 is
     ///    the item's current SHA-256, else `OtherBytes`. The import skips a file in the PDM with
     ///    other bytes and reports it. It does not add it.
-    /// 5. The server refuses the path, or its project is not on the server: refused. The import
-    ///    refuses the files of a top folder with no project.
     /// 6. A program has the file open: refused.
     /// 7. A linked design is open, or a linked file is not ready: refused. Else the plan is `Add`,
     ///    with the linked files that an add would add first.
@@ -84,6 +84,12 @@ impl Workspace<'_> {
             };
             return Ok(check(Plan::Skip(skip), Vec::new()));
         }
+        // The refusal texts are those of an add (`path_refusal`), so they stay in one place. The server is asked
+        // about the path before the item, because it answers a path with no project with 400, and
+        // `find` takes that as an error.
+        if let Some(refused) = super::path_refusal(path, self.server.path_check(path)?) {
+            return Ok(check(Plan::Refuse(refused.to_string()), Vec::new()));
+        }
         if let Some(item) = self.server.find(path)? {
             let number = item.current.number;
             let skip = if sha == item.current.sha256 {
@@ -92,17 +98,6 @@ impl Workspace<'_> {
                 Skip::OtherBytes { item: item.id.clone(), number }
             };
             return Ok(check(Plan::Skip(skip), Vec::new()));
-        }
-        match self.server.path_check(path)? {
-            PathCheck::Ok => {}
-            PathCheck::NoProject(project) => {
-                let text = WorkspaceError::NoProject { path: path.clone(), project }.to_string();
-                return Ok(check(Plan::Refuse(text), Vec::new()));
-            }
-            PathCheck::Refused(why) => {
-                let text = WorkspaceError::PathRefused { path: path.clone(), why }.to_string();
-                return Ok(check(Plan::Refuse(text), Vec::new()));
-            }
         }
         if let Some(by) = self.open_by(path) {
             return Ok(check(Plan::Refuse(format!("the file is open ({by})")), Vec::new()));
