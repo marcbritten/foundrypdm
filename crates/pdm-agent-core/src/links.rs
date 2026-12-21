@@ -149,6 +149,19 @@ pub fn real_path(root: &Path, path: &ProjectPath) -> RealPath {
     }
 }
 
+/// The path as text for a message. On Windows `canonicalize` adds a `\\?\` prefix. This removes
+/// it, and `\\?\UNC\srv\share` becomes `\\srv\share`.
+pub fn shown_path(p: &Path) -> String {
+    let text = p.display().to_string();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => rest.to_string(),
+        None => text,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -312,6 +325,13 @@ mod tests {
         std::os::unix::fs::symlink(outside.path().join("far.lk"), &ext).unwrap();
         let real = std::fs::canonicalize(outside.path().join("far.lk")).unwrap();
         assert_eq!(real_path(root.path(), &pp("Job/ext.lk")), RealPath::Outside(real));
+    }
+
+    #[test]
+    fn shown_path_removes_the_windows_prefix() {
+        assert_eq!(shown_path(Path::new(r"\\?\C:\Lib\far.txt")), r"C:\Lib\far.txt");
+        assert_eq!(shown_path(Path::new(r"\\?\UNC\srv\share\a.txt")), r"\\srv\share\a.txt");
+        assert_eq!(shown_path(Path::new("/home/a.txt")), "/home/a.txt");
     }
 
     #[test]

@@ -18,7 +18,7 @@
 use crate::connector::{OpenDocument, Operation};
 use crate::export::{SidecarRead, SidecarSpec, property_key, property_text, property_value};
 use crate::fsutil::{replace_file, replace_file_keeping_old, set_read_only};
-use crate::links::{DesignLinks, RealPath, real_path};
+use crate::links::{DesignLinks, RealPath, real_path, shown_path};
 use crate::hash::{sha256_bytes, sha256_file};
 use crate::lock::{LockConvention, LockState, now_secs};
 use crate::paths::{ProjectPath, same_file};
@@ -999,7 +999,7 @@ impl<'s> Workspace<'s> {
         let real = match real_path(&self.root, path) {
             RealPath::Same => return Ok(()),
             RealPath::Under(p) => p.as_str().to_string(),
-            RealPath::Outside(real) => real.display().to_string(),
+            RealPath::Outside(real) => shown_path(&real),
             RealPath::Unknown(why) => format!("a file that the agent cannot find ({why})"),
         };
         Err(WorkspaceError::Linked { path: path.clone(), real })
