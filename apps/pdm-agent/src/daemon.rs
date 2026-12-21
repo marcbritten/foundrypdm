@@ -1116,10 +1116,11 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
                         log_renewals(&r, status, log);
                     }
                     let file = path.rsplit('/').next().unwrap_or_default().to_string();
+                    let doing = if step == "add" { format!("importing {file}") } else { format!("checking {file} for the import") };
                     with(status, |s| {
                         s.busy = true;
                         s.requests += 1;
-                        s.doing = Some(format!("checking {file} for the import"));
+                        s.doing = Some(doing);
                     });
                     let answer = crate::import::serve(tools.workspace, &step, &path, design_writes);
                     with(status, |s| {
@@ -2738,7 +2739,7 @@ mod tests {
         stop_and_wait(&ep, h);
     }
 
-    /// An import step is answered with the file's plan, and raises no tray notice.
+    /// An import step is answered with the file's plan or its add, and raises no tray notice.
     #[cfg(any(windows, unix))] // The agent's pipe on Windows, its socket on Unix
     #[test]
     fn an_import_check_answers_the_plan_and_raises_no_notice() {
@@ -2758,7 +2759,11 @@ mod tests {
         let new = import_step(&ep, "check", "Asm/Bolt.sc", false).unwrap();
         assert_eq!(new["ok"], true, "{new}");
         assert_eq!(new["plan"], "add", "{new}");
-        let unknown = import_step(&ep, "add", "Asm/Bolt.sc", false).unwrap();
+        let added = import_step(&ep, "add", "Asm/Bolt.sc", false).unwrap();
+        assert_eq!(added["ok"], true, "{added}");
+        assert_eq!(added["result"], "added", "{added}");
+        assert_eq!(added["version"], 1, "{added}");
+        let unknown = import_step(&ep, "bogus", "Asm/Bolt.sc", false).unwrap();
         assert_eq!(unknown["stop"], true, "{unknown}");
 
         let notices_after = control(&ep, "status").unwrap()["notices"].as_array().unwrap().len();

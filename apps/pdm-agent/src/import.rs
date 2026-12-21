@@ -1,6 +1,6 @@
-//! The import of a folder: `pdm-agent import <folder> --dry-run`. This part plans the import of
-//! each file, writes a report, and changes nothing: no design, no record of the local root, and
-//! nothing on the server. The import itself comes in a later step.
+//! The import of a folder: `pdm-agent import <folder> [--dry-run]`. It plans the import of each
+//! file, and without `--dry-run` it adds the planned files in order and writes a report. With
+//! `--dry-run` it changes nothing.
 //!
 //! The walk ([`walk`]) lists the files. Each file is checked by the agent that holds the record
 //! ([`check_json`]), either the always-running agent over its pipe or this process with the
@@ -11,12 +11,12 @@ use crate::daemon::{self, ActionError};
 use crate::pipe::{self, ConnectError, Endpoint};
 use pdm_agent_core::config::AgentConfig;
 use pdm_agent_core::paths::ProjectPath;
-use pdm_agent_core::workspace::{Plan, Skip, Workspace, stops_run};
+use pdm_agent_core::workspace::{AddMode, Imported, Plan, Skip, Workspace, stops_run};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The import's choices, in one place.
 ///
@@ -36,7 +36,7 @@ pub mod rules {
     pub const EXIT_DONE: u8 = 0;
     /// The run stopped early before the rest were planned.
     pub const EXIT_STOPPED: u8 = 1;
-    /// A row is refused.
+    /// A row is refused or failed.
     pub const EXIT_NOT_ALL: u8 = 2;
 
     /// The exit code of a run: [`EXIT_STOPPED`] when it stopped early, else [`EXIT_NOT_ALL`] when a
@@ -44,7 +44,7 @@ pub mod rules {
     pub fn exit_code(rows: &[Row], stopped: bool) -> u8 {
         if stopped {
             EXIT_STOPPED
-        } else if rows.iter().any(|r| r.result == "refuse") {
+        } else if rows.iter().any(|r| matches!(r.result.as_str(), "refuse" | "refused" | "failed")) {
             EXIT_NOT_ALL
         } else {
             EXIT_DONE
@@ -298,6 +298,8 @@ pub struct CheckRow {
     pub item: String,
     pub version: Option<u64>,
     pub recorded: bool,
+    /// The file is in the PDM with the same bytes (a skip of the same bytes, not of other bytes).
+    pub same: bool,
     pub links: Vec<String>,
 }
 
@@ -366,6 +368,7 @@ fn answer(path: &str, got: Result<Value, String>) -> Answer {
         item: v["item"].as_str().unwrap_or_default().to_string(),
         version: v["version"].as_u64(),
         recorded: v["recorded"] == true,
+        same: v["same"] == true,
         links,
     })
 }
@@ -374,6 +377,10 @@ fn answer(path: &str, got: Result<Value, String>) -> Answer {
 pub trait Doer {
     /// One step for one file: "check" in this PR. Err(text) means the agent could not be asked.
     fn call(&mut self, step: &str, path: &str, design_writes: bool) -> Result<Value, String>;
+    /// Waits between two checks of a file whose add may still run. The default waits 5 seconds.
+    fn pause(&mut self) {
+        std::thread::sleep(Duration::from_secs(5));
+    }
 }
 
 /// The row of a file that was checked, before the order changes it.
@@ -403,9 +410,18 @@ fn progress(n: usize, total: usize, result: &str, path: &str, reason: &str) {
     }
 }
 
-/// Plans the import of the walk's entries. The rows are the walk's rows in walk order, then the
-/// linked files outside the folder. The bool says whether the run stopped early.
-pub fn dry_run(entries: &[Entry], doer: &mut dyn Doer) -> (Vec<Row>, bool) {
+/// The plan of a run: the rows, the checks behind them and the row of each check.
+pub struct Planned {
+    pub rows: Vec<Row>,
+    pub checks: Vec<CheckRow>,
+    /// The row of each check, by index in `checks`.
+    pub check_row: Vec<usize>,
+    pub stopped: bool,
+}
+
+/// Checks each file of the walk, then the linked files outside the folder, and sets `add first`
+/// on each file that an add of the run links. `say` prints a progress line for each check.
+fn plan(entries: &[Entry], doer: &mut dyn Doer, say: bool) -> Planned {
     let total = entries.iter().filter(|e| e.kind == EntryKind::File).count();
     let mut rows: Vec<Row> = Vec::new();
     let mut checks: Vec<CheckRow> = Vec::new();
@@ -424,7 +440,9 @@ pub fn dry_run(entries: &[Entry], doer: &mut dyn Doer) -> (Vec<Row>, bool) {
             EntryKind::File => match answer(&e.path, doer.call("check", &e.path, rules::DESIGN_WRITES)) {
                 Answer::Plan(c) => {
                     checked += 1;
-                    progress(checked, total, &c.plan, &c.path, &c.reason);
+                    if say {
+                        progress(checked, total, &c.plan, &c.path, &c.reason);
+                    }
                     rows.push(row_of(&c));
                     check_row.push(rows.len() - 1);
                     outside.push(false);
@@ -432,7 +450,9 @@ pub fn dry_run(entries: &[Entry], doer: &mut dyn Doer) -> (Vec<Row>, bool) {
                 }
                 Answer::Refused(text) => {
                     checked += 1;
-                    progress(checked, total, "refuse", &e.path, &text);
+                    if say {
+                        progress(checked, total, "refuse", &e.path, &text);
+                    }
                     rows.push(Row::new(&e.path, "refuse", text));
                 }
                 Answer::Stopped(text) => {
@@ -464,7 +484,9 @@ pub fn dry_run(entries: &[Entry], doer: &mut dyn Doer) -> (Vec<Row>, bool) {
             Answer::Plan(c) => {
                 checked += 1;
                 let reason = with_reason(&prefix, &c.reason);
-                progress(checked, total + discovered, &c.plan, &c.path, &reason);
+                if say {
+                    progress(checked, total + discovered, &c.plan, &c.path, &reason);
+                }
                 let mut row = row_of(&c);
                 row.reason = reason;
                 rows.push(row);
@@ -475,7 +497,9 @@ pub fn dry_run(entries: &[Entry], doer: &mut dyn Doer) -> (Vec<Row>, bool) {
             Answer::Refused(text) => {
                 checked += 1;
                 let reason = with_reason(&prefix, &text);
-                progress(checked, total + discovered, "refuse", &path, &reason);
+                if say {
+                    progress(checked, total + discovered, "refuse", &path, &reason);
+                }
                 rows.push(Row::new(&path, "refuse", reason));
             }
             Answer::Stopped(text) => {
@@ -505,7 +529,228 @@ pub fn dry_run(entries: &[Entry], doer: &mut dyn Doer) -> (Vec<Row>, bool) {
             };
         }
     }
-    (rows, stopped)
+    Planned { rows, checks, check_row, stopped }
+}
+
+/// Plans the import of the walk's entries. The rows are the walk's rows in walk order, then the
+/// linked files outside the folder. The bool says whether the run stopped early.
+pub fn dry_run(entries: &[Entry], doer: &mut dyn Doer) -> (Vec<Row>, bool) {
+    let planned = plan(entries, doer, true);
+    (planned.rows, planned.stopped)
+}
+
+/// How many times an import checks a file again after its add was busy or failed. The checks are
+/// 5 seconds apart (see [`Doer::pause`]).
+const POLLS: u32 = 120;
+
+/// The outcome of one add step, after the waits of the import.
+enum Step {
+    /// The agent's answer to the add.
+    Answer(Value),
+    /// A check after a long wait found the file in the PDM with the same bytes.
+    Waited,
+    /// The import gives up on the file, for this text.
+    Failed(String),
+}
+
+/// The text of an answer: its `text`, else its `reason`.
+fn text_of(v: &Value) -> String {
+    v["text"].as_str().or_else(|| v["reason"].as_str()).filter(|t| !t.is_empty()).unwrap_or("the PDM agent gave no reason").to_string()
+}
+
+/// One add step for `path`. When the agent is busy, or the call fails, the file is checked again
+/// every 5 seconds, up to [`POLLS`] times. A check that finds the file in the PDM with the same
+/// bytes ends the wait. A check that says the file still is to add makes one more add call.
+fn add_step(doer: &mut dyn Doer, path: &str, design_writes: bool) -> Step {
+    let got = doer.call("add", path, design_writes);
+    let mut last = match got {
+        Ok(v) if v["busy"] != true => return Step::Answer(v),
+        Ok(v) => text_of(&v),
+        Err(e) => e,
+    };
+    for _ in 0..POLLS {
+        doer.pause();
+        match doer.call("check", path, rules::DESIGN_WRITES) {
+            Ok(v) if v["busy"] == true => last = text_of(&v),
+            Ok(v) if v["ok"] == true && v["plan"] == "skip" && v["same"] == true => return Step::Waited,
+            Ok(v) if v["ok"] == true && v["plan"] == "add" => {
+                return match doer.call("add", path, design_writes) {
+                    Ok(v) if v["busy"] != true => Step::Answer(v),
+                    Ok(v) => Step::Failed(text_of(&v)),
+                    Err(e) => Step::Failed(e),
+                };
+            }
+            Ok(v) => return Step::Failed(text_of(&v)),
+            Err(e) => last = e,
+        }
+    }
+    Step::Failed(last)
+}
+
+/// The result word of an added file: `added first` for a row that the plan had as `add first`.
+fn added_word(before: &str) -> &'static str {
+    if before == "add first" { "added first" } else { "added" }
+}
+
+/// The columns that an add answer gives: the item, its part number, the version and the reference
+/// counts.
+fn fill(row: &mut Row, v: &Value) {
+    row.item = v["item"].as_str().unwrap_or_default().to_string();
+    row.part_number = v["part_number"].as_str().unwrap_or_default().to_string();
+    row.version = v["version"].as_u64().map(|n| n.to_string()).unwrap_or_default();
+    row.references = v["references"].as_u64().map(|n| n.to_string()).unwrap_or_default();
+    row.unresolved = v["unresolved"].as_u64().map(|n| n.to_string()).unwrap_or_default();
+}
+
+/// The rows of a run, and which of them still wait for their step.
+struct Run {
+    rows: Vec<Row>,
+    /// A row whose step (an add, or a record) is still to do.
+    pending: Vec<bool>,
+    printed: Vec<bool>,
+}
+
+impl Run {
+    /// Prints a progress line for each row that has its result and was not printed before.
+    fn show(&mut self) {
+        let total = self.rows.len();
+        for i in 0..total {
+            if self.pending[i] || self.printed[i] {
+                continue;
+            }
+            self.printed[i] = true;
+            let row = &self.rows[i];
+            let part = if row.part_number.is_empty() { String::new() } else { format!(" ({})", row.part_number) };
+            println!("[{}/{}] {} {}{part}", i + 1, total, row.result, row.path);
+        }
+    }
+
+    /// A file that an add added first, because the file links it. Its row, when the run has one
+    /// that waits, gets `added as a link`. Else the run gets a row for it.
+    fn link_added(&mut self, linker: &str, path: &str) {
+        match self.rows.iter().position(|r| r.path.to_lowercase() == path.to_lowercase()) {
+            Some(i) => {
+                if self.pending[i] {
+                    self.pending[i] = false;
+                    self.rows[i].result = "added as a link".into();
+                    self.rows[i].reason = format!("added with {linker}");
+                }
+            }
+            None => {
+                self.rows.push(Row::new(path, "added as a link", format!("added with {linker}, outside the import folder")));
+                self.pending.push(false);
+                self.printed.push(false);
+            }
+        }
+    }
+}
+
+/// The import: plans the files as [`dry_run`] does, then adds each planned file in the order of
+/// [`order`]. A file in the PDM with the same bytes and no record here is recorded, and it is
+/// `skipped`. Nothing is added when the plan stopped. The bool says whether the run stopped early.
+pub fn import(entries: &[Entry], doer: &mut dyn Doer, design_writes: bool) -> (Vec<Row>, bool) {
+    let planned = plan(entries, doer, false);
+    let mut stopped = planned.stopped;
+    let check_row = planned.check_row;
+    let checks = planned.checks;
+    // The checks that need a call: the adds in order, then the records of files in the PDM.
+    let mut steps: Vec<usize> = if stopped { Vec::new() } else { order(&checks) };
+    for (i, c) in checks.iter().enumerate() {
+        if c.plan == "skip" && c.same && !c.recorded && !steps.contains(&i) {
+            steps.push(i);
+        }
+    }
+    let mut run = Run { rows: planned.rows, pending: Vec::new(), printed: Vec::new() };
+    run.pending = vec![false; run.rows.len()];
+    for &i in &steps {
+        run.pending[check_row[i]] = true;
+    }
+    for i in 0..run.rows.len() {
+        if run.pending[i] {
+            continue;
+        }
+        let word = match run.rows[i].result.as_str() {
+            "refuse" => "refused",
+            "skip" => "skipped",
+            "add" | "add first" => "not run",
+            other => other,
+        }
+        .to_string();
+        run.rows[i].result = word;
+    }
+    run.printed = vec![false; run.rows.len()];
+    run.show();
+
+    for i in steps {
+        let r = check_row[i];
+        if !run.pending[r] {
+            continue;
+        }
+        run.pending[r] = false;
+        if stopped {
+            run.rows[r].result = "not run".into();
+            continue;
+        }
+        let path = run.rows[r].path.clone();
+        let before = run.rows[r].result.clone();
+        let started = Instant::now();
+        let outcome = add_step(doer, &path, design_writes);
+        run.rows[r].seconds = format!("{:.2}", started.elapsed().as_secs_f64());
+        match outcome {
+            Step::Waited => {
+                run.rows[r].result = added_word(&before).into();
+                run.rows[r].reason = "the agent added it after a long wait".into();
+            }
+            Step::Failed(text) => {
+                run.rows[r].result = "failed".into();
+                run.rows[r].reason = text;
+            }
+            Step::Answer(v) if v["ok"] != true => {
+                run.rows[r].result = "failed".into();
+                run.rows[r].reason = text_of(&v);
+                stopped |= v["stop"] == true;
+            }
+            Step::Answer(v) => {
+                let result = v["result"].as_str().unwrap_or_default().to_string();
+                match result.as_str() {
+                    "added" => {
+                        run.rows[r].result = added_word(&before).into();
+                        fill(&mut run.rows[r], &v);
+                        // The plan's reason (for example `linked by`) stays, with the answer's notes.
+                        let notes = v["reason"].as_str().unwrap_or_default();
+                        if !notes.is_empty() {
+                            let plan_reason = run.rows[r].reason.clone();
+                            run.rows[r].reason = if plan_reason.is_empty() { notes.to_string() } else { format!("{plan_reason} ({notes})") };
+                        }
+                        let linked: Vec<String> =
+                            v["added_links"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                        for link in linked {
+                            run.link_added(&path, &link);
+                        }
+                    }
+                    "skipped" | "refused" => {
+                        run.rows[r].result = result.clone();
+                        fill(&mut run.rows[r], &v);
+                        run.rows[r].reason = v["reason"].as_str().unwrap_or_default().to_string();
+                    }
+                    _ => {
+                        run.rows[r].result = "failed".into();
+                        run.rows[r].reason = format!("the PDM agent gave no result for {path}");
+                    }
+                }
+            }
+        }
+        run.show();
+    }
+    // A row still waiting after a stop is not run.
+    for i in 0..run.rows.len() {
+        if run.pending[i] {
+            run.pending[i] = false;
+            run.rows[i].result = "not run".into();
+        }
+    }
+    run.show();
+    (run.rows, stopped)
 }
 
 /// The JSON of one check, for the driver. `ws` changes nothing.
@@ -519,6 +764,7 @@ pub fn check_json(ws: &Workspace, path: &str) -> Value {
         Ok(c) => {
             let recorded = ws.state().get(&p).is_some();
             let links: Vec<String> = c.links.iter().map(ToString::to_string).collect();
+            let same = matches!(c.plan, Plan::Skip(Skip::Same { .. }));
             let (plan, reason, item, version) = match &c.plan {
                 Plan::Add => ("add", String::new(), String::new(), Value::Null),
                 Plan::Skip(Skip::Same { item, number, .. }) => ("skip", format!("in the PDM as version {number}"), item.clone(), json!(number)),
@@ -535,16 +781,65 @@ pub fn check_json(ws: &Workspace, path: &str) -> Value {
                 "item": item,
                 "version": version,
                 "recorded": recorded,
+                "same": same,
                 "links": links,
             })
         }
     }
 }
 
-/// One step as the worker of the always-running agent runs it. Only `check` exists in this PR.
-pub fn serve(ws: &mut Workspace, step: &str, path: &str, _design_writes: bool) -> Value {
+/// The part number of an item on the server, or empty.
+fn part_number_of(ws: &Workspace, item: &str) -> String {
+    ws.server().item_fields(item).ok().and_then(|f| f.part_number).unwrap_or_default()
+}
+
+/// One file's import, as the agent answers the `add` step. With `design_writes` false, nothing is
+/// written into the design. The answer names what was done (see [`import`]).
+pub fn import_json(ws: &mut Workspace, path: &str, design_writes: bool) -> Value {
+    let p = match ProjectPath::new(path) {
+        Ok(p) => p,
+        Err(text) => return json!({ "ok": false, "stop": false, "text": text }),
+    };
+    match ws.import_file(&p, AddMode { design_writes }) {
+        Err(e) => json!({ "ok": false, "stop": stops_run(&e), "text": e.to_string() }),
+        Ok(Imported::Added(added)) => {
+            let mut parts = added.properties.lines();
+            parts.extend(added.references.lines());
+            parts.extend(ws.take_warnings());
+            let item = added.item.id.clone();
+            json!({
+                "ok": true,
+                "path": p.to_string(),
+                "result": "added",
+                "reason": parts.join(" "),
+                "item": item,
+                "part_number": part_number_of(ws, &item),
+                "version": 1,
+                "references": added.references.sent,
+                "unresolved": added.references.unresolved.len(),
+                "added_links": added.references.added.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            })
+        }
+        Ok(Imported::Recorded { item, number }) => json!({
+            "ok": true,
+            "path": p.to_string(),
+            "result": "skipped",
+            "reason": format!("in the PDM with the same bytes. This computer records it now as version {number}"),
+            "item": item,
+            "part_number": part_number_of(ws, &item),
+            "version": number,
+        }),
+        Ok(Imported::Skipped(why)) => json!({ "ok": true, "path": p.to_string(), "result": "skipped", "reason": why }),
+        Ok(Imported::Refused(why)) => json!({ "ok": true, "path": p.to_string(), "result": "refused", "reason": why }),
+    }
+}
+
+/// One step as the worker of the always-running agent runs it: `check` plans the file, and `add`
+/// imports it (see [`import_json`]).
+pub fn serve(ws: &mut Workspace, step: &str, path: &str, design_writes: bool) -> Value {
     match step {
         "check" => check_json(ws, path),
+        "add" => import_json(ws, path, design_writes),
         other => json!({ "ok": false, "stop": true, "text": format!("unknown import step {other}") }),
     }
 }
@@ -605,6 +900,20 @@ fn summary(rows: &[Row], stopped: bool) -> String {
         count(&["add", "add first"]),
         count(&["skip"]),
         count(&["refuse"])
+    )
+}
+
+/// The summary line of an import: the rows, what was done to them, and the rows not run.
+fn import_summary(rows: &[Row], stopped: bool) -> String {
+    let count = |words: &[&str]| rows.iter().filter(|r| words.contains(&r.result.as_str())).count();
+    let not_run = if stopped { format!(", {} not run", count(&["not run"])) } else { String::new() };
+    format!(
+        "{} paths: {} added, {} skipped, {} refused, {} failed{not_run}.",
+        rows.len(),
+        count(&["added", "added first", "added as a link"]),
+        count(&["skipped"]),
+        count(&["refused"]),
+        count(&["failed"]),
     )
 }
 
@@ -682,14 +991,21 @@ fn folder_of(root: &Path, text: &str) -> Result<PathBuf, Failure> {
     Ok(project.to_local(root))
 }
 
-/// `pdm-agent [...] import <folder> --dry-run [--report <file>]`. `rest` holds the arguments after
-/// `import`. Only the dry run exists in this PR. The command changes nothing.
+/// `pdm-agent [...] import <folder> [--dry-run] [--report <file>] [--design-writes on|off]`. `rest`
+/// holds the arguments after `import`. With `--dry-run` the command changes nothing. Else it adds
+/// the files of the folder (see [`import`]).
 pub fn cli(config: &AgentConfig, root: &Path, dev_server: Option<PathBuf>, rest: &[String]) -> Result<(), Failure> {
     let mut args = rest.to_vec();
     let report = crate::take_option(&mut args, "--report").map_err(|()| Failure::Usage)?.map(PathBuf::from);
+    let design_writes = match crate::take_option(&mut args, "--design-writes").map_err(|()| Failure::Usage)?.as_deref() {
+        None => rules::DESIGN_WRITES,
+        Some("on") => true,
+        Some("off") => false,
+        Some(_) => return Err(Failure::Usage),
+    };
     let dry = args.iter().any(|a| a == "--dry-run");
     args.retain(|a| a != "--dry-run");
-    if !dry || args.len() != 1 {
+    if args.len() != 1 {
         return Err(Failure::Usage);
     }
     let folder = folder_of(root, &args[0])?;
@@ -705,19 +1021,20 @@ pub fn cli(config: &AgentConfig, root: &Path, dev_server: Option<PathBuf>, rest:
     let entries = walk(root, &folder, &config.import_skip, &fixed, &sidecars, &is_lock).map_err(Failure::Other)?;
 
     let ep = pipe::Endpoint::from_env().map_err(|e| Failure::Other(format!("the PDM agent's data folder: {e}")))?;
+    let run = |doer: &mut dyn Doer| if dry { dry_run(&entries, doer) } else { import(&entries, doer, design_writes) };
     let running = agent_running(&ep)?;
     if running {
         check_agent_root(&ep, root)?;
     }
     let (rows, stopped) = if running {
-        dry_run(&entries, &mut PipeDoer { ep: &ep })
+        run(&mut PipeDoer { ep: &ep })
     } else {
         // The same set-up as the other commands, so that both doers decide the same way. Renewal
-        // and the CAM and floor work are not run: nothing changes.
+        // and the CAM and floor work are not run here.
         let (server, holder) = crate::pdm::server_for(config, dev_server)?;
         let mut ws = Workspace::open(root, server.as_ref(), holder).map_err(|e| Failure::Other(e.to_string()))?;
         crate::pdm::set_up(&mut ws, config);
-        dry_run(&entries, &mut LocalDoer { ws: &mut ws })
+        run(&mut LocalDoer { ws: &mut ws })
     };
 
     let file = match report {
@@ -725,7 +1042,7 @@ pub fn cli(config: &AgentConfig, root: &Path, dev_server: Option<PathBuf>, rest:
         None => default_report(&ep).map_err(|e| Failure::Other(format!("the import's report folder: {e}")))?,
     };
     write_report(&rows, &file).map_err(|e| Failure::Other(format!("{}: {e}", file.display())))?;
-    println!("{}", summary(&rows, stopped));
+    println!("{}", if dry { summary(&rows, stopped) } else { import_summary(&rows, stopped) });
     for (top, k) in no_project(&rows) {
         println!("No project {top} on the PDM server: {k} files refused. Projects are made in the portal first.");
     }
@@ -1046,7 +1363,7 @@ mod tests {
     #[test]
     fn a_stop_leaves_the_rest_not_run_and_gives_the_stop_text() {
         let entries = vec![entry("P/a.sc"), entry("P/b.sc"), entry("P/c.sc")];
-        let mut doer = fake(vec![("P/b.sc", Ok(json!({"ok": false, "stop": true, "text": "the server can't be reached"})))]);
+        let mut doer = fake(vec![("P/b.sc", Ok(json!({"ok": false, "stop": true, "text": "the server cannot be reached"})))]);
         let (rows, stopped) = dry_run(&entries, &mut doer);
         assert!(stopped);
         let got: Vec<(&str, &str, &str)> = rows.iter().map(|r| (r.path.as_str(), r.result.as_str(), r.reason.as_str())).collect();
@@ -1054,7 +1371,7 @@ mod tests {
             got,
             vec![
                 ("P/a.sc", "add", ""),
-                ("P/b.sc", "not run", "the server can't be reached"),
+                ("P/b.sc", "not run", "the server cannot be reached"),
                 ("P/c.sc", "not run", ""),
             ]
         );
@@ -1191,9 +1508,280 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let server = MemoryServer::new();
         let mut ws = Workspace::open(dir.path(), &server, pdm_agent_core::server::Holder { user: "u".into(), host: "h".into() }).unwrap();
-        let v = serve(&mut ws, "add", "Proj/a.sc", false);
+        let v = serve(&mut ws, "bogus", "Proj/a.sc", false);
         assert_eq!(v["ok"], false);
         assert_eq!(v["stop"], true);
-        assert_eq!(v["text"], "unknown import step add");
+        assert_eq!(v["text"], "unknown import step bogus");
+    }
+
+    #[test]
+    fn serve_adds_a_file_and_answers_what_was_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        server.set_projects(&["Proj"]);
+        write(dir.path(), "Proj/a.sc", b"one");
+        let mut ws = Workspace::open(dir.path(), &server, pdm_agent_core::server::Holder { user: "u".into(), host: "h".into() }).unwrap();
+        let v = serve(&mut ws, "add", "Proj/a.sc", false);
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["result"], "added", "{v}");
+        assert_eq!(v["version"], 1, "{v}");
+        assert!(!v["item"].as_str().unwrap_or_default().is_empty(), "{v}");
+        assert_eq!(v["added_links"], json!([]), "{v}");
+        let again = serve(&mut ws, "add", "Proj/a.sc", false);
+        assert_eq!(again["result"], "skipped", "{again}");
+        assert_eq!(again["reason"], "in the PDM as version 1", "{again}");
+        let check = serve(&mut ws, "check", "Proj/a.sc", false);
+        assert_eq!(check["same"], true, "{check}");
+    }
+
+    /// An agent whose answers come from a queue per file and step. A step with no answer left
+    /// gets the default: a plan of add, or an added answer. `calls` keeps the steps in order.
+    #[derive(Default)]
+    struct Agent {
+        checks: BTreeMap<String, VecDeque<Result<Value, String>>>,
+        adds: BTreeMap<String, VecDeque<Result<Value, String>>>,
+        calls: Vec<String>,
+    }
+
+    impl Agent {
+        fn check(mut self, path: &str, answers: Vec<Result<Value, String>>) -> Agent {
+            self.checks.insert(path.into(), answers.into());
+            self
+        }
+
+        fn add(mut self, path: &str, answers: Vec<Result<Value, String>>) -> Agent {
+            self.adds.insert(path.into(), answers.into());
+            self
+        }
+
+        fn adds(&self) -> Vec<String> {
+            self.calls.iter().filter(|c| c.starts_with("add ")).cloned().collect()
+        }
+    }
+
+    impl Doer for Agent {
+        fn call(&mut self, step: &str, path: &str, _design_writes: bool) -> Result<Value, String> {
+            self.calls.push(format!("{step} {path}"));
+            let table = if step == "check" { &mut self.checks } else { &mut self.adds };
+            if let Some(next) = table.get_mut(path).and_then(VecDeque::pop_front) {
+                return next;
+            }
+            Ok(if step == "check" { plan_json("add", "", &[]) } else { added_json(path, &[]) })
+        }
+
+        fn pause(&mut self) {}
+    }
+
+    fn added_json(path: &str, links: &[&str]) -> Value {
+        json!({
+            "ok": true,
+            "path": path,
+            "result": "added",
+            "reason": "",
+            "item": format!("item-{path}"),
+            "part_number": "PN-1",
+            "version": 1,
+            "references": 0,
+            "unresolved": 0,
+            "added_links": links,
+        })
+    }
+
+    fn added_with(path: &str, links: &[&str]) -> Result<Value, String> {
+        Ok(added_json(path, links))
+    }
+
+    fn busy() -> Result<Value, String> {
+        Ok(json!({ "ok": false, "busy": true, "stop": false, "text": "The PDM agent is still busy with this file." }))
+    }
+
+    fn skip_same(path: &str) -> Result<Value, String> {
+        Ok(json!({ "ok": true, "path": path, "plan": "skip", "reason": "in the PDM as version 1", "item": "i", "version": 1, "recorded": true, "same": true, "links": [] }))
+    }
+
+    #[test]
+    fn import_adds_the_linked_file_first() {
+        let entries = vec![entry("P/asm.lk"), entry("P/bolt.lk")];
+        let mut agent = Agent::default().check("P/asm.lk", vec![Ok(plan_json("add", "", &["P/bolt.lk"]))]);
+        let (rows, stopped) = import(&entries, &mut agent, false);
+        assert!(!stopped);
+        assert_eq!(agent.adds(), vec!["add P/bolt.lk", "add P/asm.lk"]);
+        assert_eq!(rows[0].result, "added");
+        assert_eq!(rows[1].result, "added first");
+        assert_eq!(rows[1].reason, "linked by P/asm.lk");
+    }
+
+    #[test]
+    fn a_linked_file_inside_the_folder_that_an_add_added_is_a_link_and_not_called() {
+        let entries = vec![entry("P/asm.lk"), entry("P/bolt.lk")];
+        let mut agent = Agent::default().add("P/asm.lk", vec![added_with("P/asm.lk", &["P/bolt.lk"])]);
+        let (rows, stopped) = import(&entries, &mut agent, false);
+        assert!(!stopped);
+        assert_eq!(agent.adds(), vec!["add P/asm.lk"]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].result, "added");
+        assert_eq!(rows[1].result, "added as a link");
+        assert_eq!(rows[1].reason, "added with P/asm.lk");
+    }
+
+    #[test]
+    fn a_linked_file_outside_the_folder_that_an_add_added_gets_a_new_row() {
+        let entries = vec![entry("P/asm.lk")];
+        let mut agent = Agent::default().add("P/asm.lk", vec![added_with("P/asm.lk", &["Lib/bolt.lk"])]);
+        let (rows, stopped) = import(&entries, &mut agent, false);
+        assert!(!stopped);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].path, "Lib/bolt.lk");
+        assert_eq!(rows[1].result, "added as a link");
+        assert_eq!(rows[1].reason, "added with P/asm.lk, outside the import folder");
+        assert_eq!(agent.adds(), vec!["add P/asm.lk"]);
+    }
+
+    #[test]
+    fn skips_and_refusals_are_final_without_a_call() {
+        let entries = vec![entry("P/a.sc"), entry("P/b.sc"), entry("P/c.sc"), file("P/d.bak", EntryKind::Skipped("on the skip list (*.bak)".into()))];
+        let mut agent = Agent::default()
+            .check("P/a.sc", vec![Ok(json!({ "ok": true, "plan": "skip", "reason": "in the PDM with other bytes (version 2)", "same": false, "recorded": false, "links": [] }))])
+            .check("P/b.sc", vec![Ok(json!({ "ok": true, "plan": "refuse", "reason": "the file is empty (0 bytes)", "links": [] }))])
+            .check("P/c.sc", vec![Ok(json!({ "ok": true, "plan": "skip", "reason": "in the PDM as version 1", "same": true, "recorded": true, "links": [] }))]);
+        let (rows, stopped) = import(&entries, &mut agent, false);
+        assert!(!stopped);
+        let got: Vec<&str> = rows.iter().map(|r| r.result.as_str()).collect();
+        assert_eq!(got, vec!["skipped", "refused", "skipped", "skipped"]);
+        assert!(agent.adds().is_empty(), "{:?}", agent.calls);
+    }
+
+    #[test]
+    fn a_file_in_the_pdm_with_the_same_bytes_and_no_record_is_recorded_by_an_add_call() {
+        let entries = vec![entry("P/r.sc")];
+        let mut agent = Agent::default()
+            .check("P/r.sc", vec![Ok(json!({ "ok": true, "plan": "skip", "reason": "in the PDM as version 1", "item": "i1", "version": 1, "same": true, "recorded": false, "links": [] }))])
+            .add(
+                "P/r.sc",
+                vec![Ok(json!({
+                    "ok": true,
+                    "path": "P/r.sc",
+                    "result": "skipped",
+                    "reason": "in the PDM with the same bytes. This computer records it now as version 1",
+                    "item": "i1",
+                    "part_number": "PN-9",
+                    "version": 1,
+                }))],
+            );
+        let (rows, stopped) = import(&entries, &mut agent, false);
+        assert!(!stopped);
+        assert_eq!(agent.adds(), vec!["add P/r.sc"]);
+        assert_eq!(rows[0].result, "skipped");
+        assert_eq!(rows[0].reason, "in the PDM with the same bytes. This computer records it now as version 1");
+        assert_eq!(rows[0].item, "i1");
+        assert_eq!(rows[0].version, "1");
+    }
+
+    #[test]
+    fn a_failed_add_goes_on_and_a_stop_leaves_the_rest_not_run() {
+        let entries = vec![entry("P/a.sc"), entry("P/b.sc"), entry("P/c.sc"), entry("P/d.sc")];
+        let mut agent = Agent::default()
+            .add("P/b.sc", vec![Ok(json!({ "ok": false, "stop": false, "text": "bad file" }))])
+            .add("P/c.sc", vec![Ok(json!({ "ok": false, "stop": true, "text": "signed out" }))]);
+        let (rows, stopped) = import(&entries, &mut agent, false);
+        assert!(stopped);
+        let got: Vec<(&str, &str)> = rows.iter().map(|r| (r.result.as_str(), r.reason.as_str())).collect();
+        assert_eq!(got, vec![("added", ""), ("failed", "bad file"), ("failed", "signed out"), ("not run", "")]);
+        assert_eq!(rules::exit_code(&rows, stopped), rules::EXIT_STOPPED);
+        assert_eq!(agent.adds(), vec!["add P/a.sc", "add P/b.sc", "add P/c.sc"]);
+    }
+
+    #[test]
+    fn a_stop_in_the_plan_adds_nothing() {
+        let entries = vec![entry("P/a.sc"), entry("P/b.sc"), entry("P/c.sc")];
+        let mut agent = Agent::default().check("P/b.sc", vec![Ok(json!({ "ok": false, "stop": true, "text": "the server cannot be reached" }))]);
+        let (rows, stopped) = import(&entries, &mut agent, false);
+        assert!(stopped);
+        let got: Vec<&str> = rows.iter().map(|r| r.result.as_str()).collect();
+        assert_eq!(got, vec!["not run", "not run", "not run"]);
+        assert!(agent.adds().is_empty());
+    }
+
+    #[test]
+    fn a_busy_add_then_a_check_that_finds_the_file_in_the_pdm_is_added() {
+        let entries = vec![entry("P/a.sc")];
+        let mut agent = Agent::default()
+            .check("P/a.sc", vec![Ok(plan_json("add", "", &[])), skip_same("P/a.sc")])
+            .add("P/a.sc", vec![busy()]);
+        let (rows, stopped) = import(&entries, &mut agent, false);
+        assert!(!stopped);
+        assert_eq!(agent.adds(), vec!["add P/a.sc"]);
+        assert_eq!(rows[0].result, "added");
+        assert_eq!(rows[0].reason, "the agent added it after a long wait");
+    }
+
+    #[test]
+    fn a_busy_add_then_a_check_that_says_add_makes_one_more_add_call() {
+        let entries = vec![entry("P/a.sc")];
+        let mut agent = Agent::default()
+            .check("P/a.sc", vec![Ok(plan_json("add", "", &[])), Ok(plan_json("add", "", &[]))])
+            .add("P/a.sc", vec![busy(), added_with("P/a.sc", &[])]);
+        let (rows, _) = import(&entries, &mut agent, false);
+        assert_eq!(agent.adds(), vec!["add P/a.sc", "add P/a.sc"]);
+        assert_eq!(rows[0].result, "added");
+    }
+
+    #[test]
+    fn an_error_during_an_add_is_checked_again_until_the_file_is_in_the_pdm() {
+        let entries = vec![entry("P/a.sc")];
+        let mut agent = Agent::default()
+            .check("P/a.sc", vec![Ok(plan_json("add", "", &[])), Err("the pipe broke".into()), skip_same("P/a.sc")])
+            .add("P/a.sc", vec![Err("the pipe broke".into())]);
+        let (rows, _) = import(&entries, &mut agent, false);
+        assert_eq!(agent.adds(), vec!["add P/a.sc"]);
+        assert_eq!(rows[0].result, "added");
+    }
+
+    #[test]
+    fn a_file_still_busy_after_120_checks_fails_with_the_last_text() {
+        let entries = vec![entry("P/a.sc")];
+        let mut answers = vec![Ok(plan_json("add", "", &[]))];
+        answers.extend((0..POLLS).map(|_| busy()));
+        let mut agent = Agent::default().check("P/a.sc", answers).add("P/a.sc", vec![busy()]);
+        let (rows, _) = import(&entries, &mut agent, false);
+        assert_eq!(rows[0].result, "failed");
+        assert_eq!(rows[0].reason, "The PDM agent is still busy with this file.");
+        let checks = agent.calls.iter().filter(|c| c.starts_with("check ")).count();
+        assert_eq!(checks, 1 + POLLS as usize);
+    }
+
+    #[test]
+    fn an_added_row_gets_its_columns_and_seconds() {
+        let entries = vec![entry("P/a.sc")];
+        let mut agent = Agent::default();
+        let (rows, _) = import(&entries, &mut agent, false);
+        assert_eq!(rows[0].result, "added");
+        assert_eq!(rows[0].item, "item-P/a.sc");
+        assert_eq!(rows[0].part_number, "PN-1");
+        assert_eq!(rows[0].version, "1");
+        assert_eq!(rows[0].references, "0");
+        assert_eq!(rows[0].unresolved, "0");
+        assert!(rows[0].seconds.contains('.'), "{}", rows[0].seconds);
+    }
+
+    #[test]
+    fn the_exit_codes_of_an_import_are_0_for_all_done_2_for_a_refusal_or_failure_and_1_for_a_stop() {
+        let row = |result: &str| Row { path: "a".into(), result: result.into(), ..Row::default() };
+        assert_eq!(rules::exit_code(&[row("added"), row("skipped")], false), 0);
+        assert_eq!(rules::exit_code(&[row("added"), row("refused")], false), 2);
+        assert_eq!(rules::exit_code(&[row("added"), row("failed")], false), 2);
+        assert_eq!(rules::exit_code(&[row("added"), row("failed")], true), 1);
+    }
+
+    #[test]
+    fn the_import_summary_counts_the_rows() {
+        let rows: Vec<Row> = ["added", "added first", "added as a link", "skipped", "refused", "failed", "not run"].iter().map(|r| Row {
+            path: "a".into(),
+            result: (*r).into(),
+            ..Row::default()
+        })
+        .collect();
+        assert_eq!(import_summary(&rows, false), "7 paths: 3 added, 1 skipped, 1 refused, 1 failed.");
+        assert_eq!(import_summary(&rows, true), "7 paths: 3 added, 1 skipped, 1 refused, 1 failed, 1 not run.");
     }
 }
