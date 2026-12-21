@@ -18,7 +18,7 @@
 use crate::connector::{OpenDocument, Operation};
 use crate::export::{SidecarRead, SidecarSpec, property_key, property_text, property_value};
 use crate::fsutil::{replace_file, replace_file_keeping_old, set_read_only};
-use crate::links::DesignLinks;
+use crate::links::{DesignLinks, RealPath, real_path};
 use crate::hash::{sha256_bytes, sha256_file};
 use crate::lock::{LockConvention, LockState, now_secs};
 use crate::paths::{ProjectPath, same_file};
@@ -81,6 +81,9 @@ pub enum WorkspaceError {
     /// can't change it. Nothing was added.
     PartNumberTaken { path: ProjectPath, number: String },
     Missing(ProjectPath),
+    /// The path is a link (a symlink, a junction or a path through a folder link) to another
+    /// file. Nothing was added.
+    Linked { path: ProjectPath, real: String },
     /// A lease change that the file's state or the lease doesn't allow. Nothing was changed on the
     /// server, with one exception: a take-over released the lease on the other computer, and the
     /// check-out here then failed. `why` says so, and nobody holds the lease.
@@ -163,6 +166,10 @@ impl fmt::Display for WorkspaceError {
             }
             NotConfirmedSaved { path, why } => write!(f, "can't tell whether {path} is saved ({why}); save it and confirm"),
             Missing(p) => write!(f, "{p} isn't on this computer"),
+            Linked { path, real } => write!(
+                f,
+                "{path} is a link (a symlink, a junction, or a path through a folder link) to {real}, so it was not added. Add the real file instead"
+            ),
             LeaseRefused { path, why } => write!(f, "{path} {why}"),
             Server(e) => write!(f, "{e}"),
             Io(e) => write!(f, "{e}"),
@@ -987,6 +994,17 @@ impl<'s> Workspace<'s> {
         self.add_inner(path, &mut BTreeSet::new())
     }
 
+    /// Refuses a path that is a link. A link would make a second item for the real file.
+    fn refuse_link(&self, path: &ProjectPath) -> Result<()> {
+        let real = match real_path(&self.root, path) {
+            RealPath::Same => return Ok(()),
+            RealPath::Under(p) => p.as_str().to_string(),
+            RealPath::Outside(real) => real.display().to_string(),
+            RealPath::Unknown(why) => format!("a file that the agent cannot find ({why})"),
+        };
+        Err(WorkspaceError::Linked { path: path.clone(), real })
+    }
+
     /// The add of [`Workspace::add_noting`]. `adding` holds the files that the add of a file
     /// further up is adding (a link cycle is cut there). Nothing of this file stays in `adding`.
     pub(super) fn add_inner(&mut self, path: &ProjectPath, adding: &mut BTreeSet<String>) -> Result<Added> {
@@ -997,6 +1015,7 @@ impl<'s> Workspace<'s> {
         if !local.is_file() {
             return Err(WorkspaceError::Missing(path.clone()));
         }
+        self.refuse_link(path)?;
         let bytes = std::fs::read(&local)?;
         let link_plan = self.plan_ready(path, &bytes, adding)?;
         if self.stamper(path).is_some() || self.props_for(path).is_some() {

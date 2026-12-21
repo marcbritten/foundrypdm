@@ -118,6 +118,37 @@ pub fn real_target(root: &Path, child: ProjectPath) -> LinkTarget {
     }
 }
 
+/// Where the real file of `path` is, after every symlink and junction on the way.
+/// `Same` means the real file has the same project path as `path` (case does not count).
+/// `Under` names another project path under the root. `Outside` gives the canonical path of a
+/// file outside the root. `Unknown` gives the error text when the file can't be resolved.
+/// On Windows `canonicalize` resolves junctions and gives `\\?\` paths for both the root and the
+/// file. `ProjectPath::from_local` compares those paths without the prefix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RealPath {
+    Same,
+    Under(ProjectPath),
+    Outside(PathBuf),
+    Unknown(String),
+}
+
+/// The real file of `path`, with `root` the PDM root. See [`RealPath`].
+pub fn real_path(root: &Path, path: &ProjectPath) -> RealPath {
+    let real = match std::fs::canonicalize(path.to_local(root)) {
+        Ok(real) => real,
+        Err(e) => return RealPath::Unknown(e.to_string()),
+    };
+    let canonical_root = match std::fs::canonicalize(root) {
+        Ok(canonical_root) => canonical_root,
+        Err(e) => return RealPath::Unknown(e.to_string()),
+    };
+    match ProjectPath::from_local(&canonical_root, &real) {
+        Some(p) if p.key() == path.key() => RealPath::Same,
+        Some(p) => RealPath::Under(p),
+        None => RealPath::Outside(real),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -250,6 +281,37 @@ mod tests {
         let link_root = holder.path().join("pdm");
         junction(&link_root, real.path());
         assert_eq!(real_target(&link_root, pp("Job/plain.lk")), under("Job/plain.lk"));
+    }
+
+    #[test]
+    fn real_path_of_a_plain_file_is_same() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "Job/plain.lk", b"x");
+        assert_eq!(real_path(root.path(), &pp("Job/plain.lk")), RealPath::Same);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_path_of_a_symlink_to_a_file_under_the_root_is_under() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "Lib/bolt.lk", b"x");
+        let alias = pp("Job/alias.lk").to_local(root.path());
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(pp("Lib/bolt.lk").to_local(root.path()), &alias).unwrap();
+        assert_eq!(real_path(root.path(), &pp("Job/alias.lk")), RealPath::Under(pp("Lib/bolt.lk")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_path_of_a_symlink_to_a_file_outside_is_outside() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        put(outside.path(), "far.lk", b"x");
+        let ext = pp("Job/ext.lk").to_local(root.path());
+        std::fs::create_dir_all(ext.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("far.lk"), &ext).unwrap();
+        let real = std::fs::canonicalize(outside.path().join("far.lk")).unwrap();
+        assert_eq!(real_path(root.path(), &pp("Job/ext.lk")), RealPath::Outside(real));
     }
 
     #[test]
