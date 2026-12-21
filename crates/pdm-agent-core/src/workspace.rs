@@ -24,7 +24,7 @@ use crate::lock::{LockConvention, LockState, now_secs};
 use crate::paths::{ProjectPath, same_file};
 use crate::props::{Conflict, DESCRIPTION, DesignProperties, PART_NUMBER, Side};
 use crate::registry::Registry;
-use crate::server::{Holder, Item, ItemFields, Link, Server, ServerError, Uses, Version};
+use crate::server::{Holder, Item, ItemFields, Link, PathCheck, Server, ServerError, Uses, Version};
 use crate::stamp::{DesignStamp, StampRead};
 use crate::store::{DesignRecord, LocalFile, State};
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,6 +54,12 @@ pub enum WorkspaceError {
     ChangedWithoutCheckOut(ProjectPath),
     /// A file the agent has no record of is at the item's place, with other content.
     Untracked(ProjectPath),
+    /// The project of the path is not on the PDM server. Nothing was changed on this computer.
+    NoProject { path: ProjectPath, project: String },
+    /// The PDM server refuses the path, for `why`. Nothing was changed on this computer.
+    PathRefused { path: ProjectPath, why: String },
+    /// The file has no bytes, so it can't be added. Nothing was changed.
+    Empty(ProjectPath),
     /// A file links files that are not ready: changed here or on the server, or open in a program.
     /// Nothing was added or checked in.
     LinkedNotReady { path: ProjectPath, changed: Vec<ProjectPath>, open: Vec<ProjectPath> },
@@ -118,6 +124,18 @@ impl fmt::Display for WorkspaceError {
                 f,
                 "a file the agent has no record of is already at {p}, with other content; move it elsewhere, then try again"
             ),
+            NoProject { path, project } => {
+                if path.as_str().contains('/') {
+                    write!(f, "project {project:?} is not on the PDM server, so {path} was not added. Projects are made in the portal first")
+                } else {
+                    write!(
+                        f,
+                        "{path} is in the local root, not in a project folder. Put it in the folder of a project. Projects are made in the portal first"
+                    )
+                }
+            }
+            PathRefused { path, why } => write!(f, "the PDM server does not take the path {path}: {why}"),
+            Empty(p) => write!(f, "{p} is empty (0 bytes), so it was not added"),
             LinkedNotReady { path, changed, open } => {
                 let list = |paths: &[ProjectPath]| paths.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
                 let mut text = format!("{path} links files that are not ready.");
@@ -998,10 +1016,8 @@ impl<'s> Workspace<'s> {
             return Err(WorkspaceError::Missing(path.clone()));
         }
         let bytes = std::fs::read(&local)?;
+        self.refuse_before_change(path, &bytes)?;
         let link_plan = self.plan_ready(path, &bytes, adding)?;
-        if self.stamper(path).is_some() || self.props_for(path).is_some() {
-            self.ensure_not_open(path)?;
-        }
         adding.insert(path.key());
         let mut references = ReferenceNote::default();
         let uses = self.add_linked(link_plan, adding, &mut references);
@@ -1014,6 +1030,20 @@ impl<'s> Workspace<'s> {
             }
             Err(e) => Err(after_adding(path, &references, e)),
         }
+    }
+
+    /// The checks that refuse an add before anything on this computer changes: empty bytes, a
+    /// project or path the server refuses, and a file open in its program. They write nothing.
+    fn refuse_before_change(&self, path: &ProjectPath, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Err(WorkspaceError::Empty(path.clone()));
+        }
+        match self.server.path_check(path)? {
+            PathCheck::Ok => {}
+            PathCheck::NoProject(project) => return Err(WorkspaceError::NoProject { path: path.clone(), project }),
+            PathCheck::Refused(why) => return Err(WorkspaceError::PathRefused { path: path.clone(), why }),
+        }
+        self.ensure_not_open(path)
     }
 
     /// The upload of an add, after its linked files are in the PDM: the design property path, or

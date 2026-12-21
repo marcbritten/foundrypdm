@@ -61,6 +61,33 @@ fn lk(links: &[&str], sources: &[&str], body: &str) -> Vec<u8> {
     json!({ "links": links, "sources": sources, "body": body }).to_string().into_bytes()
 }
 
+/// Says a file is open in a program while `open` is set, except the design named `not_open`.
+struct OpenExcept(Arc<AtomicBool>, &'static str);
+
+impl LockConvention for OpenExcept {
+    fn lock_for(&self, d: &Path) -> PathBuf {
+        d.with_extension("lock")
+    }
+    fn document_for(&self, _: &Path) -> Option<PathBuf> {
+        None
+    }
+    fn read(&self, d: &Path) -> LockState {
+        if self.0.load(Ordering::SeqCst) && d.with_extension("lk").file_name().and_then(|n| n.to_str()) != Some(self.1) {
+            LockState::Held(LockInfo {
+                user: "u".into(),
+                host: "h".into(),
+                app: "Designer".into(),
+                opened: now_secs(),
+                refreshed: now_secs(),
+                stale_after: 180,
+                pid: None,
+            })
+        } else {
+            LockState::Absent
+        }
+    }
+}
+
 /// Says the file is open in a program while `open` is set, for any file.
 struct Open(Arc<AtomicBool>);
 
@@ -385,6 +412,7 @@ fn a_shared_child_is_added_once() {
 fn an_open_file_to_add_refuses_the_add() {
     let lab = Lab::new();
     let mut ws = lab.ws();
+    ws.set_lock_conventions(vec![Arc::new(OpenExcept(Arc::clone(&lab.open), "asm.lk"))]);
     lab.write("Job/sub.lk", &lk(&[], &[], "sub"));
     lab.write("Job/asm.lk", &lk(&["sub.lk"], &[], "asm"));
 
@@ -539,6 +567,7 @@ fn a_changed_file_two_levels_down_refuses_before_any_add() {
 fn an_open_file_two_levels_down_refuses_before_any_add() {
     let lab = Lab::new();
     let mut ws = lab.ws();
+    ws.set_lock_conventions(vec![Arc::new(OpenExcept(Arc::clone(&lab.open), "asm.lk"))]);
     lab.write("Lib/bolt.lk", &lk(&[], &[], "bolt"));
     lab.write("Job/sub.lk", &lk(&["../Lib/bolt.lk"], &[], "sub"));
     lab.write("Job/asm.lk", &lk(&["sub.lk"], &[], "asm"));
