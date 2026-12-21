@@ -621,6 +621,27 @@ fn path_check_reads_the_items_by_path_answers() {
 }
 
 #[test]
+fn a_file_in_the_local_root_is_refused_without_a_post_by_path() {
+    use pdm_agent_core::workspace::WorkspaceError;
+    let fake = serve(Arc::new(|method, path, _| match (method, path) {
+        (_, "/me") => me(),
+        ("GET", p) if p.starts_with("/items/by-path?path=root-file.sc") => {
+            json(400, serde_json::json!({ "error": { "code": "bad_request", "message": "path \"root-file.sc\" needs a project and a file name" } }))
+        }
+        _ => json(500, serde_json::json!({})),
+    }));
+    let server = connect(&fake);
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("root-file.sc"), b"part").unwrap();
+    let mut ws = Workspace::open(root.path(), &server, server.holder("PC-A")).unwrap();
+    let e = ws.add(&ProjectPath::new("root-file.sc").unwrap()).unwrap_err();
+    assert!(matches!(&e, WorkspaceError::NoProject { project, .. } if project.is_empty()), "{e}");
+    assert!(e.to_string().contains("the local root"), "{e}");
+    let seen = fake.seen.lock().unwrap();
+    assert!(!seen.iter().any(|s| s == "POST /items/by-path"), "{seen:?}");
+}
+
+#[test]
 fn not_checked_out_and_find() {
     let fake = serve(Arc::new(|method, path, _| match (method, path) {
         (_, "/me") => me(),

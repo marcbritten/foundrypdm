@@ -1008,7 +1008,13 @@ impl<'s> Workspace<'s> {
     /// The add of [`Workspace::add_noting`]. `adding` holds the files that the add of a file
     /// further up is adding (a link cycle is cut there). Nothing of this file stays in `adding`.
     pub(super) fn add_inner(&mut self, path: &ProjectPath, adding: &mut BTreeSet<String>) -> Result<Added> {
-        if self.state.get(path).is_some() || self.server.find(path)?.is_some() {
+        if self.state.get(path).is_some() {
+            return Err(WorkspaceError::AlreadyInPdm(path.clone()));
+        }
+        if let Some(refused) = path_refusal(path, self.server.path_check(path)?) {
+            return Err(refused);
+        }
+        if self.server.find(path)?.is_some() {
             return Err(WorkspaceError::AlreadyInPdm(path.clone()));
         }
         let local = self.local_path(path);
@@ -1032,14 +1038,11 @@ impl<'s> Workspace<'s> {
         }
     }
 
-    /// The checks that refuse an add before anything on this computer changes: empty bytes, a
-    /// project or path the server refuses, and a file open in its program. They write nothing.
+    /// The checks that refuse an add before anything on this computer changes: empty bytes and a
+    /// file open in its program. They write nothing.
     fn refuse_before_change(&self, path: &ProjectPath, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
             return Err(WorkspaceError::Empty(path.clone()));
-        }
-        if let Some(refused) = path_refusal(path, self.server.path_check(path)?) {
-            return Err(refused);
         }
         self.ensure_not_open(path)
     }
