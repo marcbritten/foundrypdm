@@ -1,0 +1,1082 @@
+//! The import of a folder: `pdm-agent import <folder> --dry-run`. This part plans the import of
+//! each file, writes a report, and changes nothing: no design, no record of the local root, and
+//! nothing on the server. The import itself comes in a later step.
+//!
+//! The walk ([`walk`]) lists the files. Each file is checked by the agent that holds the record
+//! ([`check_json`]), either the always-running agent over its pipe or this process with the
+//! workspace it opened. Both give the same answer, so the plan does not depend on the path.
+
+use crate::Failure;
+use crate::daemon::{self, ActionError};
+use crate::pipe::{self, ConnectError, Endpoint};
+use pdm_agent_core::config::AgentConfig;
+use pdm_agent_core::paths::ProjectPath;
+use pdm_agent_core::workspace::{Plan, Skip, Workspace, stops_run};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+/// The import's choices, in one place.
+///
+/// - The folder must be under the local root. The walk ([`super::walk`]) refuses a folder outside
+///   the root, and a folder that goes through a link.
+/// - Every file that is not skipped becomes its own item, designs and other files alike. The walk
+///   lists the files, and the import adds each one (PR 4).
+/// - The two rules of `Workspace::import_check` apply to each file. A file in the PDM with other
+///   bytes is skipped and reported. A file in a project that is not on the server is refused.
+pub mod rules {
+    use super::Row;
+
+    /// An import writes nothing into a design. The user can ask for it with `--design-writes on`
+    /// (used in PR 4).
+    pub const DESIGN_WRITES: bool = false;
+    /// Every file was planned, and none was refused.
+    pub const EXIT_DONE: u8 = 0;
+    /// The run stopped early before the rest were planned.
+    pub const EXIT_STOPPED: u8 = 1;
+    /// A row is refused.
+    pub const EXIT_NOT_ALL: u8 = 2;
+
+    /// The exit code of a run: [`EXIT_STOPPED`] when it stopped early, else [`EXIT_NOT_ALL`] when a
+    /// row is refused, else [`EXIT_DONE`].
+    pub fn exit_code(rows: &[Row], stopped: bool) -> u8 {
+        if stopped {
+            EXIT_STOPPED
+        } else if rows.iter().any(|r| r.result == "refuse") {
+            EXIT_NOT_ALL
+        } else {
+            EXIT_DONE
+        }
+    }
+}
+
+/// One row of the report: one file, or one walk entry that is not checked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Row {
+    pub path: String,
+    pub result: String,
+    pub reason: String,
+    pub item: String,
+    pub part_number: String,
+    pub version: String,
+    pub references: String,
+    pub unresolved: String,
+    pub seconds: String,
+}
+
+impl Row {
+    fn new(path: &str, result: &str, reason: String) -> Row {
+        Row { path: path.to_string(), result: result.to_string(), reason, ..Row::default() }
+    }
+}
+
+/// What the walk found for one name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    /// A symbolic link or a junction. Its target is not followed.
+    Link(String),
+    /// Skipped, for this reason.
+    Skipped(String),
+    /// A file whose name the PDM refuses, for this reason.
+    BadName(String),
+}
+
+/// One walk entry. `path` is the project path text, with `/`. A folder that is skipped or is a
+/// link ends with `/`, and its contents are not listed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub path: String,
+    pub kind: EntryKind,
+}
+
+/// Whether `name` matches `pattern`. `*` matches any run of characters, `?` one character, and
+/// case is not counted.
+pub fn skip_matches(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let n: Vec<char> = name.to_lowercase().chars().collect();
+    let (mut pi, mut ni) = (0, 0);
+    // Where the last `*` was, and the name position it has matched up to.
+    let (mut star, mut mark) = (None, 0);
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ni;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Two project paths or names are the same, without case.
+fn same_text(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// Whether the typed names and the real names of a folder are the same, without case.
+pub fn same_names(typed: &[String], real: &[String]) -> bool {
+    typed.len() == real.len() && typed.iter().zip(real).all(|(t, r)| same_text(t, r))
+}
+
+/// The project path of `folder` under `root`, as its names, with the case of the folder on disk.
+/// Refused when the folder is not under the root, or when the typed path goes through a link.
+fn project_part(root: &Path, folder: &Path) -> Result<Vec<String>, String> {
+    let not_under = || format!("{} is not under the local root {}", folder.display(), root.display());
+    let abs_root = std::path::absolute(root).map_err(|_| not_under())?;
+    let abs_folder = std::path::absolute(folder).map_err(|_| not_under())?;
+    let rel = abs_folder.strip_prefix(&abs_root).map_err(|_| not_under())?;
+    let mut typed = Vec::new();
+    for part in rel.components() {
+        match part {
+            Component::Normal(n) => typed.push(n.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => return Err(not_under()),
+        }
+    }
+    let real_root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
+    let real_folder = folder.canonicalize().map_err(|e| format!("{}: {e}", folder.display()))?;
+    let below = real_folder.strip_prefix(&real_root).map_err(|_| not_under())?;
+    // The real names carry the case of the folders on disk. A typed name that differs from them
+    // (other than by case) means that a part of the typed path is a link.
+    let mut real = Vec::new();
+    for part in below.components() {
+        if let Component::Normal(n) = part {
+            real.push(n.to_string_lossy().into_owned());
+        }
+    }
+    if !same_names(&typed, &real) {
+        return Err(format!("{} is a link to {}. Import the real folder", folder.display(), real_folder.display()));
+    }
+    Ok(real)
+}
+
+/// What the walk checks for each name.
+struct Rules<'a> {
+    fixed: &'a [String],
+    skip: &'a [String],
+    sidecars: &'a [String],
+    is_lock: &'a dyn Fn(&Path) -> bool,
+}
+
+/// The files and folders of `folder`, in the walk's order: the files of a folder in name order,
+/// then its folders in name order, each folder walked in the same way.
+///
+/// `folder` is a local folder under `root`. `skip` holds the skip patterns (see
+/// [`skip_matches`]). `fixed` holds the project paths of the agent's own folders, which are always
+/// skipped. `sidecar_suffixes` holds the suffixes of an export's sidecar files, which are skipped.
+/// `is_lock` tells a program's lock file.
+///
+/// A link is never followed. `file_type()` does not follow a link, and `is_symlink()` is true for
+/// a symlink and a junction on Windows. A cloud placeholder file is not a link there, so the walk
+/// needs no Windows code. The folder's type is read with `is_dir()`, which reads the target's
+/// type without listing it.
+pub fn walk(
+    root: &Path,
+    folder: &Path,
+    skip: &[String],
+    fixed: &[String],
+    sidecar_suffixes: &[String],
+    is_lock: &dyn Fn(&Path) -> bool,
+) -> Result<Vec<Entry>, String> {
+    let names = project_part(root, folder)?;
+    let rules = Rules { fixed, skip, sidecars: sidecar_suffixes, is_lock };
+    let prefix = names.join("/");
+    let lower = prefix.to_lowercase();
+    if fixed.iter().any(|f| lower == f.to_lowercase() || lower.starts_with(&format!("{}/", f.to_lowercase()))) {
+        return Err(format!("{} is the agent's own folder. The import does not take it", folder.display()));
+    }
+    let mut out = Vec::new();
+    visit(folder, &prefix, &rules, &mut out)?;
+    Ok(out)
+}
+
+/// Lists one folder into `out` (see [`walk`]).
+fn visit(dir: &Path, prefix: &str, rules: &Rules, out: &mut Vec<Entry>) -> Result<(), String> {
+    let mut files = Vec::new();
+    let mut folders = Vec::new();
+    for item in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let item = item.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let local = item.path();
+        let child = |name: &str| if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
+        let Ok(name) = item.file_name().into_string() else {
+            let path = child(&item.file_name().to_string_lossy());
+            out.push(Entry { path, kind: EntryKind::BadName("the name is not text".into()) });
+            continue;
+        };
+        let ft = item.file_type().map_err(|e| format!("{}: {e}", local.display()))?;
+        // Only the target's type is read here (`is_dir` follows a link). Nothing inside it is listed.
+        let folder_like = ft.is_dir() || (ft.is_symlink() && local.is_dir());
+        if folder_like { folders.push((name, local, ft)) } else { files.push((name, local, ft)) }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    folders.sort_by(|a, b| a.0.cmp(&b.0));
+    let child = |name: &str| if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
+    for (name, local, ft) in files.into_iter().chain(folders) {
+        let path = child(&name);
+        if ft.is_symlink() {
+            // A link to a folder ends with `/`, like a folder.
+            let slash = if local.is_dir() { "/" } else { "" };
+            let target = std::fs::read_link(&local).map(|t| t.display().to_string()).unwrap_or_else(|_| "an unknown target".into());
+            out.push(Entry { path: format!("{path}{slash}"), kind: EntryKind::Link(target) });
+            continue;
+        }
+        if ft.is_dir() {
+            if let Some(entry) = skipped_name(&path, &name, rules, true) {
+                out.push(entry);
+            } else {
+                visit(&local, &path, rules, out)?;
+            }
+            continue;
+        }
+        if let Some(entry) = skipped_name(&path, &name, rules, false) {
+            out.push(entry);
+            continue;
+        }
+        let lower = name.to_lowercase();
+        if rules.sidecars.iter().any(|s| lower.ends_with(&s.to_lowercase())) {
+            out.push(Entry { path, kind: EntryKind::Skipped("a sidecar file of an export".into()) });
+        } else if (rules.is_lock)(&local) {
+            out.push(Entry { path, kind: EntryKind::Skipped("a program's lock file".into()) });
+        } else {
+            match ProjectPath::new(&path) {
+                Ok(_) => out.push(Entry { path, kind: EntryKind::File }),
+                Err(why) => out.push(Entry { path, kind: EntryKind::BadName(why) }),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The skipped entry for a name that the agent's own folders or the skip list hold, else `None`.
+/// A folder's entry ends with `/`.
+fn skipped_name(path: &str, name: &str, rules: &Rules, folder: bool) -> Option<Entry> {
+    let text = if folder { format!("{path}/") } else { path.to_string() };
+    if rules.fixed.iter().any(|f| same_text(f, path)) {
+        return Some(Entry { path: text, kind: EntryKind::Skipped("the agent's own folder".into()) });
+    }
+    rules
+        .skip
+        .iter()
+        .find(|p| skip_matches(p, name))
+        .map(|p| Entry { path: text, kind: EntryKind::Skipped(format!("on the skip list ({p})")) })
+}
+
+/// One file's check, as the driver reads it from [`check_json`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckRow {
+    pub path: String,
+    /// `add`, `skip` or `refuse`.
+    pub plan: String,
+    pub reason: String,
+    pub item: String,
+    pub version: Option<u64>,
+    pub recorded: bool,
+    pub links: Vec<String>,
+}
+
+/// The order in which an import adds the files that it plans to add. A file comes after the files
+/// of the import that it links, at every level. Each file comes once, a cycle is cut, and the
+/// walk's order decides between the rest. The result holds indexes of `checks`, with plan `add`
+/// only.
+pub fn order(checks: &[CheckRow]) -> Vec<usize> {
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, c) in checks.iter().enumerate().filter(|(_, c)| c.plan == "add") {
+        index.entry(c.path.to_lowercase()).or_insert(i);
+    }
+    fn visit(i: usize, checks: &[CheckRow], index: &BTreeMap<String, usize>, seen: &mut [bool], out: &mut Vec<usize>) {
+        if seen[i] {
+            return;
+        }
+        seen[i] = true;
+        for link in &checks[i].links {
+            if let Some(&j) = index.get(&link.to_lowercase()) {
+                visit(j, checks, index, seen, out);
+            }
+        }
+        out.push(i);
+    }
+    let mut seen = vec![false; checks.len()];
+    let mut out = Vec::new();
+    for (i, c) in checks.iter().enumerate() {
+        if c.plan == "add" {
+            visit(i, checks, &index, &mut seen, &mut out);
+        }
+    }
+    out
+}
+
+/// One file's check, with the driver's view of the answer.
+enum Answer {
+    Plan(CheckRow),
+    /// The agent refused the file, for this reason. The run goes on.
+    Refused(String),
+    /// The agent could not check the file, or the run must stop. The run stops here.
+    Stopped(String),
+}
+
+/// Reads one answer of the agent for `path`.
+fn answer(path: &str, got: Result<Value, String>) -> Answer {
+    let v = match got {
+        Ok(v) => v,
+        Err(text) => return Answer::Stopped(text),
+    };
+    let text = v["text"].as_str().unwrap_or("the PDM agent gave no reason").to_string();
+    if v["ok"] != true {
+        return if v["stop"] == true { Answer::Stopped(text) } else { Answer::Refused(text) };
+    }
+    let plan = v["plan"].as_str().unwrap_or_default().to_string();
+    if !matches!(plan.as_str(), "add" | "skip" | "refuse") {
+        return Answer::Stopped(format!("the PDM agent gave no plan for {path}"));
+    }
+    let links = v["links"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    Answer::Plan(CheckRow {
+        path: path.to_string(),
+        plan,
+        reason: v["reason"].as_str().unwrap_or_default().to_string(),
+        item: v["item"].as_str().unwrap_or_default().to_string(),
+        version: v["version"].as_u64(),
+        recorded: v["recorded"] == true,
+        links,
+    })
+}
+
+/// The answer to one step for one file. `Err` means the agent could not be asked.
+pub trait Doer {
+    /// One step for one file: "check" in this PR. Err(text) means the agent could not be asked.
+    fn call(&mut self, step: &str, path: &str, design_writes: bool) -> Result<Value, String>;
+}
+
+/// The row of a file that was checked, before the order changes it.
+fn row_of(c: &CheckRow) -> Row {
+    let version = c.version.map(|v| v.to_string()).unwrap_or_default();
+    Row {
+        path: c.path.clone(),
+        result: c.plan.clone(),
+        reason: c.reason.clone(),
+        item: c.item.clone(),
+        version,
+        ..Row::default()
+    }
+}
+
+/// `prefix` and the plan's reason, with the reason in parentheses when there is one.
+fn with_reason(prefix: &str, extra: &str) -> String {
+    if extra.is_empty() { prefix.to_string() } else { format!("{prefix} ({extra})") }
+}
+
+/// One progress line for a checked file.
+fn progress(n: usize, total: usize, result: &str, path: &str, reason: &str) {
+    if reason.is_empty() {
+        println!("[{n}/{total}] {result} {path}");
+    } else {
+        println!("[{n}/{total}] {result} {path} ({reason})");
+    }
+}
+
+/// Plans the import of the walk's entries. The rows are the walk's rows in walk order, then the
+/// linked files outside the folder. The bool says whether the run stopped early.
+pub fn dry_run(entries: &[Entry], doer: &mut dyn Doer) -> (Vec<Row>, bool) {
+    let total = entries.iter().filter(|e| e.kind == EntryKind::File).count();
+    let mut rows: Vec<Row> = Vec::new();
+    let mut checks: Vec<CheckRow> = Vec::new();
+    // For each check, its row, and whether its file is outside the folder.
+    let mut check_row: Vec<usize> = Vec::new();
+    let mut outside: Vec<bool> = Vec::new();
+    let mut checked = 0;
+    let mut stopped = false;
+
+    for e in entries {
+        match &e.kind {
+            EntryKind::Link(target) => rows.push(Row::new(&e.path, "refuse", format!("a link to {target}, not followed"))),
+            EntryKind::BadName(why) => rows.push(Row::new(&e.path, "refuse", why.clone())),
+            EntryKind::Skipped(why) => rows.push(Row::new(&e.path, "skip", why.clone())),
+            EntryKind::File if stopped => rows.push(Row::new(&e.path, "not run", String::new())),
+            EntryKind::File => match answer(&e.path, doer.call("check", &e.path, rules::DESIGN_WRITES)) {
+                Answer::Plan(c) => {
+                    checked += 1;
+                    progress(checked, total, &c.plan, &c.path, &c.reason);
+                    rows.push(row_of(&c));
+                    check_row.push(rows.len() - 1);
+                    outside.push(false);
+                    checks.push(c);
+                }
+                Answer::Refused(text) => {
+                    checked += 1;
+                    progress(checked, total, "refuse", &e.path, &text);
+                    rows.push(Row::new(&e.path, "refuse", text));
+                }
+                Answer::Stopped(text) => {
+                    stopped = true;
+                    rows.push(Row::new(&e.path, "not run", text));
+                }
+            },
+        }
+    }
+
+    // The linked files that are not in the walk, at every level. Each is checked once.
+    let mut seen: BTreeSet<String> = entries.iter().map(|e| e.path.trim_end_matches('/').to_lowercase()).collect();
+    let mut queue: VecDeque<(String, String)> = VecDeque::new();
+    let mut discovered = 0;
+    let mut scanned = 0;
+    'outside: while !stopped {
+        while scanned < checks.len() {
+            for link in &checks[scanned].links {
+                if seen.insert(link.to_lowercase()) {
+                    queue.push_back((link.clone(), checks[scanned].path.clone()));
+                    discovered += 1;
+                }
+            }
+            scanned += 1;
+        }
+        let Some((path, linker)) = queue.pop_front() else { break };
+        let prefix = format!("linked by {linker}, outside the import folder");
+        match answer(&path, doer.call("check", &path, rules::DESIGN_WRITES)) {
+            Answer::Plan(c) => {
+                checked += 1;
+                let reason = with_reason(&prefix, &c.reason);
+                progress(checked, total + discovered, &c.plan, &c.path, &reason);
+                let mut row = row_of(&c);
+                row.reason = reason;
+                rows.push(row);
+                check_row.push(rows.len() - 1);
+                outside.push(true);
+                checks.push(c);
+            }
+            Answer::Refused(text) => {
+                checked += 1;
+                let reason = with_reason(&prefix, &text);
+                progress(checked, total + discovered, "refuse", &path, &reason);
+                rows.push(Row::new(&path, "refuse", reason));
+            }
+            Answer::Stopped(text) => {
+                stopped = true;
+                rows.push(Row::new(&path, "not run", with_reason(&prefix, &text)));
+                break 'outside;
+            }
+        }
+    }
+
+    // A file that an add of the import links is added first. The reason names the first file that
+    // links it, in check order.
+    for j in order(&checks) {
+        let target = checks[j].path.to_lowercase();
+        let linker = checks.iter().enumerate().find(|(i, c)| *i != j && c.plan == "add" && c.links.iter().any(|l| l.to_lowercase() == target));
+        if let Some((_, c)) = linker {
+            let row = &mut rows[check_row[j]];
+            row.result = "add first".into();
+            row.reason = if outside[j] {
+                format!("linked by {}, outside the import folder", c.path)
+            } else {
+                format!("linked by {}", c.path)
+            };
+        }
+    }
+    (rows, stopped)
+}
+
+/// The JSON of one check, for the driver. `ws` changes nothing.
+pub fn check_json(ws: &Workspace, path: &str) -> Value {
+    let p = match ProjectPath::new(path) {
+        Ok(p) => p,
+        Err(text) => return json!({ "ok": false, "stop": false, "text": text }),
+    };
+    match ws.import_check(&p) {
+        Err(e) => json!({ "ok": false, "stop": stops_run(&e), "text": e.to_string() }),
+        Ok(c) => {
+            let recorded = ws.state().get(&p).is_some();
+            let links: Vec<String> = c.links.iter().map(ToString::to_string).collect();
+            let (plan, reason, item, version) = match &c.plan {
+                Plan::Add => ("add", String::new(), String::new(), Value::Null),
+                Plan::Skip(Skip::Same { item, number, .. }) => ("skip", format!("in the PDM as version {number}"), item.clone(), json!(number)),
+                Plan::Skip(Skip::OtherBytes { item, number }) => {
+                    ("skip", format!("in the PDM with other bytes (version {number})"), item.clone(), json!(number))
+                }
+                Plan::Refuse(text) => ("refuse", text.clone(), String::new(), Value::Null),
+            };
+            json!({
+                "ok": true,
+                "path": p.to_string(),
+                "plan": plan,
+                "reason": reason,
+                "item": item,
+                "version": version,
+                "recorded": recorded,
+                "links": links,
+            })
+        }
+    }
+}
+
+/// One step as the worker of the always-running agent runs it. Only `check` exists in this PR.
+pub fn serve(ws: &mut Workspace, step: &str, path: &str, _design_writes: bool) -> Value {
+    match step {
+        "check" => check_json(ws, path),
+        other => json!({ "ok": false, "stop": true, "text": format!("unknown import step {other}") }),
+    }
+}
+
+/// The steps go to the always-running agent over its pipe.
+pub struct PipeDoer<'a> {
+    pub ep: &'a Endpoint,
+}
+
+impl Doer for PipeDoer<'_> {
+    fn call(&mut self, step: &str, path: &str, design_writes: bool) -> Result<Value, String> {
+        daemon::import_step(self.ep, step, path, design_writes).map_err(|e| match e {
+            ActionError::NotRunning => "the PDM agent is not running".to_string(),
+            ActionError::Failed(text) => text,
+        })
+    }
+}
+
+/// The steps run on a workspace that this process opened, when no agent is running.
+pub struct LocalDoer<'a, 'w> {
+    pub ws: &'a mut Workspace<'w>,
+}
+
+impl Doer for LocalDoer<'_, '_> {
+    fn call(&mut self, step: &str, path: &str, design_writes: bool) -> Result<Value, String> {
+        Ok(serve(self.ws, step, path, design_writes))
+    }
+}
+
+/// The report's header line.
+const HEADER: &str = "path\tresult\treason\titem\tpart_number\tversion\treferences\tunresolved\tseconds";
+
+/// Writes the rows as TSV. A tab, a carriage return or a new line in a field becomes a space.
+pub fn write_report(rows: &[Row], file: &Path) -> io::Result<()> {
+    let clean = |s: &str| s.chars().map(|c| if matches!(c, '\t' | '\r' | '\n') { ' ' } else { c }).collect::<String>();
+    let mut out = String::new();
+    out.push_str(HEADER);
+    out.push('\n');
+    for r in rows {
+        let fields = [&r.path, &r.result, &r.reason, &r.item, &r.part_number, &r.version, &r.references, &r.unresolved, &r.seconds];
+        let line: Vec<String> = fields.iter().map(|f| clean(f.as_str())).collect();
+        out.push_str(&line.join("\t"));
+        out.push('\n');
+    }
+    if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(file, out)
+}
+
+/// The summary line: the rows, what each would do, and the rows not run when the run stopped.
+fn summary(rows: &[Row], stopped: bool) -> String {
+    let count = |words: &[&str]| rows.iter().filter(|r| words.contains(&r.result.as_str())).count();
+    let not_run = if stopped { format!(", {} not run", count(&["not run"])) } else { String::new() };
+    format!(
+        "{} paths: {} to add, {} to skip, {} refused{not_run}.",
+        rows.len(),
+        count(&["add", "add first"]),
+        count(&["skip"]),
+        count(&["refuse"])
+    )
+}
+
+/// The top folders whose project is not on the PDM server, with the number of files refused in
+/// each, in the order they first appear.
+fn no_project(rows: &[Row]) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for r in rows.iter().filter(|r| r.result == "refuse" && r.reason.contains("is not on the PDM server, so")) {
+        let Some((top, _)) = r.path.split_once('/') else { continue };
+        match out.iter_mut().find(|(t, _)| t == top) {
+            Some(entry) => entry.1 += 1,
+            None => out.push((top.to_string(), 1)),
+        }
+    }
+    out
+}
+
+/// The report of a run that has no `--report`: a file in the agent's data folder, named by the
+/// time of the run (UTC).
+fn default_report(ep: &Endpoint) -> io::Result<PathBuf> {
+    let dir = ep.data_dir.join("imports");
+    std::fs::create_dir_all(&dir)?;
+    // The clock text is `2026-11-24T17:15:26Z`.
+    let stamp = pdm_agent_core::lock::utc_now();
+    let name = format!("import-{}-{}.tsv", stamp[..10].replace('-', ""), stamp[11..19].replace(':', ""));
+    Ok(dir.join(name))
+}
+
+/// Whether the always-running agent answers on this computer.
+fn agent_running(ep: &Endpoint) -> Result<bool, Failure> {
+    match pipe::connect(ep, Duration::from_secs(5)) {
+        Ok(_) => Ok(true),
+        Err(ConnectError::NotRunning) => Ok(false),
+        Err(ConnectError::Io(e)) => Err(Failure::Other(format!("the PDM agent's pipe: {e}"))),
+    }
+}
+
+/// The local folder of the command's `<folder>`: an absolute path, or a project path under the
+/// local root (`.` is the root itself).
+fn folder_of(root: &Path, text: &str) -> Result<PathBuf, Failure> {
+    if Path::new(text).is_absolute() {
+        return Ok(PathBuf::from(text));
+    }
+    if text.is_empty() || text == "." {
+        return Ok(root.to_path_buf());
+    }
+    let project = ProjectPath::new(text).map_err(Failure::Other)?;
+    Ok(project.to_local(root))
+}
+
+/// `pdm-agent [...] import <folder> --dry-run [--report <file>]`. `rest` holds the arguments after
+/// `import`. Only the dry run exists in this PR. The command changes nothing.
+pub fn cli(config: &AgentConfig, root: &Path, dev_server: Option<PathBuf>, rest: &[String]) -> Result<(), Failure> {
+    let mut args = rest.to_vec();
+    let report = crate::take_option(&mut args, "--report").map_err(|()| Failure::Usage)?.map(PathBuf::from);
+    let dry = args.iter().any(|a| a == "--dry-run");
+    args.retain(|a| a != "--dry-run");
+    if !dry || args.len() != 1 {
+        return Err(Failure::Usage);
+    }
+    let folder = folder_of(root, &args[0])?;
+
+    let reg = crate::registry(config);
+    let locks = reg.lock_conventions();
+    let is_lock = |p: &Path| locks.iter().any(|c| c.document_for(p).is_some());
+    let sidecars: Vec<String> = reg.sidecars().into_iter().map(|s| s.suffix).collect();
+    let mut fixed = vec![pdm_agent_core::store::STATE_DIR.to_string()];
+    if let Some(dir) = &config.cam_jobs_dir {
+        fixed.push(ProjectPath::new(dir).map_err(|e| Failure::Other(format!("cam_jobs_dir: {e}")))?.to_string());
+    }
+    let entries = walk(root, &folder, &config.import_skip, &fixed, &sidecars, &is_lock).map_err(Failure::Other)?;
+
+    let ep = pipe::Endpoint::from_env().map_err(|e| Failure::Other(format!("the PDM agent's data folder: {e}")))?;
+    let (rows, stopped) = if agent_running(&ep)? {
+        dry_run(&entries, &mut PipeDoer { ep: &ep })
+    } else {
+        // The same set-up as the other commands, so that both doers decide the same way. Renewal
+        // and the CAM and floor work are not run: nothing changes.
+        let (server, holder) = crate::pdm::server_for(config, dev_server)?;
+        let mut ws = Workspace::open(root, server.as_ref(), holder).map_err(|e| Failure::Other(e.to_string()))?;
+        crate::pdm::set_up(&mut ws, config);
+        dry_run(&entries, &mut LocalDoer { ws: &mut ws })
+    };
+
+    let file = match report {
+        Some(file) => file,
+        None => default_report(&ep).map_err(|e| Failure::Other(format!("the import's report folder: {e}")))?,
+    };
+    write_report(&rows, &file).map_err(|e| Failure::Other(format!("{}: {e}", file.display())))?;
+    println!("{}", summary(&rows, stopped));
+    for (top, k) in no_project(&rows) {
+        println!("No project {top} on the PDM server: {k} files refused. Projects are made in the portal first.");
+    }
+    println!("Report: {}", file.display());
+    io::stdout().flush().ok();
+    match rules::exit_code(&rows, stopped) {
+        rules::EXIT_DONE => Ok(()),
+        code => Err(Failure::Exit(code)),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use pdm_agent_core::server::MemoryServer;
+
+    fn file(path: &str, kind: EntryKind) -> Entry {
+        Entry { path: path.into(), kind }
+    }
+
+    /// The entries as `path => kind`, for an exact comparison.
+    fn shape(entries: &[Entry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|e| {
+                let kind = match &e.kind {
+                    EntryKind::File => "file".to_string(),
+                    EntryKind::Link(t) => format!("link to {t}"),
+                    EntryKind::Skipped(why) => format!("skipped: {why}"),
+                    EntryKind::BadName(_) => "bad name".to_string(),
+                };
+                format!("{} => {kind}", e.path)
+            })
+            .collect()
+    }
+
+    fn no_lock(_: &Path) -> bool {
+        false
+    }
+
+    fn defaults() -> Vec<String> {
+        ["*.bak", "~$*", ".*", "Thumbs.db", "desktop.ini"].iter().map(|p| p.to_string()).collect()
+    }
+
+    fn write(root: &Path, rel: &str, bytes: &[u8]) {
+        let f = root.join(rel);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, bytes).unwrap();
+    }
+
+    fn check(path: &str, plan: &str, links: &[&str]) -> CheckRow {
+        CheckRow { path: path.into(), plan: plan.into(), links: links.iter().map(|l| l.to_string()).collect(), ..CheckRow::default() }
+    }
+
+    #[test]
+    fn each_default_pattern_skips_its_names() {
+        for (pattern, name) in [("*.bak", "old.bak"), ("~$*", "~$Plate.sc"), (".*", ".git"), ("Thumbs.db", "Thumbs.db"), ("desktop.ini", "desktop.ini")] {
+            assert!(skip_matches(pattern, name), "{pattern} / {name}");
+        }
+        for pattern in defaults() {
+            assert!(!skip_matches(&pattern, "Plate.sc"), "{pattern} matched Plate.sc");
+        }
+    }
+
+    #[test]
+    fn the_matcher_ignores_case_and_reads_question_marks() {
+        assert!(skip_matches("*.bak", "OLD.BAK"));
+        assert!(skip_matches("thumbs.db", "Thumbs.DB"));
+        assert!(skip_matches("a?c", "abc"));
+        assert!(!skip_matches("a?c", "ac"));
+        assert!(!skip_matches("*.bak", "bak"));
+        assert!(!skip_matches("~$*", "Plate~$"));
+        assert!(!skip_matches(".*", "a.b"));
+    }
+
+    #[test]
+    fn the_walk_lists_files_then_folders_in_name_order_and_skips_what_it_should() {
+        let root = tempfile::tempdir().unwrap();
+        write(root.path(), "Proj/b.sc", b"b");
+        write(root.path(), "Proj/a.sc", b"a");
+        write(root.path(), "Proj/old.bak", b"x");
+        write(root.path(), "Proj/Thumbs.db", b"x");
+        write(root.path(), "Proj/.hidden", b"x");
+        write(root.path(), "Proj/lock.sc~lock", b"x");
+        write(root.path(), "Proj/export.sc.sidecar", b"x");
+        write(root.path(), "Proj/CAM/job.sc", b"x");
+        write(root.path(), "Proj/sub/c.sc", b"c");
+        write(root.path(), "Proj/Old.Sub/d.sc", b"d");
+        let is_lock = |p: &Path| p.to_string_lossy().ends_with(".sc~lock");
+        let fixed = vec!["Proj/CAM".to_string()];
+        let sidecars = vec![".sidecar".to_string()];
+        let entries = walk(root.path(), &root.path().join("Proj"), &defaults(), &fixed, &sidecars, &is_lock).unwrap();
+        assert_eq!(
+            shape(&entries),
+            vec![
+                "Proj/.hidden => skipped: on the skip list (.*)",
+                "Proj/Thumbs.db => skipped: on the skip list (Thumbs.db)",
+                "Proj/a.sc => file",
+                "Proj/b.sc => file",
+                "Proj/export.sc.sidecar => skipped: a sidecar file of an export",
+                "Proj/lock.sc~lock => skipped: a program's lock file",
+                "Proj/old.bak => skipped: on the skip list (*.bak)",
+                "Proj/CAM/ => skipped: the agent's own folder",
+                "Proj/Old.Sub/d.sc => file",
+                "Proj/sub/c.sc => file",
+            ]
+        );
+    }
+
+    // A trailing dot is a bad name here. Windows drops the dot from a file name, so this is Linux only.
+    #[cfg(unix)]
+    #[test]
+    fn a_bad_name_is_refused_and_a_lock_file_is_skipped_without_a_default_list() {
+        let root = tempfile::tempdir().unwrap();
+        write(root.path(), "Proj/bad.", b"x");
+        write(root.path(), "Proj/ok.sc", b"x");
+        let entries = walk(root.path(), &root.path().join("Proj"), &[], &[], &[], &no_lock).unwrap();
+        assert!(matches!(entries[0].kind, EntryKind::BadName(_)), "{entries:?}");
+        assert_eq!(entries[1], file("Proj/ok.sc", EntryKind::File));
+    }
+
+    #[test]
+    fn a_folder_name_is_the_same_without_case() {
+        assert!(same_names(&["proj".to_string()], &["Proj".to_string()]));
+        assert!(!same_names(&["proj".to_string()], &["Other".to_string()]));
+        assert!(!same_names(&["a".to_string(), "b".to_string()], &["a".to_string()]));
+    }
+
+    #[test]
+    fn the_folder_argument_inside_an_agent_folder_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        write(root.path(), "Proj/CAM/job/a.sc", b"a");
+        write(root.path(), ".pdm-agent/state.json", b"{}");
+        let fixed = vec!["Proj/CAM".to_string(), ".pdm-agent".to_string()];
+        for folder in ["Proj/CAM", "Proj/CAM/job", ".pdm-agent"] {
+            let err = walk(root.path(), &root.path().join(folder), &[], &fixed, &[], &no_lock).unwrap_err();
+            assert!(err.contains("is the agent's own folder"), "{folder}: {err}");
+        }
+        assert!(walk(root.path(), &root.path().join("Proj"), &[], &fixed, &[], &no_lock).is_ok());
+    }
+
+    #[test]
+    fn the_folder_is_refused_when_it_is_outside_the_root() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let err = walk(root.path(), other.path(), &[], &[], &[], &no_lock).unwrap_err();
+        assert!(err.contains("is not under the local root"), "{err}");
+    }
+
+    #[test]
+    fn the_local_root_itself_is_allowed() {
+        let root = tempfile::tempdir().unwrap();
+        write(root.path(), "Proj/a.sc", b"a");
+        write(root.path(), "loose.sc", b"l");
+        let entries = walk(root.path(), root.path(), &[], &[], &[], &no_lock).unwrap();
+        assert_eq!(shape(&entries), vec!["loose.sc => file".to_string(), "Proj/a.sc => file".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_listed_and_never_followed() {
+        let root = tempfile::tempdir().unwrap();
+        write(root.path(), "Proj/real/a.sc", b"a");
+        write(root.path(), "Proj/real.sc", b"r");
+        std::os::unix::fs::symlink(root.path().join("Proj/real.sc"), root.path().join("Proj/file-link.sc")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("Proj/real"), root.path().join("Proj/folder-link")).unwrap();
+        let entries = walk(root.path(), &root.path().join("Proj"), &[], &[], &[], &no_lock).unwrap();
+        let got: Vec<(String, bool)> = entries.iter().map(|e| (e.path.clone(), matches!(e.kind, EntryKind::Link(_)))).collect();
+        assert!(got.contains(&("Proj/file-link.sc".to_string(), true)), "{got:?}");
+        assert!(got.contains(&("Proj/folder-link/".to_string(), true)), "{got:?}");
+        assert!(!entries.iter().any(|e| e.path != "Proj/folder-link/" && e.path.starts_with("Proj/folder-link/")), "{got:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_argument_through_a_link_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        write(root.path(), "real/a.sc", b"a");
+        std::os::unix::fs::symlink(root.path().join("real"), root.path().join("alias")).unwrap();
+        let err = walk(root.path(), &root.path().join("alias"), &[], &[], &[], &no_lock).unwrap_err();
+        assert!(err.contains("is a link to") && err.contains("Import the real folder"), "{err}");
+    }
+
+    #[test]
+    fn order_puts_the_linked_files_first_at_every_level() {
+        let checks = vec![
+            check("P/asm.lk", "add", &["P/mid.lk"]),
+            check("P/mid.lk", "add", &["P/bolt.lk"]),
+            check("P/bolt.lk", "add", &[]),
+            check("P/other.lk", "add", &[]),
+        ];
+        let names: Vec<&str> = order(&checks).into_iter().map(|i| checks[i].path.as_str()).collect();
+        assert_eq!(names, vec!["P/bolt.lk", "P/mid.lk", "P/asm.lk", "P/other.lk"]);
+    }
+
+    #[test]
+    fn order_cuts_a_cycle_and_lists_each_file_once() {
+        let checks = vec![check("P/a.lk", "add", &["P/b.lk"]), check("P/b.lk", "add", &["P/a.lk"]), check("P/skip.lk", "skip", &["P/a.lk"])];
+        let names: Vec<&str> = order(&checks).into_iter().map(|i| checks[i].path.as_str()).collect();
+        assert_eq!(names, vec!["P/b.lk", "P/a.lk"]);
+    }
+
+    /// A driver's fake agent: answers each file from a table, and records the calls.
+    struct Fake {
+        answers: BTreeMap<String, Result<Value, String>>,
+        calls: Vec<String>,
+    }
+
+    impl Doer for Fake {
+        fn call(&mut self, step: &str, path: &str, _design_writes: bool) -> Result<Value, String> {
+            assert_eq!(step, "check");
+            self.calls.push(path.to_string());
+            self.answers.get(path).cloned().unwrap_or_else(|| Ok(plan_json("add", "", &[])))
+        }
+    }
+
+    fn plan_json(plan: &str, reason: &str, links: &[&str]) -> Value {
+        json!({ "ok": true, "plan": plan, "reason": reason, "item": "", "version": null, "recorded": false, "links": links })
+    }
+
+    fn fake(list: Vec<(&str, Result<Value, String>)>) -> Fake {
+        Fake { answers: list.into_iter().map(|(p, a)| (p.to_string(), a)).collect(), calls: Vec::new() }
+    }
+
+    fn entry(path: &str) -> Entry {
+        file(path, EntryKind::File)
+    }
+
+    #[test]
+    fn dry_run_gives_each_result_and_keeps_the_walk_order() {
+        let entries = vec![
+            file("P/a.sc", EntryKind::File),
+            file("P/b.sc", EntryKind::Skipped("on the skip list (*.bak)".into())),
+            file("P/c.sc", EntryKind::Link("x".into())),
+            file("P/d.sc", EntryKind::File),
+            file("P/e.sc", EntryKind::File),
+        ];
+        let mut doer = fake(vec![
+            ("P/a.sc", Ok(plan_json("add", "", &[]))),
+            ("P/d.sc", Ok(plan_json("skip", "in the PDM as version 2", &[]))),
+            ("P/e.sc", Ok(json!({"ok": false, "stop": false, "text": "bad file"}))),
+        ]);
+        let (rows, stopped) = dry_run(&entries, &mut doer);
+        assert!(!stopped);
+        let got: Vec<(&str, &str)> = rows.iter().map(|r| (r.path.as_str(), r.result.as_str())).collect();
+        assert_eq!(got, vec![("P/a.sc", "add"), ("P/b.sc", "skip"), ("P/c.sc", "refuse"), ("P/d.sc", "skip"), ("P/e.sc", "refuse")]);
+        assert_eq!(rows[4].reason, "bad file");
+        assert_eq!(doer.calls, vec!["P/a.sc", "P/d.sc", "P/e.sc"]);
+    }
+
+    #[test]
+    fn a_stop_leaves_the_rest_not_run_and_gives_the_stop_text() {
+        let entries = vec![entry("P/a.sc"), entry("P/b.sc"), entry("P/c.sc")];
+        let mut doer = fake(vec![("P/b.sc", Ok(json!({"ok": false, "stop": true, "text": "the server can't be reached"})))]);
+        let (rows, stopped) = dry_run(&entries, &mut doer);
+        assert!(stopped);
+        let got: Vec<(&str, &str, &str)> = rows.iter().map(|r| (r.path.as_str(), r.result.as_str(), r.reason.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("P/a.sc", "add", ""),
+                ("P/b.sc", "not run", "the server can't be reached"),
+                ("P/c.sc", "not run", ""),
+            ]
+        );
+        assert_eq!(doer.calls, vec!["P/a.sc", "P/b.sc"]);
+    }
+
+    #[test]
+    fn a_call_that_fails_stops_the_run() {
+        let entries = vec![entry("P/a.sc"), entry("P/b.sc")];
+        let mut doer = fake(vec![("P/a.sc", Err("the pipe broke".into()))]);
+        let (rows, stopped) = dry_run(&entries, &mut doer);
+        assert!(stopped);
+        assert_eq!(rows[0].result, "not run");
+        assert_eq!(rows[0].reason, "the pipe broke");
+        assert_eq!(rows[1].result, "not run");
+    }
+
+    #[test]
+    fn a_refusal_that_does_not_stop_the_run_goes_on() {
+        let entries = vec![entry("P/a.sc"), entry("P/b.sc")];
+        let mut doer = fake(vec![("P/a.sc", Ok(json!({"ok": false, "stop": false, "text": "one file"})))]);
+        let (rows, stopped) = dry_run(&entries, &mut doer);
+        assert!(!stopped);
+        assert_eq!(rows[0].result, "refuse");
+        assert_eq!(rows[1].result, "add");
+    }
+
+    #[test]
+    fn a_linked_file_outside_the_folder_gets_a_row_and_add_first() {
+        let entries = vec![entry("P/asm.lk")];
+        let mut doer = fake(vec![
+            ("P/asm.lk", Ok(plan_json("add", "", &["Lib/bolt.lk"]))),
+            ("Lib/bolt.lk", Ok(plan_json("add", "", &["Lib/nut.lk"]))),
+            ("Lib/nut.lk", Ok(plan_json("skip", "in the PDM as version 1", &[]))),
+        ]);
+        let (rows, stopped) = dry_run(&entries, &mut doer);
+        assert!(!stopped);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].result, "add");
+        assert_eq!(rows[1].path, "Lib/bolt.lk");
+        assert_eq!(rows[1].result, "add first");
+        assert_eq!(rows[1].reason, "linked by P/asm.lk, outside the import folder");
+        assert_eq!(rows[2].path, "Lib/nut.lk");
+        assert_eq!(rows[2].result, "skip");
+        assert!(rows[2].reason.starts_with("linked by Lib/bolt.lk, outside the import folder"), "{}", rows[2].reason);
+    }
+
+    #[test]
+    fn a_walk_file_linked_by_another_add_is_add_first() {
+        let entries = vec![entry("P/asm.lk"), entry("P/bolt.lk")];
+        let mut doer = fake(vec![("P/asm.lk", Ok(plan_json("add", "", &["P/bolt.lk"]))), ("P/bolt.lk", Ok(plan_json("add", "", &[])))]);
+        let (rows, _) = dry_run(&entries, &mut doer);
+        assert_eq!(rows[0].result, "add");
+        assert_eq!(rows[1].result, "add first");
+        assert_eq!(rows[1].reason, "linked by P/asm.lk");
+    }
+
+    #[test]
+    fn a_stop_outside_the_folder_gives_that_file_a_row() {
+        let entries = vec![entry("P/asm.lk")];
+        let mut doer = fake(vec![
+            ("P/asm.lk", Ok(plan_json("add", "", &["Lib/bolt.lk"]))),
+            ("Lib/bolt.lk", Ok(json!({"ok": false, "stop": true, "text": "signed out"}))),
+        ]);
+        let (rows, stopped) = dry_run(&entries, &mut doer);
+        assert!(stopped);
+        assert_eq!(rows[1].result, "not run");
+        assert!(rows[1].reason.ends_with("(signed out)"), "{}", rows[1].reason);
+    }
+
+    #[test]
+    fn write_report_has_the_header_and_escapes_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("r.tsv");
+        let rows = vec![Row { path: "P/a\tb.sc".into(), result: "refuse".into(), reason: "line one\nline two\r".into(), ..Row::default() }];
+        write_report(&rows, &file).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next().unwrap(), HEADER);
+        assert_eq!(lines.next().unwrap(), "P/a b.sc\trefuse\tline one line two \t\t\t\t\t\t");
+        assert_eq!(text.lines().count(), 2);
+        assert_eq!(HEADER, "path\tresult\treason\titem\tpart_number\tversion\treferences\tunresolved\tseconds");
+    }
+
+    #[test]
+    fn the_exit_code_is_0_for_all_done_2_for_a_refusal_and_1_for_a_stop() {
+        let add = Row { path: "a".into(), result: "add".into(), ..Row::default() };
+        let refused = Row { path: "b".into(), result: "refuse".into(), ..Row::default() };
+        assert_eq!(rules::exit_code(std::slice::from_ref(&add), false), 0);
+        assert_eq!(rules::exit_code(&[add.clone(), refused], false), 2);
+        assert_eq!(rules::exit_code(&[add], true), 1);
+    }
+
+    #[test]
+    fn the_summary_and_the_no_project_lines_count_the_rows() {
+        let rows = vec![
+            Row::new("A/x.sc", "add", String::new()),
+            Row::new("A/y.sc", "skip", "in the PDM".into()),
+            Row::new("B/z.sc", "refuse", "project \"B\" is not on the PDM server, so B/z.sc was not added.".into()),
+            Row::new("B/w.sc", "refuse", "project \"B\" is not on the PDM server, so B/w.sc was not added.".into()),
+            Row::new("C/q.sc", "not run", String::new()),
+        ];
+        assert_eq!(summary(&rows, false), "5 paths: 1 to add, 1 to skip, 2 refused.");
+        assert_eq!(summary(&rows, true), "5 paths: 1 to add, 1 to skip, 2 refused, 1 not run.");
+        assert_eq!(no_project(&rows), vec![("B".to_string(), 2)]);
+    }
+
+    #[test]
+    fn check_json_answers_the_plan_of_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        server.set_projects(&["Proj"]);
+        write(dir.path(), "Proj/a.sc", b"one");
+        let mut ws = Workspace::open(dir.path(), &server, pdm_agent_core::server::Holder { user: "u".into(), host: "h".into() }).unwrap();
+        let v = check_json(&ws, "Proj/a.sc");
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["plan"], "add", "{v}");
+        ws.add(&ProjectPath::new("Proj/a.sc").unwrap()).unwrap();
+        let v = check_json(&ws, "Proj/a.sc");
+        assert_eq!(v["plan"], "skip", "{v}");
+        assert_eq!(v["reason"], "in the PDM as version 1", "{v}");
+        assert_eq!(v["version"], 1, "{v}");
+        assert_eq!(v["recorded"], true, "{v}");
+        let bad = check_json(&ws, "Proj/../a.sc");
+        assert_eq!(bad["ok"], false, "{bad}");
+        let missing = check_json(&ws, "Proj/none.sc");
+        assert_eq!(missing["ok"], true, "{missing}");
+        assert_eq!(missing["plan"], "refuse", "{missing}");
+        assert_eq!(missing["reason"], "the file is not on this computer", "{missing}");
+    }
+
+    #[test]
+    fn serve_refuses_an_unknown_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        let mut ws = Workspace::open(dir.path(), &server, pdm_agent_core::server::Holder { user: "u".into(), host: "h".into() }).unwrap();
+        let v = serve(&mut ws, "add", "Proj/a.sc", false);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["stop"], true);
+        assert_eq!(v["text"], "unknown import step add");
+    }
+}
