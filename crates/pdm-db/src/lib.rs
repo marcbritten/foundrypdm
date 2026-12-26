@@ -8566,6 +8566,10 @@ pub struct FeedRelease {
     /// the same kind exists) or "obsolete" (the item is obsolete). A preliminary release never
     /// supersedes a production release, nor the other way round.
     pub state: String,
+    /// How many release PDFs (drawings) the release has.
+    pub drawings_count: i64,
+    /// The status of the newest `drawing.pdf` job of the release, `None` when none was queued.
+    pub drawings_job_status: Option<String>,
 }
 
 /// The feed query: the organization's releases in release order, each with its item, version,
@@ -8590,7 +8594,11 @@ fn feed_sql() -> String {
                                  AND r2.kind = r.kind
                                ORDER BY r2.released_at DESC, r2.id DESC LIMIT 1)
                  THEN 'current'
-                 ELSE 'superseded' END AS state
+                 ELSE 'superseded' END AS state,
+            (SELECT count(*) FROM item_outputs o WHERE o.revision_id = r.id) AS drawings_count,
+            (SELECT j.status FROM jobs j
+              WHERE j.kind = 'drawing.pdf' AND j.payload->>'revision_id' = r.id::text
+              ORDER BY j.created_at DESC LIMIT 1) AS drawings_job_status
        FROM file_revisions r
        JOIN items i ON i.id = r.item_id
        JOIN file_versions v ON v.id = r.version_id
@@ -8680,6 +8688,11 @@ pub fn feed_entry_json(r: &FeedRelease) -> serde_json::Value {
             "mime_type": r.mime_type,
         },
         "download_url": format!("/versions/{}/blob", r.version_id),
+        "drawings": {
+            "state": release_drawings_state(r.drawings_job_status.as_deref(), r.drawings_count),
+            "count": r.drawings_count,
+            "url": format!("/releases/{}/drawings", r.revision_id),
+        },
     })
 }
 

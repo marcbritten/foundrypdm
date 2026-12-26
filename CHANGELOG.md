@@ -14,6 +14,7 @@ Foundry PDM server. Dates are UTC.
   compose environment.
 
 ### Added
+- **Release PDFs can be read.** `GET /releases/{id}/drawings` gives the state and the PDFs of a release. `GET /releases/{id}/drawings/{output_id}` downloads one. Service tokens with `releases.read` and `files.read` can read both. The release feed shows the `drawings` state.
 - **Release PDFs at release, behind the setting `release_drawing_pdf`** (default off). With it on,
   each release queues the `drawing.pdf` job in the release transaction.
 - **Release PDFs: one PDF for each drawing of a release** (issue #86). The `drawing.pdf` job

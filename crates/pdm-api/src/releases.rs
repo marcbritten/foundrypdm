@@ -22,6 +22,7 @@ use crate::routes::{require_admin, require_org};
 use crate::state::AppState;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::Response;
 use axum::Json;
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -153,6 +154,99 @@ pub async fn make_release_drawings(
     )
     .await?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "job_id": job_id }))))
+}
+
+/// The drawing name of a release PDF: the drawing's name in the file, as the job recorded it.
+fn release_drawing_name(out: &pdm_core::ItemOutput) -> &str {
+    out.inputs
+        .get("drawing")
+        .and_then(|d| d.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+/// GET /releases/{revision_id}/drawings — the state of a release's PDFs and the PDFs it has.
+/// `state` is `pending` while the job runs, `failed` after a failed job (with its error),
+/// `ready` when the release has PDFs and `none` when it has none. 404 for another
+/// organization's release.
+pub async fn list_release_drawings(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(revision_id): Path<Uuid>,
+) -> Result<Json<Value>, AppError> {
+    let org = require_org(&authed);
+    if pdm_db::get_release_feed(&state.pool, org, revision_id)
+        .await?
+        .is_none()
+    {
+        return Err(AppError(PdmError::NotFound(format!("release {revision_id}"))));
+    }
+    let rows = pdm_db::list_release_drawings(&state.pool, org, revision_id).await?;
+    let job = pdm_db::latest_release_drawings_job(&state.pool, org, revision_id).await?;
+    let job_status = job.as_ref().map(|(_, status, _)| status.as_str());
+    let drawings_state = pdm_core::release_drawings_state(job_status, rows.len() as i64);
+    let error = match (&job, drawings_state) {
+        (Some((_, _, last_error)), "failed") => Some(last_error.clone()),
+        _ => None,
+    };
+    let drawings: Vec<Value> = rows
+        .iter()
+        .map(|o| {
+            json!({
+                "output_id": o.id,
+                "drawing": o.drawing,
+                "name": release_drawing_name(o),
+                "source_version_id": o.source_version_id,
+                "sha256": o.sha256,
+                "size_bytes": o.size_bytes,
+                "created_at": o.created_at,
+                "made_later": o.inputs.get("made_later").and_then(Value::as_bool).unwrap_or(false),
+                "url": format!("/releases/{revision_id}/drawings/{}", o.id),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "release_id": revision_id,
+        "state": drawings_state,
+        "error": error,
+        "job_id": job.as_ref().map(|(id, _, _)| *id),
+        "drawings": drawings,
+    })))
+}
+
+/// GET /releases/{revision_id}/drawings/{output_id} — one release PDF. The bytes are verified
+/// against the recorded SHA-256 (409 when they changed, 404 when the file is gone). 404 for
+/// another organization's release, and for an output that is not a PDF of this release.
+pub async fn download_release_drawing(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((revision_id, output_id)): Path<(Uuid, Uuid)>,
+) -> Result<Response, AppError> {
+    let org = require_org(&authed);
+    let release = pdm_db::get_release_feed(&state.pool, org, revision_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("release {revision_id}"))))?;
+    let out = pdm_db::get_item_output(&state.pool, org, output_id)
+        .await?
+        .filter(|o| o.revision_id == Some(revision_id))
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("drawing {output_id}"))))?;
+    let data = crate::routes::read_verified_output(&state, &out).await?;
+    let file_name = pdm_core::ItemOutput::release_download_name(
+        &release.part_number,
+        &release.label,
+        release_drawing_name(&out),
+    );
+    axum::http::Response::builder()
+        .status(200)
+        .header("content-type", "application/pdf")
+        .header("content-length", data.len().to_string())
+        .header("content-digest", format!("sha-256={}", out.sha256))
+        .header(
+            "content-disposition",
+            format!("attachment; filename=\"{file_name}\""),
+        )
+        .body(axum::body::Body::from(data))
+        .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))
 }
 
 // ── Service accounts ───────────────────────────────────────────────────────

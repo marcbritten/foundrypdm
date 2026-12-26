@@ -363,11 +363,13 @@ An ERP sees releases only: work in progress never leaves the PDM. The PDM owns t
   - `released_at`, `note`, `released_by` (`{ id, name }`, null when the release records no user) and `approved_by` (`{ id, name }`, null when no approval made the release; when an approval made it, the approver is the one who released it).
   - `snapshot` — the part number, description and properties frozen at the release. Null for a release made before snapshots.
   - `version` — `id`, `seq`, `sha256`, `size_bytes`, `filename`, `mime_type` — and `download_url`, `/versions/{version_id}/blob`, which returns the released bytes.
+  - `drawings` has three fields: `state`, `count` and `url`. `state` is `pending`, `ready`, `failed` or `none`. `count` is the number of release PDFs. `url` is `/releases/{id}/drawings`. See "Release PDFs" below.
+  - A release message embeds the entry when the server sends it. The `drawings` state in a message is often `pending`. Read `GET /releases/{id}` for the current state.
 - `GET /releases/{id}` → one entry, in the same shape. `404` for an unknown release or one of another organization.
 
 Service accounts are the accounts outside systems sign in with, not people. An org admin creates one, issues it a token, and gives the token to the system. The token carries only the integration scopes (`releases.read`, `files.read`): it reads the feed and downloads the released files, and it cannot check out, check in, release or write anything. The token value is shown once, at creation; the server stores only its hash.
 
-A token carries a space-separated list of scopes. `full` — what every user token carries — grants everything. A token without `full` reaches only the feed and the released-file download; every other route answers `403`, so a route added later is closed to scoped tokens until it is listed in `crates/pdm-api/src/scopes.rs`.
+A token carries a space-separated list of scopes. `full` grants everything, and every user token carries it. A token without `full` reaches only the feed, the released-file download and the release PDFs (`GET /releases/{id}/drawings` and `GET /releases/{id}/drawings/{output_id}`). Every other route answers `403`. A route added later is closed to scoped tokens until it is listed in `crates/pdm-api/src/scopes.rs`.
 
 - `GET /service-accounts` → `{ service_accounts }`. Org admin. Each has `id`, `name`, `created_at` and `token_count`.
 - `POST /service-accounts` `{ name }` → `{ service_account }`. Org admin. The name is trimmed, 1 to 100 characters, and one per organization: a name in use answers `409`. Audited as `service_account.created`.
@@ -377,6 +379,19 @@ A token carries a space-separated list of scopes. `full` — what every user tok
 - `DELETE /service-accounts/{id}/tokens/{token_id}` → `{ ok: true }`. Org admin. Revokes one token; it stops working at once. `404` for an unknown or already revoked token. Audited as `service_account.token_deleted`.
 
 A scoped token downloads released files only: `GET /versions/{version_id}/blob` answers `404` unless the version is one a release of the organization released, so ids cannot be probed.
+
+The server gives a scoped token two more routes for release PDFs:
+
+- `GET /releases/{revision_id}/drawings` (`releases.read`) → `{ release_id, state, error, job_id, drawings }`. `state` is one of four values:
+  - `pending`: the newest `drawing.pdf` job is queued or running.
+  - `failed`: the newest job failed or died. `error` holds its last error.
+  - `ready`: the release has PDFs.
+  - `none`: the release has no PDFs and no job is open.
+
+  `job_id` is the newest job, or null. Each drawing has `output_id`, `drawing`, `name` (the drawing's name in its file), `source_version_id`, `sha256`, `size_bytes`, `created_at`, `made_later` (`false` when the job did not record it) and `url`.
+- `GET /releases/{revision_id}/drawings/{output_id}` (`files.read`) → the PDF bytes, `Content-Type: application/pdf`, with `Content-Digest` and a `Content-Disposition` file name made of the part number, the release label and the drawing name. The server checks the bytes against the recorded SHA-256. It answers `409` when they changed outside the PDM, and `404` when the file is gone.
+
+The server answers `404` for another organization's release. It also answers `404` for an output that is not a PDF of this release.
 
 ### ERP release messages (`crates/pdm-api/src/release_messages.rs`, `crates/pdm-erp`)
 
@@ -755,6 +770,7 @@ release data goes in the title block of the copy.
   queued or running, and **404** for another organization's release or an unknown release. It
   also makes the PDFs of releases made before this change (`inputs.made_later` is true). It never
   replaces a PDF that exists.
+- `GET /releases/{revision_id}/drawings` lists the PDFs of a release with their `state` (scope `releases.read`). `GET /releases/{revision_id}/drawings/{output_id}` downloads one (scope `files.read`). The routes are listed with the service token routes in "ERP release feed and service accounts" above.
 - A release gets a PDF for each of these drawings:
   1. The released version, when it is a `.scdwg`.
   2. Each drawing in the released version, when it is a `.sc`, `.scprt` or `.scasm`.
