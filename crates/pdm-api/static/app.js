@@ -1629,6 +1629,7 @@ function routeToHash(r){
       ["page", r._spage > 1 ? String(r._spage) : null]];
   if (n === "approvals") q = [["tab", nd(r._atab, "mine")]];
   if (n === "mfg") q = [["focus", r.focus || null]];
+  if (n === "bom") q = [["project", r.pid || null]];
   return "#/" + n + hashQuery(q);
 }
 function routeFromHash(hash){
@@ -1665,6 +1666,7 @@ function routeFromHash(hash){
       r._page = Math.max(1, parseInt(q.page, 10) || 1);
     }
     if (n === "approvals") r._atab = q.tab || "mine";
+    if (n === "bom") r.pid = q.project || "";
     if (n === "mfg" && /^(nc|pj)-[0-9a-f-]+$/.test(q.focus || "")) r.focus = q.focus;
     return r;
   }
@@ -2349,8 +2351,7 @@ async function renderView(v, skeleton){
       case "jobs": await viewJobs(v); break;
       case "approvals": await viewApprovals(v); break;
       case "activity": await viewActivity(v); break;
-      case "bom": viewSoon(v, bigIcon("ic-bom"), "Bill of materials",
-        "The server does not store parent and child links with quantities yet. Until it does, the portal groups items by folder and category."); break;
+      case "bom": await viewBom(v); break;
       case "search": await viewSearch(v, entering); break;
       case "system": viewSystem(v); break;
       case "settings": await viewSettings(v); break;
@@ -13119,13 +13120,15 @@ function bomWarningText(w){
   return esc(what) + " " + esc(texts[w.code] || "has a warning");
 }
 
-// The BOM box of a release: the heading, the counts, the warnings, then the parts, the drawings
-// and the names that the PDM does not hold. `d` is the answer of GET /releases/{id}/bom.
-function bomBoxHTML(d){
+// The BOM box of a release: the heading, the view buttons, the counts, the warnings, then the
+// parts, the drawings and the names that the PDM does not hold. `d` is the answer of
+// GET /releases/{id}/bom. `view` is `flat` for the flat list, else the level view.
+function bomBoxHTML(d, view){
   const h = d.release || {};
   const c = d.counts || {};
   const warnings = d.warnings || [];
   const lines = d.lines || [];
+  const flat = view === "flat";
   const resolved = lines.filter(l => l.child_item_id);
   const parts = resolved.filter(l => l.kind === "model" || l.kind === "assembly");
   const drawings = resolved.filter(l => l.kind === "drawing");
@@ -13136,40 +13139,170 @@ function bomBoxHTML(d){
     " revision " + esc(h.label || "") + "</div>" +
     "<div class='dim'>" + count(c.parts, "part", "parts") + ", " + count(c.drawings, "drawing", "drawings") + ", " +
     esc(c.unresolved) + " not in the PDM, " + count(c.warnings, "warning", "warnings") + ".</div>" +
-    (bom ? "<div class='dim'>Recorded at " + esc(fmtDate(bom.recorded_at)) + "</div>" : "");
+    (bom ? "<div class='dim'>Recorded at " + esc(fmtDate(bom.recorded_at)) + "</div>" : "") +
+    bomToolbarHTML(flat ? "flat" : "level", true);
   if (warnings.length){
     html += "<ul>" + warnings.map(w => "<li>" + bomWarningText(w) + "</li>").join("") + "</ul>";
   }
-  html += "<table><thead><tr><th>Part number</th><th>Description</th><th>Version</th><th>Quantity</th><th>Release</th><th>Note</th></tr></thead><tbody>" +
-    (parts.length ? parts.map(l => {
-      const notes = [];
-      if (l.newer_release_label) notes.push("Newer release " + esc(l.newer_release_label));
-      if (l.has_children) notes.push("Has parts");
-      return "<tr><td><a href='#/items/" + esc(l.child_item_id) + "'><span class='mono'>" + esc(l.part_number) + "</span></a></td>" +
-        "<td>" + esc(l.description) + "</td>" +
-        "<td>v" + esc(l.version) + "</td>" +
-        "<td>" + esc(l.occurrences) + "</td>" +
-        "<td>" + (l.release_label ? esc(l.release_label) + " " + revisionKindCell({ kind: l.release_kind }) : "None") + "</td>" +
-        "<td class='muted'>" + notes.join("<br>") + "</td></tr>";
-    }).join("") : "<tr><td colspan='6' class='dim'>No parts.</td></tr>") +
-    "</tbody></table>";
-  if (drawings.length){
-    html += "<div style='font-weight:600;margin:12px 0 4px'>Drawn sources</div>" +
-      "<table><thead><tr><th>Part number</th><th>Version</th><th>Drawings</th></tr></thead><tbody>" +
-      drawings.map(l => "<tr><td><a href='#/items/" + esc(l.child_item_id) + "'><span class='mono'>" + esc(l.part_number) + "</span></a></td>" +
-        "<td>v" + esc(l.version) + "</td><td>" + esc(l.occurrences) + "</td></tr>").join("") +
+  if (flat){
+    html += bomFlatTable(lines);
+  } else {
+    html += "<table><thead><tr><th>Part number</th><th>Description</th><th>Version</th><th>Quantity</th><th>Release</th><th>Note</th><th></th></tr></thead><tbody>" +
+      bomBranchRows(parts, 0) +
       "</tbody></table>";
-  }
-  if (names.length){
-    html += "<div style='font-weight:600;margin:12px 0 4px'>Not in the PDM</div>" +
-      "<table><thead><tr><th>Name</th><th>Kind</th><th>Uses</th></tr></thead><tbody>" +
-      names.map(l => "<tr><td class='mono'>" + esc(l.name) + "</td><td>" + esc(l.kind) + "</td><td>" + esc(l.occurrences) + "</td></tr>").join("") +
-      "</tbody></table>";
+    if (drawings.length){
+      html += "<div style='font-weight:600;margin:12px 0 4px'>Drawn sources</div>" +
+        "<table><thead><tr><th>Part number</th><th>Version</th><th>Drawings</th></tr></thead><tbody>" +
+        drawings.map(l => "<tr><td><a href='#/items/" + esc(l.child_item_id) + "'><span class='mono'>" + esc(l.part_number) + "</span></a></td>" +
+          "<td>v" + esc(l.version) + "</td><td>" + esc(l.occurrences) + "</td></tr>").join("") +
+        "</tbody></table>";
+    }
+    if (names.length){
+      html += "<div style='font-weight:600;margin:12px 0 4px'>Not in the PDM</div>" +
+        "<table><thead><tr><th>Name</th><th>Kind</th><th>Uses</th></tr></thead><tbody>" +
+        names.map(l => "<tr><td class='mono'>" + esc(l.name) + "</td><td>" + esc(l.kind) + "</td><td>" + esc(l.occurrences) + "</td></tr>").join("") +
+        "</tbody></table>";
+    }
   }
   if ((d.total || 0) > lines.length){
     html += "<div class='dim' style='margin-top:8px'>Showing " + esc(lines.length) + " of " + esc(d.total) + " lines.</div>";
   }
   return html;
+}
+
+// The buttons above the BOM box. The flat list and the levels switch each other. The CSV button
+// is left out when the read failed.
+function bomToolbarHTML(view, withCsv){
+  return "<div style='margin:12px 0 8px'>" +
+    (view === "flat" ? "<button class='small' data-bom-view='level'>Show levels</button>"
+      : "<button class='small' data-bom-view='flat'>Show flat list</button>") +
+    (withCsv ? " <button class='small' data-bom-csv='1'>Download CSV</button>" : "") +
+    "</div>";
+}
+
+// One row of a part line. `depth` is 0 for a line of the release and one more for each level below.
+// A line with children gets an Open button, which shows its lines under it.
+function bomPartRow(l, depth){
+  const notes = [];
+  if (l.newer_release_label) notes.push("Newer release " + esc(l.newer_release_label));
+  if (l.has_children) notes.push("Has parts");
+  const open = l.has_children ? "<button class='small' data-bom-open='" + esc(l.child_version_id) + "'>Open</button>" : "";
+  return "<tr data-bom-depth='" + depth + "'>" +
+    "<td style='padding-left:" + (8 + depth * 20) + "px'><a href='#/items/" + esc(l.child_item_id) + "'><span class='mono'>" + esc(l.part_number) + "</span></a></td>" +
+    "<td>" + esc(l.description) + "</td>" +
+    "<td>v" + esc(l.version) + "</td>" +
+    "<td>" + esc(l.occurrences) + "</td>" +
+    "<td>" + (l.release_label ? esc(l.release_label) + " " + revisionKindCell({ kind: l.release_kind }) : "None") + "</td>" +
+    "<td class='muted'>" + notes.join("<br>") + "</td>" +
+    "<td>" + open + "</td></tr>";
+}
+
+// One row of a name that the PDM does not hold, below the release.
+function bomNameRow(l, depth){
+  return "<tr data-bom-depth='" + depth + "'>" +
+    "<td style='padding-left:" + (8 + depth * 20) + "px'><span class='mono'>" + esc(l.name) + "</span></td>" +
+    "<td></td><td></td><td>" + esc(l.occurrences) + "</td><td></td>" +
+    "<td class='muted'>Not in the PDM</td><td></td></tr>";
+}
+
+// The rows of the lines below one level. A level with no lines says so.
+function bomBranchRows(lines, depth){
+  if (!lines.length){
+    return "<tr data-bom-depth='" + depth + "'><td colspan='7' class='dim'>No parts.</td></tr>";
+  }
+  return lines.map(l => l.child_item_id ? bomPartRow(l, depth) : bomNameRow(l, depth)).join("");
+}
+
+// The flat list: one row for each part and each name under the release, with its quantity and level.
+function bomFlatTable(lines){
+  const rows = lines.map(l => {
+    const named = !l.child_item_id;
+    const part = named
+      ? "<span class='mono'>" + esc(l.name) + "</span>"
+      : "<a href='#/items/" + esc(l.child_item_id) + "'><span class='mono'>" + esc(l.part_number) + "</span></a>";
+    let release = "";
+    if (!named) release = l.release_label ? esc(l.release_label) + " " + revisionKindCell({ kind: l.release_kind }) : "None";
+    return "<tr><td>" + part + "</td><td>" + esc(l.description) + "</td>" +
+      "<td>" + (named ? "" : "v" + esc(l.version)) + "</td>" +
+      "<td>" + esc(l.quantity ?? l.occurrences) + "</td>" +
+      "<td>" + release + "</td>" +
+      "<td>" + esc(l.level) + "</td></tr>";
+  }).join("");
+  return "<table><thead><tr><th>Part number</th><th>Description</th><th>Version</th><th>Quantity</th><th>Release</th><th>Level</th></tr></thead><tbody>" +
+    (rows || "<tr><td colspan='6' class='dim'>No parts.</td></tr>") + "</tbody></table>";
+}
+
+// The file name of the CSV of a release BOM. It follows the server rule: each character that is
+// not an ASCII letter, a digit, `.`, `_` or `-` becomes `_`.
+function bomFileName(release, flat){
+  const name = (release.part_number || "") + "-" + (release.label || "") + (flat ? "-flat-bom.csv" : "-bom.csv");
+  return Array.from(name, ch => /[A-Za-z0-9._-]/.test(ch) ? ch : "_").join("");
+}
+
+// Loads one view of a release BOM into `out` and shows it. A failed read keeps the view buttons
+// and shows the message of the server.
+async function renderReleaseBom(out, revisionId, view){
+  const flat = view === "flat";
+  out.dataset.release = revisionId;
+  out.dataset.view = flat ? "flat" : "level";
+  out.onclick = e => bomBoxClick(out, e);
+  out.innerHTML = "<div class='dim' style='margin-top:12px'>Loading the BOM…</div>";
+  try {
+    const d = await api("GET", "/releases/" + encodeURIComponent(revisionId) + "/bom?limit=500" + (flat ? "&view=flat" : ""));
+    out.dataset.csvName = bomFileName(d.release || {}, flat);
+    out.innerHTML = bomBoxHTML(d, out.dataset.view);
+  } catch(e){
+    out.innerHTML = bomToolbarHTML(out.dataset.view, false) +
+      "<div class='empty'>Could not load the BOM: " + esc(e.message) + "</div>";
+  }
+}
+
+// The clicks in the BOM box: the view buttons, the CSV button and the Open buttons.
+function bomBoxClick(out, e){
+  const b = e.target && e.target.closest ? e.target.closest("button") : null;
+  if (!b || !out.contains(b)) return;
+  if (b.dataset.bomView) return renderReleaseBom(out, out.dataset.release, b.dataset.bomView);
+  if (b.dataset.bomCsv) return downloadBomCsv(out);
+  if (b.dataset.bomOpen) return toggleBomBranch(out, b);
+}
+
+// The CSV of the view that shows.
+function downloadBomCsv(out){
+  const flat = out.dataset.view === "flat";
+  downloadDesign("/releases/" + encodeURIComponent(out.dataset.release) + "/bom?format=csv" + (flat ? "&view=flat" : ""),
+    out.dataset.csvName || "bom.csv");
+}
+
+// Shows the lines below a part, or closes them. The rows below a part go with it when it closes.
+async function toggleBomBranch(out, button){
+  const row = button.closest("tr");
+  const depth = Number(row.dataset.bomDepth || 0);
+  if (button.dataset.bomOpened === "1"){
+    let next = row.nextElementSibling;
+    while (next && next.dataset.bomDepth !== undefined && Number(next.dataset.bomDepth) > depth){
+      const after = next.nextElementSibling;
+      next.remove();
+      next = after;
+    }
+    button.dataset.bomOpened = "";
+    button.textContent = "Open";
+    return;
+  }
+  button.disabled = true;
+  try {
+    const d = await api("GET", "/releases/" + encodeURIComponent(out.dataset.release) +
+      "/bom?parent=" + encodeURIComponent(button.dataset.bomOpen) + "&limit=500");
+    const holder = document.createElement("tbody");
+    holder.innerHTML = bomBranchRows(d.lines || [], depth + 1);
+    let anchor = row;
+    Array.from(holder.children).forEach(tr => { anchor.after(tr); anchor = tr; });
+    button.dataset.bomOpened = "1";
+    button.textContent = "Close";
+  } catch(e){
+    toast("Could not open the parts: " + e.message, "err");
+  } finally {
+    button.disabled = false;
+  }
 }
 
 // Loads the BOM of a release and shows it below the revisions table. A failed read says so in the box.
@@ -13180,13 +13313,33 @@ async function showRevisionBom(box, revisionId){
     out.id = "revbom";
     box.appendChild(out);
   }
-  out.innerHTML = "<div class='dim' style='margin-top:12px'>Loading the BOM…</div>";
-  try {
-    const d = await api("GET", "/releases/" + encodeURIComponent(revisionId) + "/bom?limit=500");
-    out.innerHTML = bomBoxHTML(d);
-  } catch(e){
-    out.innerHTML = "<div class='empty'>Could not load the BOM: " + esc(e.message) + "</div>";
-  }
+  return renderReleaseBom(out, revisionId, "level");
+}
+
+// The bill of materials page. It shows the newest production release of the main assembly of the
+// project that the address names (`#/bom?project=<id>`).
+async function viewBom(v){
+  if (!PROJECTS.length) await loadCommon();
+  const pid = ROUTE.pid || "";
+  const proj = PMAP[pid] || null;
+  v.innerHTML = "<div class='row' style='align-items:center;margin-bottom:12px'>" +
+    "<label for='bom-project'>Project</label> <select id='bom-project'>" +
+    "<option value=''>Choose a project</option>" +
+    PROJECTS.map(p => "<option value='" + esc(p.id) + "'" + (p.id === pid ? " selected" : "") + ">" + esc(p.name) + "</option>").join("") +
+    "</select></div><div id='bom-body'></div>";
+  v.querySelector("#bom-project").onchange = e => {
+    const id = e.target.value;
+    location.hash = "#/bom" + (id ? "?project=" + encodeURIComponent(id) : "");
+  };
+  const body = v.querySelector("#bom-body");
+  const say = text => { body.innerHTML = "<div class='dim'>" + esc(text) + "</div>"; };
+  if (!proj) return say("Choose a project to see its bill of materials.");
+  if (!proj.main_assembly_id) return say("This project has no main assembly. Set one in the project settings to see its BOM here.");
+  const revs = (await api("GET", "/items/" + encodeURIComponent(proj.main_assembly_id) + "/revisions")).revisions || [];
+  const prods = revs.filter(r => r.kind === "production");
+  if (!prods.length) return say("The main assembly has no production release yet.");
+  const newest = prods.reduce((a, b) => (Date.parse(b.released_at) >= Date.parse(a.released_at) ? b : a));
+  await showRevisionBom(body, newest.id);
 }
 
 // ── comments / activity / permissions tabs ──
