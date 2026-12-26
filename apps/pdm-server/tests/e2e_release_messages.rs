@@ -54,8 +54,9 @@ const ALL: [&str; 4] = [
     "item.obsoleted",
 ];
 
-/// Every test of the release-drawing setting holds this lock for its whole run, because the
-/// setting is organization-wide and `cargo test` runs the tests of one binary at the same time.
+/// Every test of this file holds this lock for its whole run. The drawing PDF setting is
+/// organization-wide, the endpoints of the other tests take every kind, and `cargo test` runs the
+/// tests of one binary at the same time.
 static ORG_SETTINGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // ── The test receiver ──────────────────────────────────────────────────────
@@ -505,6 +506,7 @@ fn other_org_token() -> Option<String> {
 #[tokio::test]
 #[ignore]
 async fn e2e_messages_for_release_supersede_and_obsolete() {
+    let _settings = ORG_SETTINGS.lock().await;
     if !enabled() {
         eprintln!("PDM_E2E not set; skipping");
         return;
@@ -663,6 +665,7 @@ async fn e2e_messages_for_release_supersede_and_obsolete() {
 #[tokio::test]
 #[ignore]
 async fn e2e_messages_retry_then_fail_then_retry_route() {
+    let _settings = ORG_SETTINGS.lock().await;
     if !enabled() {
         eprintln!("PDM_E2E not set; skipping");
         return;
@@ -871,6 +874,7 @@ async fn e2e_messages_retry_then_fail_then_retry_route() {
 #[tokio::test]
 #[ignore]
 async fn e2e_messages_go_only_to_the_kinds_of_each_endpoint() {
+    let _settings = ORG_SETTINGS.lock().await;
     if !enabled() {
         eprintln!("PDM_E2E not set; skipping");
         return;
@@ -1080,6 +1084,12 @@ async fn e2e_messages_release_drawings_after_the_pdf_job() {
         json!("ready"),
         "the release drawings state: {d}"
     );
+    assert!(d["job_id"].is_string(), "the message names its job: {d}");
+    // The message's own state agrees with the server's record of the release.
+    let (s, v) = send(&c, Method::GET, &format!("/releases/{rev}/drawings"), &admin, None).await;
+    assert_eq!(s, StatusCode::OK, "read the release PDFs: {v}");
+    assert_eq!(v["state"], json!("ready"), "the release PDFs state: {v}");
+    assert_eq!(v["drawings"].as_array().map(Vec::len), Some(1), "{v}");
 
     delete_endpoint(&c, &ep).await;
     let (s, v) = send(
@@ -1099,6 +1109,7 @@ async fn e2e_messages_release_drawings_after_the_pdf_job() {
 #[tokio::test]
 #[ignore]
 async fn e2e_message_routes_need_an_org_admin() {
+    let _settings = ORG_SETTINGS.lock().await;
     if !enabled() {
         eprintln!("PDM_E2E not set; skipping");
         return;

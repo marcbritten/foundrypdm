@@ -403,7 +403,7 @@ Message kinds:
 |---|---|---|
 | `release.published` | A release is published. | `{ release_id, release }`: the revision id and the feed entry of the release. |
 | `release.superseded` | A newer release of the same kind supersedes an older release. | `{ release_id, superseded_by, release }`: the older revision id, the newer revision id and the feed entry of the older release. |
-| `release.drawings` | The job that makes the PDFs of a release ends (see "Release PDFs" below). | `{ release_id, state, error, drawings, part_number, release }`: the revision id, `state` (`ready`, `none` or `failed`), the error text when `failed` (otherwise null), the PDFs of the release (the list of `GET /releases/{id}/drawings`), the part number and the feed entry. |
+| `release.drawings` | The job that makes the PDFs of a release ends (see "Release PDFs" below). | `{ release_id, job_id, state, error, drawings, part_number, release }`: the revision id, the id of the job that ended (a receiver can drop a second message of the same job), `state` (`ready`, `none` or `failed`), the error text when `failed` (otherwise null), the PDFs of the release (the list of `GET /releases/{id}/drawings`), the part number and the feed entry. |
 | `item.obsoleted` | An item becomes obsolete. | `{ item_id, releases }`: the item id and all its releases, both kinds, oldest first. |
 | `item.checked_in` | A version is checked in (issue #189). | `{ item_id, part_number, version_id, seq, version, revision, filename, commit_message, user_id, user_name }`. |
 | `checkout.handoff_requested` | A handoff request is made (issue #189). | `{ request_id, item_id, part_number, requested_by, requested_by_name, holder_id, holder_name, message, created_at }`. |

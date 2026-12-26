@@ -505,6 +505,8 @@ async fn dispatch_row(conn: &mut PgConnection, row: &OutboxRow) -> Result<(), Pd
             }
             json!({
                 "release_id": rev,
+                // The job id lets a receiver drop a second message of the same run.
+                "job_id": row.payload.get("job_id").cloned().unwrap_or(Value::Null),
                 "state": state,
                 "error": row.payload.get("error").cloned().unwrap_or(Value::Null),
                 "drawings": drawings,
@@ -917,6 +919,7 @@ mod tests {
         assert_eq!(none["data"]["release_id"], json!(rev.id.to_string()));
         assert_eq!(none["data"]["error"], Value::Null);
         assert_eq!(none["data"]["drawings"], json!([]));
+        assert!(none["data"]["job_id"].is_string(), "the body names the job");
         assert_eq!(none["data"]["part_number"], json!("ERP-2"));
         assert_eq!(none["data"]["release"]["id"], json!(rev.id.to_string()));
         // The embedded entry takes the message's state, whatever the job reads at dispatch.
