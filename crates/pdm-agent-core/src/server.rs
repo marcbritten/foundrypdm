@@ -152,12 +152,15 @@ pub fn unresolved_name_fault(name: &str) -> Option<&'static str> {
 pub struct Uses {
     pub links: Vec<Link>,
     pub unresolved: Vec<Unresolved>,
+    /// The file's links were read, so the lists are the full uses of the version, also when
+    /// they are empty. False when no reader reads the file kind or the links did not read.
+    pub reported: bool,
 }
 
 impl Uses {
     /// Uses that are only versions in the PDM.
     pub fn links(links: &[Link]) -> Uses {
-        Uses { links: links.to_vec(), unresolved: Vec::new() }
+        Uses { links: links.to_vec(), unresolved: Vec::new(), reported: false }
     }
 
     /// Whether the version uses nothing.
@@ -1963,6 +1966,7 @@ mod tests {
         let uses = Uses {
             links: vec![lk(&part.id, &part.current.id, LinkKind::Model), lk(&part.id, &part.current.id, LinkKind::Model)],
             unresolved: vec![Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Drawing }, Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Drawing }],
+            reported: false,
         };
         let v2 = s.check_in_using(&item.id, &item.current.id, b"asm two", &me(), &uses, true, None).unwrap();
         assert_eq!(v2.links, vec![lk(&part.id, &part.current.id, LinkKind::Model)]);
@@ -2007,6 +2011,7 @@ mod tests {
         let uses = Uses {
             links: vec![lk(&part.id, &part.current.id, LinkKind::Drawing)],
             unresolved: vec![Unresolved { name: "x.dxf".into(), kind: LinkKind::Model }],
+            reported: false,
         };
         let item = s.add_numbered(&p("A/Asm.sc"), &me(), &uses, &ItemFields::default(), &mut |_| Ok(b"asm".to_vec())).unwrap();
         assert_eq!(item.current.links, uses.links);

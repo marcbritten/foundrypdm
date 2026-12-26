@@ -830,6 +830,12 @@ pub struct VersionDetail {
     /// How many files this version uses that the PDM does not hold (its unresolved references).
     #[serde(default)]
     pub unresolved_references: i64,
+    /// Whether the client that made the version reported its references (`references_reported`):
+    /// `false` for a portal upload or a design whose links did not read, `None` for a version made
+    /// before the server recorded it.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub references_reported: Option<bool>,
 }
 
 /// The most versions one check-in may list as used.

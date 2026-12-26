@@ -66,6 +66,8 @@ pub struct LinkPlan {
     pub(super) deeper: Vec<ProjectPath>,
     /// Other things the user should know.
     pub(super) notes: Vec<String>,
+    /// The links of the file were read (a reader exists for its kind, and it read them).
+    pub(super) read: bool,
 }
 
 impl LinkPlan {
@@ -188,6 +190,7 @@ impl Workspace<'_> {
                 return Ok(plan);
             }
         };
+        plan.read = true;
         for link in found {
             let kind = if link.from_drawing { LinkKind::Drawing } else { LinkKind::Model };
             // Each use of the link is one entry, so a part placed twice counts twice.
@@ -263,6 +266,7 @@ impl Workspace<'_> {
     /// Add the plan's files first (rule 4), and build the uses of the new version. A file that a
     /// sibling already added is linked as it is. A failed add becomes an unresolved name.
     pub(super) fn add_linked(&mut self, plan: LinkPlan, adding: &mut BTreeSet<String>, note: &mut ReferenceNote) -> Uses {
+        let read = plan.read;
         let mut links = plan.links;
         let mut unresolved = plan.unresolved;
         note.notes.extend(plan.notes);
@@ -317,6 +321,7 @@ impl Workspace<'_> {
         let uses = Uses {
             links,
             unresolved: if self.server.keeps_unresolved() { names } else { Vec::new() },
+            reported: read,
         };
         // The limit counts distinct targets: a file used twice is one reference. Over the limit by
         // the links alone, the version has no references. Over it with the names, the links stay.
@@ -330,7 +335,7 @@ impl Workspace<'_> {
             note.notes.push(format!(
                 "The design links more than {MAX_REFERENCES} files, so the new version keeps its {distinct_links} files in the PDM and leaves out the {distinct_names} names of files that are not in the PDM."
             ));
-            return Uses { links: uses.links, unresolved: Vec::new() };
+            return Uses { links: uses.links, unresolved: Vec::new(), reported: uses.reported };
         }
         uses
     }

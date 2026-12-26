@@ -5040,8 +5040,8 @@ async fn insert_version(
     };
 
     sqlx::query_as::<_, FileVersion>(
-        "INSERT INTO file_versions (file_id, seq, version, revision, blob_id, author_id, commit_message, base_version_id, native_format)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        "INSERT INTO file_versions (file_id, seq, version, revision, blob_id, author_id, commit_message, base_version_id, native_format, references_reported)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, false)
          RETURNING id, file_id, seq, version, revision, blob_id, author_id, committed_at, commit_message,
                    base_version_id, native_format, measurements,
                    thumbnail_sha256, thumbnail_size_bytes,
@@ -5112,6 +5112,7 @@ pub async fn checkin_version(
     lease: &CheckinLease<'_>,
     references: &[pdm_core::VersionReference],
     unresolved: &[pdm_core::UnresolvedReference],
+    references_reported: bool,
 ) -> Result<CheckinResult, PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     let lock = sqlx::query_as::<_, FileLock>(&format!(
@@ -5165,8 +5166,8 @@ pub async fn checkin_version(
         Some(h) => (h.seq + 1, h.version, h.revision + 1),
     };
     let version = sqlx::query_as::<_, FileVersion>(
-        "INSERT INTO file_versions (file_id, seq, version, revision, blob_id, author_id, commit_message, base_version_id, native_format, workstation)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        "INSERT INTO file_versions (file_id, seq, version, revision, blob_id, author_id, commit_message, base_version_id, native_format, workstation, references_reported)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          RETURNING id, file_id, seq, version, revision, blob_id, author_id, committed_at, commit_message,
                     base_version_id, native_format, measurements,
                     thumbnail_sha256, thumbnail_size_bytes,
@@ -5184,6 +5185,7 @@ pub async fn checkin_version(
     .bind(previous_head.as_ref().map(|v| v.id))
     .bind(native_format)
     .bind(lease.workstation)
+    .bind(references_reported)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
@@ -5307,7 +5309,7 @@ const VERSION_DETAIL_COLUMNS: &str = "v.id, v.file_id, v.seq, v.version, v.revis
                 v.derived_step_sha256, v.derived_step_size_bytes,
                 v.derived_solidcraft_sha256, v.derived_solidcraft_size_bytes,
                 v.derived_solidcraft_error, v.derived_solidcraft_job_id,
-                f.mime_type, f.filename, v.workstation,
+                f.mime_type, f.filename, v.workstation, v.references_reported,
                 (SELECT COUNT(DISTINCT uf.item_id) FROM version_references r
                    JOIN file_versions uv ON uv.id = r.to_version_id
                    JOIN files uf ON uf.id = uv.file_id
@@ -5781,14 +5783,16 @@ async fn restore_item_as_of(
                                          model_format, model_error,
                                          derived_step_sha256, derived_step_size_bytes,
                                          derived_solidcraft_sha256, derived_solidcraft_size_bytes,
-                                         derived_solidcraft_error, derived_solidcraft_job_id)
+                                         derived_solidcraft_error, derived_solidcraft_job_id,
+                                         references_reported)
              SELECT f.id, $2, $3, $4, v.blob_id, $5, $6, v.id, v.native_format,
                     v.measurements, v.thumbnail_sha256, v.thumbnail_size_bytes,
                     v.thumbnail_error, v.model_sha256, v.model_size_bytes,
                     v.model_format, v.model_error,
                     v.derived_step_sha256, v.derived_step_size_bytes,
                     v.derived_solidcraft_sha256, v.derived_solidcraft_size_bytes,
-                    v.derived_solidcraft_error, v.derived_solidcraft_job_id
+                    v.derived_solidcraft_error, v.derived_solidcraft_job_id,
+                    v.references_reported
                FROM file_versions v JOIN files f ON f.id = v.file_id
               WHERE v.id = $1
              ON CONFLICT DO NOTHING
@@ -11805,13 +11809,15 @@ async fn relink_one(
                 measurements, thumbnail_sha256, thumbnail_size_bytes, thumbnail_error,
                 model_sha256, model_size_bytes, model_format, model_error,
                 derived_step_sha256, derived_step_size_bytes,
-                derived_solidcraft_sha256, derived_solidcraft_size_bytes, derived_solidcraft_error)
+                derived_solidcraft_sha256, derived_solidcraft_size_bytes, derived_solidcraft_error,
+                references_reported)
          SELECT h.file_id, h.seq + 1, h.version, h.revision + 1, h.blob_id, $2, $3, h.id,
                 h.native_format, NULL,
                 h.measurements, h.thumbnail_sha256, h.thumbnail_size_bytes, h.thumbnail_error,
                 h.model_sha256, h.model_size_bytes, h.model_format, h.model_error,
                 h.derived_step_sha256, h.derived_step_size_bytes,
-                h.derived_solidcraft_sha256, h.derived_solidcraft_size_bytes, h.derived_solidcraft_error
+                h.derived_solidcraft_sha256, h.derived_solidcraft_size_bytes, h.derived_solidcraft_error,
+                h.references_reported
            FROM file_versions h
           WHERE h.id = $1
          RETURNING id, seq",
@@ -12052,8 +12058,8 @@ pub async fn create_owned_document(
         .to_ascii_lowercase();
     sqlx::query(
         "INSERT INTO file_versions (file_id, seq, version, revision, blob_id, author_id,
-                                    commit_message, native_format)
-         SELECT id, 1, 1, 1, $2, $3, '', $4 FROM files WHERE item_id = $1",
+                                    commit_message, native_format, references_reported)
+         SELECT id, 1, 1, 1, $2, $3, '', $4, false FROM files WHERE item_id = $1",
     )
     .bind(document_id)
     .bind(blob_id)

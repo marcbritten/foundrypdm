@@ -238,6 +238,7 @@ fn mixed_uses() -> Uses {
             Unresolved { name: "Drawing/y.dxf".into(), kind: LinkKind::Drawing },
             Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Model },
         ],
+        reported: false,
     }
 }
 
@@ -280,6 +281,42 @@ fn unresolved_names_are_sent_only_with_their_feature() {
 }
 
 #[test]
+fn a_design_with_no_links_sends_empty_lists_when_the_server_records_reports() {
+    let (fake, bodies) = reference_fake(Some(&["version_references", "unresolved_references", "references_reported"]));
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    let uses = Uses { links: vec![], unresolved: vec![], reported: true };
+    server.check_in_using(ITEM, V2, b"new", &holder, &uses, false, None).unwrap();
+    let body = bodies.lock().unwrap()[0].clone();
+    assert_eq!(body["references"], serde_json::json!([]), "{body}");
+    assert_eq!(body["unresolved_references"], serde_json::json!([]), "{body}");
+}
+
+#[test]
+fn a_design_whose_links_did_not_read_sends_no_lists() {
+    let (fake, bodies) = reference_fake(Some(&["version_references", "unresolved_references", "references_reported"]));
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    let uses = Uses { links: vec![], unresolved: vec![], reported: false };
+    server.check_in_using(ITEM, V2, b"new", &holder, &uses, false, None).unwrap();
+    let body = bodies.lock().unwrap()[0].clone();
+    assert!(body.get("references").is_none(), "{body}");
+    assert!(body.get("unresolved_references").is_none(), "{body}");
+}
+
+#[test]
+fn a_server_without_the_feature_gets_no_empty_lists() {
+    let (fake, bodies) = reference_fake(Some(&["version_references", "unresolved_references"]));
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    let uses = Uses { links: vec![], unresolved: vec![], reported: true };
+    server.check_in_using(ITEM, V2, b"new", &holder, &uses, false, None).unwrap();
+    let body = bodies.lock().unwrap()[0].clone();
+    assert!(body.get("references").is_none(), "{body}");
+    assert!(body.get("unresolved_references").is_none(), "{body}");
+}
+
+#[test]
 fn a_422_on_a_check_in_with_references_is_refused_with_the_servers_message() {
     let refused = serde_json::json!({ "error": { "reason": "validation", "message": "version is not in this project" } });
     let (fake, _) = reference_fake_with(Some(&["version_references"]), Some((422, refused)), "model");
@@ -293,6 +330,17 @@ fn a_422_on_a_check_in_with_references_is_refused_with_the_servers_message() {
     let server = connect(&fake);
     let e = server.check_in_using(ITEM, V2, b"new", &holder, &Uses::links(&[link(PART_A, PART_A_V)]), false, None).unwrap_err();
     assert_eq!(e, ServerError::ReferencesRefused("the PDM server answered 422".into()));
+}
+
+#[test]
+fn a_422_on_a_check_in_with_empty_lists_is_not_a_refused_reference() {
+    let refused = serde_json::json!({ "error": { "reason": "validation", "message": "the file name is not allowed" } });
+    let (fake, _) = reference_fake_with(Some(&["version_references", "unresolved_references", "references_reported"]), Some((422, refused)), "model");
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    let uses = Uses { links: vec![], unresolved: vec![], reported: true };
+    let e = server.check_in_using(ITEM, V2, b"new", &holder, &uses, false, None).unwrap_err();
+    assert!(!matches!(e, ServerError::ReferencesRefused(_)), "{e:?}");
 }
 
 #[test]

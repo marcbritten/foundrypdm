@@ -514,6 +514,7 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "preliminary_release",
         "preview_model",
         "property_delete",
+        "references_reported",
         "release_messages",
         "restore_as_of_date",
         "unresolved_references",
@@ -4315,6 +4316,8 @@ pub async fn checkin(
     {
         pdm_core::check_name("File", name)?;
     }
+    // The client reported its references when it sent either list, also as an empty list.
+    let references_reported = body.references.is_some() || body.unresolved_references.is_some();
     // The references are checked before anything is written. Each one must be an existing version
     // of this organization. A new version cannot be one of them, because it does not exist yet.
     let references: Vec<pdm_core::VersionReference> = body
@@ -4413,6 +4416,7 @@ pub async fn checkin(
         &lease,
         &references,
         &unresolved,
+        references_reported,
     )
     .await?
     {
@@ -14707,6 +14711,13 @@ mod tests {
     fn capability_features_lists_version_references() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"version_references"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_references_reported() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"references_reported"));
         }
     }
 
