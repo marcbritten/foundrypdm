@@ -480,7 +480,8 @@ async fn checkin_drawing(c: &Client, token: &str, item: &str, part_version: &str
         r#"{{"format":"solidcraft-drawing/30","id":"d1","name":"{name}","sources":[{{"id":"s1","path":"../plate.sc"}}]}}"#
     );
     let refs = json!([{ "version_id": part_version, "kind": "drawing", "occurrences": 1 }]);
-    checkin(c, token, item, body.as_bytes(), "plate.scdwg", Some(refs)).await;
+    // Each drawing gets a file name of its own: file names are unique within a project.
+    checkin(c, token, item, body.as_bytes(), &format!("{name}.scdwg"), Some(refs)).await;
     head_version(c, token, item).await
 }
 
