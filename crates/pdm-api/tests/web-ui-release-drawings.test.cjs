@@ -174,3 +174,30 @@ test("a pending cell follows its job until the PDFs are ready", async () => {
   assert.doesNotMatch(h.cell.innerHTML, /Making PDFs/);
   assert.equal(h.cell.dataset.following, undefined, "the follow loop did not end");
 });
+
+test("Make PDFs follows a job that already runs (409) instead of failing", async () => {
+  const calls = [];
+  let gets = 0;
+  const h = revisionsHarness(async (method, url) => {
+    calls.push(method + " " + url);
+    if (method === "POST"){ const e = new Error("a drawing PDF job of this release is already queued or running"); e.status = 409; throw e; }
+    gets += 1;
+    return gets === 1 ? { state: "failed", error: "boom", drawings: [] }
+      : { state: "ready", drawings: [{ output_id: "o1", name: "PlateDwg", url: "/releases/r1/drawings/o1", size_bytes: 1024 }] };
+  });
+  h.run();
+  await h.settle();
+  assert.match(h.cell.innerHTML, /data-release-make-pdfs=/, "an admin with a failed job sees Make PDFs");
+  h.cell.onclick({ target: { closest: sel => sel === "[data-release-make-pdfs]" ? {} : null } });
+  await h.settle();
+  assert.deepEqual(calls, ["GET /releases/r1/drawings", "POST /releases/r1/drawings", "GET /releases/r1/drawings"]);
+  assert.match(h.cell.innerHTML, /data-release-pdf='\/releases\/r1\/drawings\/o1'/);
+});
+
+test("a failed first read still gives an admin Make PDFs", async () => {
+  const h = revisionsHarness(async () => { throw new Error("cannot reach the server"); });
+  h.run();
+  await h.settle();
+  assert.match(h.cell.innerHTML, /data-release-make-pdfs=/);
+  assert.match(h.cell.innerHTML, /—/);
+});

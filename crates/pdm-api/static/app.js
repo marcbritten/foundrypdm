@@ -13110,7 +13110,10 @@ function tabRevisions(box){
       const prev = cell.innerHTML;
       cell.innerHTML = "<span class='dim'>Making PDFs…</span>";
       try { await api("POST", "/releases/" + encodeURIComponent(id) + "/drawings"); }
-      catch(e){ cell.innerHTML = prev; toast("PDFs not made: " + e.message, "err"); return; }
+      catch(e){
+        // 409: a job of this release is already queued or running, so follow that job.
+        if (e.status !== 409){ cell.innerHTML = prev; toast("PDFs not made: " + e.message, "err"); return; }
+      }
       followDrawings(cell, id);
     };
     cell.innerHTML = revisionDrawingsCell(d, isAdmin, id);
@@ -13125,13 +13128,14 @@ function tabRevisions(box){
     };
     if (d && d.state === "pending") followDrawings(cell, id);
   };
-  // Reads the state again every 2 seconds, 60 times at most, while the cell is shown. One cell runs one loop.
+  // Reads the state again while the cell is shown: every 2 seconds for the first 2 minutes, then
+  // every 10 seconds, until the job ends. One cell runs one loop.
   const followDrawings = async (cell, id) => {
     if (cell.dataset.following) return;
     cell.dataset.following = "1";
     try {
-      for (let i = 0; i < 60; i++){
-        await new Promise(res => setTimeout(res, 2000));
+      for (let i = 0; ; i++){
+        await new Promise(res => setTimeout(res, i < 60 ? 2000 : 10000));
         if (!cell.isConnected) return;
         const now = await readDrawings(id).catch(() => null);
         if (now && now.state !== "pending"){ fillDrawings(cell, now); return; }
@@ -13141,7 +13145,8 @@ function tabRevisions(box){
   box.querySelectorAll("[data-revision-drawings]").forEach(cell => {
     readDrawings(cell.dataset.revisionDrawings)
       .then(d => fillDrawings(cell, d))
-      .catch(() => { cell.innerHTML = "<span class='dim'>—</span>"; });
+      // A failed read shows a dash, and an admin still gets "Make PDFs", which never replaces a PDF.
+      .catch(() => fillDrawings(cell, { state: "none", drawings: [] }));
   });
   box.querySelectorAll("[data-revision-download]").forEach(button => button.addEventListener("click", () => {
     const revision = revs.find(r => r.id === button.dataset.revisionDownload);
