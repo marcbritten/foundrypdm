@@ -514,15 +514,12 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "preliminary_release",
         "preview_model",
         "property_delete",
-<<<<<<< HEAD
         "references_reported",
         "release_bom",
         "release_bom_check",
         "release_bom_compare",
         "release_bom_flat",
-=======
         "release_drawing_pdf",
->>>>>>> refs/remotes/pr/247
         "release_messages",
         "restore_as_of_date",
         "unresolved_references",
@@ -14338,15 +14335,12 @@ pub fn api_router() -> Router<AppState> {
                 .put(crate::release_approval::put_release_approval),
         )
         .route(
-<<<<<<< HEAD
             "/settings/release-bom",
             get(crate::release_bom_check::get_release_bom_check)
                 .put(crate::release_bom_check::put_release_bom_check),
-=======
             "/settings/release-drawing-pdf",
             get(crate::release_drawing_pdf::get_release_drawing_pdf)
                 .put(crate::release_drawing_pdf::put_release_drawing_pdf),
->>>>>>> refs/remotes/pr/248
         )
         .route(
             "/settings/revision-scheme",
@@ -14923,7 +14917,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn capability_features_lists_release_bom() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"release_bom"));
@@ -14955,11 +14948,13 @@ mod tests {
     fn capability_features_lists_references_reported() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"references_reported"));
-=======
+        }
+    }
+
+    #[test]
     fn capability_features_lists_release_drawing_pdf() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"release_drawing_pdf"));
->>>>>>> refs/remotes/pr/247
         }
     }
 
