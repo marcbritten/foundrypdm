@@ -74,10 +74,11 @@ test("two endpoints show kinds, format, status, secret state and the toggle text
   assert.doesNotMatch(out, /No endpoints/);
 });
 
-test("the six message kinds and the four formats get their names", () => {
+test("the seven message kinds and the four formats get their names", () => {
   const f = loadFunctions(NAMES);
   assert.equal(f.rmKindName("release.published"), "Release published");
   assert.equal(f.rmKindName("release.superseded"), "Release superseded");
+  assert.equal(f.rmKindName("release.drawings"), "Drawing PDFs made");
   assert.equal(f.rmKindName("item.obsoleted"), "Item obsolete");
   assert.equal(f.rmKindName("item.checked_in"), "Check-in");
   assert.equal(f.rmKindName("checkout.handoff_requested"), "Handoff requested");

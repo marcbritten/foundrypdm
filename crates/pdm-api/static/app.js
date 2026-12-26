@@ -9547,6 +9547,7 @@ function rmKindName(kind){
   switch (kind){
     case "release.published": return "Release published";
     case "release.superseded": return "Release superseded";
+    case "release.drawings": return "Drawing PDFs made";
     case "item.obsoleted": return "Item obsolete";
     case "item.checked_in": return "Check-in";
     case "checkout.handoff_requested": return "Handoff requested";
@@ -9639,6 +9640,8 @@ function wireReleaseMessages(v, rm){
         options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
       { id:"k_sup", label:"Release superseded", type:"select", value:"yes",
         options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
+      { id:"k_drw", label:"Drawing PDFs made", type:"select", value:"yes",
+        options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
       { id:"k_obs", label:"Item obsolete", type:"select", value:"yes",
         options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
       { id:"k_chk", label:"Check-in", type:"select", value:"yes",
@@ -9658,6 +9661,7 @@ function wireReleaseMessages(v, rm){
       const kinds = [];
       if (f.k_pub === "yes") kinds.push("release.published");
       if (f.k_sup === "yes") kinds.push("release.superseded");
+      if (f.k_drw === "yes") kinds.push("release.drawings");
       if (f.k_obs === "yes") kinds.push("item.obsoleted");
       if (f.k_chk === "yes") kinds.push("item.checked_in");
       if (f.k_ho === "yes") kinds.push("checkout.handoff_requested");
