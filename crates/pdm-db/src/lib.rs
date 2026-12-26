@@ -8416,7 +8416,8 @@ async fn release_revision_in(
     pin_release_documents(&mut *tx, org_id, revision.id, item_id).await?;
     // The release also records its BOM (issue #220): each reference of the version, with the
     // child's release at this moment.
-    let bom_recorded_at = record_release_bom(&mut *tx, org_id, revision.id, version_id).await?;
+    let bom_recorded_at =
+        record_release_bom(&mut *tx, org_id, revision.id, version_id, None, "release").await?;
     revision.bom_recorded_at = Some(bom_recorded_at);
     revision.bom_source = Some("release".into());
     // A strict organization refuses a production release with a part that is not released. The
@@ -12585,24 +12586,35 @@ async fn pin_release_documents(
 }
 
 /// The release of a child version as the BOM shows it: the production release if there is one,
-/// else the newest preliminary release. Used for `r.to_version_id` in the BOM queries.
-const CHILD_RELEASE_LATERAL: &str = "LEFT JOIN LATERAL (
+/// else the newest preliminary release. Used for `r.to_version_id` in the BOM queries. The bind
+/// `time_param` limits the releases to those made at or before that time. A NULL bind allows all.
+fn child_release_lateral(time_param: &str) -> String {
+    format!(
+        "LEFT JOIN LATERAL (
         SELECT fr.id, fr.label, fr.kind FROM file_revisions fr
         WHERE fr.version_id = r.to_version_id
+          AND ({time_param}::timestamptz IS NULL OR fr.released_at <= {time_param})
         ORDER BY (fr.kind = 'production') DESC, fr.released_at DESC
         LIMIT 1
-    ) rel ON TRUE";
+    ) rel ON TRUE"
+    )
+}
 
 /// Records the BOM of a release (issue #220) inside the caller's transaction. It writes one line
 /// for each reference of the version, with the child's release at this moment. It also writes one
 /// line for each name that the PDM does not hold. Then it marks the release with the time. The
 /// release transaction calls it, so the release and its BOM commit together. Returns that time.
+/// With `as_of` set, each child shows its release made at or before that time. That is the BOM
+/// made later (`make_missing_release_boms`). `source` is the value of `bom_source`.
 async fn record_release_bom(
     tx: &mut sqlx::PgConnection,
     org_id: Uuid,
     revision_id: Uuid,
     version_id: Uuid,
+    as_of: Option<DateTime<Utc>>,
+    source: &str,
 ) -> Result<DateTime<Utc>, PdmError> {
+    let lateral = child_release_lateral("$4");
     let resolved = format!(
         "INSERT INTO release_bom_lines (org_id, revision_id, child_item_id, child_version_id, child_seq,
                                         kind, occurrences, part_number, description,
@@ -12613,13 +12625,14 @@ async fn record_release_bom(
          JOIN file_versions cv ON cv.id = r.to_version_id
          JOIN files cf ON cf.id = cv.file_id
          JOIN items ci ON ci.id = cf.item_id
-         {CHILD_RELEASE_LATERAL}
+         {lateral}
          WHERE r.from_version_id = $3"
     );
     sqlx::query(&resolved)
         .bind(org_id)
         .bind(revision_id)
         .bind(version_id)
+        .bind(as_of)
         .execute(&mut *tx)
         .await
         .map_err(PdmError::Db)?;
@@ -12635,14 +12648,114 @@ async fn record_release_bom(
     .await
     .map_err(PdmError::Db)?;
     let recorded: DateTime<Utc> = sqlx::query_scalar(
-        "UPDATE file_revisions SET bom_recorded_at = clock_timestamp(), bom_source = 'release'
+        "UPDATE file_revisions SET bom_recorded_at = clock_timestamp(), bom_source = $2
          WHERE id = $1 RETURNING bom_recorded_at",
     )
     .bind(revision_id)
+    .bind(source)
     .fetch_one(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
     Ok(recorded)
+}
+
+/// A release that had no BOM when the BOM table came. `lines` is the number of BOM lines it got,
+/// or, in a dry run, the number it would get.
+#[derive(Debug, Clone, Serialize)]
+pub struct MadeLaterBom {
+    pub revision_id: Uuid,
+    pub part_number: String,
+    pub label: String,
+    pub lines: i64,
+}
+
+/// A release with no BOM, as `make_missing_release_boms` reads it.
+#[derive(sqlx::FromRow)]
+struct MissingReleaseBom {
+    id: Uuid,
+    org_id: Uuid,
+    version_id: Uuid,
+    released_at: DateTime<Utc>,
+    part_number: String,
+    label: String,
+    lines: i64,
+}
+
+/// Makes the BOM of each release that has none (`bom_recorded_at` null), oldest first, for one
+/// organization or for all. Each release has its own transaction and locks its row first. Its
+/// lines show each child's release as of the release time. That is exact, because the version's
+/// references are pinned. The part numbers are today's values. With `dry_run`, it lists the
+/// releases and their line counts, and writes nothing.
+pub async fn make_missing_release_boms(
+    pool: &PgPool,
+    org_id: Option<Uuid>,
+    dry_run: bool,
+) -> Result<Vec<MadeLaterBom>, PdmError> {
+    let missing = sqlx::query_as::<_, MissingReleaseBom>(
+        "SELECT fr.id, i.org_id, fr.version_id, fr.released_at, i.part_number, fr.label,
+                (SELECT COUNT(*) FROM version_references r WHERE r.from_version_id = fr.version_id)
+                + (SELECT COUNT(*) FROM version_unresolved_references u
+                    WHERE u.from_version_id = fr.version_id) AS lines
+         FROM file_revisions fr
+         JOIN items i ON i.id = fr.item_id
+         WHERE fr.bom_recorded_at IS NULL AND ($1::uuid IS NULL OR i.org_id = $1)
+         ORDER BY fr.released_at, fr.id",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    if dry_run {
+        return Ok(missing
+            .into_iter()
+            .map(|m| MadeLaterBom {
+                revision_id: m.id,
+                part_number: m.part_number,
+                label: m.label,
+                lines: m.lines,
+            })
+            .collect());
+    }
+    let mut made = Vec::with_capacity(missing.len());
+    for m in missing {
+        let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+        let locked: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM file_revisions WHERE id = $1 AND bom_recorded_at IS NULL FOR UPDATE",
+        )
+        .bind(m.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+        if locked.is_none() {
+            // Another run made this BOM first. The transaction rolls back when it drops.
+            continue;
+        }
+        record_release_bom(
+            &mut tx,
+            m.org_id,
+            m.id,
+            m.version_id,
+            Some(m.released_at),
+            "made_later",
+        )
+        .await?;
+        let lines: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM release_bom_lines WHERE revision_id = $1 AND org_id = $2",
+        )
+        .bind(m.id)
+        .bind(m.org_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+        tx.commit().await.map_err(PdmError::Db)?;
+        made.push(MadeLaterBom {
+            revision_id: m.id,
+            part_number: m.part_number,
+            label: m.label,
+            lines,
+        });
+    }
+    Ok(made)
 }
 
 /// The header of a BOM read. For a release, `revision_id`, `label`, `kind`, `released_at` and the
@@ -12670,8 +12783,9 @@ const BOM_RELEASE_SOURCE: &str = "SELECT child_item_id, child_version_id, child_
     FROM release_bom_lines WHERE revision_id = $1 AND org_id = $2";
 
 /// The lines of the BOM of a version now, from its references. Its columns match
-/// `BOM_RELEASE_SOURCE`. Binds the version id.
+/// `BOM_RELEASE_SOURCE`. Binds the version id and NULL for the time, so the newest release counts.
 fn bom_version_source() -> String {
+    let lateral = child_release_lateral("$2");
     format!("SELECT ci.id AS child_item_id, r.to_version_id AS child_version_id,
         cv.seq AS child_seq, NULL::text AS name, r.kind, r.occurrences, ci.part_number,
         ci.description, rel.id AS release_id, rel.label AS release_label, rel.kind AS release_kind
@@ -12679,7 +12793,7 @@ fn bom_version_source() -> String {
     JOIN file_versions cv ON cv.id = r.to_version_id
     JOIN files cf ON cf.id = cv.file_id
     JOIN items ci ON ci.id = cf.item_id
-    {CHILD_RELEASE_LATERAL}
+    {lateral}
     WHERE r.from_version_id = $1
     UNION ALL
     SELECT NULL::uuid, NULL::uuid, NULL::integer, u.name, u.kind, u.occurrences, ''::text,
@@ -12800,6 +12914,7 @@ pub async fn version_bom(
     };
     let lines = sqlx::query_as::<_, pdm_core::BomLine>(&bom_lines_sql(&bom_version_source()))
         .bind(version_id)
+        .bind(None::<DateTime<Utc>>)
         .fetch_all(pool)
         .await
         .map_err(PdmError::Db)?;
@@ -21600,6 +21715,100 @@ mod release_bom_db_tests {
 
         // 6. Another organization gets no rows for this item.
         assert!(where_used_releases(&pool, other.id, child.id).await?.is_empty());
+        Ok(())
+    }
+
+    /// A BOM made later matches the release. It shows each child's release as of the release time,
+    /// as the release's own BOM did. A second run changes nothing, and a release with a BOM is not
+    /// touched (issue #220).
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn a_bom_made_later_matches_the_release() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("bml-{stamp}")).await?;
+        let org_id = org.id;
+        let editor = create_user(&pool, org_id, "bml@test.invalid", "BML", "editor", None).await?;
+        let project = create_project(&pool, org_id, "BML", "").await?;
+        let parent = create_item(&pool, org_id, project.id, None, "BML-P", "Parent", "BE", None).await?;
+        let child = create_item(&pool, org_id, project.id, None, "BML-A", "Child", "BE", None).await?;
+        let other = create_item(&pool, org_id, project.id, None, "BML-Q", "Other", "BE", None).await?;
+        let p_file = ensure_file(&pool, parent.id, "p.sc", "application/octet-stream").await?;
+        let a_file = ensure_file(&pool, child.id, "a.sc", "application/octet-stream").await?;
+        let q_file = ensure_file(&pool, other.id, "q.sc", "application/octet-stream").await?;
+        let blob = |n: u32| {
+            let pool = pool.clone();
+            let sha = format!("{}{:032}", stamp.simple(), n);
+            async move { upload_blob(&pool, org_id, &sha, 1, &sha).await.map(|b| b.id) }
+        };
+
+        // 1. P v1 uses A v1 twice as a model, and holds the name far.sc. A v1 has a preliminary
+        // release when P is released. A v1 gets a production release after that. Item Q has a
+        // release with a BOM from the release.
+        let a1 = create_version(&pool, a_file.id, blob(1).await?, editor.id, "", None, "", false).await?;
+        let p1 = create_version(&pool, p_file.id, blob(2).await?, editor.id, "", None, "", false).await?;
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'model', 2)")
+            .bind(p1.id).bind(a1.id).execute(&pool).await?;
+        sqlx::query("INSERT INTO version_unresolved_references (from_version_id, name, kind, occurrences) VALUES ($1, 'far.sc', 'model', 1)")
+            .bind(p1.id).execute(&pool).await?;
+        release_revision(&pool, org_id, child.id, None, a1.id, Some(editor.id), "", "alpha", ReleaseKind::Preliminary).await?;
+        let p_rev = release_revision(&pool, org_id, parent.id, None, p1.id, Some(editor.id), "", "alpha", ReleaseKind::Production).await?;
+        release_revision(&pool, org_id, child.id, None, a1.id, Some(editor.id), "", "alpha", ReleaseKind::Production).await?;
+        let q1 = create_version(&pool, q_file.id, blob(3).await?, editor.id, "", None, "", false).await?;
+        let q_rev = release_revision(&pool, org_id, other.id, None, q1.id, Some(editor.id), "", "alpha", ReleaseKind::Production).await?;
+        let (q_header, _) = release_bom(&pool, org_id, q_rev.id).await?.ok_or("the Q release BOM")?;
+        assert_eq!(q_header.bom_source.as_deref(), Some("release"));
+
+        // 2. P's release has its BOM from the release. Then the release looks old: no lines and no
+        // BOM stamp.
+        let (_, at_release) = release_bom(&pool, org_id, p_rev.id).await?.ok_or("the release BOM")?;
+        assert_eq!(at_release.len(), 2, "{at_release:?}");
+        assert_eq!(at_release[0].release_kind.as_deref(), Some("preliminary"));
+        sqlx::query("DELETE FROM release_bom_lines WHERE revision_id = $1")
+            .bind(p_rev.id).execute(&pool).await?;
+        sqlx::query("UPDATE file_revisions SET bom_recorded_at = NULL, bom_source = NULL WHERE id = $1")
+            .bind(p_rev.id).execute(&pool).await?;
+
+        // 3. The dry run lists P with its 2 lines, and writes nothing. Q is not listed.
+        let listed = make_missing_release_boms(&pool, Some(org_id), true).await?;
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].revision_id, p_rev.id);
+        assert_eq!(listed[0].part_number, "BML-P");
+        assert_eq!(listed[0].label, p_rev.label);
+        assert_eq!(listed[0].lines, 2);
+        let (dry_header, dry_lines) = release_bom(&pool, org_id, p_rev.id).await?.ok_or("the release BOM")?;
+        assert!(dry_header.bom_recorded_at.is_none());
+        assert!(dry_header.bom_source.is_none());
+        assert!(dry_lines.is_empty());
+
+        // 4. The run makes P's BOM with the same lines as the release. Its source is made_later.
+        let made = make_missing_release_boms(&pool, Some(org_id), false).await?;
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert_eq!(made[0].revision_id, p_rev.id);
+        assert_eq!(made[0].lines, 2);
+        let (header, made_lines) = release_bom(&pool, org_id, p_rev.id).await?.ok_or("the release BOM")?;
+        assert_eq!(made_lines, at_release);
+        assert_eq!(header.bom_source.as_deref(), Some("made_later"));
+        assert!(header.bom_recorded_at.is_some());
+        let ids_first: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM release_bom_lines WHERE revision_id = $1 ORDER BY id")
+            .bind(p_rev.id).fetch_all(&pool).await?;
+        assert_eq!(ids_first.len(), 2);
+
+        // 5. A second run lists nothing and changes no line.
+        let second = make_missing_release_boms(&pool, Some(org_id), false).await?;
+        assert!(second.is_empty(), "{second:?}");
+        let ids_second: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM release_bom_lines WHERE revision_id = $1 ORDER BY id")
+            .bind(p_rev.id).fetch_all(&pool).await?;
+        assert_eq!(ids_second, ids_first);
+
+        // 6. Q keeps its BOM from the release.
+        let (q_after, _) = release_bom(&pool, org_id, q_rev.id).await?.ok_or("the Q release BOM")?;
+        assert_eq!(q_after.bom_source.as_deref(), Some("release"));
+        assert_eq!(q_after.bom_recorded_at, q_header.bom_recorded_at);
         Ok(())
     }
 }
