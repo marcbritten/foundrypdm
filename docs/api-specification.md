@@ -192,13 +192,24 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
     `head_version` in `GET /items/{id}`, without `measurements`.
   - `lock` is null, or the live lease: `{ user_id, display_name, email, workstation, acquired_at, lease_expires_at }`.
 - The three path routes are closed to outside accounts (`403`).
-- `GET /items/{id}/where-used` → `{ where_used: { nc_programs, nests, production_jobs, assemblies }, limit }`: the
+- `GET /items/{id}/where-used` → `{ where_used: { nc_programs, nests, production_jobs, assemblies, released_parents }, limit }`: the
   manufacturing records that pin a version of the item, newest first, at most `limit` rows in each list.
   Each row carries the pinned version (`version_seq`, `version`, `revision`). Nests come one row per nest
   and version, with the summed `quantity`. A production job uses the version of its NC program.
   `assemblies` lists the items whose newest version uses a version of this item, by part number, at most
   `limit` rows. Each row has `item_id`, `item_number`, `version_id` and `version` (the `seq` of the
   using version). An item is listed once, even when it uses two versions of this item.
+  `released_parents` lists the releases whose version pins a version of this item, at most `limit`
+  rows. Each row has `revision_id`, `item_id`, `part_number` (the release snapshot's, else the item's),
+  `label`, `kind` (`production` or `preliminary`), `released_at`, `state` (`current`, `superseded` or
+  `obsolete`, as in the release feed), `version_id` and `version` (the parent version), `uses_version_id`
+  and `uses_version` (the version of this item it pins), `kind_of_use` (`model`, `assembly` or `drawing`),
+  `occurrences`, `child_release_label` and `child_release_kind` (the release of this item in the parent's
+  BOM, else null, also for a release made before the BOM was recorded) and `newer_release`
+  (`{ label, version }`, the newest production release of this item when its version is newer than the
+  pinned one, else null). A preliminary release of this item never sets `newer_release`. Current releases
+  come first, then by part number, newest first. A release that pins two versions of this item shows the
+  newer one. The capability `where_used_releases` is listed.
 - `GET /items/{id}/impact?op=rename|move|revise` (any signed-in member) → `{ impact, limit }`: what the
   item affects, the view the portal shows before a rename, a move or a new version (issue #184).
   `impact.assemblies` lists the items whose head version uses a version of this item, one row per
