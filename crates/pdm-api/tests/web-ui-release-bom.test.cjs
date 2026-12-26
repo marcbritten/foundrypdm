@@ -152,7 +152,7 @@ test("the release dialog lists the BOM warnings of the version and still opens",
   const h = dialogHarness(bomPage);
   await h.ctx.releaseItem();
   const note = h.modals[0].extra;
-  assert.match(note, /This version uses parts that are not released:/);
+  assert.match(note, /Warnings about the parts of this version:/);
   assert.match(note, /CH-2 has no release/);
   assert.match(note, /far\.sc is not in the PDM/);
   assert.match(note, /Releases v27/, "the dialog keeps its own text");
@@ -161,11 +161,11 @@ test("the release dialog lists the BOM warnings of the version and still opens",
 test("the release dialog shows no BOM line when the version has no warnings or the read fails", async () => {
   const none = dialogHarness({ ...bomPage, warnings: [] });
   await none.ctx.releaseItem();
-  assert.doesNotMatch(none.modals[0].extra, /not released/);
+  assert.doesNotMatch(none.modals[0].extra, /Warnings about the parts/);
 
   const failed = dialogHarness("fail");
   await failed.ctx.releaseItem();
-  assert.doesNotMatch(failed.modals[0].extra, /not released/);
+  assert.doesNotMatch(failed.modals[0].extra, /Warnings about the parts/);
   assert.match(failed.modals[0].extra, /Releases v27/);
 });
 

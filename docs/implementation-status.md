@@ -32,7 +32,8 @@ Point-in-time inventory (2026-10-16). Source of truth for "what exists vs. what'
   PDM association, persistent local download folder); `Document.doc_id`.
 
 ## Present but NOT yet wired (schema ahead of API)
-- **BOM:** `bom_snapshots` (+ cross-document `file_references`, `pdm://` where-used) — table only.
+- **BOM:** `bom_snapshots` (+ cross-document `file_references`, `pdm://` where-used) — table only. The BOM of a
+  release does not use it: each release records its lines in `release_bom_lines` (`GET /releases/{id}/bom`).
 - **Change management:** `change_notices`/`change_orders`/`change_requests`/`change_affected_items`.
 - **Lifecycle:** `lifecycle_definitions`/`lifecycle_states`/`lifecycle_transitions` (items carry a
   `lifecycle_state`, but no workflow engine).

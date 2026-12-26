@@ -12857,7 +12857,7 @@ async function releaseItemNow(){
   const bomTexts = { unresolved_reference: "is not in the PDM", child_obsolete: "is obsolete",
     child_unreleased: "has no release", child_preliminary: "has only a preliminary release" };
   const bomWarn = !bomList.length ? "" : "<div class='modal-note' style='margin-bottom:10px;color:var(--warn)'>" +
-    "This version uses parts that are not released:<ul>" + bomList.map(w => "<li>" +
+    "Warnings about the parts of this version:<ul>" + bomList.map(w => "<li>" +
       esc(w.code === "unresolved_reference" ? (w.name || "A name") : (w.part_number || "A part")) + " " +
       esc(bomTexts[w.code] || "has a warning") + "</li>").join("") + "</ul></div>";
   // The documents the release also pins (issue #83): every document of the part at its head
