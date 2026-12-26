@@ -37,6 +37,7 @@ fn split(bytes: &[u8]) -> Result<(Value, String), String> {
 struct Fake {
     writes: Arc<AtomicUsize>,
     fail: Arc<AtomicBool>,
+    stamp_fail: Arc<AtomicBool>,
 }
 
 impl DesignProperties for Fake {
@@ -105,6 +106,9 @@ impl DesignStamp for Fake {
     }
 
     fn write(&self, file: &Path, key: &str, id: &str) -> Result<(), String> {
+        if self.stamp_fail.load(Ordering::SeqCst) {
+            return Err("the test stamp write fails".into());
+        }
         self.edit(file, &BTreeMap::new(), Some((key, id)))
     }
 }
@@ -170,6 +174,7 @@ struct Lab {
     writes: Arc<AtomicUsize>,
     open: Arc<AtomicBool>,
     fail: Arc<AtomicBool>,
+    stamp_fail: Arc<AtomicBool>,
     path: ProjectPath,
     id: String,
 }
@@ -186,6 +191,7 @@ impl Lab {
             writes: Arc::new(AtomicUsize::new(0)),
             open: Arc::new(AtomicBool::new(false)),
             fail: Arc::new(AtomicBool::new(false)),
+            stamp_fail: Arc::new(AtomicBool::new(false)),
             path,
             id: item.id,
         }
@@ -199,6 +205,7 @@ impl Lab {
             writes: Arc::new(AtomicUsize::new(0)),
             open: Arc::new(AtomicBool::new(false)),
             fail: Arc::new(AtomicBool::new(false)),
+            stamp_fail: Arc::new(AtomicBool::new(false)),
             path: p("A/New.dsn"),
             id: String::new(),
         }
@@ -207,7 +214,7 @@ impl Lab {
     /// [`Lab::ws`], with the design stamp on under [`KEY`].
     fn ws_stamped(&self) -> Workspace<'_> {
         let mut ws = self.ws();
-        let stamp: Arc<dyn DesignStamp> = Arc::new(Fake { writes: Arc::clone(&self.writes), fail: Arc::clone(&self.fail) });
+        let stamp: Arc<dyn DesignStamp> = Arc::new(Fake { writes: Arc::clone(&self.writes), fail: Arc::clone(&self.fail), stamp_fail: Arc::clone(&self.stamp_fail) });
         ws.set_design_stamp(Some(KEY.into()), vec![stamp]);
         ws
     }
@@ -215,7 +222,7 @@ impl Lab {
     /// This computer's workspace, with the design property step on.
     fn ws(&self) -> Workspace<'_> {
         let mut ws = Workspace::open(self.root.path(), &self.server, me()).unwrap();
-        let fake = Fake { writes: Arc::clone(&self.writes), fail: Arc::clone(&self.fail) };
+        let fake = Fake { writes: Arc::clone(&self.writes), fail: Arc::clone(&self.fail), stamp_fail: Arc::clone(&self.stamp_fail) };
         ws.set_design_properties(vec![Arc::new(fake)]);
         ws.set_lock_conventions(vec![Arc::new(Open(Arc::clone(&self.open)))]);
         ws
@@ -254,7 +261,7 @@ fn a_check_out_writes_the_servers_changed_values() {
     let meta = meta_of(&lab.file());
     assert_eq!(meta["material"], "Maple");
     assert_eq!(meta["author"], "Ann");
-    assert_eq!(lab.writes(), 1);
+    assert_eq!(lab.writes(), 2, "the pull, then the number the design did not have");
     assert!(!ws.has_local_edits(&lab.path).unwrap());
     let status = ws.status().unwrap();
     assert_eq!(status[0].local, LocalState::Changed);
@@ -319,13 +326,13 @@ fn a_check_out_ended_on_the_server_puts_the_version_back() {
 
 #[test]
 fn with_no_agreement_only_an_empty_side_takes_the_other() {
-    // The design has text and the server has none: nothing is written.
+    // The design has text and the server has none: no value is written, but the number is.
     let kept = Lab::new(json!({"author": "Ann"}), "body");
     let mut ws = kept.ws();
     ws.get_latest(&kept.path).unwrap();
     let out = ws.check_out(&kept.path).unwrap();
     assert!(out.properties.pulled.is_empty());
-    assert_eq!(kept.writes(), 0);
+    assert_eq!(kept.writes(), 1, "only the number: the design has no part number");
     assert_eq!(meta_of(&kept.file())["author"], "Ann");
     drop(ws);
 
@@ -346,7 +353,7 @@ fn with_no_agreement_only_an_empty_side_takes_the_other() {
     ws.get_latest(&clash.path).unwrap();
     let out = ws.check_out(&clash.path).unwrap();
     assert_eq!(out.properties.conflicts, vec!["material".to_string()]);
-    assert_eq!(clash.writes(), 0);
+    assert_eq!(clash.writes(), 1, "only the number: the design has no part number");
     assert_eq!(meta_of(&clash.file())["material"], "Ash");
 }
 
@@ -377,7 +384,7 @@ fn a_value_that_is_not_text_or_too_long_is_not_copied() {
     let skipped: Vec<&str> = out.properties.skipped.iter().map(|(k, _)| k.as_str()).collect();
     assert!(skipped.contains(&"material"), "{skipped:?}");
     assert!(skipped.contains(&"finish"), "{skipped:?}");
-    assert_eq!(lab.writes(), 0);
+    assert_eq!(lab.writes(), 1, "only the number: the design has no part number");
 }
 
 #[test]
@@ -741,7 +748,7 @@ fn a_newer_version_from_elsewhere_goes_to_the_server() {
 
     let out = ws.check_out(&lab.path).unwrap();
     assert!(out.properties.pulled.is_empty());
-    assert_eq!(lab.writes(), 0);
+    assert_eq!(lab.writes(), 1, "only the number: the design has no part number");
 
     std::fs::write(lab.file(), design(json!({"material": "Teak"}), "mine")).unwrap();
     let out = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).unwrap();
@@ -939,7 +946,7 @@ fn a_cleared_design_value_is_asked_not_overwritten() {
     let stop = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).err().unwrap();
     let WorkspaceError::PropertyConflict { conflicts, .. } = stop else { panic!("expected a property conflict") };
     assert_eq!(conflicts, vec![Conflict { key: "author".into(), design: String::new(), server: "Bob".into() }]);
-    assert_eq!(lab.writes(), 0);
+    assert_eq!(lab.writes(), 1, "only the number: the design has no part number");
 }
 
 #[test]
@@ -1110,4 +1117,123 @@ fn a_new_check_out_of_a_format_2_file_uses_the_normal_rules() {
     let r = check_in_plain(&mut ws, &lab.path, &mut |_, _| None);
     assert!(r.is_ok(), "{:?}", r.err().map(|e| e.to_string()));
     assert_eq!(lab.server.properties(&lab.id).unwrap().get("author"), Some(&json!("Ann")));
+}
+
+/// The item's part number in the first version of the server, as the design of `lab` holds it.
+fn number_of(lab: &Lab, item: &str) -> String {
+    lab.server.item_fields(item).unwrap().part_number.unwrap()
+}
+
+#[test]
+fn a_first_check_out_writes_the_item_number_into_a_design_added_without_the_step() {
+    let lab = new_design(json!({"description": "Plate"}));
+    let mut plain = lab.plain_ws(lab.root.path());
+    let item = plain.add(&lab.path).unwrap();
+    let number = number_of(&lab, &item.id);
+    assert!(number.starts_with("PN-"), "{number}");
+    assert_eq!(lab.writes(), 0);
+    drop(plain);
+
+    let mut ws = lab.ws();
+    let out = ws.check_out(&lab.path).unwrap();
+    assert_eq!(lab.writes(), 1, "one write: the number");
+    assert_eq!(meta_of(&lab.file())["part_number"], json!(number));
+    assert!(out.properties.notes.iter().any(|n| n.starts_with("The design had no part number.")), "{:?}", out.properties.notes);
+
+    let done = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).unwrap();
+    assert!(matches!(done.result, CheckIn::NewVersion(ref v) if v.number == 2), "{:?}", done.result);
+    let v2 = lab.server.download(&lab.server.find(&lab.path).unwrap().unwrap().current.id).unwrap();
+    assert_eq!(split(&v2).unwrap().0["part_number"], json!(number));
+}
+
+#[test]
+fn a_part_number_that_follows_an_expression_is_not_written_at_check_out() {
+    let lab = Lab::new(json!({"part_number_expression": "'ACME-' + n"}), "body");
+    let mut ws = lab.ws();
+    let out = ws.check_out(&lab.path).unwrap();
+    assert_eq!(lab.writes(), 0);
+    assert!(meta_of(&lab.file()).get("part_number").is_none());
+    assert!(!out.properties.notes.iter().any(|n| n.contains("part number")), "{:?}", out.properties.notes);
+}
+
+#[test]
+fn a_design_with_its_own_part_number_is_not_written_at_check_out() {
+    let lab = Lab::new(json!({"part_number": "ACME-1"}), "body");
+    let mut ws = lab.ws();
+    ws.check_out(&lab.path).unwrap();
+    assert_eq!(lab.writes(), 0);
+    assert_eq!(meta_of(&lab.file())["part_number"], "ACME-1");
+}
+
+#[test]
+fn a_design_open_at_check_out_gets_no_number_and_the_lease_is_held() {
+    let lab = Lab::new(json!({"description": "Plate"}), "body");
+    lab.open.store(true, Ordering::SeqCst);
+    let mut ws = lab.ws();
+    let out = ws.check_out(&lab.path).unwrap();
+    assert_eq!(lab.writes(), 0, "no write while the design is open");
+    assert!(lab.server.find(&lab.path).unwrap().unwrap().lease.is_some(), "the lease is held");
+    assert!(out.properties.notes.iter().any(|n| n.starts_with("The design is open (")), "{:?}", out.properties.notes);
+}
+
+#[test]
+fn an_undo_right_after_the_number_write_puts_the_version_back() {
+    let lab = new_design(json!({"description": "Plate"}));
+    let mut plain = lab.plain_ws(lab.root.path());
+    plain.add(&lab.path).unwrap();
+    drop(plain);
+
+    let mut ws = lab.ws();
+    ws.check_out(&lab.path).unwrap();
+    assert_eq!(lab.writes(), 1);
+    let kept = ws.undo_check_out(&lab.path, false).expect("no local changes error");
+    assert_eq!(kept, None, "no recovered copy");
+    let v1 = lab.server.download(&lab.server.find(&lab.path).unwrap().unwrap().current.id).unwrap();
+    assert_eq!(std::fs::read(lab.file()).unwrap(), v1);
+}
+
+#[test]
+fn a_first_check_out_writes_the_number_and_the_stamp_and_the_check_in_works() {
+    let lab = new_design(json!({"description": "Plate"}));
+    let mut plain = lab.plain_ws(lab.root.path());
+    let item = plain.add(&lab.path).unwrap();
+    let number = number_of(&lab, &item.id);
+    drop(plain);
+
+    let mut ws = lab.ws_stamped();
+    ws.check_out(&lab.path).unwrap();
+    assert_eq!(lab.writes(), 2, "the number, then the stamp");
+    let local = std::fs::read(lab.file()).unwrap();
+    assert_eq!(split(&local).unwrap().0["part_number"], json!(number));
+    assert!(stamp_in(&local).is_some());
+
+    let done = check_in_plain(&mut ws, &lab.path, &mut |_, _| None).unwrap();
+    assert!(matches!(done.result, CheckIn::NewVersion(ref v) if v.number == 2), "{:?}", done.result);
+    let v2 = lab.server.download(&lab.server.find(&lab.path).unwrap().unwrap().current.id).unwrap();
+    assert_eq!(stamp_in(&v2), stamp_in(&local));
+}
+
+#[test]
+fn a_failed_stamp_write_after_the_number_write_puts_the_version_back() {
+    let lab = new_design(json!({"description": "Plate"}));
+    let mut plain = lab.plain_ws(lab.root.path());
+    let item = plain.add(&lab.path).unwrap();
+    drop(plain);
+
+    lab.stamp_fail.store(true, Ordering::SeqCst);
+    let mut ws = lab.ws_stamped();
+    let out = ws.check_out(&lab.path).unwrap();
+    assert_eq!(lab.writes(), 1, "the number is written, the stamp write fails");
+    assert!(out.properties.notes.iter().any(|n| n.starts_with("The agent could not write the PDM stamp")), "{:?}", out.properties.notes);
+    assert!(out.properties.notes.iter().any(|n| n.starts_with("The agent put the checked-out version back")), "{:?}", out.properties.notes);
+
+    let v1 = lab.server.download(&item.current.id).unwrap();
+    let local = std::fs::read(lab.file()).unwrap();
+    assert_eq!(local, v1);
+    let rec = ws.state().get(&lab.path).unwrap();
+    assert!(rec.properties.pulled_sha.is_none(), "the put-back is not the agent's own pull");
+    let fake = Fake { writes: Arc::clone(&lab.writes), fail: Arc::clone(&lab.fail), stamp_fail: Arc::clone(&lab.stamp_fail) };
+    let d = DesignProperties::read(&fake, &local).unwrap();
+    let expected: BTreeMap<String, String> = SYNCED.iter().filter_map(|k| d.values.get(*k).map(|v| ((*k).to_string(), v.clone()))).collect();
+    assert_eq!(rec.properties.placed, Some(expected));
 }

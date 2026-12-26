@@ -691,11 +691,11 @@ impl Workspace<'_> {
             (Some(d), Some(i)) if !i.is_empty() && d != i => {
                 if d.is_empty() {
                     note.notes.push(format!(
-                        "The design has no part number, and the item's is \"{i}\". The agent sets a part number only when it adds a design."
+                        "The design has no part number, and the item's is \"{i}\". The agent writes it into the design at the next check-out, when the design is not open and its part number does not follow an expression."
                     ));
                 } else {
                     note.notes.push(format!(
-                        "The design's part number is \"{d}\", and the item's is \"{i}\". The agent sets a part number only when it adds a design."
+                        "The design's part number is \"{d}\", and the item's is \"{i}\". The agent writes a part number only into a design that has none."
                     ));
                 }
             }
