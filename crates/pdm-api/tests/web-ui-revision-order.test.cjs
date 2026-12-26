@@ -118,7 +118,7 @@ test("the Revisions tab downloads the file by label even after the head changes"
         versions: [{ id: "v2", seq: 2, filename: "head.step" }, { id: "v1", seq: 1, filename: "released.sc" }],
       },
     },
-    esc: String, kindBadge: () => "", fmtDate: () => "", fmtTime: () => "", UMAP: {},
+    esc: String, kindBadge: () => "", fmtDate: () => "", fmtTime: () => "", UMAP: {}, isRole: () => false,
     downloadDesign: async (...args) => downloads.push(args),
   });
   let click;

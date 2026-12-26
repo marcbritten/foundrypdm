@@ -7806,6 +7806,43 @@ async function releaseApprovalCard(box, canEdit){
   };
 }
 
+// Settings card: should each release make a fixed PDF of each drawing? (org setting, default off).
+// Like releaseApprovalCard, it loads and saves on its own.
+async function releaseDrawingPdfCard(box, canEdit){
+  if (!box) return;
+  box.innerHTML = "<h2 class='sec'>Release PDFs</h2><div class='card'><p class='dim'>Loading…</p></div>";
+  let on;
+  try { on = !!(await api("GET", "/settings/release-drawing-pdf")).release_drawing_pdf; }
+  catch(e){
+    box.innerHTML = "<h2 class='sec'>Release PDFs</h2><div class='card'><p>Release PDF setting not loaded: " +
+      esc(e.message) + "</p><button id='rp-retry'>Try again</button></div>";
+    $("rp-retry").onclick = () => releaseDrawingPdfCard(box, canEdit);
+    return;
+  }
+  box.innerHTML = "<h2 class='sec'>Release PDFs</h2><div class='card'>" +
+    "<label><input id='rp-on' type='checkbox'" + (on ? " checked" : "") + (canEdit ? "" : " disabled") +
+    " aria-describedby='rp-hint'> Make a PDF of each drawing at release</label>" +
+    "<p class='dim' id='rp-hint'>When on, each release makes a fixed PDF of each drawing of the release, " +
+    "with the release label, kind, date and approver in the title block. " +
+    "The released design files do not change. The server needs the SolidCraft CLI. Default: off.</p>" +
+    (canEdit ? "<div class='row'><button id='rp-save'>Save release PDFs</button>" +
+      "<span class='dim' id='rp-state' role='status'></span></div>" : "") + "</div>";
+  const cb = $("rp-on"), save = $("rp-save"), state = $("rp-state");
+  if (!save) return;
+  cb.onchange = () => { state.textContent = cb.checked !== on ? "Unsaved changes" : ""; };
+  save.onclick = async () => {
+    if (save.disabled) return;
+    save.disabled = cb.disabled = true; save.textContent = "Saving…";
+    try {
+      const d = await api("PUT", "/settings/release-drawing-pdf", { release_drawing_pdf: cb.checked });
+      on = !!d.release_drawing_pdf;
+      cb.checked = on;
+      state.textContent = "Saved";
+    } catch(e){ toast("Release PDFs not saved: " + e.message, "err"); }
+    finally { save.disabled = cb.disabled = false; save.textContent = "Save release PDFs"; }
+  };
+}
+
 // The "Revision scheme" card (Settings): the scheme the organization uses for production
 // release labels and the prefix for preliminary labels. An admin's card.
 async function revisionSchemeCard(box, canEdit, current){
@@ -9277,6 +9314,7 @@ async function viewSettings(v){
     "<div id='pn-table'>" + prefixTable(prefixes, canEdit) + "</div>" +
     "<p class='dim muted' style='margin-top:10px'>Existing items keep their part numbers. A new prefix applies only to part numbers that the server assigns after the change.</p></div>" +
     "<div id='release-approval'></div>" +
+    "<div id='release-drawing-pdf'></div>" +
     "<div id='revision-scheme'></div>" +
     (myPasswordAllowed() ? "<h2 class='sec'>My account</h2>" +
     "<div class='card'><p class='dim'>Password for your account (" + esc(myName()) + "). " +
@@ -9287,6 +9325,7 @@ async function viewSettings(v){
   const cpBtn = $("changepw");
   if (cpBtn) cpBtn.onclick = () => changePassword();
   releaseApprovalCard($("release-approval"), canEdit);
+  releaseDrawingPdfCard($("release-drawing-pdf"), canEdit);
   revisionSchemeCard($("revision-scheme"), canEdit, revScheme);
   retentionCard($("retention-section"), canEdit);
   wireFontPicker(v);
@@ -11592,10 +11631,17 @@ function outputRowHtml(o, canEdit){
   const inUse = o.in_use
     ? " <span class='badge' title='the current flat pattern of this item'>in use</span>"
     : "";
+  // A release PDF names its release and its drawing.
+  const rel = o.release
+    ? " <span class='badge' title='the release this output belongs to'>Release " + esc(o.release.label) + "</span>" +
+      (o.release.kind === "preliminary" ? " <span class='badge'>preliminary</span>" : "")
+    : "";
+  const drawing = o.drawing_name
+    ? "<div class='dim muted' style='font-size:var(--fs-sm)'>" + esc(o.drawing_name) + "</div>" : "";
   return "<tr>" +
     "<td><span class='badge " + kind.badge + "'>" + esc(kind.tag) + "</span> " + esc(kind.label) +
       (o.origin === "uploaded" ? " <span class='badge' title='attached by hand, not generated'>hand-attached</span>" : "") +
-      inUse + "</td>" +
+      inUse + rel + drawing + "</td>" +
     "<td>" + outputStatePill(o) +
       (o.state_reason && o.state !== "current"
         ? "<div class='dim muted' style='font-size:var(--fs-sm)'>" + esc(o.state_reason) + "</div>" : "") + "</td>" +
@@ -12951,6 +12997,23 @@ function revisionDocumentsCell(r){
     "</tbody></table></details>";
 }
 
+// The Drawings cell of a release (pure, so the UI tests can call it): the fixed PDFs the release
+// made, or the state of the job that makes them. `revId` is the release that "Make PDFs" sends.
+function revisionDrawingsCell(d, isAdmin, revId){
+  const state = d && d.state;
+  const make = isAdmin ? " <button class='small' data-release-make-pdfs='" + esc(revId || "") + "'>Make PDFs</button>" : "";
+  if (state === "ready"){
+    const ds = d.drawings || [];
+    if (!ds.length) return "<span class='dim'>—</span>";
+    return ds.map(x => "<button class='small' data-release-pdf='" + esc(x.url) + "' data-release-pdf-name='" + esc(x.name) +
+      "' title='" + esc(bytes(x.size_bytes)) + "'>" +
+      "PDF: " + esc(x.name) + "</button>").join(" ");
+  }
+  if (state === "pending") return "<span class='dim'>Making PDFs…</span>";
+  if (state === "failed") return "<span class='dim' title='" + esc(d.error || "") + "'>PDFs failed</span>" + make;
+  return "<span class='dim'>—</span>" + make;
+}
+
 // The Release kind cell: Production, or Preliminary for a release that was sent out for approval.
 function revisionKindCell(r){
   return releaseKindOf(r) === "preliminary" ? "<span class='state draft'>Preliminary</span>" : "Production";
@@ -13008,7 +13071,7 @@ function tabRevisions(box){
   const revs = DETAIL.revs, vs = DETAIL.data.versions || [];
   const byId = {}; vs.forEach(v => byId[v.id] = v);
   box.innerHTML = revs.length ?
-    "<table><thead><tr><th>Revision</th><th>Release kind</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>Values</th><th>Documents</th><th>File</th></tr></thead><tbody>" +
+    "<table><thead><tr><th>Revision</th><th>Release kind</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>Values</th><th>Documents</th><th>Drawings</th><th>File</th></tr></thead><tbody>" +
     revs.map(r => {
       const vv = byId[r.version_id];
       return "<tr>" +
@@ -13022,6 +13085,7 @@ function tabRevisions(box){
       "<td class='muted'>" + esc(r.release_note || "") + "</td>" +
       "<td>" + revisionValuesCell(r) + "</td>" +
       "<td>" + revisionDocumentsCell(r) + "</td>" +
+      "<td><span data-revision-drawings='" + esc(r.id) + "' class='muted'>…</span></td>" +
       "<td>" + (canPromote(r, revs) ? "<button class='small' data-revision-promote='" + esc(r.id) + "'>Release as production</button> " : "") +
       (vv ? "<button class='small' data-revision-download='" + esc(r.id) + "'>Download</button>" : "") + "</td></tr>";
     }).join("") +
@@ -13029,9 +13093,45 @@ function tabRevisions(box){
     "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>A revision is a label that a release puts on one version. " +
     "It never changes, and a release never overwrites a version. Each release keeps the part number, description and properties that it released, " +
     "and pins the exact version of every document of the part. " +
-    "A preliminary release sends a version out for approval. It does not mark the item released.</div>" :
+    "A preliminary release sends a version out for approval. It does not mark the item released. " +
+    "When the organization makes release PDFs, each release gets a fixed PDF of each drawing, " +
+    "with the release label, kind, date and approver in its title block.</div>" :
     "<div class='empty'>No revisions yet. Use “Release revision” in the header to release the current version " +
     "using your organization’s revision scheme.</div>";
+  // The Drawings cell of each release: one GET per release, and only that cell changes. The cell
+  // fills later, so its buttons are wired when it fills. An older server answers 404 for the
+  // route, so the cell then shows a dash, with no toast.
+  const isAdmin = isRole("admin");
+  const clean = s => String(s || "").replace(/[/\\:]/g, "_");
+  const readDrawings = id => api("GET", "/releases/" + encodeURIComponent(id) + "/drawings");
+  const fillDrawings = (cell, d) => {
+    const id = cell.dataset.revisionDrawings;
+    const revision = revs.find(r => r.id === id);
+    cell.innerHTML = revisionDrawingsCell(d, isAdmin, id);
+    cell.querySelectorAll("[data-release-pdf]").forEach(button => button.addEventListener("click", () => {
+      const name = [DETAIL.data.item.part_number || "release", revision ? revision.label : "", button.dataset.releasePdfName]
+        .map(clean).filter(Boolean).join("-") + ".pdf";
+      return downloadDesign(button.dataset.releasePdf, name);
+    }));
+    cell.querySelectorAll("[data-release-make-pdfs]").forEach(button => button.addEventListener("click", async () => {
+      const prev = cell.innerHTML;
+      cell.innerHTML = "<span class='dim'>Making PDFs…</span>";
+      try { await api("POST", "/releases/" + encodeURIComponent(id) + "/drawings"); }
+      catch(e){ cell.innerHTML = prev; toast("PDFs not made: " + e.message, "err"); return; }
+      // Read the state again until the job ends (2 minutes at most), then show the result.
+      for (let i = 0; i < 60; i++){
+        await new Promise(res => setTimeout(res, 2000));
+        if (!cell.isConnected) return;
+        const now = await readDrawings(id).catch(() => null);
+        if (now && now.state !== "pending"){ fillDrawings(cell, now); return; }
+      }
+    }));
+  };
+  box.querySelectorAll("[data-revision-drawings]").forEach(cell => {
+    readDrawings(cell.dataset.revisionDrawings)
+      .then(d => fillDrawings(cell, d))
+      .catch(() => { cell.innerHTML = "<span class='dim'>—</span>"; });
+  });
   box.querySelectorAll("[data-revision-download]").forEach(button => button.addEventListener("click", () => {
     const revision = revs.find(r => r.id === button.dataset.revisionDownload);
     if (!revision) return;
