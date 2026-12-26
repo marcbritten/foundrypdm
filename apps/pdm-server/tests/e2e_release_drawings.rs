@@ -650,6 +650,7 @@ async fn service_token(c: &Client, key: &str) -> String {
 #[tokio::test]
 #[ignore]
 async fn e2e_release_drawings_read_routes_and_feed() {
+    let _settings = ORG_SETTINGS.lock().await;
     if std::env::var("PDM_E2E").ok().as_deref() != Some("1") {
         eprintln!("PDM_E2E not set; skipping");
         return;
