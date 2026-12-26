@@ -26,6 +26,8 @@
 //!     | cam-pull <record> [--out FILE] [--replace]
 //!                                          pull a released program (into floor_dir), read-only. A router program also brings its setup sheet.
 //!     | split <design>                     split a design's checked-in version into part DXF items
+//!     | import <folder> --dry-run [--report <file>]
+//!                                          plan the import of a folder, write a report, change nothing
 //!
 //! Add and checkin also send the files a design links as the version's references, and add the linked files that are not in the PDM yet.
 //!
@@ -90,6 +92,7 @@ mod cam_queue;
 mod capabilities;
 mod daemon;
 mod folder_setup;
+mod import;
 mod login;
 mod mcp_server;
 mod monitor;
@@ -115,6 +118,7 @@ const USAGE: &str = "usage: pdm-agent [--config FILE] connectors | watch <folder
            | cam-push <piece> [--connector ID] | cam-jobs | cam-refresh <piece> | cam-status <job> | cam-post <job> --out FILE
            | cam-programs [<job>] | cam-pull <record> [--out FILE] [--replace]
            | split <design>
+           | import <folder> --dry-run [--report <file>]   plan the import of a folder, write a report, change nothing
        pdm-agent mcp | stop | agent-status | --config FILE login-start on | login-start off | login-start status
        pdm-agent action <name> [<file>] [--wait-secs N]
        pdm-agent [--config FILE] [--root DIR] shell-menu on | off | status
@@ -202,6 +206,7 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+        Err(Failure::Exit(code)) => ExitCode::from(code),
     }
 }
 
@@ -211,6 +216,7 @@ fn failure_text(f: &Failure) -> String {
         Failure::Config(e) => e.to_string(),
         Failure::ChannelOff(e) => e.to_string(),
         Failure::Other(e) => e.clone(),
+        Failure::Exit(code) => format!("exit {code}"),
     }
 }
 
@@ -224,6 +230,8 @@ enum Failure {
     Config(ConfigError),
     ChannelOff(ChannelError),
     Other(String),
+    /// The command ran and its result is this exit code. Nothing more is printed.
+    Exit(u8),
 }
 
 impl From<ChannelError> for Failure {

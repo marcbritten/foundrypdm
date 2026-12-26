@@ -787,7 +787,7 @@ struct Inner {
     /// The account role this development server answers with (tests); none: no restriction.
     #[serde(skip)]
     role: Option<String>,
-    /// Test switch: `add` refuses any path that contains this text.
+    /// Test switch: `path_check` and `add` refuse any path that contains this text.
     #[serde(skip)]
     refused_adds: Option<String>,
     /// Test switch: property and description writes fail as if the server could not be reached.
@@ -945,7 +945,7 @@ impl MemoryServer {
         }
     }
 
-    /// Test switch: `add` refuses any path that contains `text`, as a server might refuse one.
+    /// Test switch: `path_check` and `add` refuse any path that contains `text`, as a server might refuse one.
     pub fn refuse_adds_containing(&self, text: &str) {
         if let Ok(mut i) = self.inner.lock() {
             i.refused_adds = Some(text.to_string());
@@ -1437,10 +1437,13 @@ impl Server for MemoryServer {
 
     fn path_check(&self, path: &ProjectPath) -> Result<PathCheck> {
         let inner = self.lock()?;
-        Ok(match missing_project(&inner, path) {
-            Some(project) => PathCheck::NoProject(project),
-            None => PathCheck::Ok,
-        })
+        if let Some(project) = missing_project(&inner, path) {
+            return Ok(PathCheck::NoProject(project));
+        }
+        if inner.refused_adds.as_deref().is_some_and(|text| path.as_str().contains(text)) {
+            return Ok(PathCheck::Refused(format!("the test server refuses {path}")));
+        }
+        Ok(PathCheck::Ok)
     }
 
     fn version_of(&self, _item: &str, id: &str) -> Result<Version> {

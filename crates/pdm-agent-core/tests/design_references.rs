@@ -505,7 +505,9 @@ fn a_failed_add_after_linked_adds_names_them() {
     let mut ws = lab.ws();
     lab.write("Lib/bolt.lk", &lk(&[], &[], "bolt"));
     lab.write("Job/asm.lk", &lk(&["../Lib/bolt.lk"], &[], "asm"));
-    lab.server.refuse_adds_containing("asm");
+    // The server refuses the references after bolt is added. (A refused path is now refused
+    // before anything is added, so it would not reach the add of bolt.)
+    lab.server.refuse_references(true);
 
     let err = ws.add_noting(&p("Job/asm.lk")).err().unwrap();
     match &err {

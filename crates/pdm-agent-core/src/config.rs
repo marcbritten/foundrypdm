@@ -136,6 +136,10 @@ pub struct AgentConfig {
     /// the opt-in, and without the plugin the watch only finds no file. Off: the agent does not read the file.
     #[serde(default = "solidcraft_panel_by_default")]
     pub solidcraft_panel: bool,
+    /// The names that `pdm-agent import` skips, files and folders. `*` and `?` are wildcards, and
+    /// case is not counted.
+    #[serde(default = "import_skip_by_default")]
+    pub import_skip: Vec<String>,
 }
 
 /// The job kinds a CAM runner may claim.
@@ -210,6 +214,10 @@ fn solidcraft_panel_by_default() -> bool {
     true
 }
 
+fn import_skip_by_default() -> Vec<String> {
+    ["*.bak", "~$*", ".*", "Thumbs.db", "desktop.ini"].iter().map(|p| p.to_string()).collect()
+}
+
 impl Default for AgentConfig {
     /// The same as an empty configuration file: the lease watch is on.
     fn default() -> Self {
@@ -229,6 +237,7 @@ impl Default for AgentConfig {
             design_properties: true,
             design_references: true,
             solidcraft_panel: true,
+            import_skip: import_skip_by_default(),
         }
     }
 }
@@ -431,6 +440,7 @@ impl AgentConfig {
             design_properties: true,
             design_references: true,
             solidcraft_panel: true,
+            import_skip: import_skip_by_default(),
             connectors: vec![ConnectorConfig {
                 id: "solidcraft".into(),
                 kind: ConnectorKind::Solidcraft,
@@ -1040,6 +1050,15 @@ sha256_field = "sha256"
         assert!(AgentConfig::from_toml("").unwrap().design_properties);
         assert!(!AgentConfig::from_toml("design_properties = false").unwrap().design_properties);
         assert!(AgentConfig::from_toml("design_properties = \"no\"").is_err());
+    }
+
+    #[test]
+    fn the_import_skip_list_is_the_default_unless_the_configuration_sets_it() {
+        let default: Vec<String> = ["*.bak", "~$*", ".*", "Thumbs.db", "desktop.ini"].iter().map(|p| p.to_string()).collect();
+        assert_eq!(AgentConfig::default().import_skip, default);
+        assert_eq!(AgentConfig::default_config().import_skip, default);
+        assert_eq!(AgentConfig::from_toml("").unwrap().import_skip, default);
+        assert!(AgentConfig::from_toml("import_skip = []").unwrap().import_skip.is_empty());
     }
 
     #[test]

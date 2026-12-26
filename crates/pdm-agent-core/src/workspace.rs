@@ -34,7 +34,9 @@ use std::sync::Arc;
 
 mod design_links;
 mod design_props;
+mod import;
 pub use design_links::{LinkPlan, ReferenceNote};
+pub use import::{FileCheck, Plan, Skip, stops_run};
 pub use design_props::{KeyView, PropertiesView, PropertyNote};
 
 /// The folder under `.pdm-agent/` that keeps the changed files a discard moved aside.

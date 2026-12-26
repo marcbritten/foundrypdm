@@ -337,3 +337,40 @@ fn the_login_launcher_starts_the_agent_and_failures_reach_the_log() {
     assert!(!out.status.success());
     assert!(log(&bed).contains("the agent couldn't start: no local root"), "{}", log(&bed));
 }
+
+/// `pdm-agent import --dry-run` with no agent running: it plans each file against the development
+/// server, writes the report, exits with 0 when nothing is refused, and changes nothing.
+#[test]
+fn the_import_dry_run_plans_a_folder_without_the_agent() {
+    let bed = Bed { data: tempfile::tempdir().unwrap(), root: tempfile::tempdir().unwrap(), server: tempfile::tempdir().unwrap() };
+    {
+        let s = MemoryServer::open_dir(bed.server.path()).unwrap();
+        let who = Holder { user: "engineer".into(), host: "PC2".into() };
+        s.add(&ProjectPath::new("Project A/Plate.sc").unwrap(), b"plate v1", &who, &[]).unwrap();
+    }
+    std::fs::create_dir_all(bed.root.path().join("Project A")).unwrap();
+    std::fs::write(bed.root.path().join("Project A").join("Plate.sc"), b"plate v1").unwrap();
+    std::fs::write(bed.root.path().join("Project A").join("New.sc"), b"new part").unwrap();
+    std::fs::write(bed.root.path().join("Project A").join("Old.bak"), b"old").unwrap();
+    let report = bed.data.path().join("import.tsv");
+
+    let out = bed.pdm(&["import", "Project A", "--dry-run", "--report", report.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let shown = text(&out);
+    assert!(shown.contains("3 paths: 1 to add, 2 to skip, 0 refused."), "{shown}");
+    assert!(shown.contains(&format!("Report: {}", report.display())), "{shown}");
+
+    let rows = std::fs::read_to_string(&report).unwrap();
+    let mut lines = rows.lines();
+    assert_eq!(lines.next().unwrap(), "path\tresult\treason\titem\tpart_number\tversion\treferences\tunresolved\tseconds");
+    let body: Vec<&str> = lines.collect();
+    assert_eq!(body.len(), 3, "{rows}");
+    assert!(body.iter().any(|l| l.starts_with("Project A/New.sc\tadd\t")), "{rows}");
+    assert!(body.iter().any(|l| l.starts_with("Project A/Plate.sc\tskip\tin the PDM as version 1\t")), "{rows}");
+    assert!(body.iter().any(|l| l.starts_with("Project A/Old.bak\tskip\ton the skip list (*.bak)")), "{rows}");
+
+    // Nothing changed: the server has no item for the new file, and no record was kept here.
+    let s = MemoryServer::open_dir(bed.server.path()).unwrap();
+    assert!(s.find(&ProjectPath::new("Project A/New.sc").unwrap()).unwrap().is_none());
+    assert!(!bed.root.path().join(".pdm-agent").join("state.json").exists());
+}
