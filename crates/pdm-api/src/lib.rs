@@ -40,6 +40,7 @@ pub mod public_url;
 mod reading_font;
 mod release_approval;
 mod release_bom_check;
+mod release_drawing_pdf;
 mod revision_scheme;
 pub mod release_messages;
 mod releases;

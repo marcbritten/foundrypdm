@@ -31,6 +31,8 @@ Foundry PDM server. Dates are UTC.
   route: `GET /items/{id}/revisions/compare`.
   The Where used tab lists the released parents of an item, with the newer release of the item.
   `pdm-cli make-release-boms` makes the BOMs of the releases from before this change.
+- **Release PDFs at release, behind the setting `release_drawing_pdf`** (default off). With it on,
+  each release queues the `drawing.pdf` job in the release transaction.
 - **Release PDFs: one PDF for each drawing of a release** (issue #86). The `drawing.pdf` job
   makes a PDF of each drawing of a release with the SolidCraft CLI `drawing.export`. The release
   label, the release date, the approver and the drawing's author go in the title block of a copy
@@ -39,7 +41,6 @@ Foundry PDM server. Dates are UTC.
   capability `release_drawing_pdf` lists the feature. Migration 0074 adds `item_outputs.revision_id`
   and `item_outputs.drawing`. `PDM_DRAWING_PDF_TIMEOUT_SECS` sets the time limit of each CLI run
   (300 s by default).
->>>>>>> refs/remotes/pr/247
 - **Check-outs: ask the holder for a handoff, and send the events to chat or webhooks** (issue
   #189). A **Request handoff** button on an item another user holds asks that user to hand it
   over: the request shows on the item page for the holder (with an Answer box), the holder is

@@ -14321,9 +14321,15 @@ pub fn api_router() -> Router<AppState> {
                 .put(crate::release_approval::put_release_approval),
         )
         .route(
+<<<<<<< HEAD
             "/settings/release-bom",
             get(crate::release_bom_check::get_release_bom_check)
                 .put(crate::release_bom_check::put_release_bom_check),
+=======
+            "/settings/release-drawing-pdf",
+            get(crate::release_drawing_pdf::get_release_drawing_pdf)
+                .put(crate::release_drawing_pdf::put_release_drawing_pdf),
+>>>>>>> refs/remotes/pr/248
         )
         .route(
             "/settings/revision-scheme",

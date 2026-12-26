@@ -1235,6 +1235,9 @@ pub const RELEASE_BOM_CHECK_KEY: &str = "release_bom_check";
 /// The key in the organization's `settings` that holds the revision scheme.
 pub const REVISION_SCHEME_KEY: &str = "revision_scheme";
 
+/// The key in the organization's `settings` that turns on a `drawing.pdf` job for each release.
+pub const RELEASE_DRAWING_PDF_KEY: &str = "release_drawing_pdf";
+
 /// The org's revision settings (`settings->'revision_scheme'`); unset reads as the default
 /// (letters scheme, "P" preliminary prefix).
 pub async fn get_revision_settings(
@@ -8417,6 +8420,7 @@ async fn release_revision_in(
     // The release also pins the part's documents (issue #83): every document it owns or links,
     // at the head version each had at this moment. Later versions and moves never touch it.
     pin_release_documents(&mut *tx, org_id, revision.id, item_id).await?;
+<<<<<<< HEAD
     // The release also records its BOM (issue #220): each reference of the version, with the
     // child's release at this moment.
     let bom_recorded_at =
@@ -8433,6 +8437,20 @@ async fn release_revision_in(
         && let Some(message) = bom_release_refusal(&lines)
     {
         return Err(PdmError::conflict_because("bom_unreleased", message));
+=======
+    // With the setting on, the release queues its drawing PDFs. The job goes in the release
+    // transaction, so a crash after the commit cannot lose it, and a refused release queues none.
+    let drawing_pdf_on: bool = sqlx::query_scalar(
+        "SELECT COALESCE((settings->>$1)::bool, false) FROM organizations WHERE id = $2",
+    )
+    .bind(RELEASE_DRAWING_PDF_KEY)
+    .bind(org_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if drawing_pdf_on {
+        enqueue_release_drawings(&mut *tx, org_id, revision.id, false).await?;
+>>>>>>> refs/remotes/pr/248
     }
     Ok(revision)
 }
