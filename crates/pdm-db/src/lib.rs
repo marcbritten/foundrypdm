@@ -12620,14 +12620,14 @@ pub async fn release_bom(
     release_bom_in(&mut conn, org_id, revision_id).await
 }
 
-/// `release_bom` on the caller's connection, so a release can read its own lines inside its
-/// transaction.
-async fn release_bom_in(
+/// The header of a release, as a BOM read shows it. None when no release of the organization has
+/// the id.
+async fn release_header_in(
     conn: &mut sqlx::PgConnection,
     org_id: Uuid,
     revision_id: Uuid,
-) -> Result<Option<(BomHeader, Vec<pdm_core::BomLine>)>, PdmError> {
-    let header = sqlx::query_as::<_, BomHeader>(
+) -> Result<Option<BomHeader>, PdmError> {
+    sqlx::query_as::<_, BomHeader>(
         "SELECT fr.id AS revision_id, i.id AS item_id,
                 COALESCE(NULLIF(fr.snapshot->>'part_number', ''), i.part_number) AS part_number,
                 fr.label, fr.kind, fv.id AS version_id, fv.seq AS version, fr.released_at,
@@ -12641,8 +12641,17 @@ async fn release_bom_in(
     .bind(org_id)
     .fetch_optional(&mut *conn)
     .await
-    .map_err(PdmError::Db)?;
-    let Some(header) = header else {
+    .map_err(PdmError::Db)
+}
+
+/// `release_bom` on the caller's connection, so a release can read its own lines inside its
+/// transaction.
+async fn release_bom_in(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Option<(BomHeader, Vec<pdm_core::BomLine>)>, PdmError> {
+    let Some(header) = release_header_in(conn, org_id, revision_id).await? else {
         return Ok(None);
     };
     let lines = sqlx::query_as::<_, pdm_core::BomLine>(&bom_lines_sql(BOM_RELEASE_SOURCE))
@@ -12682,6 +12691,270 @@ pub async fn version_bom(
     let lines = sqlx::query_as::<_, pdm_core::BomLine>(&bom_lines_sql(&bom_version_source()))
         .bind(version_id)
         .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(Some((header, lines)))
+}
+
+/// The release of a child version as the BOM shows it at `at`: the production release if there is
+/// one, else the newest preliminary release. Only a release made at or before `at` counts.
+/// `version_expr` is the child version column, and `at_param` the time bind. Used below level 1.
+fn child_release_asof(version_expr: &str, at_param: &str) -> String {
+    format!(
+        "LEFT JOIN LATERAL (
+        SELECT fr.id, fr.label, fr.kind FROM file_revisions fr
+        WHERE fr.version_id = {version_expr} AND fr.released_at <= {at_param}
+        ORDER BY (fr.kind = 'production') DESC, fr.released_at DESC
+        LIMIT 1
+    ) rel ON TRUE"
+    )
+}
+
+/// The lines of the BOM of a version, with each child release as it stood at the time bind `$2`.
+/// Its columns match `BOM_RELEASE_SOURCE`. Binds the version id and the time.
+fn bom_version_asof_source() -> String {
+    let lateral = child_release_asof("r.to_version_id", "$2");
+    format!("SELECT ci.id AS child_item_id, r.to_version_id AS child_version_id,
+        cv.seq AS child_seq, NULL::text AS name, r.kind, r.occurrences, ci.part_number,
+        ci.description, rel.id AS release_id, rel.label AS release_label, rel.kind AS release_kind
+    FROM version_references r
+    JOIN file_versions cv ON cv.id = r.to_version_id
+    JOIN files cf ON cf.id = cv.file_id
+    JOIN items ci ON ci.id = cf.item_id
+    {lateral}
+    WHERE r.from_version_id = $1
+    UNION ALL
+    SELECT NULL::uuid, NULL::uuid, NULL::integer, u.name, u.kind, u.occurrences, ''::text,
+        ''::text, NULL::uuid, NULL::text, NULL::text
+    FROM version_unresolved_references u WHERE u.from_version_id = $1")
+}
+
+/// The lines of a flat list, with each child release as it stood at the time bind `$7`. The
+/// resolved entries come from the arrays `$1` (versions), `$2` (kinds) and `$3` (occurrences). The
+/// name entries come from `$4` (names), `$5` (kinds) and `$6` (occurrences). Its columns match
+/// `BOM_RELEASE_SOURCE`.
+fn bom_flat_source() -> String {
+    let lateral = child_release_asof("k.child_version_id", "$7");
+    format!("SELECT ci.id AS child_item_id, k.child_version_id, cv.seq AS child_seq,
+        NULL::text AS name, k.kind, k.occurrences, ci.part_number, ci.description,
+        rel.id AS release_id, rel.label AS release_label, rel.kind AS release_kind
+    FROM unnest($1::uuid[], $2::text[], $3::integer[]) AS k(child_version_id, kind, occurrences)
+    JOIN file_versions cv ON cv.id = k.child_version_id
+    JOIN files cf ON cf.id = cv.file_id
+    JOIN items ci ON ci.id = cf.item_id
+    {lateral}
+    UNION ALL
+    SELECT NULL::uuid, NULL::uuid, NULL::integer, n.name, n.kind, n.occurrences, ''::text,
+        ''::text, NULL::uuid, NULL::text, NULL::text
+    FROM unnest($4::text[], $5::text[], $6::integer[]) AS n(name, kind, occurrences)")
+}
+
+/// The edges of the versions in `versions`: their resolved references and their name references.
+/// The name edges have no child ids.
+async fn bom_edges_from(
+    pool: &PgPool,
+    versions: &[Uuid],
+) -> Result<Vec<pdm_core::BomEdge>, PdmError> {
+    sqlx::query_as::<_, pdm_core::BomEdge>(
+        "SELECT r.from_version_id AS \"from\", ci.id AS child_item_id,
+                r.to_version_id AS child_version_id, NULL::text AS name, r.kind, r.occurrences
+         FROM version_references r
+         JOIN file_versions cv ON cv.id = r.to_version_id
+         JOIN files cf ON cf.id = cv.file_id
+         JOIN items ci ON ci.id = cf.item_id
+         WHERE r.from_version_id = ANY($1)
+         UNION ALL
+         SELECT u.from_version_id, NULL::uuid, NULL::uuid, u.name, u.kind, u.occurrences
+         FROM version_unresolved_references u WHERE u.from_version_id = ANY($1)",
+    )
+    .bind(versions)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The edges of a BOM walk from `root`, one query for each level. `levels[0]` holds the edges of
+/// `root`, and `levels[n]` the edges of the versions that level `n` reaches. Only `model` and
+/// `assembly` edges lead to the next level. The walk stops at the first level with no edges. A
+/// level beyond the most that a walk follows, with edges, gives `TooDeep`.
+pub async fn bom_levels(
+    pool: &PgPool,
+    root: Uuid,
+) -> Result<Result<Vec<Vec<pdm_core::BomEdge>>, pdm_core::BomWalkError>, PdmError> {
+    let mut levels: Vec<Vec<pdm_core::BomEdge>> = Vec::new();
+    let mut frontier = vec![root];
+    while !frontier.is_empty() {
+        let edges = bom_edges_from(pool, &frontier).await?;
+        if edges.is_empty() {
+            break;
+        }
+        if levels.len() == pdm_core::MAX_BOM_LEVELS {
+            return Ok(Err(pdm_core::BomWalkError::TooDeep));
+        }
+        let mut next: Vec<Uuid> = edges
+            .iter()
+            .filter(|e| e.kind == "model" || e.kind == "assembly")
+            .filter_map(|e| e.child_version_id)
+            .collect();
+        next.sort_unstable();
+        next.dedup();
+        levels.push(edges);
+        frontier = next;
+    }
+    Ok(Ok(levels))
+}
+
+/// The part number of a version, for the parent column of a CSV. None when the version is not of
+/// the organization.
+pub async fn version_part_number(
+    pool: &PgPool,
+    org_id: Uuid,
+    version_id: Uuid,
+) -> Result<Option<String>, PdmError> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT i.part_number FROM file_versions fv
+           JOIN files f ON f.id = fv.file_id
+           JOIN items i ON i.id = f.item_id
+          WHERE fv.id = $1 AND i.org_id = $2",
+    )
+    .bind(version_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The flat BOM of a release: its header, and its flat list as lines with `quantity` and `level`.
+/// The walk from the release's version is refused with a `BomWalkError` when it is too deep, too
+/// large or overflows. The child releases are as they stood at the release. None when no release
+/// of the organization has the id.
+pub async fn release_bom_flat(
+    pool: &PgPool,
+    org_id: Uuid,
+    revision_id: Uuid,
+) -> Result<
+    Option<(BomHeader, Result<Vec<pdm_core::BomLine>, pdm_core::BomWalkError>)>,
+    PdmError,
+> {
+    let header = {
+        let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
+        release_header_in(&mut conn, org_id, revision_id).await?
+    };
+    let Some(header) = header else {
+        return Ok(None);
+    };
+    let at = header
+        .released_at
+        .ok_or_else(|| PdmError::Internal("the release has no time".into()))?;
+    let levels = match bom_levels(pool, header.version_id).await? {
+        Ok(levels) => levels,
+        Err(error) => return Ok(Some((header, Err(error)))),
+    };
+    let flat = match pdm_core::bom_flatten(header.version_id, &levels) {
+        Ok(flat) => flat,
+        Err(error) => return Ok(Some((header, Err(error)))),
+    };
+    if flat.is_empty() {
+        return Ok(Some((header, Ok(Vec::new()))));
+    }
+    // The kind of each entry is the kind of its edge at the smallest level. Ties take the smaller
+    // kind, so the answer does not depend on the order of the rows.
+    type Key = (Option<Uuid>, Option<String>);
+    let mut kinds: std::collections::HashMap<Key, (usize, String)> =
+        std::collections::HashMap::new();
+    for (index, edges) in levels.iter().enumerate() {
+        for edge in edges {
+            if edge.kind != "model" && edge.kind != "assembly" {
+                continue;
+            }
+            let key: Key = (edge.child_version_id, edge.name.clone());
+            let candidate = (index + 1, edge.kind.clone());
+            kinds
+                .entry(key)
+                .and_modify(|current| {
+                    if candidate < *current {
+                        *current = candidate.clone();
+                    }
+                })
+                .or_insert(candidate);
+        }
+    }
+    let mut versions = Vec::new();
+    let mut version_kinds = Vec::new();
+    let mut version_occurrences = Vec::new();
+    let mut names = Vec::new();
+    let mut name_kinds = Vec::new();
+    let mut name_occurrences = Vec::new();
+    let mut index_of: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
+    for (index, entry) in flat.iter().enumerate() {
+        let key: Key = (entry.child_version_id, entry.name.clone());
+        let kind = kinds.get(&key).map(|(_, kind)| kind.clone()).unwrap_or_default();
+        // A quantity that does not fit an i32 shows as 0 in `occurrences`. `quantity` has the sum.
+        let occurrences = i32::try_from(entry.quantity).unwrap_or(0);
+        match &entry.name {
+            Some(name) => {
+                names.push(name.clone());
+                name_kinds.push(kind);
+                name_occurrences.push(occurrences);
+            }
+            None => {
+                versions.push(entry.child_version_id.unwrap_or_default());
+                version_kinds.push(kind);
+                version_occurrences.push(occurrences);
+            }
+        }
+        index_of.insert(key, index);
+    }
+    let lines = sqlx::query_as::<_, pdm_core::BomLine>(&bom_lines_sql(&bom_flat_source()))
+        .bind(&versions)
+        .bind(&version_kinds)
+        .bind(&version_occurrences)
+        .bind(&names)
+        .bind(&name_kinds)
+        .bind(&name_occurrences)
+        .bind(at)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    let mut placed: Vec<(usize, pdm_core::BomLine)> = Vec::with_capacity(lines.len());
+    for mut line in lines {
+        let key: Key = (line.child_version_id, line.name.clone());
+        if let Some(&index) = index_of.get(&key) {
+            let entry = &flat[index];
+            line.quantity = Some(entry.quantity);
+            line.level = Some(i32::try_from(entry.level).unwrap_or(i32::MAX));
+            placed.push((index, line));
+        }
+    }
+    placed.sort_by_key(|(index, _)| *index);
+    let lines = placed.into_iter().map(|(_, line)| line).collect();
+    Ok(Some((header, Ok(lines))))
+}
+
+/// The lines of one version under a release. They are the BOM lines of `parent_version_id`, with
+/// each child release as it stood at the release, and today's part numbers. None when the release
+/// is not of the organization, or `parent_version_id` is not a version of the organization.
+pub async fn release_bom_below(
+    pool: &PgPool,
+    org_id: Uuid,
+    revision_id: Uuid,
+    parent_version_id: Uuid,
+) -> Result<Option<(BomHeader, Vec<pdm_core::BomLine>)>, PdmError> {
+    let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
+    let Some(header) = release_header_in(&mut conn, org_id, revision_id).await? else {
+        return Ok(None);
+    };
+    let owned = version_part_number(pool, org_id, parent_version_id).await?;
+    if owned.is_none() {
+        return Ok(None);
+    }
+    let at = header
+        .released_at
+        .ok_or_else(|| PdmError::Internal("the release has no time".into()))?;
+    let lines = sqlx::query_as::<_, pdm_core::BomLine>(&bom_lines_sql(&bom_version_asof_source()))
+        .bind(parent_version_id)
+        .bind(at)
+        .fetch_all(&mut *conn)
         .await
         .map_err(PdmError::Db)?;
     Ok(Some((header, lines)))
@@ -12746,6 +13019,8 @@ mod bom_release_refusal_tests {
             has_children: false,
             references_reported: Some(true),
             obsolete: false,
+            quantity: None,
+            level: None,
         }
     }
 
@@ -12767,6 +13042,8 @@ mod bom_release_refusal_tests {
             has_children: false,
             references_reported: None,
             obsolete: false,
+            quantity: None,
+            level: None,
         }
     }
 

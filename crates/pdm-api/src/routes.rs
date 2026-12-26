@@ -517,6 +517,7 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "references_reported",
         "release_bom",
         "release_bom_check",
+        "release_bom_flat",
         "release_messages",
         "restore_as_of_date",
         "unresolved_references",
@@ -14782,6 +14783,13 @@ mod tests {
     fn capability_features_lists_release_bom_check() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"release_bom_check"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_release_bom_flat() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"release_bom_flat"));
         }
     }
 

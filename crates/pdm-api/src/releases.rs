@@ -21,6 +21,7 @@ use crate::error::AppError;
 use crate::routes::{require_admin, require_org};
 use crate::state::AppState;
 use axum::extract::{Extension, Path, Query, State};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -161,25 +162,187 @@ pub fn bom_page(lines: Vec<pdm_core::BomLine>, offset: i64, limit: i64) -> BomPa
     BomPage { counts, warnings, lines, total }
 }
 
-/// GET /releases/{revision_id}/bom?offset=&limit=: the BOM that the release wrote, with one line for
-/// each reference of its version, with the child's release at the release. `bom` is null for a
-/// release with no BOM recorded. 404 for an unknown release and for another organization's.
+/// The query of a release BOM read. `view` is `level` (the default) or `flat`. `parent` is a
+/// version id, for `view=level` only. `format` is `json` (the default) or `csv`.
+#[derive(Deserialize)]
+pub struct ReleaseBomQuery {
+    pub offset: Option<i64>,
+    pub limit: Option<i64>,
+    pub view: Option<String>,
+    pub parent: Option<Uuid>,
+    pub format: Option<String>,
+}
+
+/// The header row of the CSV of a release BOM.
+const BOM_CSV_HEADER: [&str; 12] = [
+    "level",
+    "parent_part_number",
+    "part_number",
+    "description",
+    "release_label",
+    "release_kind",
+    "version",
+    "kind",
+    "quantity",
+    "item_id",
+    "version_id",
+    "name",
+];
+
+/// The file name of the CSV of a release BOM, as `<part number>-<label>-bom.csv`. The flat view
+/// puts `flat-` before `bom`. Each character that is not an ASCII letter, a digit, `.`, `_` or `-`
+/// becomes `_`.
+fn bom_csv_name(part_number: &str, label: &str, flat: bool) -> String {
+    let kind = if flat { "flat-bom" } else { "bom" };
+    format!("{part_number}-{label}-{kind}.csv")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// The CSV of the lines of a release BOM: the header row, then one row for each line. In the level
+/// view, `level` and `parent_part_number` are the same on every row, and the quantity is the
+/// occurrences. In the flat view each row has its own level and the quantity of the flat list, and
+/// the parent column is empty. Every cell goes through `csv_cell`.
+fn bom_csv(
+    lines: &[pdm_core::BomLine],
+    parent_part_number: &str,
+    level: &str,
+    flat: bool,
+) -> String {
+    let header: Vec<String> = BOM_CSV_HEADER.iter().map(|h| h.to_string()).collect();
+    let mut out = pdm_core::csv_row(&header);
+    for line in lines {
+        let (level_cell, parent_cell, quantity) = if flat {
+            (
+                line.level.map(|l| l.to_string()).unwrap_or_default(),
+                String::new(),
+                line.quantity.map(|q| q.to_string()).unwrap_or_default(),
+            )
+        } else {
+            (
+                level.to_string(),
+                parent_part_number.to_string(),
+                line.occurrences.to_string(),
+            )
+        };
+        let cells = [
+            level_cell,
+            parent_cell,
+            line.part_number.clone(),
+            line.description.clone(),
+            line.release_label.clone().unwrap_or_default(),
+            line.release_kind.clone().unwrap_or_default(),
+            line.version.map(|v| v.to_string()).unwrap_or_default(),
+            line.kind.clone(),
+            quantity,
+            line.child_item_id.map(|id| id.to_string()).unwrap_or_default(),
+            line.child_version_id.map(|id| id.to_string()).unwrap_or_default(),
+            line.name.clone().unwrap_or_default(),
+        ];
+        let escaped: Vec<String> = cells.iter().map(|c| pdm_core::csv_cell(c)).collect();
+        out.push_str(&pdm_core::csv_row(&escaped));
+    }
+    out
+}
+
+/// GET /releases/{revision_id}/bom: the BOM that the release wrote, with one line for each
+/// reference of its version, and each name that the PDM does not hold. `view=level` (the default)
+/// gives those lines, and `parent=<version id>` gives the lines under that version, with the child
+/// releases as they stood at the release. `view=flat` gives the flat list with a quantity and a
+/// level for each line. `format=csv` gives all lines of the view as CSV, without paging. `bom` is
+/// null for a release with no BOM recorded. 400 for a bad query or a flat list that is refused, and
+/// 404 for an unknown release, an unknown parent and those of another organization.
 pub async fn get_release_bom(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
     Path(revision_id): Path<Uuid>,
-    Query(query): Query<BomPageQuery>,
-) -> Result<Json<Value>, AppError> {
+    Query(query): Query<ReleaseBomQuery>,
+) -> Result<Response, AppError> {
     let org = require_org(&authed);
-    let (offset, limit) = bom_paging(&query)?;
-    let (header, lines) = pdm_db::release_bom(&state.pool, org, revision_id)
-        .await?
-        .ok_or_else(|| AppError(PdmError::NotFound(format!("release {revision_id}"))))?;
+    let (offset, limit) = bom_paging(&BomPageQuery {
+        offset: query.offset,
+        limit: query.limit,
+    })?;
+    let flat = match query.view.as_deref() {
+        None | Some("level") => false,
+        Some("flat") => true,
+        Some(_) => {
+            return Err(AppError(PdmError::BadRequest(
+                "view must be level or flat".into(),
+            )));
+        }
+    };
+    let csv = match query.format.as_deref() {
+        None | Some("json") => false,
+        Some("csv") => true,
+        Some(_) => {
+            return Err(AppError(PdmError::BadRequest(
+                "format must be json or csv".into(),
+            )));
+        }
+    };
+    if flat && query.parent.is_some() {
+        return Err(AppError(PdmError::BadRequest(
+            "parent works with view=level only".into(),
+        )));
+    }
+    let (header, lines) = if flat {
+        let (header, result) = pdm_db::release_bom_flat(&state.pool, org, revision_id)
+            .await?
+            .ok_or_else(|| AppError(PdmError::NotFound(format!("release {revision_id}"))))?;
+        match result {
+            Ok(lines) => (header, lines),
+            Err(error) => {
+                return Err(AppError(PdmError::BadRequestBecause {
+                    reason: error.reason(),
+                    message: error.message(),
+                }));
+            }
+        }
+    } else if let Some(parent) = query.parent {
+        pdm_db::release_bom_below(&state.pool, org, revision_id, parent)
+            .await?
+            .ok_or_else(|| {
+                AppError(PdmError::NotFound(format!(
+                    "release {revision_id} or version {parent}"
+                )))
+            })?
+    } else {
+        pdm_db::release_bom(&state.pool, org, revision_id)
+            .await?
+            .ok_or_else(|| AppError(PdmError::NotFound(format!("release {revision_id}"))))?
+    };
+    if csv {
+        let parent_part_number = match query.parent {
+            Some(parent) if !flat => pdm_db::version_part_number(&state.pool, org, parent)
+                .await?
+                .unwrap_or_default(),
+            _ => header.part_number.clone(),
+        };
+        let level = if query.parent.is_some() && !flat { "2" } else { "1" };
+        let body = bom_csv(&lines, &parent_part_number, level, flat);
+        let label = header.label.clone().unwrap_or_default();
+        let name = bom_csv_name(&header.part_number, &label, flat);
+        let response = axum::http::Response::builder()
+            .status(200)
+            .header("content-type", "text/csv; charset=utf-8")
+            .header("content-disposition", format!("attachment; filename=\"{name}\""))
+            .body(axum::body::Body::from(body))
+            .map_err(|e| AppError(PdmError::Internal(e.to_string())))?;
+        return Ok(response);
+    }
     let bom = header
         .bom_recorded_at
         .map(|at| json!({ "recorded_at": at, "source": header.bom_source }));
     let page = bom_page(lines, offset, limit);
-    Ok(Json(json!({
+    let mut answer = json!({
         "release": header,
         "bom": bom,
         "counts": page.counts,
@@ -188,7 +351,11 @@ pub async fn get_release_bom(
         "total": page.total,
         "offset": offset,
         "limit": limit,
-    })))
+    });
+    if let (Some(parent), false) = (query.parent, flat) {
+        answer["parent"] = json!(parent);
+    }
+    Ok(Json(answer).into_response())
 }
 
 // ── Service accounts ───────────────────────────────────────────────────────
