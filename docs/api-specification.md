@@ -19,7 +19,7 @@ Base URL in the dev image: `http://<host>:8080`.
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
   that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
   `events_stream`, `item_impact`, `item_paths`, `item_relink`, `laser_nests`, `lease_holders`,
-  `nc_programs`, `part_documents`, `preliminary_release`, `preview_model`, `release_messages`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list. `tools` maps each bundled tool's API name (`cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`) to `{ enabled, installed }`: the Install switch from Settings › System and whether its files are on this host.
+  `nc_programs`, `part_documents`, `preliminary_release`, `preview_model`, `references_reported`, `release_messages`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list. `tools` maps each bundled tool's API name (`cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`) to `{ enabled, installed }`: the Install switch from Settings › System and whether its files are on this host.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org, password_min_length }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -578,6 +578,8 @@ The audit rows keep the endpoint URL without its query and fragment, because eve
   no live lease the answer is 409 `not_checked_out` (message "no active checkout"). A stale `base_version` gives
   409 `stale_base`. `keep_lease: true` keeps the lease, renewed, with the new version as its base, and `lock`
   is that lease. Otherwise `lock` is null and the lease ends. The audit row `item.checkin` has `kept_lease`.
+  The version records `references_reported`: `true` if the body has `references` or `unresolved_references`,
+  also as an empty list, else `false`. A client that read a design and found no links sends `references: []`.
   The new version stores `workstation`. An outside account gets the version without `workstation`.
   Verifies the blob SHA. `new_version` (default `false`)
   controls versioning: a plain save is a new **revision** of the current version (V1 - R2), while
@@ -590,6 +592,8 @@ The audit rows keep the endpoint URL without its query and fragment, because eve
   computer that checked it in. It is null for an older version and for a check-in with no `workstation`.
   Each version also has `reference_items`, the number of distinct items that it uses, and
   `unresolved_references`, the number of files that it uses and the PDM does not hold.
+  `references_reported` is `true` when the client reported the version's references, `false` when it did not,
+  and null for a version made before the server recorded it.
   A version has `measurements`, the `design.analyze` result, when the worker stored one. It is absent before
   that and for a file that the worker does not measure. `GET /items/{id}` (`head_version` and `versions`) and
   `GET /versions/{id}` give the same field.
