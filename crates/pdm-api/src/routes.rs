@@ -6728,14 +6728,16 @@ pub async fn release(
     .await?;
 
     // The BOM that the release wrote (issue #220): its counts and warnings over all its lines.
-    let (_, bom_lines) = pdm_db::release_bom(&state.pool, org, revision.id)
+    // The release is stored, so a delete of the item before this read gives null, not a 404.
+    let bom = pdm_db::release_bom(&state.pool, org, revision.id)
         .await?
-        .ok_or_else(|| AppError(PdmError::NotFound(format!("release {}", revision.id))))?;
-    let bom = serde_json::json!({
-        "lines": bom_lines.len(),
-        "counts": pdm_core::bom_counts(&bom_lines),
-        "warnings": pdm_core::bom_warnings(&bom_lines),
-    });
+        .map(|(_, lines)| {
+            serde_json::json!({
+                "lines": lines.len(),
+                "counts": pdm_core::bom_counts(&lines),
+                "warnings": pdm_core::bom_warnings(&lines),
+            })
+        });
     Ok(serde_json::json!({ "revision": revision, "bom": bom }).into())
 }
 
