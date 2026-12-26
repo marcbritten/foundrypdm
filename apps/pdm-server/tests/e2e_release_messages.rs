@@ -529,6 +529,10 @@ async fn e2e_messages_for_release_supersede_and_obsolete() {
         direct,
         "the message holds the feed entry of R1"
     );
+    assert!(
+        data(&msgs[0])["release"]["bom"].is_object(),
+        "the release entry in the message has the bom key"
+    );
 
     // R2 supersedes R1: a published message of R2, and a superseded message of R1.
     new_version(&c, &admin, &item).await;
