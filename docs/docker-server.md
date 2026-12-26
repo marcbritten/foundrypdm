@@ -89,6 +89,7 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 | `PDM_DUTCHMAN_UPDATE_HOURS` | `1` | Hours between Dutchman release checks |
 | `PDM_DUTCHMAN_CHANNEL` | — | Host-level channel override for the update loop (`latest`, `nightly`, or a tag); the server's System › Dutchman channel (set by a host admin) otherwise wins |
 | `PDM_DUTCHMAN_TIMEOUT_SECS` | `1800` | Wall-clock limit for one Dutchman conversion (the org can override it) |
+| `PDM_DRAWING_PDF_TIMEOUT_SECS` | `300` | Wall-clock limit for one SolidCraft CLI run of the `drawing.pdf` job (two runs for each drawing of a release) |
 | `PDM_CLI_UPDATE` | `1` | Auto-update the bundled SolidCraft CLI (boot + every 6 h); `0` opts out |
 | `PDM_CLI_UPDATE_HOURS` | `6` | Hours between SolidCraft CLI release checks |
 | `PDM_WEB_UPDATE` | `1` | Auto-update the bundled SolidCraft web editor (boot + every 6 h); `0` opts out |
