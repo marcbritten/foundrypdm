@@ -4728,10 +4728,14 @@ pub async fn delete_item(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Item, 
 }
 
 /// Is `err` the refusal to delete a version that another version uses? The check is deferred, so
-/// it can fail at commit, and the constraint name tells it apart from the other foreign keys.
+/// it can fail at commit, and the constraint name tells it apart from the other foreign keys. A
+/// release's BOM line (issue #220) pins the version that the released version uses, so its key
+/// gives the same refusal. Which of the two keys fails first is not fixed.
 fn is_version_reference_violation(err: &sqlx::Error) -> bool {
-    err.as_database_error().and_then(|db| db.constraint())
-        == Some("version_references_to_version_id_fkey")
+    matches!(
+        err.as_database_error().and_then(|db| db.constraint()),
+        Some("version_references_to_version_id_fkey" | "release_bom_lines_child_version_id_fkey")
+    )
 }
 
 /// Is `err` the refusal to delete a version that a release pinned (issue #83)? Like the version
@@ -8332,10 +8336,10 @@ async fn release_revision_in(
          VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp(),
                  COALESCE($8::jsonb, {}), $9)
          RETURNING id, item_id, label, version_id, released_by, released_at, release_note, scheme,
-                   snapshot, kind, approval_request_id",
+                   snapshot, kind, approval_request_id, bom_recorded_at, bom_source",
         item_snapshot_sql("$1")
     );
-    let revision = sqlx::query_as::<_, FileRevision>(&insert_sql)
+    let mut revision = sqlx::query_as::<_, FileRevision>(&insert_sql)
         .bind(item_id)
         .bind(&label)
         .bind(version_id)
@@ -8368,6 +8372,11 @@ async fn release_revision_in(
     // The release also pins the part's documents (issue #83): every document it owns or links,
     // at the head version each had at this moment. Later versions and moves never touch it.
     pin_release_documents(&mut *tx, org_id, revision.id, item_id).await?;
+    // The release also records its BOM (issue #220): each reference of the version, with the
+    // child's release at this moment.
+    let bom_recorded_at = record_release_bom(&mut *tx, org_id, revision.id, version_id).await?;
+    revision.bom_recorded_at = Some(bom_recorded_at);
+    revision.bom_source = Some("release".into());
     Ok(revision)
 }
 
@@ -8505,7 +8514,7 @@ pub async fn released_version_id(
 pub async fn list_revisions(pool: &PgPool, item_id: Uuid) -> Result<Vec<FileRevision>, PdmError> {
     sqlx::query_as::<_, FileRevision>(
         "SELECT id, item_id, label, version_id, released_by, released_at, release_note, scheme,
-                snapshot, kind, approval_request_id
+                snapshot, kind, approval_request_id, bom_recorded_at, bom_source
              FROM file_revisions WHERE item_id = $1
              ORDER BY released_at, length(label), label",
     )
@@ -12357,6 +12366,208 @@ async fn pin_release_documents(
         .map_err(PdmError::Db)?;
     }
     Ok(())
+}
+
+/// The release of a child version as the BOM shows it: the production release if there is one,
+/// else the newest preliminary release. Used for `r.to_version_id` in the BOM queries.
+const CHILD_RELEASE_LATERAL: &str = "LEFT JOIN LATERAL (
+        SELECT fr.id, fr.label, fr.kind FROM file_revisions fr
+        WHERE fr.version_id = r.to_version_id
+        ORDER BY (fr.kind = 'production') DESC, fr.released_at DESC
+        LIMIT 1
+    ) rel ON TRUE";
+
+/// Records the BOM of a release (issue #220) inside the caller's transaction. It writes one line
+/// for each reference of the version, with the child's release at this moment. It also writes one
+/// line for each name that the PDM does not hold. Then it marks the release with the time. The
+/// release transaction calls it, so the release and its BOM commit together. Returns that time.
+async fn record_release_bom(
+    tx: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    revision_id: Uuid,
+    version_id: Uuid,
+) -> Result<DateTime<Utc>, PdmError> {
+    let resolved = format!(
+        "INSERT INTO release_bom_lines (org_id, revision_id, child_item_id, child_version_id, child_seq,
+                                        kind, occurrences, part_number, description,
+                                        child_revision_id, child_revision_label, child_revision_kind)
+         SELECT $1, $2, cf.item_id, r.to_version_id, cv.seq, r.kind, r.occurrences, ci.part_number,
+                ci.description, rel.id, rel.label, rel.kind
+         FROM version_references r
+         JOIN file_versions cv ON cv.id = r.to_version_id
+         JOIN files cf ON cf.id = cv.file_id
+         JOIN items ci ON ci.id = cf.item_id
+         {CHILD_RELEASE_LATERAL}
+         WHERE r.from_version_id = $3"
+    );
+    sqlx::query(&resolved)
+        .bind(org_id)
+        .bind(revision_id)
+        .bind(version_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    sqlx::query(
+        "INSERT INTO release_bom_lines (org_id, revision_id, name, kind, occurrences)
+         SELECT $1, $2, u.name, u.kind, u.occurrences FROM version_unresolved_references u
+         WHERE u.from_version_id = $3",
+    )
+    .bind(org_id)
+    .bind(revision_id)
+    .bind(version_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let recorded: DateTime<Utc> = sqlx::query_scalar(
+        "UPDATE file_revisions SET bom_recorded_at = clock_timestamp(), bom_source = 'release'
+         WHERE id = $1 RETURNING bom_recorded_at",
+    )
+    .bind(revision_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(recorded)
+}
+
+/// The header of a BOM read. For a release, `revision_id`, `label`, `kind`, `released_at` and the
+/// `bom_*` fields are set, and `part_number` is the snapshot's. For a version, they are None.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct BomHeader {
+    pub revision_id: Option<Uuid>,
+    pub item_id: Uuid,
+    pub part_number: String,
+    pub label: Option<String>,
+    pub kind: Option<String>,
+    pub version_id: Uuid,
+    pub version: i32,
+    pub released_at: Option<DateTime<Utc>>,
+    pub bom_recorded_at: Option<DateTime<Utc>>,
+    pub bom_source: Option<String>,
+    pub references_reported: Option<bool>,
+}
+
+/// The lines of a release BOM, as stored. Its columns match `bom_version_source`. Binds the
+/// revision id and the organization id.
+const BOM_RELEASE_SOURCE: &str = "SELECT child_item_id, child_version_id, child_seq, name, kind,
+        occurrences, part_number, description, child_revision_id AS release_id,
+        child_revision_label AS release_label, child_revision_kind AS release_kind
+    FROM release_bom_lines WHERE revision_id = $1 AND org_id = $2";
+
+/// The lines of the BOM of a version now, from its references. Its columns match
+/// `BOM_RELEASE_SOURCE`. Binds the version id.
+fn bom_version_source() -> String {
+    format!("SELECT ci.id AS child_item_id, r.to_version_id AS child_version_id,
+        cv.seq AS child_seq, NULL::text AS name, r.kind, r.occurrences, ci.part_number,
+        ci.description, rel.id AS release_id, rel.label AS release_label, rel.kind AS release_kind
+    FROM version_references r
+    JOIN file_versions cv ON cv.id = r.to_version_id
+    JOIN files cf ON cf.id = cv.file_id
+    JOIN items ci ON ci.id = cf.item_id
+    {CHILD_RELEASE_LATERAL}
+    WHERE r.from_version_id = $1
+    UNION ALL
+    SELECT NULL::uuid, NULL::uuid, NULL::integer, u.name, u.kind, u.occurrences, ''::text,
+        ''::text, NULL::uuid, NULL::text, NULL::text
+    FROM version_unresolved_references u WHERE u.from_version_id = $1")
+}
+
+/// The BOM line query over one of the sources above. It adds the computed fields: the newer
+/// production release of the child, `has_children`, `references_reported` and `obsolete`. The
+/// order is the resolved model and assembly lines, the drawings, then the names. Each group is
+/// by part number or name, then by version.
+fn bom_lines_sql(source: &str) -> String {
+    format!(
+        "SELECT s.child_item_id, s.child_version_id, s.child_seq AS version, s.name, s.kind,
+                s.occurrences, s.part_number, s.description, s.release_id, s.release_label,
+                s.release_kind, newer.label AS newer_release_label,
+                newer.seq AS newer_release_version,
+                (EXISTS (SELECT 1 FROM version_references x
+                          WHERE x.from_version_id = s.child_version_id)
+                 OR EXISTS (SELECT 1 FROM version_unresolved_references y
+                             WHERE y.from_version_id = s.child_version_id)) AS has_children,
+                cv.references_reported,
+                COALESCE(i.lifecycle_state = 'obsolete', FALSE) AS obsolete
+         FROM ({source}) s
+         LEFT JOIN file_versions cv ON cv.id = s.child_version_id
+         LEFT JOIN items i ON i.id = s.child_item_id
+         LEFT JOIN LATERAL (
+             SELECT nr.label, nv.seq FROM file_revisions nr
+             JOIN file_versions nv ON nv.id = nr.version_id
+             WHERE nr.item_id = s.child_item_id AND nr.kind = 'production'
+               AND nv.seq > s.child_seq
+             ORDER BY nv.seq DESC
+             LIMIT 1
+         ) newer ON TRUE
+         ORDER BY (s.name IS NOT NULL), (s.name IS NULL AND s.kind = 'drawing'), s.part_number, s.name,
+                  s.child_seq"
+    )
+}
+
+/// The BOM of a release: its header and its lines, with the computed fields as they are now.
+/// None when no release of the organization has the id. The lines are not paged.
+pub async fn release_bom(
+    pool: &PgPool,
+    org_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Option<(BomHeader, Vec<pdm_core::BomLine>)>, PdmError> {
+    let header = sqlx::query_as::<_, BomHeader>(
+        "SELECT fr.id AS revision_id, i.id AS item_id,
+                COALESCE(NULLIF(fr.snapshot->>'part_number', ''), i.part_number) AS part_number,
+                fr.label, fr.kind, fv.id AS version_id, fv.seq AS version, fr.released_at,
+                fr.bom_recorded_at, fr.bom_source, fv.references_reported
+         FROM file_revisions fr
+         JOIN items i ON i.id = fr.item_id
+         JOIN file_versions fv ON fv.id = fr.version_id
+         WHERE fr.id = $1 AND i.org_id = $2",
+    )
+    .bind(revision_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let Some(header) = header else {
+        return Ok(None);
+    };
+    let lines = sqlx::query_as::<_, pdm_core::BomLine>(&bom_lines_sql(BOM_RELEASE_SOURCE))
+        .bind(revision_id)
+        .bind(org_id)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(Some((header, lines)))
+}
+
+/// The BOM of a version now: the same lines, computed from the version's references and the
+/// current release of each child. None when the version is not of the organization.
+pub async fn version_bom(
+    pool: &PgPool,
+    org_id: Uuid,
+    version_id: Uuid,
+) -> Result<Option<(BomHeader, Vec<pdm_core::BomLine>)>, PdmError> {
+    let header = sqlx::query_as::<_, BomHeader>(
+        "SELECT NULL::uuid AS revision_id, i.id AS item_id, i.part_number,
+                NULL::text AS label, NULL::text AS kind, fv.id AS version_id, fv.seq AS version,
+                NULL::timestamptz AS released_at, NULL::timestamptz AS bom_recorded_at,
+                NULL::text AS bom_source, fv.references_reported
+         FROM file_versions fv
+         JOIN files f ON f.id = fv.file_id
+         JOIN items i ON i.id = f.item_id
+         WHERE fv.id = $1 AND i.org_id = $2",
+    )
+    .bind(version_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    let Some(header) = header else {
+        return Ok(None);
+    };
+    let lines = sqlx::query_as::<_, pdm_core::BomLine>(&bom_lines_sql(&bom_version_source()))
+        .bind(version_id)
+        .fetch_all(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(Some((header, lines)))
 }
 
 /// The CAM client that made an NC program, the messages it raised, and the input versions it
@@ -20472,6 +20683,126 @@ mod impact_relink_db_tests {
         let part_c = refs_c.0.iter().find(|r| r.version_id == pv3.id).ok_or("the part in asm_c")?;
         assert_eq!(part_c.kind, "assembly");
         assert_eq!(part_c.occurrences, 4);
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod release_bom_db_tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    /// A release writes its BOM and keeps it. A later release of a child does not change the
+    /// line, and a version shows the current release instead (issue #220).
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn a_release_freezes_its_bom() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("bom-{stamp}")).await?;
+        let other = create_org(&pool, &format!("bom-other-{stamp}")).await?;
+        let org_id = org.id;
+        let editor = create_user(&pool, org_id, "bom@test.invalid", "BOM", "editor", None).await?;
+        let project = create_project(&pool, org_id, "BOM", "").await?;
+        let asm = create_item(&pool, org_id, project.id, None, "RB-ASM", "Assembly", "BE", None).await?;
+        let a = create_item(&pool, org_id, project.id, None, "RB-A", "Child A", "BE", None).await?;
+        let b = create_item(&pool, org_id, project.id, None, "RB-B", "Child B", "BE", None).await?;
+        let c = create_item(&pool, org_id, project.id, None, "RB-C", "Child C", "BE", None).await?;
+        let leaf = create_item(&pool, org_id, project.id, None, "RB-LEAF", "Leaf", "BE", None).await?;
+        let asm_file = ensure_file(&pool, asm.id, "asm.sc", "application/octet-stream").await?;
+        let a_file = ensure_file(&pool, a.id, "a.sc", "application/octet-stream").await?;
+        let b_file = ensure_file(&pool, b.id, "b.dxf", "application/octet-stream").await?;
+        let c_file = ensure_file(&pool, c.id, "c.sc", "application/octet-stream").await?;
+        let leaf_file = ensure_file(&pool, leaf.id, "leaf.sc", "application/octet-stream").await?;
+        let blob = |n: u32| {
+            let pool = pool.clone();
+            let sha = format!("{}{:032}", stamp.simple(), n);
+            async move { upload_blob(&pool, org_id, &sha, 1, &sha).await.map(|b| b.id) }
+        };
+        let av1 = create_version(&pool, asm_file.id, blob(1).await?, editor.id, "", None, "", false).await?;
+        let a1 = create_version(&pool, a_file.id, blob(2).await?, editor.id, "", None, "", false).await?;
+        let b1 = create_version(&pool, b_file.id, blob(3).await?, editor.id, "", None, "", false).await?;
+        let c1 = create_version(&pool, c_file.id, blob(4).await?, editor.id, "", None, "", false).await?;
+        let leaf1 = create_version(&pool, leaf_file.id, blob(5).await?, editor.id, "", None, "", false).await?;
+        // The assembly uses A twice as a model, B once as a drawing and C once as a model. It also
+        // holds the name far.sc, which the PDM does not hold.
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'model', 2)")
+            .bind(av1.id).bind(a1.id).execute(&pool).await?;
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'drawing', 1)")
+            .bind(av1.id).bind(b1.id).execute(&pool).await?;
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'model', 1)")
+            .bind(av1.id).bind(c1.id).execute(&pool).await?;
+        sqlx::query("INSERT INTO version_unresolved_references (from_version_id, name, kind, occurrences) VALUES ($1, 'far.sc', 'model', 1)")
+            .bind(av1.id).execute(&pool).await?;
+
+        // 2. A is released for production, and C for preliminary use.
+        let a_rev = release_revision(&pool, org_id, a.id, None, a1.id, Some(editor.id), "", "alpha", ReleaseKind::Production).await?;
+        release_revision(&pool, org_id, c.id, None, c1.id, Some(editor.id), "", "alpha", ReleaseKind::Preliminary).await?;
+
+        // 3. The assembly is released. Its BOM has four lines in the order A, C, B, far.sc.
+        let asm_rev = release_revision(&pool, org_id, asm.id, None, av1.id, Some(editor.id), "", "alpha", ReleaseKind::Production).await?;
+        assert!(asm_rev.bom_recorded_at.is_some());
+        assert_eq!(asm_rev.bom_source.as_deref(), Some("release"));
+        let (header, lines) = release_bom(&pool, org_id, asm_rev.id).await?.ok_or("the release BOM")?;
+        assert_eq!(header.bom_source.as_deref(), Some("release"));
+        assert!(header.bom_recorded_at.is_some());
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines[0].child_item_id, Some(a.id));
+        assert_eq!(lines[0].version, Some(a1.seq));
+        assert_eq!(lines[0].kind, "model");
+        assert_eq!(lines[0].occurrences, 2);
+        assert_eq!(lines[0].release_kind.as_deref(), Some("production"));
+        assert_eq!(lines[0].release_label.as_deref(), Some(a_rev.label.as_str()));
+        assert_eq!(lines[1].child_item_id, Some(c.id));
+        assert_eq!(lines[1].kind, "model");
+        assert_eq!(lines[1].occurrences, 1);
+        assert_eq!(lines[1].release_kind.as_deref(), Some("preliminary"));
+        assert_eq!(lines[2].child_item_id, Some(b.id));
+        assert_eq!(lines[2].kind, "drawing");
+        assert_eq!(lines[2].occurrences, 1);
+        assert_eq!(lines[3].name.as_deref(), Some("far.sc"));
+        assert!(lines[3].child_item_id.is_none());
+        let codes: Vec<String> = bom_warnings(&lines).into_iter().map(|w| w.code).collect();
+        assert_eq!(codes, vec!["child_preliminary", "unresolved_reference"]);
+        assert_eq!(
+            bom_counts(&lines),
+            BomCounts { parts: 2, drawings: 1, unresolved: 1, warnings: 2 }
+        );
+
+        // 4. C gets its production release. The assembly's line still shows the preliminary one,
+        // and the BOM of the version now shows the production one.
+        release_revision(&pool, org_id, c.id, None, c1.id, Some(editor.id), "", "alpha", ReleaseKind::Production).await?;
+        let (_, frozen) = release_bom(&pool, org_id, asm_rev.id).await?.ok_or("the release BOM")?;
+        let c_frozen = frozen.iter().find(|l| l.child_item_id == Some(c.id)).ok_or("the C line")?;
+        assert_eq!(c_frozen.release_kind.as_deref(), Some("preliminary"));
+        let (version_header, now) = version_bom(&pool, org_id, av1.id).await?.ok_or("the version BOM")?;
+        assert!(version_header.revision_id.is_none());
+        assert!(version_header.bom_recorded_at.is_none());
+        let c_now = now.iter().find(|l| l.child_item_id == Some(c.id)).ok_or("the C line now")?;
+        assert_eq!(c_now.release_kind.as_deref(), Some("production"));
+
+        // 5. A gets a second version, released for production. The frozen line shows that newer
+        // release, and keeps the first release.
+        let a2 = create_version(&pool, a_file.id, blob(6).await?, editor.id, "", Some(a1.id), "", true).await?;
+        let a_rev2 = release_revision(&pool, org_id, a.id, None, a2.id, Some(editor.id), "", "alpha", ReleaseKind::Production).await?;
+        let (_, after) = release_bom(&pool, org_id, asm_rev.id).await?.ok_or("the release BOM")?;
+        let a_line = after.iter().find(|l| l.child_item_id == Some(a.id)).ok_or("the A line")?;
+        assert_eq!(a_line.newer_release_version, Some(a2.seq));
+        assert_eq!(a_line.newer_release_label.as_deref(), Some(a_rev2.label.as_str()));
+        assert_eq!(a_line.release_id, Some(a_rev.id));
+        assert!(!a_line.has_children);
+
+        // 6. A part with no references has a header and no lines.
+        let leaf_rev = release_revision(&pool, org_id, leaf.id, None, leaf1.id, Some(editor.id), "", "alpha", ReleaseKind::Production).await?;
+        let (leaf_header, leaf_lines) = release_bom(&pool, org_id, leaf_rev.id).await?.ok_or("the leaf BOM")?;
+        assert_eq!(leaf_header.bom_source.as_deref(), Some("release"));
+        assert!(leaf_lines.is_empty());
+
+        // 7. Another organization gets no BOM.
+        assert!(release_bom(&pool, other.id, asm_rev.id).await?.is_none());
         Ok(())
     }
 }
