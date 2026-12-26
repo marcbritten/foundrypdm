@@ -14,7 +14,6 @@ Foundry PDM server. Dates are UTC.
   compose environment.
 
 ### Added
-<<<<<<< HEAD
 - **Releases: a BOM at each release** (issue #220). Each release records the lines of its version:
   the parts, their counts, and the release, part number and description that each part has at that
   moment. The Revisions tab gets a **BOM** column. The release dialog lists the parts that are
@@ -32,9 +31,10 @@ Foundry PDM server. Dates are UTC.
   route: `GET /items/{id}/revisions/compare`.
   The Where used tab lists the released parents of an item, with the newer release of the item.
   `pdm-cli make-release-boms` makes the BOMs of the releases from before this change.
-=======
+- **Release PDFs: a `release.drawings` message when the PDFs of a release are made.** The job that
+  makes the PDFs queues the message at its end, with `ready`, `none` or `failed`. Migration 0075 adds
+  the index of the waiting rows.
 - **Release PDFs can be read.** `GET /releases/{id}/drawings` gives the state and the PDFs of a release. `GET /releases/{id}/drawings/{output_id}` downloads one. Service tokens with `releases.read` and `files.read` can read both. The release feed shows the `drawings` state.
->>>>>>> refs/remotes/pr/249
 - **Release PDFs at release, behind the setting `release_drawing_pdf`** (default off). With it on,
   each release queues the `drawing.pdf` job in the release transaction.
 - **Release PDFs: one PDF for each drawing of a release** (issue #86). The `drawing.pdf` job

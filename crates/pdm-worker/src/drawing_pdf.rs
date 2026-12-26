@@ -17,7 +17,7 @@ use pdm_core::{Job, PdmError};
 use pdm_storage::BlobStore;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::{Cancel, ProcessRun, WorkerConfig, cad_cli_tool_enabled, limited_command, run_process};
@@ -417,7 +417,69 @@ fn title_block_cells(sheet: &Value) -> impl Iterator<Item = &Value> {
 /// The release PDF job. Makes one PDF for each drawing of the release that
 /// does not have one yet. A failed drawing does not stop the others. When
 /// any drawing fails, the job fails with the list; the PDFs made so far stay.
+/// When the job ends, a `release.drawings` message goes to the outbox.
 pub(crate) async fn make_release_drawings(
+    pool: &PgPool,
+    store: &Arc<BlobStore>,
+    cfg: &WorkerConfig,
+    job: &Job,
+    cancel: &mut Cancel,
+) -> Result<(), PdmError> {
+    let result = make_release_drawings_run(pool, store, cfg, job, cancel).await;
+    queue_release_drawings_message(pool, job, &result).await;
+    result
+}
+
+/// Queues the `release.drawings` message of a job that ended: `ready` or `none` after a run that
+/// worked, `failed` after the last try. A cancelled run and an earlier failed try queue nothing.
+/// The message is best effort: an error is logged and the job's result does not change.
+async fn queue_release_drawings_message(pool: &PgPool, job: &Job, result: &Result<(), PdmError>) {
+    let Some(revision_id) = job
+        .payload
+        .get("revision_id")
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok())
+    else {
+        return;
+    };
+    let mut payload = json!({ "revision_id": revision_id, "job_id": job.id });
+    match result {
+        Ok(()) => {
+            let count = match pdm_db::list_release_drawings(pool, job.org_id, revision_id).await {
+                Ok(rows) => rows.len(),
+                Err(e) => {
+                    warn!(job = %job.id, error = %e, "release drawings message not queued");
+                    return;
+                }
+            };
+            payload["state"] = json!(if count > 0 { "ready" } else { "none" });
+        }
+        Err(PdmError::Cancelled) => return,
+        Err(e) => {
+            // The job retries until its last try, so only the last failed try ends it.
+            if job.attempts + 1 < job.max_attempts {
+                return;
+            }
+            payload["state"] = json!("failed");
+            payload["error"] = json!(e.to_string().chars().take(300).collect::<String>());
+        }
+    }
+    let release = match pdm_db::release_drawing_context(pool, job.org_id, revision_id).await {
+        Ok(Some(release)) => release,
+        Ok(None) => return,
+        Err(e) => {
+            warn!(job = %job.id, error = %e, "release drawings message not queued");
+            return;
+        }
+    };
+    payload["item_id"] = json!(release.item_id);
+    if let Err(e) = pdm_db::enqueue_outbox(pool, job.org_id, "release.drawings", &payload).await {
+        warn!(job = %job.id, error = %e, "release drawings message not queued");
+    }
+}
+
+/// The body of the release PDF job. See [`make_release_drawings`].
+async fn make_release_drawings_run(
     pool: &PgPool,
     store: &Arc<BlobStore>,
     cfg: &WorkerConfig,

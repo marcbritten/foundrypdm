@@ -22,11 +22,7 @@ use crate::routes::{require_admin, require_org};
 use crate::state::AppState;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
-<<<<<<< HEAD
 use axum::response::{IntoResponse, Response};
-=======
-use axum::response::Response;
->>>>>>> refs/remotes/pr/249
 use axum::Json;
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -403,15 +399,6 @@ pub async fn make_release_drawings(
     Ok((StatusCode::ACCEPTED, Json(json!({ "job_id": job_id }))))
 }
 
-/// The drawing name of a release PDF: the drawing's name in the file, as the job recorded it.
-fn release_drawing_name(out: &pdm_core::ItemOutput) -> &str {
-    out.inputs
-        .get("drawing")
-        .and_then(|d| d.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-}
-
 /// GET /releases/{revision_id}/drawings — the state of a release's PDFs and the PDFs it has.
 /// `state` is `pending` while the job runs, `failed` after a failed job (with its error),
 /// `ready` when the release has PDFs and `none` when it has none. 404 for another
@@ -428,30 +415,14 @@ pub async fn list_release_drawings(
     {
         return Err(AppError(PdmError::NotFound(format!("release {revision_id}"))));
     }
-    let rows = pdm_db::list_release_drawings(&state.pool, org, revision_id).await?;
+    let drawings = pdm_db::release_drawings_json(&state.pool, org, revision_id).await?;
     let job = pdm_db::latest_release_drawings_job(&state.pool, org, revision_id).await?;
     let job_status = job.as_ref().map(|(_, status, _)| status.as_str());
-    let drawings_state = pdm_core::release_drawings_state(job_status, rows.len() as i64);
+    let drawings_state = pdm_core::release_drawings_state(job_status, drawings.len() as i64);
     let error = match (&job, drawings_state) {
         (Some((_, _, last_error)), "failed") if !last_error.is_empty() => Some(last_error.clone()),
         _ => None,
     };
-    let drawings: Vec<Value> = rows
-        .iter()
-        .map(|o| {
-            json!({
-                "output_id": o.id,
-                "drawing": o.drawing,
-                "name": release_drawing_name(o),
-                "source_version_id": o.source_version_id,
-                "sha256": o.sha256,
-                "size_bytes": o.size_bytes,
-                "created_at": o.created_at,
-                "made_later": o.inputs.get("made_later").and_then(Value::as_bool).unwrap_or(false),
-                "url": format!("/releases/{revision_id}/drawings/{}", o.id),
-            })
-        })
-        .collect();
     Ok(Json(json!({
         "release_id": revision_id,
         "state": drawings_state,
@@ -481,7 +452,7 @@ pub async fn download_release_drawing(
     let file_name = pdm_core::ItemOutput::release_download_name(
         &release.part_number,
         &release.label,
-        release_drawing_name(&out),
+        pdm_db::release_drawing_name(&out),
     );
     axum::http::Response::builder()
         .status(200)
