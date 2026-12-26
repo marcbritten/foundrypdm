@@ -6,6 +6,7 @@
 //!   pdm-cli set-password --org acme --email a@acme.com --password s3kr3t
 //!   pdm-cli set-sign-in --org acme --email a@acme.com --method password|sso
 //!   pdm-cli create-token --org acme --user a@acme.com
+//!   pdm-cli make-release-boms [--org acme] [--dry-run]
 //!   pdm-cli host-admin grant --email a@acme.com [--org acme]   (also: revoke, list)
 //!   pdm-cli vault-check [FOLDER] [--json]   (validate an admin-provided vault folder)
 //!   pdm-cli update check [--json]
@@ -127,6 +128,16 @@ enum Command {
         /// Print the report as JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Make the BOM of each release that was made before the BOM table. Each line shows the
+    /// child's release as of the release time. Prints one line for each release.
+    MakeReleaseBoms {
+        /// Organization name (default: all organizations)
+        #[arg(long)]
+        org: Option<String>,
+        /// List the releases and their line counts, and write nothing
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -537,6 +548,27 @@ async fn run_db_command(command: &Command, pool: &sqlx::PgPool) -> Result<(), pd
             .await?;
             info!(email = %user, "token created");
             println!("token: {token_value}");
+        }
+
+        Command::MakeReleaseBoms { org, dry_run } => {
+            let org_id = match org {
+                Some(name) => Some(
+                    pdm_db::get_org_by_name(pool, name)
+                        .await?
+                        .ok_or_else(|| pdm_core::PdmError::NotFound(format!("org '{name}'")))?
+                        .id,
+                ),
+                None => None,
+            };
+            let made = pdm_db::make_missing_release_boms(pool, org_id, *dry_run).await?;
+            for release in &made {
+                println!(
+                    "{} {}: {} lines",
+                    release.part_number, release.label, release.lines
+                );
+            }
+            println!("releases: {}", made.len());
+            println!("The part numbers and descriptions in these lines are today's values.");
         }
 
         &Command::Update { .. } => {
