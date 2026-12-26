@@ -109,3 +109,68 @@ test("the Revisions tab has a Drawings column after Documents", () => {
   assert.match(app, /<th>Documents<\/th><th>Drawings<\/th><th>File<\/th>/);
   assert.match(app, /data-revision-drawings='" \+ esc\(r\.id\) \+ "' class='muted'>/);
 });
+
+test("a failed release with one PDF shows its button and PDFs failed", () => {
+  const c = cellFns();
+  const html = c.revisionDrawingsCell({ state:"failed", error:"second drawing failed", drawings:[
+    { output_id:"o1", name:"PlateDwg", url:"/releases/r1/drawings/o1", size_bytes:1024 },
+  ] }, false, "r1");
+  assert.match(html, /data-release-pdf='\/releases\/r1\/drawings\/o1'/);
+  assert.match(html, />PDF: PlateDwg</);
+  assert.match(html, />PDFs failed</);
+  assert.match(html, /title='second drawing failed'/);
+});
+
+// Loads tabRevisions with fakes for its row helpers. Each fake answers for one release and one cell.
+function revisionsHarness(api){
+  const cell = { dataset: { revisionDrawings: "r1" }, innerHTML: "", isConnected: true, onclick: null };
+  const box = { innerHTML: "", querySelectorAll: sel => sel === "[data-revision-drawings]" ? [cell] : [] };
+  const downloads = [];
+  const toasts = [];
+  const c = loadFunctions(["tabRevisions", "revisionDrawingsCell", "bytes"], {
+    esc, setTimeout: fn => fn(),
+    isRole: () => true,
+    DETAIL: { id: "i1", revs: [{ id: "r1", label: "A", version_id: "v1", released_by: "u1", released_at: "" }],
+      data: { versions: [], item: { part_number: "P-100" } } },
+    UMAP: {}, kindBadge: () => "", sourceFilename: () => "", fmtDate: () => "", fmtTime: () => "",
+    revisionKindCell: () => "", revisionValuesCell: () => "", revisionDocumentsCell: () => "", canPromote: () => false,
+    api: async (method, url, body) => api(method, url, body),
+    downloadDesign: (url, name) => downloads.push([url, name]),
+    toast: (m, k) => toasts.push([m, k]),
+  });
+  const settle = async () => { for (let i = 0; i < 50; i++) await new Promise(r => setImmediate(r)); };
+  return { c, cell, box, downloads, toasts, settle, run: () => c.tabRevisions(box) };
+}
+
+test("pressing a PDF button downloads it with the part number and label", async () => {
+  const calls = [];
+  const h = revisionsHarness(async (method, url) => {
+    calls.push(method + " " + url);
+    return { state: "ready", drawings: [{ output_id: "o1", name: "PlateDwg", url: "/releases/r1/drawings/o1", size_bytes: 1024 }] };
+  });
+  h.run();
+  await h.settle();
+  assert.match(h.cell.innerHTML, /data-release-pdf='\/releases\/r1\/drawings\/o1'/);
+  assert.equal(typeof h.cell.onclick, "function", "the cell has no click handler");
+  h.cell.onclick({ target: { closest: sel => sel === "[data-release-pdf]"
+    ? { dataset: { releasePdf: "/releases/r1/drawings/o1", releasePdfName: "PlateDwg" } } : null } });
+  assert.equal(h.downloads.length, 1);
+  assert.equal(h.downloads[0][0], "/releases/r1/drawings/o1");
+  assert.equal(h.downloads[0][1], "P-100-A-PlateDwg.pdf");
+  assert.deepEqual(calls, ["GET /releases/r1/drawings"]);
+});
+
+test("a pending cell follows its job until the PDFs are ready", async () => {
+  let gets = 0;
+  const h = revisionsHarness(async () => {
+    gets += 1;
+    return gets === 1 ? { state: "pending" }
+      : { state: "ready", drawings: [{ output_id: "o1", name: "PlateDwg", url: "/releases/r1/drawings/o1", size_bytes: 1024 }] };
+  });
+  h.run();
+  await h.settle();
+  assert.equal(gets, 2, "the cell did not read the state again");
+  assert.match(h.cell.innerHTML, /data-release-pdf='\/releases\/r1\/drawings\/o1'/);
+  assert.doesNotMatch(h.cell.innerHTML, /Making PDFs/);
+  assert.equal(h.cell.dataset.following, undefined, "the follow loop did not end");
+});

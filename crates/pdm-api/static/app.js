@@ -13001,17 +13001,16 @@ function revisionDocumentsCell(r){
 // made, or the state of the job that makes them. `revId` is the release that "Make PDFs" sends.
 function revisionDrawingsCell(d, isAdmin, revId){
   const state = d && d.state;
-  const make = isAdmin ? " <button class='small' data-release-make-pdfs='" + esc(revId || "") + "'>Make PDFs</button>" : "";
-  if (state === "ready"){
-    const ds = d.drawings || [];
-    if (!ds.length) return "<span class='dim'>—</span>";
-    return ds.map(x => "<button class='small' data-release-pdf='" + esc(x.url) + "' data-release-pdf-name='" + esc(x.name) +
-      "' title='" + esc(bytes(x.size_bytes)) + "'>" +
-      "PDF: " + esc(x.name) + "</button>").join(" ");
-  }
-  if (state === "pending") return "<span class='dim'>Making PDFs…</span>";
-  if (state === "failed") return "<span class='dim' title='" + esc(d.error || "") + "'>PDFs failed</span>" + make;
-  return "<span class='dim'>—</span>" + make;
+  const pdfs = ((d && d.drawings) || []).map(x => "<button class='small' data-release-pdf='" + esc(x.url) + "' data-release-pdf-name='" + esc(x.name) +
+    "' title='" + esc(bytes(x.size_bytes)) + "'>" +
+    "PDF: " + esc(x.name) + "</button>");
+  const make = isAdmin && (state === "none" || state === "failed") ?
+    "<button class='small' data-release-make-pdfs='" + esc(revId || "") + "'>Make PDFs</button>" : "";
+  let text = "";
+  if (state === "pending") text = "<span class='dim'>Making PDFs…</span>";
+  else if (state === "failed") text = "<span class='dim' title='" + esc(d.error || "") + "'>PDFs failed</span>";
+  else if (!pdfs.length) text = "<span class='dim'>—</span>";
+  return [pdfs.join(" "), text, make].filter(Boolean).join(" ");
 }
 
 // The Release kind cell: Production, or Preliminary for a release that was sent out for approval.
@@ -13099,33 +13098,45 @@ function tabRevisions(box){
     "<div class='empty'>No revisions yet. Use “Release revision” in the header to release the current version " +
     "using your organization’s revision scheme.</div>";
   // The Drawings cell of each release: one GET per release, and only that cell changes. The cell
-  // fills later, so its buttons are wired when it fills. An older server answers 404 for the
-  // route, so the cell then shows a dash, with no toast.
+  // follows its job while the state is pending. One click handler on the cell covers its buttons.
+  // An older server answers 404 for the route, so the cell then shows a dash, with no toast.
   const isAdmin = isRole("admin");
   const clean = s => String(s || "").replace(/[/\\:]/g, "_");
   const readDrawings = id => api("GET", "/releases/" + encodeURIComponent(id) + "/drawings");
   const fillDrawings = (cell, d) => {
     const id = cell.dataset.revisionDrawings;
     const revision = revs.find(r => r.id === id);
-    cell.innerHTML = revisionDrawingsCell(d, isAdmin, id);
-    cell.querySelectorAll("[data-release-pdf]").forEach(button => button.addEventListener("click", () => {
-      const name = [DETAIL.data.item.part_number || "release", revision ? revision.label : "", button.dataset.releasePdfName]
-        .map(clean).filter(Boolean).join("-") + ".pdf";
-      return downloadDesign(button.dataset.releasePdf, name);
-    }));
-    cell.querySelectorAll("[data-release-make-pdfs]").forEach(button => button.addEventListener("click", async () => {
+    const makePdfs = async () => {
       const prev = cell.innerHTML;
       cell.innerHTML = "<span class='dim'>Making PDFs…</span>";
       try { await api("POST", "/releases/" + encodeURIComponent(id) + "/drawings"); }
       catch(e){ cell.innerHTML = prev; toast("PDFs not made: " + e.message, "err"); return; }
-      // Read the state again until the job ends (2 minutes at most), then show the result.
+      followDrawings(cell, id);
+    };
+    cell.innerHTML = revisionDrawingsCell(d, isAdmin, id);
+    cell.onclick = event => {
+      const pdf = event.target.closest("[data-release-pdf]");
+      if (pdf){
+        const name = [DETAIL.data.item.part_number || "release", revision ? revision.label : "", pdf.dataset.releasePdfName]
+          .map(clean).filter(Boolean).join("-") + ".pdf";
+        return downloadDesign(pdf.dataset.releasePdf, name);
+      }
+      if (event.target.closest("[data-release-make-pdfs]")) return makePdfs();
+    };
+    if (d && d.state === "pending") followDrawings(cell, id);
+  };
+  // Reads the state again every 2 seconds, 60 times at most, while the cell is shown. One cell runs one loop.
+  const followDrawings = async (cell, id) => {
+    if (cell.dataset.following) return;
+    cell.dataset.following = "1";
+    try {
       for (let i = 0; i < 60; i++){
         await new Promise(res => setTimeout(res, 2000));
         if (!cell.isConnected) return;
         const now = await readDrawings(id).catch(() => null);
         if (now && now.state !== "pending"){ fillDrawings(cell, now); return; }
       }
-    }));
+    } finally { delete cell.dataset.following; }
   };
   box.querySelectorAll("[data-revision-drawings]").forEach(cell => {
     readDrawings(cell.dataset.revisionDrawings)
