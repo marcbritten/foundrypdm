@@ -19,6 +19,9 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
 - `0068_item_outputs.sql` — `item_outputs`, the registry of generated outputs (issue #86): one
   append-only row per generated file (flat pattern DXF, STEP, PDF) with its exact source version,
   the inputs the generator saw and whether a person attached it by hand.
+- `0074_release_drawings.sql`: `item_outputs.revision_id` and `item_outputs.drawing`, the release
+  and the drawing of a release PDF, with a unique index on `(revision_id, source_version_id,
+  drawing)`, and an index on the release of each `drawing.pdf` job.
 
 ## Tenancy & identity
 - **organizations** — top-level tenant. `settings` (JSONB) holds org-wide settings, one top-level
@@ -78,7 +81,9 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
   version was released keeps its own row and stays pinned to that release. Staleness (source no
   longer head, inputs changed) and tamper state (the blob no longer hashes to the recorded
   SHA-256) are computed when outputs are read, not stored. `flat_pattern_artifacts` (0021) stays
-  the nesting resolution's table; this registry is the provenance view.
+  the nesting resolution's table; this registry is the provenance view. Two columns link a
+  release PDF: `revision_id` (the release, null for other outputs) and `drawing` (the drawing's id
+  inside its file).
 - **file_references** — cross-document refs (`pdm://`), where-used.
 - **file_locks** — exclusive checkout: `item_id`, `user_id`, `workstation`, `lease_expires_at`.
 

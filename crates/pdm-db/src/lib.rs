@@ -6274,6 +6274,7 @@ pub async fn prune_retention(
     .await
     .map_err(PdmError::Db)?;
     protected.extend(referenced);
+    // A release PDF keeps the drawing version it was made from.
     let pinned: Vec<Uuid> = sqlx::query_scalar(
         "SELECT file_version_id FROM nc_programs WHERE org_id = $1 AND file_version_id IS NOT NULL
          UNION
@@ -6292,6 +6293,8 @@ pub async fn prune_retention(
          SELECT release_version_id FROM approval_requests WHERE org_id = $1 AND release_version_id IS NOT NULL
          UNION
          SELECT version_id FROM release_documents WHERE org_id = $1
+         UNION
+         SELECT o.source_version_id FROM item_outputs o WHERE o.org_id = $1 AND o.revision_id IS NOT NULL
          UNION
          SELECT file_version_id FROM print_jobs WHERE org_id = $1 AND file_version_id IS NOT NULL
          UNION
@@ -15745,6 +15748,340 @@ pub async fn list_item_outputs(
     .map_err(PdmError::Db)
 }
 
+/// Record the fixed PDF of one drawing made at a release. Returns `None` when
+/// that release, source version and drawing already have a row (the unique
+/// index makes a second write a no-op).
+#[allow(clippy::too_many_arguments)]
+pub async fn create_release_drawing(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+    sha256: &str,
+    size_bytes: i64,
+    source_version_id: Uuid,
+    revision_id: Uuid,
+    drawing: &str,
+    generator: &str,
+    inputs: &serde_json::Value,
+) -> Result<Option<pdm_core::ItemOutput>, PdmError> {
+    sqlx::query_as::<_, pdm_core::ItemOutput>(
+        r#"INSERT INTO item_outputs
+             (org_id, item_id, kind, sha256, size_bytes, source_version_id,
+              origin, generator, inputs, revision_id, drawing)
+           VALUES ($1,$2,'pdf',$3,$4,$5,'generated',$6,$7,$8,$9)
+           ON CONFLICT (revision_id, source_version_id, drawing) WHERE revision_id IS NOT NULL
+           DO NOTHING
+           RETURNING *"#,
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .bind(sha256)
+    .bind(size_bytes)
+    .bind(source_version_id)
+    .bind(generator)
+    .bind(inputs)
+    .bind(revision_id)
+    .bind(drawing)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Whether a release PDF already exists for this release, source version and
+/// drawing.
+pub async fn release_drawing_exists(
+    pool: &PgPool,
+    revision_id: Uuid,
+    source_version_id: Uuid,
+    drawing: &str,
+) -> Result<bool, PdmError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM item_outputs
+          WHERE revision_id = $1 AND source_version_id = $2 AND drawing = $3)",
+    )
+    .bind(revision_id)
+    .bind(source_version_id)
+    .bind(drawing)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The release PDFs of one release, oldest first.
+pub async fn list_release_drawings(
+    pool: &PgPool,
+    org_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Vec<pdm_core::ItemOutput>, PdmError> {
+    sqlx::query_as::<_, pdm_core::ItemOutput>(
+        "SELECT * FROM item_outputs WHERE org_id = $1 AND revision_id = $2 ORDER BY created_at",
+    )
+    .bind(org_id)
+    .bind(revision_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// What a release PDF shows: the release, its part, and who released it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ReleaseDrawingContext {
+    pub revision_id: Uuid,
+    pub item_id: Uuid,
+    /// The released version.
+    pub version_id: Uuid,
+    pub label: String,
+    /// 'production' or 'preliminary'.
+    pub kind: String,
+    pub released_at: DateTime<Utc>,
+    /// The part number at release (the snapshot), else the item's part number.
+    pub part_number: String,
+    /// The releaser's display name, else the releaser's email.
+    pub released_by_name: String,
+    /// The released version's blob SHA-256.
+    pub version_sha256: String,
+    /// The file of the released version.
+    pub file_id: Uuid,
+}
+
+/// The release context of one release in an organization, or `None`.
+pub async fn release_drawing_context(
+    pool: &PgPool,
+    org_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Option<ReleaseDrawingContext>, PdmError> {
+    sqlx::query_as::<_, ReleaseDrawingContext>(
+        "SELECT r.id AS revision_id, r.item_id, r.version_id, r.label, r.kind, r.released_at,
+                COALESCE(r.snapshot->>'part_number', i.part_number) AS part_number,
+                CASE WHEN COALESCE(u.display_name, '') <> '' THEN u.display_name
+                     ELSE COALESCE(u.email, '') END AS released_by_name,
+                b.sha256 AS version_sha256, v.file_id
+           FROM file_revisions r
+           JOIN items i ON i.id = r.item_id
+           JOIN file_versions v ON v.id = r.version_id
+           JOIN file_blobs b ON b.id = v.blob_id
+           LEFT JOIN users u ON u.id = r.released_by
+          WHERE r.id = $1 AND i.org_id = $2",
+    )
+    .bind(revision_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// One file that a release PDF draws from: a drawing of the released part, a
+/// document of the release, or a drawing that uses the released version.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct DrawingTarget {
+    /// The item that holds the drawing file.
+    pub item_id: Uuid,
+    pub part_number: String,
+    pub version_id: Uuid,
+    pub filename: String,
+    pub sha256: String,
+    /// The author's display name, else the author's email.
+    pub author_name: String,
+    /// 'released' | 'document' | 'drawn_from'.
+    pub role: String,
+}
+
+/// The drawing files of a release, each version once, in this order: the
+/// released version, the release's documents, then the drawings that use the
+/// released version (at most 50 items).
+pub async fn release_drawing_targets(
+    pool: &PgPool,
+    org_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Vec<DrawingTarget>, PdmError> {
+    const AUTHOR: &str = "CASE WHEN COALESCE(u.display_name, '') <> '' THEN u.display_name
+                               ELSE COALESCE(u.email, '') END";
+    const DRAWING_EXT: &str = "(lower(f.filename) LIKE '%.scdwg' OR lower(f.filename) LIKE '%.sc'
+                               OR lower(f.filename) LIKE '%.scprt' OR lower(f.filename) LIKE '%.scasm')";
+
+    let released: Vec<DrawingTarget> = sqlx::query_as(&format!(
+        "SELECT i.id AS item_id, i.part_number, v.id AS version_id, f.filename, b.sha256,
+                {AUTHOR} AS author_name, 'released' AS role
+           FROM file_revisions r
+           JOIN file_versions v ON v.id = r.version_id
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+           JOIN file_blobs b ON b.id = v.blob_id
+           JOIN users u ON u.id = v.author_id
+          WHERE r.id = $1 AND i.org_id = $2 AND {DRAWING_EXT}"
+    ))
+    .bind(revision_id)
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+
+    let documents: Vec<DrawingTarget> = sqlx::query_as(&format!(
+        "SELECT i.id AS item_id, i.part_number, v.id AS version_id, f.filename, b.sha256,
+                {AUTHOR} AS author_name, 'document' AS role
+           FROM release_documents d
+           JOIN file_versions v ON v.id = d.version_id
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+           JOIN file_blobs b ON b.id = v.blob_id
+           JOIN users u ON u.id = v.author_id
+          WHERE d.revision_id = $1 AND d.org_id = $2 AND {DRAWING_EXT}
+          ORDER BY d.seq"
+    ))
+    .bind(revision_id)
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+
+    let mut seen: Vec<Uuid> = Vec::new();
+    let mut targets: Vec<DrawingTarget> = Vec::new();
+    for target in released.into_iter().chain(documents) {
+        if !seen.contains(&target.version_id) {
+            seen.push(target.version_id);
+            targets.push(target);
+        }
+    }
+
+    // A drawing keeps its reference to an older version of the part when only the part's model
+    // changes, so the reference may name any version of the released item's file.
+    // A drawing file that the release already draws, as a document or in an earlier PDF of this
+    // release, gives no second PDF from a newer version (a `.scdwg` holds one drawing). The
+    // conditions compare by file, not by item, because one item can hold more than one file.
+    let used_by: Vec<DrawingTarget> = sqlx::query_as(&format!(
+        "SELECT DISTINCT i.id AS item_id, i.part_number, v.id AS version_id, f.filename, b.sha256,
+                {AUTHOR} AS author_name, 'drawn_from' AS role
+           FROM file_revisions r
+           JOIN file_versions rv ON rv.id = r.version_id
+           JOIN items ri ON ri.id = r.item_id AND ri.org_id = $2
+           JOIN version_references vr ON vr.kind = 'drawing'
+           JOIN file_versions tv ON tv.id = vr.to_version_id AND tv.file_id = rv.file_id
+           JOIN file_versions v ON v.id = vr.from_version_id
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+           JOIN file_blobs b ON b.id = v.blob_id
+           JOIN users u ON u.id = v.author_id
+          WHERE r.id = $1 AND i.org_id = $2
+            AND lower(f.filename) LIKE '%.scdwg'
+            AND v.id = (SELECT newest.id FROM file_versions newest
+                         WHERE newest.file_id = f.id
+                         ORDER BY newest.seq DESC LIMIT 1)
+            AND NOT EXISTS (SELECT 1 FROM file_versions sv
+                             WHERE sv.id = ANY($3::uuid[]) AND sv.file_id = f.id)
+            AND NOT EXISTS (SELECT 1 FROM item_outputs o
+                              JOIN file_versions ov ON ov.id = o.source_version_id
+                             WHERE o.revision_id = r.id AND ov.file_id = f.id)
+          ORDER BY i.part_number, i.id
+          LIMIT 50"
+    ))
+    .bind(revision_id)
+    .bind(org_id)
+    .bind(&seen)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+
+    for target in used_by {
+        if !seen.contains(&target.version_id) {
+            seen.push(target.version_id);
+            targets.push(target);
+        }
+    }
+    Ok(targets)
+}
+
+/// One file version that another version references.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ReferenceFile {
+    pub version_id: Uuid,
+    pub file_id: Uuid,
+    pub filename: String,
+    pub sha256: String,
+}
+
+/// The files that one version references. At most 5000 rows.
+pub async fn version_reference_files(
+    pool: &PgPool,
+    version_id: Uuid,
+) -> Result<Vec<ReferenceFile>, PdmError> {
+    sqlx::query_as::<_, ReferenceFile>(
+        "SELECT vr.to_version_id AS version_id, v.file_id, f.filename, b.sha256
+           FROM version_references vr
+           JOIN file_versions v ON v.id = vr.to_version_id
+           JOIN files f ON f.id = v.file_id
+           JOIN file_blobs b ON b.id = v.blob_id
+          WHERE vr.from_version_id = $1
+          ORDER BY vr.to_version_id
+          LIMIT 5000",
+    )
+    .bind(version_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Queue a `drawing.pdf` job for one release. The caller passes its own
+/// connection, so a release can queue the job inside its transaction.
+pub async fn enqueue_release_drawings(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    revision_id: Uuid,
+    made_later: bool,
+) -> Result<Uuid, PdmError> {
+    sqlx::query_scalar(
+        "INSERT INTO jobs (org_id, kind, payload, max_attempts)
+         VALUES ($1, 'drawing.pdf', jsonb_build_object('revision_id', $2::text, 'made_later', $3), 2)
+         RETURNING id",
+    )
+    .bind(org_id)
+    .bind(revision_id.to_string())
+    .bind(made_later)
+    .fetch_one(conn)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The queued or running `drawing.pdf` job of one release, if any.
+pub async fn active_release_drawings_job(
+    pool: &PgPool,
+    org_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Option<Uuid>, PdmError> {
+    sqlx::query_scalar(
+        "SELECT id FROM jobs
+          WHERE org_id = $1 AND kind = 'drawing.pdf'
+            AND status IN ('queued', 'running')
+            AND payload->>'revision_id' = $2
+          ORDER BY created_at
+          LIMIT 1",
+    )
+    .bind(org_id)
+    .bind(revision_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The newest `drawing.pdf` job of one release: id, status and last error.
+pub async fn latest_release_drawings_job(
+    pool: &PgPool,
+    org_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Option<(Uuid, String, String)>, PdmError> {
+    sqlx::query_as::<_, (Uuid, String, String)>(
+        "SELECT id, status, last_error FROM jobs
+          WHERE org_id = $1 AND kind = 'drawing.pdf'
+            AND payload->>'revision_id' = $2
+          ORDER BY created_at DESC
+          LIMIT 1",
+    )
+    .bind(org_id)
+    .bind(revision_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
 // ── Sheet-metal standards library (MFG reference data) ──────────────────
 
 /// Idempotently seed an organization's sheet-metal standards library from the
@@ -21507,6 +21844,7 @@ mod impact_relink_db_tests {
     }
 }
 #[cfg(test)]
+<<<<<<< HEAD
 mod release_bom_db_tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
@@ -21516,12 +21854,23 @@ mod release_bom_db_tests {
     #[tokio::test]
     #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
     async fn a_release_freezes_its_bom() -> Result<(), Box<dyn std::error::Error>> {
+=======
+mod release_drawing_db_tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn a_second_release_drawing_for_the_same_version_is_not_stored()
+    -> Result<(), Box<dyn std::error::Error>> {
+>>>>>>> refs/remotes/pr/247
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
             .await?;
         migrate(&pool).await?;
         let stamp = Uuid::new_v4();
+<<<<<<< HEAD
         let org = create_org(&pool, &format!("bom-{stamp}")).await?;
         let other = create_org(&pool, &format!("bom-other-{stamp}")).await?;
         let org_id = org.id;
@@ -21809,6 +22158,76 @@ mod release_bom_db_tests {
         let (q_after, _) = release_bom(&pool, org_id, q_rev.id).await?.ok_or("the Q release BOM")?;
         assert_eq!(q_after.bom_source.as_deref(), Some("release"));
         assert_eq!(q_after.bom_recorded_at, q_header.bom_recorded_at);
+=======
+        let org = create_org(&pool, &format!("release-pdf-{stamp}")).await?;
+        let user = create_user(
+            &pool,
+            org.id,
+            &format!("rp-{stamp}@test.invalid"),
+            "RP",
+            "editor",
+            None,
+        )
+        .await?;
+        let project = create_project(&pool, org.id, "P", "").await?;
+        let item = create_item(
+            &pool,
+            org.id,
+            project.id,
+            None,
+            &format!("RP-{stamp}"),
+            "",
+            "BE",
+            None,
+        )
+        .await?;
+        let blob: Uuid = sqlx::query_scalar(
+            "INSERT INTO file_blobs (org_id, sha256, size_bytes, storage_key)
+             VALUES ($1, $2, 1, $3) RETURNING id",
+        )
+        .bind(org.id)
+        .bind(format!("{stamp:x}"))
+        .bind(format!("test/{stamp}"))
+        .fetch_one(&pool)
+        .await?;
+        let file: Uuid = sqlx::query_scalar(
+            "INSERT INTO files (item_id, filename) VALUES ($1, 'part.scdwg') RETURNING id",
+        )
+        .bind(item.id)
+        .fetch_one(&pool)
+        .await?;
+        let version: Uuid = sqlx::query_scalar(
+            "INSERT INTO file_versions (file_id, seq, blob_id, author_id)
+             VALUES ($1, 1, $2, $3) RETURNING id",
+        )
+        .bind(file)
+        .bind(blob)
+        .bind(user.id)
+        .fetch_one(&pool)
+        .await?;
+        let revision: Uuid = sqlx::query_scalar(
+            "INSERT INTO file_revisions (item_id, label, version_id)
+             VALUES ($1, 'A', $2) RETURNING id",
+        )
+        .bind(item.id)
+        .bind(version)
+        .fetch_one(&pool)
+        .await?;
+        let inputs = serde_json::json!({});
+
+        let first = create_release_drawing(
+            &pool, org.id, item.id, "abc", 1, version, revision, "d1", "test", &inputs,
+        )
+        .await?;
+        assert!(first.is_some());
+        let second = create_release_drawing(
+            &pool, org.id, item.id, "abc", 1, version, revision, "d1", "test", &inputs,
+        )
+        .await?;
+        assert!(second.is_none());
+        assert!(release_drawing_exists(&pool, revision, version, "d1").await?);
+        assert_eq!(list_release_drawings(&pool, org.id, revision).await?.len(), 1);
+>>>>>>> refs/remotes/pr/247
         Ok(())
     }
 }

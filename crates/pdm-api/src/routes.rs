@@ -514,11 +514,15 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "preliminary_release",
         "preview_model",
         "property_delete",
+<<<<<<< HEAD
         "references_reported",
         "release_bom",
         "release_bom_check",
         "release_bom_compare",
         "release_bom_flat",
+=======
+        "release_drawing_pdf",
+>>>>>>> refs/remotes/pr/247
         "release_messages",
         "restore_as_of_date",
         "unresolved_references",
@@ -10713,8 +10717,11 @@ pub async fn list_item_outputs(
     // The source versions' labels and the releases that pin them.
     let mut versions = std::collections::HashMap::new();
     let mut releases = std::collections::HashMap::new();
+    // The release of each row with a release PDF: its label and kind.
+    let mut revisions = std::collections::HashMap::new();
     for rev in pdm_db::list_revisions(&state.pool, item_id).await? {
-        releases.insert(rev.version_id, rev.label);
+        releases.insert(rev.version_id, rev.label.clone());
+        revisions.insert(rev.id, (rev.label, rev.kind));
     }
     let mut rows = Vec::with_capacity(outputs.len());
     for o in &outputs {
@@ -10728,11 +10735,16 @@ pub async fn list_item_outputs(
         let (state, reason) = match state.store.verify_by_sha(&o.sha256).await {
             Ok(()) => {
                 let mut reasons = Vec::new();
+                // A release PDF belongs to its release, so a newer head never makes it stale.
                 match (head.as_ref(), source) {
-                    (Some(h), Some(s)) if h.id != o.source_version_id => reasons.push(format!(
-                        "generated from v{}; v{} is the head version",
-                        s.seq, h.seq
-                    )),
+                    (Some(h), Some(s))
+                        if h.id != o.source_version_id && o.revision_id.is_none() =>
+                    {
+                        reasons.push(format!(
+                            "generated from v{}; v{} is the head version",
+                            s.seq, h.seq
+                        ))
+                    }
                     _ => {}
                 }
                 if o.kind == pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF {
@@ -10782,6 +10794,16 @@ pub async fn list_item_outputs(
                 Some(format!("the stored file could not be read: {e}")),
             ),
         };
+        // The release of a release PDF, and the drawing it shows.
+        let release = o.revision_id.map(|rid| {
+            let (label, kind) = revisions.get(&rid).cloned().unwrap_or_default();
+            serde_json::json!({ "id": rid, "label": label, "kind": kind })
+        });
+        let drawing_name = o
+            .inputs
+            .get("drawing")
+            .and_then(|d| d.get("name"))
+            .and_then(|n| n.as_str());
         rows.push(serde_json::json!({
             "id": o.id,
             "kind": o.kind,
@@ -10795,6 +10817,9 @@ pub async fn list_item_outputs(
             "inputs": o.inputs,
             "state": state,
             "state_reason": reason,
+            "release": release,
+            "drawing": o.drawing,
+            "drawing_name": drawing_name,
             "in_use": o.kind == pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF
                 && current_flat.as_deref() == Some(o.sha256.as_str()),
             "pinned_release": releases.get(&o.source_version_id),
@@ -10849,6 +10874,25 @@ pub async fn download_item_output(
             )),
             other => AppError(PdmError::Storage(other.to_string())),
         })?;
+    // A release PDF is named for its release and drawing, the others for the part.
+    let file_name = match out.revision_id {
+        Some(rid) => {
+            let label = pdm_db::list_revisions(&state.pool, item_id)
+                .await?
+                .into_iter()
+                .find(|rev| rev.id == rid)
+                .map(|rev| rev.label)
+                .unwrap_or_default();
+            let drawing_name = out
+                .inputs
+                .get("drawing")
+                .and_then(|d| d.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or("");
+            pdm_core::ItemOutput::release_download_name(&item.part_number, &label, drawing_name)
+        }
+        None => pdm_core::ItemOutput::download_name(&item.part_number, &out.kind),
+    };
     let content_type = match out.kind.as_str() {
         pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF => "application/dxf",
         pdm_core::ItemOutput::KIND_STEP => "model/step",
@@ -10862,10 +10906,7 @@ pub async fn download_item_output(
         .header("content-digest", format!("sha-256={}", out.sha256))
         .header(
             "content-disposition",
-            format!(
-                "attachment; filename=\"{}\"",
-                pdm_core::ItemOutput::download_name(&item.part_number, &out.kind)
-            ),
+            format!("attachment; filename=\"{file_name}\""),
         )
         .body(axum::body::Body::from(data))
         .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))
@@ -11675,11 +11716,14 @@ async fn package_resolve_format(
         }
         "pdf" => {
             // A recorded PDF drawing of this exact version, if there is one.
+            // Release PDFs belong to their release, and the package does not take them yet.
             // No generator exists yet, so anything else is reported missing.
             let outputs = pdm_db::list_item_outputs(&state.pool, org, entry.item_id).await?;
             let mut tampered = false;
             for o in outputs.iter().filter(|o| {
-                o.kind == pdm_core::ItemOutput::KIND_PDF && o.source_version_id == version.id
+                o.kind == pdm_core::ItemOutput::KIND_PDF
+                    && o.source_version_id == version.id
+                    && o.revision_id.is_none()
             }) {
                 match read_package_blob(state, bytes, &o.sha256).await {
                     Ok(_) => {
@@ -14375,6 +14419,10 @@ pub fn api_router() -> Router<AppState> {
         .route("/releases/{revision_id}", get(releases::get_release))
         .route("/releases/{revision_id}/bom", get(releases::get_release_bom))
         .route(
+            "/releases/{revision_id}/drawings",
+            post(releases::make_release_drawings),
+        )
+        .route(
             "/projects/{project_id}/jobs",
             get(list_project_jobs_handler),
         )
@@ -14848,6 +14896,7 @@ mod tests {
     }
 
     #[test]
+<<<<<<< HEAD
     fn capability_features_lists_release_bom() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"release_bom"));
@@ -14879,6 +14928,11 @@ mod tests {
     fn capability_features_lists_references_reported() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"references_reported"));
+=======
+    fn capability_features_lists_release_drawing_pdf() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"release_drawing_pdf"));
+>>>>>>> refs/remotes/pr/247
         }
     }
 

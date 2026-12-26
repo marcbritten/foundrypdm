@@ -2568,6 +2568,7 @@ const EVENT_LABELS = {
   "item.flat_pattern_generate":"requested a flat pattern for {t}",
   "item.output_regenerate":"requested a regenerated output for {t}",
   "package.created":"built a production package",
+  "release.drawings_requested":"requested the drawing PDFs of a release",
   "approval.requested":"requested approval for {t}",
   "approval.decided":"decided on the release of {t}",
   "approval.approve":"approved the release of {t}",
