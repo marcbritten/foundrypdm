@@ -523,6 +523,7 @@ async fn wait_pdf_row(c: &Client, token: &str, item: &str, label: &str) -> Value
 #[tokio::test]
 #[ignore]
 async fn e2e_release_drawings_setting_queues_a_job_at_release() {
+    let _settings = ORG_SETTINGS.lock().await;
     if std::env::var("PDM_E2E").ok().as_deref() != Some("1") {
         eprintln!("PDM_E2E not set; skipping");
         return;
