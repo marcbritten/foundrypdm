@@ -14852,6 +14852,10 @@ pub struct ReleaseDrawingContext {
     pub part_number: String,
     /// The releaser's display name, else the releaser's email.
     pub released_by_name: String,
+    /// The released version's blob SHA-256.
+    pub version_sha256: String,
+    /// The file of the released version.
+    pub file_id: Uuid,
 }
 
 /// The release context of one release in an organization, or `None`.
@@ -14864,9 +14868,12 @@ pub async fn release_drawing_context(
         "SELECT r.id AS revision_id, r.item_id, r.version_id, r.label, r.kind, r.released_at,
                 COALESCE(r.snapshot->>'part_number', i.part_number) AS part_number,
                 CASE WHEN COALESCE(u.display_name, '') <> '' THEN u.display_name
-                     ELSE COALESCE(u.email, '') END AS released_by_name
+                     ELSE COALESCE(u.email, '') END AS released_by_name,
+                b.sha256 AS version_sha256, v.file_id
            FROM file_revisions r
            JOIN items i ON i.id = r.item_id
+           JOIN file_versions v ON v.id = r.version_id
+           JOIN file_blobs b ON b.id = v.blob_id
            LEFT JOIN users u ON u.id = r.released_by
           WHERE r.id = $1 AND i.org_id = $2",
     )
@@ -14950,11 +14957,15 @@ pub async fn release_drawing_targets(
         }
     }
 
+    // A drawing keeps its reference to an older version of the part when only the part's model
+    // changes, so the reference may name any version of the released item's file.
     let used_by: Vec<DrawingTarget> = sqlx::query_as(&format!(
-        "SELECT i.id AS item_id, i.part_number, v.id AS version_id, f.filename, b.sha256,
+        "SELECT DISTINCT i.id AS item_id, i.part_number, v.id AS version_id, f.filename, b.sha256,
                 {AUTHOR} AS author_name, 'drawn_from' AS role
            FROM file_revisions r
-           JOIN version_references vr ON vr.to_version_id = r.version_id AND vr.kind = 'drawing'
+           JOIN file_versions rv ON rv.id = r.version_id
+           JOIN version_references vr ON vr.kind = 'drawing'
+           JOIN file_versions tv ON tv.id = vr.to_version_id AND tv.file_id = rv.file_id
            JOIN file_versions v ON v.id = vr.from_version_id
            JOIN files f ON f.id = v.file_id
            JOIN items i ON i.id = f.item_id
@@ -14985,14 +14996,22 @@ pub async fn release_drawing_targets(
     Ok(targets)
 }
 
-/// The files that one version references, as (version id, file name, SHA-256).
-/// At most 5000 rows.
+/// One file version that another version references.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ReferenceFile {
+    pub version_id: Uuid,
+    pub file_id: Uuid,
+    pub filename: String,
+    pub sha256: String,
+}
+
+/// The files that one version references. At most 5000 rows.
 pub async fn version_reference_files(
     pool: &PgPool,
     version_id: Uuid,
-) -> Result<Vec<(Uuid, String, String)>, PdmError> {
-    sqlx::query_as::<_, (Uuid, String, String)>(
-        "SELECT vr.to_version_id, f.filename, b.sha256
+) -> Result<Vec<ReferenceFile>, PdmError> {
+    sqlx::query_as::<_, ReferenceFile>(
+        "SELECT vr.to_version_id AS version_id, v.file_id, f.filename, b.sha256
            FROM version_references vr
            JOIN file_versions v ON v.id = vr.to_version_id
            JOIN files f ON f.id = v.file_id

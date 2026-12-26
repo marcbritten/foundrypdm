@@ -19,6 +19,10 @@ use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+/// Every test of this file holds this lock for its whole run, because each one changes an
+/// organization setting and `cargo test` runs the tests of one binary at the same time.
+static ORG_SETTINGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn base() -> String {
     std::env::var("PDM_E2E_BASE").unwrap_or_else(|_| "http://127.0.0.1:8080".into())
 }
@@ -239,6 +243,7 @@ fn pdf_rows(outputs: &[Value]) -> Vec<Value> {
 #[tokio::test]
 #[ignore]
 async fn e2e_release_drawings_make_one_pdf_per_drawing_and_release() {
+    let _settings = ORG_SETTINGS.lock().await;
     if std::env::var("PDM_E2E").ok().as_deref() != Some("1") {
         eprintln!("PDM_E2E not set; skipping");
         return;
@@ -350,6 +355,41 @@ async fn e2e_release_drawings_make_one_pdf_per_drawing_and_release() {
     assert_eq!(part_pdfs.len(), 1, "one PDF for the part release: {part_outs:?}");
     assert_eq!(part_pdfs[0]["source_version_id"], drawing_v1.as_str(), "drawn from");
     assert_eq!(part_pdfs[0]["release"]["label"], part_label.as_str(), "{part_pdfs:?}");
+
+    // 7b. A second version of the part is released. The drawing still refers to the first
+    //     version, so its PDF draws the second version and pins the first. The drawing gets no
+    //     new version.
+    let mut second_zip = b"PK\x05\x06".to_vec();
+    second_zip.extend_from_slice(&[0u8; 16]);
+    second_zip.extend_from_slice(&2u16.to_le_bytes());
+    second_zip.extend_from_slice(b"v2");
+    checkin(&c, &ed, &part, &second_zip, "plate.sc", None).await;
+    let part_v2 = head_version(&c, &ed, &part).await;
+    assert_ne!(part_v2, part_v1, "the part has a second version");
+    let (part_v2_rel_id, part_v2_label) = release(&c, &ed, &part, &part_v2, "production").await;
+    let job = make_drawings(&c, &part_v2_rel_id).await;
+    assert_eq!(job["status"], "done", "second part release PDF job: {job}");
+    assert_eq!(
+        head_version(&c, &ed, &drawing).await,
+        drawing_v1,
+        "the drawing gets no new version"
+    );
+    let part_outs = outputs_of(&c, &ed, &part).await;
+    let v2_row = pdf_rows(&part_outs)
+        .into_iter()
+        .find(|o| o["release"]["id"] == part_v2_rel_id.as_str())
+        .expect("the PDF of the second part release");
+    assert_eq!(v2_row["release"]["label"], part_v2_label.as_str(), "{v2_row}");
+    assert_eq!(
+        v2_row["inputs"]["sources"][0]["version_id"],
+        part_v2.as_str(),
+        "the PDF draws the released version: {v2_row}"
+    );
+    assert_eq!(
+        v2_row["inputs"]["sources"][0]["pinned_version_id"],
+        part_v1.as_str(),
+        "the PDF names the version the drawing pinned: {v2_row}"
+    );
 
     // 8. Another organization's release, or no release, is not found.
     let (s, _) = send(

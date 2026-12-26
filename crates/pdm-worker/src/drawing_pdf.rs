@@ -215,7 +215,7 @@ pub(crate) fn resolve_source(source: &str) -> Result<Vec<String>, String> {
 /// file name only (the last part), without regard to case.
 pub(crate) fn match_source(
     source_parts: &[String],
-    candidates: &[(Uuid, String, String)],
+    candidates: &[pdm_db::ReferenceFile],
 ) -> SourceMatch {
     let Some(last) = source_parts.last() else {
         return SourceMatch::None;
@@ -223,13 +223,31 @@ pub(crate) fn match_source(
     let hits: Vec<usize> = candidates
         .iter()
         .enumerate()
-        .filter(|(_, (_, name, _))| name.eq_ignore_ascii_case(last))
+        .filter(|(_, candidate)| candidate.filename.eq_ignore_ascii_case(last))
         .map(|(index, _)| index)
         .collect();
     match hits.as_slice() {
         [] => SourceMatch::None,
         [one] => SourceMatch::One(*one),
         _ => SourceMatch::Many,
+    }
+}
+
+/// The version and blob that a matched source gives the drawing. When the pinned version is an
+/// older version of the released part, the drawing draws the released version, and the second
+/// value names the version that the drawing pinned.
+pub(crate) fn staged_source(
+    candidate: &pdm_db::ReferenceFile,
+    release: &pdm_db::ReleaseDrawingContext,
+) -> (Uuid, String, Option<Uuid>) {
+    if candidate.file_id == release.file_id && candidate.version_id != release.version_id {
+        (
+            release.version_id,
+            release.version_sha256.clone(),
+            Some(candidate.version_id),
+        )
+    } else {
+        (candidate.version_id, candidate.sha256.clone(), None)
     }
 }
 
@@ -527,9 +545,10 @@ pub(crate) async fn make_release_drawings(
                         p.sources.push(json!({"path": source, "version_id": null}));
                     }
                     SourceMatch::One(index) => {
-                        let Some((version_id, _, sha)) = candidates.get(index) else {
+                        let Some(candidate) = candidates.get(index) else {
                             continue;
                         };
+                        let (version_id, sha, pinned) = staged_source(candidate, &release);
                         let path = match source_path(&target_dir, &root_dir, &parts) {
                             Ok(path) => path,
                             Err(reason) => {
@@ -537,12 +556,15 @@ pub(crate) async fn make_release_drawings(
                                 break;
                             }
                         };
-                        if let Err(reason) = stage_source(store, sha, &path, &mut written).await {
+                        if let Err(reason) = stage_source(store, &sha, &path, &mut written).await {
                             p.failure = Some(reason);
                             break;
                         }
-                        p.sources
-                            .push(json!({"path": source, "version_id": version_id.to_string()}));
+                        p.sources.push(json!({
+                            "path": source,
+                            "version_id": version_id.to_string(),
+                            "pinned_version_id": pinned.map(|id| id.to_string()),
+                        }));
                     }
                 }
             }
@@ -1076,23 +1098,35 @@ mod tests {
         assert!(resolve_source(&limit).is_ok());
     }
 
+    fn reference(version: u128, file: u128, filename: &str, sha: &str) -> pdm_db::ReferenceFile {
+        pdm_db::ReferenceFile {
+            version_id: Uuid::from_u128(version),
+            file_id: Uuid::from_u128(file),
+            filename: filename.to_string(),
+            sha256: sha.to_string(),
+        }
+    }
+
+    fn release_of(version: u128, file: u128, sha: &str) -> pdm_db::ReleaseDrawingContext {
+        pdm_db::ReleaseDrawingContext {
+            revision_id: Uuid::from_u128(90),
+            item_id: Uuid::from_u128(91),
+            version_id: Uuid::from_u128(version),
+            label: "A".into(),
+            kind: "production".into(),
+            released_at: DateTime::<Utc>::default(),
+            part_number: "P-1".into(),
+            released_by_name: "Releaser".into(),
+            version_sha256: sha.to_string(),
+            file_id: Uuid::from_u128(file),
+        }
+    }
+
     #[test]
     fn match_source_finds_one_none_or_many() {
-        let a = (
-            Uuid::from_u128(1),
-            "Bolt.sc".to_string(),
-            "sha-a".to_string(),
-        );
-        let b = (
-            Uuid::from_u128(2),
-            "bolt.SC".to_string(),
-            "sha-b".to_string(),
-        );
-        let c = (
-            Uuid::from_u128(3),
-            "nut.sc".to_string(),
-            "sha-c".to_string(),
-        );
+        let a = reference(1, 10, "Bolt.sc", "sha-a");
+        let b = reference(2, 11, "bolt.SC", "sha-b");
+        let c = reference(3, 12, "nut.sc", "sha-c");
         let parts = |s: &str| resolve_source(s).unwrap_or_default();
         assert_eq!(
             match_source(&parts("../Lib/nut.sc"), &[a.clone(), c.clone()]),
@@ -1103,6 +1137,33 @@ mod tests {
             SourceMatch::None
         );
         assert_eq!(match_source(&parts("bolt.sc"), &[a, b]), SourceMatch::Many);
+    }
+
+    #[test]
+    fn staged_source_draws_the_released_version_of_an_older_one() {
+        let release = release_of(5, 10, "sha-released");
+        // An older version of the released part: the drawing draws the released version.
+        let older = reference(4, 10, "plate.sc", "sha-older");
+        assert_eq!(
+            staged_source(&older, &release),
+            (
+                Uuid::from_u128(5),
+                "sha-released".to_string(),
+                Some(Uuid::from_u128(4)),
+            )
+        );
+        // The released version itself: nothing is pinned away from it.
+        let same = reference(5, 10, "plate.sc", "sha-released");
+        assert_eq!(
+            staged_source(&same, &release),
+            (Uuid::from_u128(5), "sha-released".to_string(), None)
+        );
+        // Another file: the candidate itself.
+        let other = reference(7, 12, "nut.sc", "sha-nut");
+        assert_eq!(
+            staged_source(&other, &release),
+            (Uuid::from_u128(7), "sha-nut".to_string(), None)
+        );
     }
 
     #[test]

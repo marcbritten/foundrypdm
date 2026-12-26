@@ -11584,11 +11584,14 @@ async fn package_resolve_format(
         }
         "pdf" => {
             // A recorded PDF drawing of this exact version, if there is one.
+            // Release PDFs belong to their release, and the package does not take them yet.
             // No generator exists yet, so anything else is reported missing.
             let outputs = pdm_db::list_item_outputs(&state.pool, org, entry.item_id).await?;
             let mut tampered = false;
             for o in outputs.iter().filter(|o| {
-                o.kind == pdm_core::ItemOutput::KIND_PDF && o.source_version_id == version.id
+                o.kind == pdm_core::ItemOutput::KIND_PDF
+                    && o.source_version_id == version.id
+                    && o.revision_id.is_none()
             }) {
                 match read_package_blob(state, bytes, &o.sha256).await {
                     Ok(_) => {

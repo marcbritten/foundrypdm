@@ -754,8 +754,10 @@ release data goes in the title block of the copy.
   1. The released version, when it is a `.scdwg`.
   2. Each drawing in the released version, when it is a `.sc`, `.scprt` or `.scasm`.
   3. Each drawing in a part document that the release pins.
-  4. Each drawing item whose newest version uses the released version as a `drawing` reference,
-     when case 3 does not already give that drawing.
+  4. Each drawing item whose newest version has a `drawing` reference to any version of the
+     released item, when case 3 does not already give that drawing. The PDF then draws the
+     released version of the part, and `inputs.sources[].pinned_version_id` names the version
+     that the drawing pinned.
 - The title block cells of each sheet hold these values:
 
   | Cell | Value |
