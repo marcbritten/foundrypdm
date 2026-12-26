@@ -8560,6 +8560,24 @@ pub struct FeedRelease {
     /// the same kind exists) or "obsolete" (the item is obsolete). A preliminary release never
     /// supersedes a production release, nor the other way round.
     pub state: String,
+    /// When the release recorded its BOM. `None` when no BOM is recorded.
+    #[sqlx(default)]
+    pub bom_recorded_at: Option<DateTime<Utc>>,
+    /// How the BOM was recorded: "release" or "made_later". `None` when no BOM is recorded.
+    #[sqlx(default)]
+    pub bom_source: Option<String>,
+    /// Resolved BOM lines of kind model or assembly.
+    #[sqlx(default)]
+    pub bom_parts: i64,
+    /// Resolved BOM lines of kind drawing.
+    #[sqlx(default)]
+    pub bom_drawings: i64,
+    /// BOM lines that name a part the PDM does not hold.
+    #[sqlx(default)]
+    pub bom_unresolved: i64,
+    /// Resolved model or assembly lines whose pinned child release is missing or preliminary.
+    #[sqlx(default)]
+    pub bom_unreleased: i64,
 }
 
 /// The feed query: the organization's releases in release order, each with its item, version,
@@ -8584,7 +8602,12 @@ fn feed_sql() -> String {
                                  AND r2.kind = r.kind
                                ORDER BY r2.released_at DESC, r2.id DESC LIMIT 1)
                  THEN 'current'
-                 ELSE 'superseded' END AS state
+                 ELSE 'superseded' END AS state,
+            r.bom_recorded_at, r.bom_source,
+            COALESCE(bom.bom_parts, 0)::bigint AS bom_parts,
+            COALESCE(bom.bom_drawings, 0)::bigint AS bom_drawings,
+            COALESCE(bom.bom_unresolved, 0)::bigint AS bom_unresolved,
+            COALESCE(bom.bom_unreleased, 0)::bigint AS bom_unreleased
        FROM file_revisions r
        JOIN items i ON i.id = r.item_id
        JOIN file_versions v ON v.id = r.version_id
@@ -8597,6 +8620,18 @@ fn feed_sql() -> String {
                              AND d.decision = 'approve'
                            ORDER BY d.decided_at DESC LIMIT 1) ap ON TRUE
        LEFT JOIN users au ON au.id = ap.user_id
+       LEFT JOIN LATERAL (SELECT count(*) FILTER (WHERE l.child_version_id IS NOT NULL
+                                                    AND l.kind IN ('model', 'assembly')) AS bom_parts,
+                                 count(*) FILTER (WHERE l.child_version_id IS NOT NULL
+                                                    AND l.kind = 'drawing') AS bom_drawings,
+                                 count(*) FILTER (WHERE l.name IS NOT NULL) AS bom_unresolved,
+                                 count(*) FILTER (WHERE l.child_version_id IS NOT NULL
+                                                    AND l.kind IN ('model', 'assembly')
+                                                    AND (l.child_revision_kind IS NULL
+                                                         OR l.child_revision_kind = 'preliminary'))
+                                     AS bom_unreleased
+                            FROM release_bom_lines l
+                           WHERE l.revision_id = r.id) bom ON TRUE
       WHERE i.org_id = $1".to_string()
 }
 
@@ -8647,6 +8682,23 @@ pub async fn get_release_feed(
     get_release_feed_in(&mut conn, org_id, revision_id).await
 }
 
+/// The `bom` key of a feed entry: `null` when no BOM is recorded, else the counts, the source,
+/// the time and the URL of the lines.
+fn feed_bom_json(r: &FeedRelease) -> serde_json::Value {
+    match r.bom_recorded_at {
+        None => serde_json::Value::Null,
+        Some(recorded_at) => serde_json::json!({
+            "parts": r.bom_parts,
+            "drawings": r.bom_drawings,
+            "unresolved": r.bom_unresolved,
+            "unreleased": r.bom_unreleased,
+            "source": r.bom_source,
+            "recorded_at": recorded_at,
+            "url": format!("/releases/{}/bom", r.revision_id),
+        }),
+    }
+}
+
 /// One release feed entry as the API and the release messages carry it (`GET /releases`, `GET /releases/{id}`,
 /// and the `release` field of a release message).
 pub fn feed_entry_json(r: &FeedRelease) -> serde_json::Value {
@@ -8665,6 +8717,7 @@ pub fn feed_entry_json(r: &FeedRelease) -> serde_json::Value {
         "approved_by": person(r.approved_by, r.approved_by_name.clone()),
         "note": r.release_note,
         "snapshot": r.snapshot,
+        "bom": feed_bom_json(r),
         "version": {
             "id": r.version_id,
             "seq": r.version_seq,
@@ -16264,6 +16317,57 @@ mod tests {
             sqlx::query(sql).bind(org.id).execute(&pool).await?;
         }
         Ok(())
+    }
+
+    fn feed_release_for_bom(bom_recorded_at: Option<DateTime<Utc>>) -> FeedRelease {
+        FeedRelease {
+            revision_id: Uuid::new_v4(),
+            item_id: Uuid::new_v4(),
+            label: "A".into(),
+            kind: "production".into(),
+            released_at: Utc::now(),
+            release_note: String::new(),
+            snapshot: None,
+            part_number: "FD-1".into(),
+            lifecycle_state: "active".into(),
+            released_by: None,
+            released_by_name: None,
+            approved_by: None,
+            approved_by_name: None,
+            version_id: Uuid::new_v4(),
+            version_seq: 1,
+            sha256: "0".repeat(64),
+            size_bytes: 1,
+            filename: "f.scdesign".into(),
+            mime_type: "application/octet-stream".into(),
+            state: "current".into(),
+            bom_recorded_at,
+            bom_source: bom_recorded_at.map(|_| "release".to_string()),
+            bom_parts: 2,
+            bom_drawings: 1,
+            bom_unresolved: 3,
+            bom_unreleased: 1,
+        }
+    }
+
+    #[test]
+    fn feed_entry_bom_is_null_without_a_recorded_bom() {
+        let json = feed_entry_json(&feed_release_for_bom(None));
+        assert!(json["bom"].is_null(), "{json}");
+    }
+
+    #[test]
+    fn feed_entry_bom_carries_counts_source_and_url() {
+        let r = feed_release_for_bom(Some(Utc::now()));
+        let json = feed_entry_json(&r);
+        let bom = &json["bom"];
+        assert_eq!(bom["parts"], serde_json::json!(2));
+        assert_eq!(bom["drawings"], serde_json::json!(1));
+        assert_eq!(bom["unresolved"], serde_json::json!(3));
+        assert_eq!(bom["unreleased"], serde_json::json!(1));
+        assert_eq!(bom["source"], serde_json::json!("release"));
+        assert!(bom["recorded_at"].is_string(), "{bom}");
+        assert_eq!(bom["url"], serde_json::json!(format!("/releases/{}/bom", r.revision_id)));
     }
 
     #[tokio::test]

@@ -21,6 +21,7 @@ Foundry PDM server. Dates are UTC.
   and `GET /versions/{id}/bom`. The answer of `POST /items/{id}/release` has a `bom` summary. A
   version records whether its client reported its references. Migration 0072 adds
   `file_versions.references_reported`, and migration 0073 adds `release_bom_lines`.
+  The release feed and the release messages carry a `bom` summary and the link to its lines.
 - **Check-outs: ask the holder for a handoff, and send the events to chat or webhooks** (issue
   #189). A **Request handoff** button on an item another user holds asks that user to hand it
   over: the request shows on the item page for the holder (with an Answer box), the holder is

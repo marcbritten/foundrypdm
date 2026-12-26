@@ -16,6 +16,9 @@
 //! appear: the tests wait for the entries they expect (`feed_for`, `whole_feed_with`).
 //! Single-entry reads (`GET /releases/{id}`) are never held back.
 //!
+//! The BOM summary (`e2e_feed_bom_summary`) checks the `bom` key of an assembly release in the
+//! entry and in the list. The check is a separate test, as the other checks of this file are.
+//!
 //! Run against a disposable server, never one people use: it turns the organization's release
 //! approval on and off (and back off) and creates users, a project, items and revisions.
 //! The tests of this file share the organization, so run them one at a time
@@ -23,7 +26,7 @@
 
 mod common;
 
-use common::{admin_token, client, enabled, item_with_version, send, user_with_role};
+use common::{admin_token, client, enabled, item_with_version, send, upload, user_with_role};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -769,6 +772,96 @@ async fn e2e_feed_approved_release() {
     assert!(s.is_success(), "change material: {s}");
     let after = feed_entry(&c, &admin, &revision).await;
     assert_eq!(after["snapshot"], snapshot, "the snapshot does not move");
+
+    set_gate(&c, false).await;
+}
+
+/// The BOM summary of a release: an assembly with one reference has `bom.parts` 1 in the entry and
+/// in the list, with the source and the URL of its lines.
+#[tokio::test]
+#[ignore]
+async fn e2e_feed_bom_summary() {
+    if !enabled() {
+        eprintln!("PDM_E2E not set; skipping");
+        return;
+    }
+    let c = client();
+    let admin = admin_token();
+    let key = Uuid::new_v4().to_string();
+    set_gate(&c, false).await;
+    let proj = project(&c, &admin, &key).await;
+    let (_child, child_version) = item_with_version(&c, &admin, &proj, "BOM summary child").await;
+
+    // The assembly: one new item, checked in with one reference to the child version.
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/projects/{proj}/items"),
+        &admin,
+        Some(json!({ "description": "BOM summary assembly", "classification": "BE" })),
+    )
+    .await;
+    assert!(s.is_success(), "create assembly: {s} {v}");
+    let asm = v["item"]["id"].as_str().expect("item id").to_string();
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{asm}/checkout"),
+        &admin,
+        Some(json!({ "workstation": "e2e-feed" })),
+    )
+    .await;
+    assert!(s.is_success(), "checkout assembly: {s} {v}");
+    let (s, blob) = upload(&c, &admin, format!("bom summary {asm}").into_bytes()).await;
+    assert!(s.is_success(), "upload for the assembly: {s} {blob}");
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{asm}/checkin"),
+        &admin,
+        Some(json!({
+            "sha256": blob["blob"]["sha256"],
+            "filename": "bom-summary.solvecraft",
+            "workstation": "e2e-feed",
+            "references": [{ "version_id": child_version, "occurrences": 1, "kind": "model" }],
+        })),
+    )
+    .await;
+    assert!(s.is_success(), "check in the assembly: {s} {v}");
+    let _ = send(
+        &c,
+        Method::DELETE,
+        &format!("/items/{asm}/checkout"),
+        &admin,
+        None,
+    )
+    .await;
+
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{asm}/release"),
+        &admin,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "release the assembly: {s} {v}");
+    let revision = v["revision"]["id"].as_str().expect("revision id").to_string();
+    let url = format!("/releases/{revision}/bom");
+
+    let entry = feed_entry(&c, &admin, &revision).await;
+    assert_eq!(entry["bom"]["parts"], json!(1), "{entry}");
+    assert_eq!(entry["bom"]["source"], json!("release"), "{entry}");
+    assert_eq!(entry["bom"]["url"], json!(url), "{entry}");
+
+    let listed = whole_feed_with(&c, &admin, &revision).await;
+    let row = listed
+        .into_iter()
+        .find(|r| r["id"] == json!(revision))
+        .expect("the release is in the list");
+    assert_eq!(row["bom"]["parts"], json!(1), "{row}");
+    assert_eq!(row["bom"]["source"], json!("release"), "{row}");
+    assert_eq!(row["bom"]["url"], json!(url), "{row}");
 
     set_gate(&c, false).await;
 }
