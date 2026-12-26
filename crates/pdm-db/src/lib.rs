@@ -17483,6 +17483,8 @@ mod tests {
             bom_drawings: 1,
             bom_unresolved: 3,
             bom_unreleased: 1,
+            drawings_count: 0,
+            drawings_job_status: None,
         }
     }
 

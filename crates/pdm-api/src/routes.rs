@@ -14338,6 +14338,8 @@ pub fn api_router() -> Router<AppState> {
             "/settings/release-bom",
             get(crate::release_bom_check::get_release_bom_check)
                 .put(crate::release_bom_check::put_release_bom_check),
+        )
+        .route(
             "/settings/release-drawing-pdf",
             get(crate::release_drawing_pdf::get_release_drawing_pdf)
                 .put(crate::release_drawing_pdf::put_release_drawing_pdf),
