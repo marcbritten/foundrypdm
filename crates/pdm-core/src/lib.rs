@@ -1694,6 +1694,10 @@ pub struct ItemOutput {
     pub generator: String,
     /// The inputs the generator saw, snapshotted at generation time.
     pub inputs: serde_json::Value,
+    /// The release this PDF belongs to, null for an output that is not a release PDF.
+    pub revision_id: Option<Uuid>,
+    /// The drawing's id inside its file, for a release PDF.
+    pub drawing: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -1733,6 +1737,49 @@ impl ItemOutput {
             _ => ".bin",
         };
         format!("{clean}{suffix}")
+    }
+
+    /// The file name of a release PDF: the part number, the release label and
+    /// the drawing name, each cleaned as [`Self::download_name`] cleans the part
+    /// number. An empty drawing name leaves out its part and its dash.
+    pub fn release_download_name(part_number: &str, label: &str, drawing_name: &str) -> String {
+        let clean = |text: &str| -> String {
+            text.chars()
+                .map(|c| if matches!(c, '/' | '\\' | ':') { '_' } else { c })
+                .collect()
+        };
+        let mut name = format!("{}-{}", clean(part_number), clean(label));
+        if !drawing_name.is_empty() {
+            name.push('-');
+            name.push_str(&clean(drawing_name));
+        }
+        format!("{name}.pdf")
+    }
+}
+
+#[cfg(test)]
+mod release_download_name_tests {
+    use super::ItemOutput;
+
+    #[test]
+    fn a_release_pdf_name_has_the_part_label_and_drawing() {
+        assert_eq!(
+            ItemOutput::release_download_name("PD-100", "A", "Bracket"),
+            "PD-100-A-Bracket.pdf"
+        );
+    }
+
+    #[test]
+    fn an_empty_drawing_name_leaves_out_its_part_and_dash() {
+        assert_eq!(ItemOutput::release_download_name("PD-100", "A", ""), "PD-100-A.pdf");
+    }
+
+    #[test]
+    fn slashes_backslashes_and_colons_in_names_become_underscores() {
+        assert_eq!(
+            ItemOutput::release_download_name("PD/1\\2:3", "P1", "Side:A/B"),
+            "PD_1_2_3-P1-Side_A_B.pdf"
+        );
     }
 }
 

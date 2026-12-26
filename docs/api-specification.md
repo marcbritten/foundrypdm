@@ -721,8 +721,8 @@ own row. `flat_pattern_artifacts` (migration 0021) remains the nesting resolutio
   being served as verified, and one whose stored file is gone answers **404**.
 - `POST /items/{id}/outputs/regenerate` `{ kind }` (editor) → `{ job, item_id, kind, repaired }`.
   Queues a fresh generation of `kind` for the item's head version (`flat_pattern_dxf` → the
-  `sheet.flat-pattern` job, `step` → `cad.convert`). `pdf` answers **422** (no PDF generator is
-  configured yet); any other kind **422**. The item must have a checked-in version. The existing
+  `sheet.flat-pattern` job, `step` → `cad.convert`). `pdf` answers **422**: release PDFs come
+  from the release (see "Release PDFs" below). Any other kind also answers **422**. The item must have a checked-in version. The existing
   outputs stay: a successful run appends a new recorded output. A generated output of the kind
   whose blob was tampered with is repaired first — the corrupted blob is dropped so the
   regeneration's write is not deduplicated away by the corrupted file that is already there —
@@ -734,6 +734,48 @@ own row. `flat_pattern_artifacts` (migration 0021) remains the nesting resolutio
   the router-layers setting, which design source it used and the design file's SHA-256),
   `cad.convert` a `step` output, and `POST /items/{id}/flat-pattern` (attach) a
   `flat_pattern_dxf` output with `origin: uploaded`.
+
+### Release PDFs
+
+The `drawing.pdf` job makes one PDF for each drawing of a release. It runs the SolidCraft CLI
+`drawing.export` on a copy of each drawing in memory. It never changes a stored file. The
+release data goes in the title block of the copy.
+
+- A release PDF is an `item_outputs` row of kind `pdf`. Its `revision_id` names the release, and
+  its `drawing` names the drawing inside its file. The row also has `release` (`id`, `label`,
+  `kind`) and `drawing_name`. A release PDF is never `stale`, because it belongs to its release.
+- One release has one PDF for each drawing. A repeated job makes no second row.
+- `POST /releases/{revision_id}/drawings` (admin) queues the missing PDFs of one release. It
+  answers `202` with `{job_id}`. It answers **409** while a drawing PDF job of the release is
+  queued or running, and **404** for another organization's release or an unknown release. It
+  also makes the PDFs of releases made before this change (`inputs.made_later` is true). It never
+  replaces a PDF that exists.
+- A release gets a PDF for each of these drawings:
+  1. The released version, when it is a `.scdwg`.
+  2. Each drawing in the released version, when it is a `.sc`, `.scprt` or `.scasm`.
+  3. Each drawing in a part document that the release pins.
+  4. Each drawing item whose newest version uses the released version as a `drawing` reference,
+     when case 3 does not already give that drawing.
+- The title block cells of each sheet hold these values:
+
+  | Cell | Value |
+  |---|---|
+  | `identification_number` | The part number of the drawing's item |
+  | `revision` | The release label |
+  | `approved_by` | The user who approved the release, or who released it |
+  | `date_of_issue` | The release date, `YYYY-MM-DD` in UTC |
+  | `created_by` | The author of the drawing's version |
+  | `document_status` | `Released` for a production release, `Preliminary` for a preliminary release |
+
+  The revision row also holds the description: `Production release` or `Preliminary release`.
+  Only sheets with a `document_status` text cell get the status. A drawing with no title block
+  still gets its PDF. Its stamp shows the release label. `inputs.cells_set` lists the cells that
+  hold the release data.
+- A drawing that fails does not stop the others. The job then fails and names each failed drawing.
+  The PDFs made so far stay. A retry makes only the missing PDFs.
+- Each CLI run has a time limit. `PDM_DRAWING_PDF_TIMEOUT_SECS` sets it, with a default of 300 s.
+- The job needs the SolidCraft CLI (`PDM_SOLVECRAFT_CLI`). If the CLI is not set or is turned off
+  in Settings › System, the job fails with that reason. The release itself is not affected.
 
 ### Production package (issue #187)
 

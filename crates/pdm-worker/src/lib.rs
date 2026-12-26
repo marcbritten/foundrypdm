@@ -33,6 +33,8 @@
 //!   `.onshape-bundle` version via `dutchman onshape fetch` with the org's
 //!   Onshape keys, then enqueues the `cad.solidcraft` conversion (see
 //!   `onshape_import`).
+//! - `drawing.pdf` makes one PDF per drawing of a release, with the release
+//!   data in the title block, from a copy in memory (see `drawing_pdf`).
 //!
 //! Unknown job kinds are marked done (stub) so enqueued follow-up work cannot
 //! jam the queue.
@@ -57,6 +59,8 @@ use uuid::Uuid;
 
 use pdm_storage::BlobStore;
 
+mod drawing_pdf;
+
 /// The job kinds a worker can claim. `PDM_WORKER_KINDS` entries outside this
 /// list are a spelling mistake — nothing would ever claim them — so the worker
 /// says so at start. (`onshape.folder-sync` is a job kind too, but the API
@@ -70,6 +74,7 @@ const CLAIMABLE_KINDS: &[&str] = &[
     "sheet.flat-pattern",
     "onshape.import",
     "laser.nest",
+    "drawing.pdf",
 ];
 const API_RUN_KINDS: &[&str] = &["onshape.folder-sync"];
 
@@ -123,6 +128,11 @@ pub struct WorkerConfig {
     /// Wall-clock limit for one Dutchman conversion (feature-tree rebuilds and
     /// history verification are slower than a CLI restate).
     pub dutchman_timeout: Duration,
+    /// Wall-clock limit for one SolidCraft CLI run of a release drawing
+    /// (`drawing.pdf`: one run to read the drawing, one to export it). A run
+    /// past the limit fails that drawing (`PDM_DRAWING_PDF_TIMEOUT_SECS`,
+    /// default 300).
+    pub drawing_pdf_timeout: Duration,
     /// Path to the pinned `sparrow` nesting binary; unset → laser.nest jobs
     /// fail explicitly (an absent engine must not fake a layout).
     pub sparrow_cli: Option<String>,
@@ -164,6 +174,7 @@ impl WorkerConfig {
                 .ok()
                 .filter(|s| !s.is_empty()),
             dutchman_timeout: Duration::from_secs(parse("PDM_DUTCHMAN_TIMEOUT_SECS", 1800)),
+            drawing_pdf_timeout: Duration::from_secs(parse("PDM_DRAWING_PDF_TIMEOUT_SECS", 300)),
             sparrow_cli: std::env::var("PDM_SPARROW_CLI")
                 .ok()
                 .filter(|s| !s.is_empty()),
@@ -355,7 +366,7 @@ fn apply_cpu_limit_std(cmd: &mut std::process::Command, cores: u32) {
     }
 }
 
-fn limited_command(program: &str, cores: u32) -> tokio::process::Command {
+pub(crate) fn limited_command(program: &str, cores: u32) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(program);
     apply_cpu_limit(&mut cmd, cores);
     cmd
@@ -364,7 +375,7 @@ fn limited_command(program: &str, cores: u32) -> tokio::process::Command {
 /// A running job's end request. The API sets `jobs.cancel_requested`; a
 /// watchdog task polls the row and feeds this, so a job that was ended stops
 /// at its next process run (the child is killed) instead of running on.
-struct Cancel {
+pub(crate) struct Cancel {
     rx: watch::Receiver<bool>,
     /// The same flag, for the blocking nest solver, which cannot await the
     /// channel.
@@ -435,7 +446,7 @@ impl Cancel {
 /// wall-clock budget elapsed (the child was killed). `Err(PdmError::Cancelled)`
 /// when the job was ended (the child was killed too).
 #[derive(Debug)]
-enum ProcessRun {
+pub(crate) enum ProcessRun {
     Output(std::process::Output),
     TimedOut,
 }
@@ -458,7 +469,7 @@ enum Winner {
 /// The child gets the same pipes as `Command::output()`: no stdin, and stdout
 /// and stderr captured. `spawn()` alone lets the child write into the server's
 /// own stdout and stderr, and the output that a job reads is then empty.
-async fn run_process(
+pub(crate) async fn run_process(
     cmd: &mut tokio::process::Command,
     budget: Option<Duration>,
     cancel: &mut Cancel,
@@ -555,6 +566,10 @@ async fn run_job_kind(
             run_laser_nest(pool, store, cfg, job, cancel).await?;
             Ok(Outcome::Done)
         }
+        "drawing.pdf" => {
+            drawing_pdf::make_release_drawings(pool, store, cfg, job, cancel).await?;
+            Ok(Outcome::Done)
+        }
         other => {
             debug!(kind = other, "unknown job kind; marking done");
             Ok(Outcome::Done)
@@ -600,6 +615,7 @@ fn job_stage(kind: &str) -> (&'static str, i16) {
         "cad.solidcraft" => ("Converting to SolidCraft", 10),
         "sheet.flat-pattern" => ("Flattening", 10),
         "onshape.import" => ("Importing from Onshape", 10),
+        "drawing.pdf" => ("Making drawing PDFs", 10),
         _ => ("Running", 10),
     }
 }
@@ -876,7 +892,7 @@ struct CommittedFile {
 /// the CLI jobs skip with a message, as they do when the CLI is not
 /// configured. A database hiccup reads as on: the configured-CLI check still
 /// applies, and one unreadable setting must not stop the jobs.
-async fn cad_cli_tool_enabled(pool: &PgPool) -> bool {
+pub(crate) async fn cad_cli_tool_enabled(pool: &PgPool) -> bool {
     match pdm_db::host_tool_setting(pool, pdm_db::ToolKey::CadCli).await {
         Ok(setting) => setting.enabled,
         Err(e) => {
@@ -3517,6 +3533,7 @@ exit 4
             solve_cli: cli.map(str::to_string),
             dutchman_cli: None,
             dutchman_timeout: Duration::from_secs(120),
+            drawing_pdf_timeout: Duration::from_secs(300),
             sparrow_cli: None,
             router_layers: false,
             name: "test-worker".to_string(),

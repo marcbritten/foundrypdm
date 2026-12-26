@@ -21,6 +21,7 @@ use crate::error::AppError;
 use crate::routes::{require_admin, require_org};
 use crate::state::AppState;
 use axum::extract::{Extension, Path, Query, State};
+use axum::http::StatusCode;
 use axum::Json;
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -112,6 +113,46 @@ pub async fn get_release(
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound(format!("release {revision_id}"))))?;
     Ok(Json(pdm_db::feed_entry_json(&row)))
+}
+
+/// POST /releases/{revision_id}/drawings — an admin makes the missing drawing PDFs of one
+/// release (issue #86, release PDFs). Releases made before the PDFs existed get them this way,
+/// and a failed job is retried this way. It never replaces a PDF that exists. 404 for another
+/// organization's release, 409 while a drawing PDF job of this release is queued or running.
+pub async fn make_release_drawings(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(revision_id): Path<Uuid>,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let admin = require_admin(&authed)?;
+    let org = require_org(&authed);
+    if pdm_db::get_release_feed(&state.pool, org, revision_id)
+        .await?
+        .is_none()
+    {
+        return Err(AppError(PdmError::NotFound(format!("release {revision_id}"))));
+    }
+    if let Some(job_id) = pdm_db::active_release_drawings_job(&state.pool, org, revision_id).await? {
+        return Err(AppError(PdmError::Conflict(format!(
+            "a drawing PDF job of this release is already queued or running (job {job_id})"
+        ))));
+    }
+    let job_id = {
+        let mut conn = state.pool.acquire().await.map_err(PdmError::Db)?;
+        pdm_db::enqueue_release_drawings(&mut conn, org, revision_id, true).await?
+    };
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(admin.id),
+        "",
+        "release.drawings_requested",
+        "revision",
+        Some(revision_id),
+        None,
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job_id": job_id }))))
 }
 
 // ── Service accounts ───────────────────────────────────────────────────────

@@ -1,0 +1,364 @@
+//! End-to-end check of release PDFs (issue #86): a release of a drawing makes one PDF for
+//! each drawing of the release, one PDF stays for each release label, a retry makes no second
+//! row, a download is named for the release and the drawing, and a release of a part makes the
+//! PDF of the drawing that is drawn from its version.
+//!
+//! Requires:
+//!   PDM_E2E=1
+//!   PDM_E2E_BASE   (default http://127.0.0.1:8080)
+//!   PDM_E2E_ADMIN_TOKEN
+//!   The server started with PDM_SOLVECRAFT_CLI pointing at
+//!   tests/fixtures/fake-outputs-cli.sh (the fake CLI writes the drawing PDF without a CAD
+//!   kernel; see the fixture's header).
+//!
+//! Run against a disposable server, never one people use: it creates users, a project, two
+//! items and jobs. Like e2e_item_outputs it turns the org's release-approval gate off so the
+//! release is direct.
+
+use reqwest::{Client, Method, StatusCode};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+fn base() -> String {
+    std::env::var("PDM_E2E_BASE").unwrap_or_else(|_| "http://127.0.0.1:8080".into())
+}
+
+fn admin_token() -> String {
+    std::env::var("PDM_E2E_ADMIN_TOKEN").expect("PDM_E2E_ADMIN_TOKEN must be set")
+}
+
+fn client() -> Client {
+    Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("client")
+}
+
+/// Send a request. Returns the status and the JSON body (`Null` when there is none).
+async fn send(
+    c: &Client,
+    method: Method,
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut req = c
+        .request(method, format!("{}{path}", base()))
+        .bearer_auth(token);
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let r = req.send().await.expect("request");
+    let status = r.status();
+    let body = r.json().await.unwrap_or(Value::Null);
+    (status, body)
+}
+
+/// A new user of the admin's organization with the given role, and a token for them.
+async fn user_with_role(c: &Client, key: &str, role: &str) -> String {
+    let (s, v) = send(
+        c,
+        Method::POST,
+        "/users",
+        &admin_token(),
+        Some(json!({ "email": format!("drawings-{role}-{key}@test.invalid"), "role": role })),
+    )
+    .await;
+    assert!(s.is_success(), "create {role}: {s}");
+    let id = v["user"]["id"].as_str().expect("user id").to_string();
+    let (s, v) = send(
+        c,
+        Method::POST,
+        &format!("/users/{id}/tokens"),
+        &admin_token(),
+        Some(json!({ "name": "e2e-release-drawings" })),
+    )
+    .await;
+    assert!(s.is_success(), "token for {role}: {s}");
+    v["token"].as_str().expect("token").to_string()
+}
+
+async fn new_project(c: &Client, token: &str, key: &str) -> String {
+    let (s, v) = send(
+        c,
+        Method::POST,
+        "/projects",
+        token,
+        Some(json!({ "name": format!("drawings-{key}") })),
+    )
+    .await;
+    assert!(s.is_success(), "create project: {s}");
+    v["project"]["id"].as_str().expect("project").to_string()
+}
+
+async fn new_item(c: &Client, token: &str, project: &str, description: &str) -> String {
+    let (s, v) = send(
+        c,
+        Method::POST,
+        &format!("/projects/{project}/items"),
+        token,
+        Some(json!({ "description": description })),
+    )
+    .await;
+    assert!(s.is_success(), "create item: {s} {v}");
+    v["item"]["id"].as_str().expect("item").to_string()
+}
+
+/// The head version id of an item.
+async fn head_version(c: &Client, token: &str, item: &str) -> String {
+    let (_, detail) = send(c, Method::GET, &format!("/items/{item}"), token, None).await;
+    detail["head_version"]["id"]
+        .as_str()
+        .expect("head version id")
+        .to_string()
+}
+
+/// Check in `bytes` as a new head version of `item` under `filename`. The check-in builds on
+/// the version the item shows now, as the portal does. `references` names the versions the new
+/// version uses (`[{version_id, kind, occurrences}]`); none when `None`.
+async fn checkin(
+    c: &Client,
+    token: &str,
+    item: &str,
+    bytes: &[u8],
+    filename: &str,
+    references: Option<Value>,
+) {
+    let (s, v) = send(
+        c,
+        Method::POST,
+        &format!("/items/{item}/checkout"),
+        token,
+        Some(json!({ "workstation": "e2e" })),
+    )
+    .await;
+    assert!(s.is_success(), "checkout: {s} {v}");
+    let (_, d) = send(c, Method::GET, &format!("/items/{item}"), token, None).await;
+    let base_seq = d["head_version"]["seq"].as_i64();
+    let r = c
+        .put(format!("{}/blobs", base()))
+        .bearer_auth(token)
+        .header("Content-Type", "application/octet-stream")
+        .body(bytes.to_vec())
+        .send()
+        .await
+        .expect("PUT /blobs");
+    assert!(r.status().is_success(), "upload: {}", r.status());
+    let blob: Value = r.json().await.expect("blob");
+    let mut body = json!({
+        "sha256": blob["blob"]["sha256"],
+        "filename": filename,
+        "base_version": base_seq,
+    });
+    if let Some(refs) = references {
+        body["references"] = refs;
+    }
+    let (s, v) = send(
+        c,
+        Method::POST,
+        &format!("/items/{item}/checkin"),
+        token,
+        Some(body),
+    )
+    .await;
+    assert!(s.is_success(), "checkin: {s} {v}");
+    let _ = send(c, Method::DELETE, &format!("/items/{item}/checkout"), token, None).await;
+}
+
+/// Release a version of an item. Returns the revision id and its label.
+async fn release(c: &Client, token: &str, item: &str, version: &str, kind: &str) -> (String, String) {
+    let (s, v) = send(
+        c,
+        Method::POST,
+        &format!("/items/{item}/release"),
+        token,
+        Some(json!({ "version_id": version, "kind": kind })),
+    )
+    .await;
+    assert!(s.is_success(), "release {kind}: {s} {v}");
+    let id = v["revision"]["id"].as_str().expect("revision id").to_string();
+    let label = v["revision"]["label"].as_str().expect("revision label").to_string();
+    (id, label)
+}
+
+/// Poll a job until it settles; returns the job object.
+async fn wait_job(c: &Client, token: &str, job_id: &str) -> Value {
+    for _ in 0..60 {
+        let (s, v) = send(c, Method::GET, &format!("/jobs/{job_id}"), token, None).await;
+        assert!(s.is_success(), "job read: {s}");
+        let job = v["job"].clone();
+        if matches!(
+            job["status"].as_str(),
+            Some("done") | Some("failed") | Some("dead")
+        ) {
+            return job;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("job {job_id} did not settle in 60s");
+}
+
+/// Ask the server to make the release PDFs of one release (as an admin), and wait for the job.
+async fn make_drawings(c: &Client, revision: &str) -> Value {
+    let (s, v) = send(
+        c,
+        Method::POST,
+        &format!("/releases/{revision}/drawings"),
+        &admin_token(),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "make drawings: {v}");
+    let job_id = v["job_id"].as_str().expect("job id").to_string();
+    wait_job(c, &admin_token(), &job_id).await
+}
+
+/// The item's recorded outputs (as GET /items/{id}/outputs returns them).
+async fn outputs_of(c: &Client, token: &str, item: &str) -> Vec<Value> {
+    let (s, v) = send(
+        c,
+        Method::GET,
+        &format!("/items/{item}/outputs"),
+        token,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "outputs: {v}");
+    v["outputs"].as_array().cloned().unwrap_or_default()
+}
+
+/// The PDF rows of an item's outputs.
+fn pdf_rows(outputs: &[Value]) -> Vec<Value> {
+    outputs
+        .iter()
+        .filter(|o| o["kind"] == "pdf")
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_release_drawings_make_one_pdf_per_drawing_and_release() {
+    if std::env::var("PDM_E2E").ok().as_deref() != Some("1") {
+        eprintln!("PDM_E2E not set; skipping");
+        return;
+    }
+    let c = client();
+    let key = uuid::Uuid::new_v4().to_string();
+    let ed = user_with_role(&c, &key, "editor").await;
+    let project = new_project(&c, &ed, &key).await;
+    // The release is direct, not gated on approval (as e2e_item_outputs does).
+    let (s, _) = send(
+        &c,
+        Method::PUT,
+        "/settings/release-approval",
+        &admin_token(),
+        Some(json!({ "require_approval_on_release": false })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "release approval gate");
+
+    // 1. The part and its drawing. The part is a design with no drawing inside: a ZIP with no
+    //    entries. The drawing is a .scdwg that draws the part and uses its version.
+    let part = new_item(&c, &ed, &project, "Drawing plate").await;
+    let drawing = new_item(&c, &ed, &project, "Drawing sheet").await;
+    let mut empty_zip = b"PK\x05\x06".to_vec();
+    empty_zip.extend_from_slice(&[0u8; 18]);
+    checkin(&c, &ed, &part, &empty_zip, "plate.sc", None).await;
+    let part_v1 = head_version(&c, &ed, &part).await;
+    let drawing_json = br#"{"format":"solidcraft-drawing/30","id":"d1","name":"PlateDwg","sources":[{"id":"s1","path":"../plate.sc"}]}"#;
+    let refs = json!([{ "version_id": part_v1, "kind": "drawing", "occurrences": 1 }]);
+    checkin(&c, &ed, &drawing, drawing_json, "plate.scdwg", Some(refs)).await;
+    let drawing_v1 = head_version(&c, &ed, &drawing).await;
+
+    // 2. Release the drawing twice: a preliminary release, then a production release.
+    let (p1_id, p1_label) = release(&c, &ed, &drawing, &drawing_v1, "preliminary").await;
+    let (prod_id, prod_label) = release(&c, &ed, &drawing, &drawing_v1, "production").await;
+    assert_ne!(p1_label, prod_label, "two labels for one version");
+
+    // 3. The editor may not make the PDFs. An admin does, for each release.
+    let (s, _) = send(
+        &c,
+        Method::POST,
+        &format!("/releases/{p1_id}/drawings"),
+        &ed,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "an editor may not make release PDFs");
+    let job = make_drawings(&c, &p1_id).await;
+    assert_eq!(job["status"], "done", "preliminary PDF job: {job}");
+    let job = make_drawings(&c, &prod_id).await;
+    assert_eq!(job["status"], "done", "production PDF job: {job}");
+
+    // 4. The drawing has one PDF for each release: the same drawing, another label, another hash.
+    let outs = outputs_of(&c, &ed, &drawing).await;
+    let pdfs = pdf_rows(&outs);
+    assert_eq!(pdfs.len(), 2, "one PDF for each release: {outs:?}");
+    for o in &pdfs {
+        assert_eq!(o["state"], "current", "a release PDF is never stale: {o}");
+        assert_eq!(o["drawing"], "d1", "{o}");
+        assert_eq!(o["drawing_name"], "PlateDwg", "{o}");
+        assert_eq!(o["source_version_id"], drawing_v1.as_str(), "{o}");
+    }
+    let p1_row = pdfs
+        .iter()
+        .find(|o| o["release"]["label"] == p1_label.as_str())
+        .expect("the preliminary PDF");
+    let prod_row = pdfs
+        .iter()
+        .find(|o| o["release"]["label"] == prod_label.as_str())
+        .expect("the production PDF");
+    assert_eq!(p1_row["release"]["id"], p1_id.as_str(), "{p1_row}");
+    assert_eq!(prod_row["release"]["id"], prod_id.as_str(), "{prod_row}");
+    assert_ne!(p1_row["sha256"], prod_row["sha256"], "the two PDFs differ");
+
+    // 5. A second request for the preliminary release makes no second row.
+    let job = make_drawings(&c, &p1_id).await;
+    assert_eq!(job["status"], "done", "repeat PDF job: {job}");
+    let pdfs = pdf_rows(&outputs_of(&c, &ed, &drawing).await);
+    assert_eq!(pdfs.len(), 2, "a repeat adds no PDF: {pdfs:?}");
+
+    // 6. The download is a PDF, named for the release and the drawing.
+    let r = c
+        .get(format!(
+            "{}/items/{drawing}/outputs/{}",
+            base(),
+            p1_row["id"].as_str().expect("output id")
+        ))
+        .bearer_auth(&ed)
+        .send()
+        .await
+        .expect("download");
+    assert_eq!(r.status(), StatusCode::OK, "download the PDF");
+    let disposition = r
+        .headers()
+        .get("content-disposition")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(disposition.contains(&p1_label), "file name holds the label: {disposition}");
+    let bytes = r.bytes().await.expect("PDF bytes");
+    assert!(bytes.starts_with(b"%PDF"), "the download is a PDF");
+
+    // 7. A release of the part makes the PDF of the drawing that is drawn from its version.
+    let (part_rel_id, part_label) = release(&c, &ed, &part, &part_v1, "production").await;
+    let job = make_drawings(&c, &part_rel_id).await;
+    assert_eq!(job["status"], "done", "part release PDF job: {job}");
+    let part_outs = outputs_of(&c, &ed, &part).await;
+    let part_pdfs = pdf_rows(&part_outs);
+    assert_eq!(part_pdfs.len(), 1, "one PDF for the part release: {part_outs:?}");
+    assert_eq!(part_pdfs[0]["source_version_id"], drawing_v1.as_str(), "drawn from");
+    assert_eq!(part_pdfs[0]["release"]["label"], part_label.as_str(), "{part_pdfs:?}");
+
+    // 8. Another organization's release, or no release, is not found.
+    let (s, _) = send(
+        &c,
+        Method::POST,
+        &format!("/releases/{}/drawings", uuid::Uuid::new_v4()),
+        &admin_token(),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "an unknown release is not found");
+}
