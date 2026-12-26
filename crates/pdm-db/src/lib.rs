@@ -14959,6 +14959,9 @@ pub async fn release_drawing_targets(
 
     // A drawing keeps its reference to an older version of the part when only the part's model
     // changes, so the reference may name any version of the released item's file.
+    // A drawing file that the release already draws, as a document or in an earlier PDF of this
+    // release, gives no second PDF from a newer version (a `.scdwg` holds one drawing). The
+    // conditions compare by file, not by item, because one item can hold more than one file.
     let used_by: Vec<DrawingTarget> = sqlx::query_as(&format!(
         "SELECT DISTINCT i.id AS item_id, i.part_number, v.id AS version_id, f.filename, b.sha256,
                 {AUTHOR} AS author_name, 'drawn_from' AS role
@@ -14977,7 +14980,11 @@ pub async fn release_drawing_targets(
             AND v.id = (SELECT newest.id FROM file_versions newest
                          WHERE newest.file_id = f.id
                          ORDER BY newest.seq DESC LIMIT 1)
-            AND v.id <> ALL($3::uuid[])
+            AND NOT EXISTS (SELECT 1 FROM file_versions sv
+                             WHERE sv.id = ANY($3::uuid[]) AND sv.file_id = f.id)
+            AND NOT EXISTS (SELECT 1 FROM item_outputs o
+                              JOIN file_versions ov ON ov.id = o.source_version_id
+                             WHERE o.revision_id = r.id AND ov.file_id = f.id)
           ORDER BY i.part_number, i.id
           LIMIT 50"
     ))

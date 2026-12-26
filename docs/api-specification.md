@@ -758,6 +758,9 @@ release data goes in the title block of the copy.
      released item, when case 3 does not already give that drawing. The PDF then draws the
      released version of the part, and `inputs.sources[].pinned_version_id` names the version
      that the drawing pinned.
+
+  A drawing file that the release pins, or that already has a PDF of the release, gets no second
+  PDF when it gets a newer version.
 - The title block cells of each sheet hold these values:
 
   | Cell | Value |

@@ -1,7 +1,8 @@
 //! End-to-end check of release PDFs (issue #86): a release of a drawing makes one PDF for
 //! each drawing of the release, one PDF stays for each release label, a retry makes no second
 //! row, a download is named for the release and the drawing, and a release of a part makes the
-//! PDF of the drawing that is drawn from its version.
+//! PDF of the drawing that is drawn from its version. A newer version of a drawing gives no
+//! second PDF to a release that already has one or that pins the drawing (steps 7c and 7d).
 //!
 //! Requires:
 //!   PDM_E2E=1
@@ -389,6 +390,74 @@ async fn e2e_release_drawings_make_one_pdf_per_drawing_and_release() {
         v2_row["inputs"]["sources"][0]["pinned_version_id"],
         part_v1.as_str(),
         "the PDF names the version the drawing pinned: {v2_row}"
+    );
+
+    // 7c. The drawing gets a second version that refers to the second part version. The second
+    //     part release runs again. It adds no PDF, because the drawing already has a PDF of it.
+    let drawing_v2_json = br#"{"format":"solidcraft-drawing/30","id":"d1","name":"PlateDwg","note":"v2","sources":[{"id":"s1","path":"../plate.sc"}]}"#;
+    let refs = json!([{ "version_id": part_v2, "kind": "drawing", "occurrences": 1 }]);
+    checkin(&c, &ed, &drawing, drawing_v2_json, "plate.scdwg", Some(refs)).await;
+    let drawing_v2 = head_version(&c, &ed, &drawing).await;
+    assert_ne!(drawing_v2, drawing_v1, "the drawing has a second version");
+    let job = make_drawings(&c, &part_v2_rel_id).await;
+    assert_eq!(job["status"], "done", "repeat second part release PDF job: {job}");
+    let v2_pdfs: Vec<Value> = pdf_rows(&outputs_of(&c, &ed, &part).await)
+        .into_iter()
+        .filter(|o| o["release"]["id"] == part_v2_rel_id.as_str())
+        .collect();
+    assert_eq!(v2_pdfs.len(), 1, "one PDF of the second part release: {v2_pdfs:?}");
+    assert_eq!(
+        v2_pdfs[0]["source_version_id"],
+        drawing_v1.as_str(),
+        "a newer drawing version adds no PDF: {}",
+        v2_pdfs[0]
+    );
+
+    // 7d. The drawing is linked to the part as a shared document, and the part is released. The
+    //     server refuses a second production release of one version, so the part gets a third
+    //     version, and that version is released. The release pins the drawing's second version.
+    //     Then the drawing gets a third version and the release runs again. The PDF draws the
+    //     pinned version, not the newer one.
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{part}/document-links"),
+        &ed,
+        Some(json!({ "document_id": drawing })),
+    )
+    .await;
+    assert!(s.is_success(), "link the drawing as a document of the part: {s} {v}");
+    let mut third_zip = b"PK\x05\x06".to_vec();
+    third_zip.extend_from_slice(&[0u8; 16]);
+    third_zip.extend_from_slice(&2u16.to_le_bytes());
+    third_zip.extend_from_slice(b"v3");
+    checkin(&c, &ed, &part, &third_zip, "plate.sc", None).await;
+    let part_v3 = head_version(&c, &ed, &part).await;
+    assert_ne!(part_v3, part_v2, "the part has a third version");
+    let (part_v3_rel_id, part_v3_label) = release(&c, &ed, &part, &part_v3, "production").await;
+    let drawing_v3_json = br#"{"format":"solidcraft-drawing/30","id":"d1","name":"PlateDwg","note":"v3","sources":[{"id":"s1","path":"../plate.sc"}]}"#;
+    let refs = json!([{ "version_id": part_v3, "kind": "drawing", "occurrences": 1 }]);
+    checkin(&c, &ed, &drawing, drawing_v3_json, "plate.scdwg", Some(refs)).await;
+    let drawing_v3 = head_version(&c, &ed, &drawing).await;
+    assert_ne!(drawing_v3, drawing_v2, "the drawing has a third version");
+    let job = make_drawings(&c, &part_v3_rel_id).await;
+    assert_eq!(job["status"], "done", "third part release PDF job: {job}");
+    let v3_pdfs: Vec<Value> = pdf_rows(&outputs_of(&c, &ed, &part).await)
+        .into_iter()
+        .filter(|o| o["release"]["id"] == part_v3_rel_id.as_str())
+        .collect();
+    assert_eq!(v3_pdfs.len(), 1, "one PDF of the third part release: {v3_pdfs:?}");
+    assert_eq!(
+        v3_pdfs[0]["release"]["label"],
+        part_v3_label.as_str(),
+        "{}",
+        v3_pdfs[0]
+    );
+    assert_eq!(
+        v3_pdfs[0]["source_version_id"],
+        drawing_v2.as_str(),
+        "the PDF draws the drawing version that the release pinned: {}",
+        v3_pdfs[0]
     );
 
     // 8. Another organization's release, or no release, is not found.
