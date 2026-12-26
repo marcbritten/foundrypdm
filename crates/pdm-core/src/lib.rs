@@ -2235,6 +2235,63 @@ impl ItemOutput {
     }
 }
 
+/// The state of a release's PDFs, from the newest `drawing.pdf` job of the release (its status,
+/// `None` when no job was ever queued) and the number of release PDFs it has.
+/// `pending` while the job is queued or running, `failed` when it died or failed, `ready` when
+/// the release has PDFs and no job is open, and `none` when it has no PDFs and no job is open.
+/// A cancelled job counts as ended, so it gives `ready` or `none` like a done job.
+pub fn release_drawings_state(job_status: Option<&str>, count: i64) -> &'static str {
+    match job_status {
+        Some("queued") | Some("running") => "pending",
+        Some("dead") | Some("failed") => "failed",
+        None | Some("done") | Some("cancelled") => {
+            if count > 0 {
+                "ready"
+            } else {
+                "none"
+            }
+        }
+        Some(_) => "pending",
+    }
+}
+
+#[cfg(test)]
+mod release_drawings_state_tests {
+    use super::release_drawings_state;
+
+    #[test]
+    fn a_queued_or_running_job_is_pending() {
+        assert_eq!(release_drawings_state(Some("queued"), 0), "pending");
+        assert_eq!(release_drawings_state(Some("running"), 3), "pending");
+    }
+
+    #[test]
+    fn a_dead_or_failed_job_is_failed() {
+        assert_eq!(release_drawings_state(Some("dead"), 0), "failed");
+        assert_eq!(release_drawings_state(Some("failed"), 2), "failed");
+    }
+
+    #[test]
+    fn a_done_job_or_no_job_is_ready_with_pdfs_and_none_without() {
+        assert_eq!(release_drawings_state(Some("done"), 1), "ready");
+        assert_eq!(release_drawings_state(Some("done"), 0), "none");
+        assert_eq!(release_drawings_state(None, 2), "ready");
+        assert_eq!(release_drawings_state(None, 0), "none");
+    }
+
+    #[test]
+    fn a_cancelled_job_is_ended_with_pdfs_and_without() {
+        assert_eq!(release_drawings_state(Some("cancelled"), 1), "ready");
+        assert_eq!(release_drawings_state(Some("cancelled"), 0), "none");
+    }
+
+    #[test]
+    fn any_other_status_is_pending() {
+        assert_eq!(release_drawings_state(Some("stuck_unknown_status"), 0), "pending");
+        assert_eq!(release_drawings_state(Some(""), 5), "pending");
+    }
+}
+
 #[cfg(test)]
 mod release_download_name_tests {
     use super::ItemOutput;

@@ -8420,7 +8420,6 @@ async fn release_revision_in(
     // The release also pins the part's documents (issue #83): every document it owns or links,
     // at the head version each had at this moment. Later versions and moves never touch it.
     pin_release_documents(&mut *tx, org_id, revision.id, item_id).await?;
-<<<<<<< HEAD
     // The release also records its BOM (issue #220): each reference of the version, with the
     // child's release at this moment.
     let bom_recorded_at =
@@ -8437,7 +8436,7 @@ async fn release_revision_in(
         && let Some(message) = bom_release_refusal(&lines)
     {
         return Err(PdmError::conflict_because("bom_unreleased", message));
-=======
+    }
     // With the setting on, the release queues its drawing PDFs. The job goes in the release
     // transaction, so a crash after the commit cannot lose it, and a refused release queues none.
     let drawing_pdf_on: bool = sqlx::query_scalar(
@@ -8450,7 +8449,6 @@ async fn release_revision_in(
     .map_err(PdmError::Db)?;
     if drawing_pdf_on {
         enqueue_release_drawings(&mut *tx, org_id, revision.id, false).await?;
->>>>>>> refs/remotes/pr/248
     }
     Ok(revision)
 }
@@ -8653,6 +8651,10 @@ pub struct FeedRelease {
     /// Resolved model or assembly lines whose pinned child release is missing or preliminary.
     #[sqlx(default)]
     pub bom_unreleased: i64,
+    /// How many release PDFs (drawings) the release has.
+    pub drawings_count: i64,
+    /// The status of the newest `drawing.pdf` job of the release, `None` when none was queued.
+    pub drawings_job_status: Option<String>,
 }
 
 /// The feed query: the organization's releases in release order, each with its item, version,
@@ -8682,7 +8684,11 @@ fn feed_sql() -> String {
             COALESCE(bom.bom_parts, 0)::bigint AS bom_parts,
             COALESCE(bom.bom_drawings, 0)::bigint AS bom_drawings,
             COALESCE(bom.bom_unresolved, 0)::bigint AS bom_unresolved,
-            COALESCE(bom.bom_unreleased, 0)::bigint AS bom_unreleased
+            COALESCE(bom.bom_unreleased, 0)::bigint AS bom_unreleased,
+            (SELECT count(*) FROM item_outputs o WHERE o.revision_id = r.id) AS drawings_count,
+            (SELECT j.status FROM jobs j
+              WHERE j.kind = 'drawing.pdf' AND j.payload->>'revision_id' = r.id::text
+              ORDER BY j.created_at DESC LIMIT 1) AS drawings_job_status
        FROM file_revisions r
        JOIN items i ON i.id = r.item_id
        JOIN file_versions v ON v.id = r.version_id
@@ -8802,6 +8808,11 @@ pub fn feed_entry_json(r: &FeedRelease) -> serde_json::Value {
             "mime_type": r.mime_type,
         },
         "download_url": format!("/versions/{}/blob", r.version_id),
+        "drawings": {
+            "state": release_drawings_state(r.drawings_job_status.as_deref(), r.drawings_count),
+            "count": r.drawings_count,
+            "url": format!("/releases/{}/drawings", r.revision_id),
+        },
     })
 }
 
@@ -21862,7 +21873,6 @@ mod impact_relink_db_tests {
     }
 }
 #[cfg(test)]
-<<<<<<< HEAD
 mod release_bom_db_tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
@@ -21872,23 +21882,12 @@ mod release_bom_db_tests {
     #[tokio::test]
     #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
     async fn a_release_freezes_its_bom() -> Result<(), Box<dyn std::error::Error>> {
-=======
-mod release_drawing_db_tests {
-    use super::*;
-    use sqlx::postgres::PgPoolOptions;
-
-    #[tokio::test]
-    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
-    async fn a_second_release_drawing_for_the_same_version_is_not_stored()
-    -> Result<(), Box<dyn std::error::Error>> {
->>>>>>> refs/remotes/pr/247
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
             .await?;
         migrate(&pool).await?;
         let stamp = Uuid::new_v4();
-<<<<<<< HEAD
         let org = create_org(&pool, &format!("bom-{stamp}")).await?;
         let other = create_org(&pool, &format!("bom-other-{stamp}")).await?;
         let org_id = org.id;
@@ -22176,7 +22175,25 @@ mod release_drawing_db_tests {
         let (q_after, _) = release_bom(&pool, org_id, q_rev.id).await?.ok_or("the Q release BOM")?;
         assert_eq!(q_after.bom_source.as_deref(), Some("release"));
         assert_eq!(q_after.bom_recorded_at, q_header.bom_recorded_at);
-=======
+        Ok(())
+    }
+}
+
+
+mod release_drawing_db_tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn a_second_release_drawing_for_the_same_version_is_not_stored()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
         let org = create_org(&pool, &format!("release-pdf-{stamp}")).await?;
         let user = create_user(
             &pool,
@@ -22245,7 +22262,6 @@ mod release_drawing_db_tests {
         assert!(second.is_none());
         assert!(release_drawing_exists(&pool, revision, version, "d1").await?);
         assert_eq!(list_release_drawings(&pool, org.id, revision).await?.len(), 1);
->>>>>>> refs/remotes/pr/247
         Ok(())
     }
 }

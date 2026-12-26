@@ -18,6 +18,7 @@
 
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
+use sha2::Digest;
 use std::time::Duration;
 
 /// Every test of this file holds this lock for its whole run, because each one changes an
@@ -479,7 +480,8 @@ async fn checkin_drawing(c: &Client, token: &str, item: &str, part_version: &str
         r#"{{"format":"solidcraft-drawing/30","id":"d1","name":"{name}","sources":[{{"id":"s1","path":"../plate.sc"}}]}}"#
     );
     let refs = json!([{ "version_id": part_version, "kind": "drawing", "occurrences": 1 }]);
-    checkin(c, token, item, body.as_bytes(), "plate.scdwg", Some(refs)).await;
+    // Each drawing gets a file name of its own: file names are unique within a project.
+    checkin(c, token, item, body.as_bytes(), &format!("{name}.scdwg"), Some(refs)).await;
     head_version(c, token, item).await
 }
 
@@ -620,4 +622,157 @@ async fn e2e_release_drawings_setting_queues_a_job_at_release() {
     // Leave the setting off, as the org had it.
     let (s, _) = set_drawing_setting(&c, &admin_token(), false).await;
     assert_eq!(s, StatusCode::OK, "setting off again");
+}
+
+/// A service account and its first token: the token value.
+async fn service_token(c: &Client, key: &str) -> String {
+    let (s, v) = send(
+        c,
+        Method::POST,
+        "/service-accounts",
+        &admin_token(),
+        Some(json!({ "name": format!("drawings-erp-{key}") })),
+    )
+    .await;
+    assert!(s.is_success(), "create service account: {s} {v}");
+    let id = v["service_account"]["id"].as_str().expect("account id").to_string();
+    let (s, v) = send(
+        c,
+        Method::POST,
+        &format!("/service-accounts/{id}/tokens"),
+        &admin_token(),
+        Some(json!({ "name": "drawings-token" })),
+    )
+    .await;
+    assert!(s.is_success(), "issue token: {s} {v}");
+    v["token"].as_str().expect("token").to_string()
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_release_drawings_read_routes_and_feed() {
+    let _settings = ORG_SETTINGS.lock().await;
+    if std::env::var("PDM_E2E").ok().as_deref() != Some("1") {
+        eprintln!("PDM_E2E not set; skipping");
+        return;
+    }
+    let c = client();
+    let key = uuid::Uuid::new_v4().to_string();
+    let ed = user_with_role(&c, &key, "editor").await;
+    let project = new_project(&c, &ed, &key).await;
+    set_approval_gate(&c, false).await;
+    // The setting is off, so the release queues no job: the state is none until an admin asks.
+    let (s, v) = set_drawing_setting(&c, &admin_token(), false).await;
+    assert_eq!(s, StatusCode::OK, "setting off: {v}");
+
+    let part = new_item(&c, &ed, &project, "Drawing plate").await;
+    let drawing = new_item(&c, &ed, &project, "Drawing sheet").await;
+    let mut empty_zip = b"PK\x05\x06".to_vec();
+    empty_zip.extend_from_slice(&[0u8; 18]);
+    checkin(&c, &ed, &part, &empty_zip, "plate.sc", None).await;
+    let part_v1 = head_version(&c, &ed, &part).await;
+    let drawing_v1 = checkin_drawing(&c, &ed, &drawing, &part_v1, "PlateDwgRead").await;
+    let (rev, _) = release(&c, &ed, &drawing, &drawing_v1, "production").await;
+
+    // 1. Before any job: no PDF, state none.
+    let (s, v) = send(&c, Method::GET, &format!("/releases/{rev}/drawings"), &ed, None).await;
+    assert_eq!(s, StatusCode::OK, "list before any job: {v}");
+    assert_eq!(v["state"], "none", "{v}");
+    assert_eq!(v["drawings"].as_array().map(Vec::len), Some(0), "{v}");
+    assert!(v["job_id"].is_null(), "{v}");
+    let (_, entry) = send(&c, Method::GET, &format!("/releases/{rev}"), &ed, None).await;
+    assert_eq!(entry["drawings"]["state"], "none", "{entry}");
+    assert_eq!(entry["drawings"]["count"], 0, "{entry}");
+
+    // 2. An admin makes the PDF. The read says ready, and the url gives the bytes.
+    let job = make_drawings(&c, &rev).await;
+    assert_eq!(job["status"], "done", "PDF job: {job}");
+    let (s, v) = send(&c, Method::GET, &format!("/releases/{rev}/drawings"), &ed, None).await;
+    assert_eq!(s, StatusCode::OK, "list after the job: {v}");
+    assert_eq!(v["state"], "ready", "{v}");
+    assert!(v["error"].is_null(), "{v}");
+    assert_eq!(v["release_id"], rev.as_str(), "{v}");
+    let drawings = v["drawings"].as_array().expect("drawings").clone();
+    assert_eq!(drawings.len(), 1, "one drawing PDF: {v}");
+    let d = &drawings[0];
+    assert_eq!(d["name"], "PlateDwgRead", "{d}");
+    // The admin route made this PDF, not the release, so it counts as made later.
+    assert_eq!(d["made_later"], true, "{d}");
+    let url = d["url"].as_str().expect("url").to_string();
+    assert_eq!(url, format!("/releases/{rev}/drawings/{}", d["output_id"].as_str().expect("id")));
+    let r = c
+        .get(format!("{}{url}", base()))
+        .bearer_auth(&ed)
+        .send()
+        .await
+        .expect("download");
+    assert_eq!(r.status(), StatusCode::OK, "download the release PDF");
+    let bytes = r.bytes().await.expect("PDF bytes");
+    assert!(bytes.starts_with(b"%PDF"), "the download is a PDF");
+    let digest = format!("{:x}", sha2::Sha256::digest(&bytes));
+    assert_eq!(digest, d["sha256"].as_str().expect("sha256"), "the bytes match the record");
+
+    // 3. The release entry shows the same state and count.
+    let (_, entry) = send(&c, Method::GET, &format!("/releases/{rev}"), &ed, None).await;
+    assert_eq!(entry["drawings"]["state"], "ready", "{entry}");
+    assert_eq!(entry["drawings"]["count"], 1, "{entry}");
+
+    // 4. A service token reads the list and the file, and no item route.
+    let svc = service_token(&c, &key).await;
+    let (s, v) = send(&c, Method::GET, &format!("/releases/{rev}/drawings"), &svc, None).await;
+    assert_eq!(s, StatusCode::OK, "service token lists the PDFs: {v}");
+    let r = c
+        .get(format!("{}{url}", base()))
+        .bearer_auth(&svc)
+        .send()
+        .await
+        .expect("service download");
+    assert_eq!(r.status(), StatusCode::OK, "service token downloads the PDF");
+    let (s, _) = send(
+        &c,
+        Method::GET,
+        &format!("/items/{drawing}/outputs"),
+        &svc,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a service token may not list item outputs");
+
+    // 5. Another release (a random id) is not found on either route.
+    let other = uuid::Uuid::new_v4();
+    let (s, _) = send(&c, Method::GET, &format!("/releases/{other}/drawings"), &admin_token(), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "an unknown release has no PDF list");
+    let r = c
+        .get(format!("{}/releases/{other}/drawings/{}", base(), uuid::Uuid::new_v4()))
+        .bearer_auth(&admin_token())
+        .send()
+        .await
+        .expect("unknown download");
+    assert_eq!(r.status(), StatusCode::NOT_FOUND, "an unknown release has no PDF file");
+
+    // 6. Another drawing has a second release and its PDF. Each release route refuses the PDF
+    //    of the other release, although both releases are in this organization.
+    let drawing2 = new_item(&c, &ed, &project, "Drawing sheet two").await;
+    let drawing2_v1 = checkin_drawing(&c, &ed, &drawing2, &part_v1, "PlateDwgReadTwo").await;
+    let (rev2, _) = release(&c, &ed, &drawing2, &drawing2_v1, "production").await;
+    let job = make_drawings(&c, &rev2).await;
+    assert_eq!(job["status"], "done", "second release PDF job: {job}");
+    let (s, v2) = send(&c, Method::GET, &format!("/releases/{rev2}/drawings"), &ed, None).await;
+    assert_eq!(s, StatusCode::OK, "list the second release: {v2}");
+    let out2 = v2["drawings"][0]["output_id"].as_str().expect("second PDF id").to_string();
+    let out1 = d["output_id"].as_str().expect("first PDF id").to_string();
+    let r = c
+        .get(format!("{}/releases/{rev}/drawings/{out2}", base()))
+        .bearer_auth(&ed)
+        .send()
+        .await
+        .expect("PDF of the second release on the first release");
+    assert_eq!(r.status(), StatusCode::NOT_FOUND, "a PDF of another release is not found");
+    let r = c
+        .get(format!("{}/releases/{rev2}/drawings/{out1}", base()))
+        .bearer_auth(&ed)
+        .send()
+        .await
+        .expect("PDF of the first release on the second release");
+    assert_eq!(r.status(), StatusCode::NOT_FOUND, "a PDF of another release is not found");
 }

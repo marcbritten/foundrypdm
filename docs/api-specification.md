@@ -377,6 +377,8 @@ An ERP sees releases only: work in progress never leaves the PDM. The PDM owns t
   - `snapshot` — the part number, description and properties frozen at the release. Null for a release made before snapshots.
   - `bom` is null when the release has no recorded BOM. Else `{ parts, drawings, unresolved, unreleased, source, recorded_at, url }`. `parts` counts the resolved `model` and `assembly` lines, and `drawings` the resolved `drawing` lines. `unresolved` counts the name lines. `unreleased` counts the resolved `model` and `assembly` lines whose child has no production release at the release. `source` is `release` or `made_later`, and `recorded_at` is the time the BOM was recorded. `url` is `/releases/{id}/bom`. The lines are read from that url with the same `releases.read` token. The lines do not go in the feed, because one version can have many references.
   - `version` — `id`, `seq`, `sha256`, `size_bytes`, `filename`, `mime_type` — and `download_url`, `/versions/{version_id}/blob`, which returns the released bytes.
+  - `drawings` has three fields: `state`, `count` and `url`. `state` is `pending`, `ready`, `failed` or `none`. `count` is the number of release PDFs. `url` is `/releases/{id}/drawings`. See "Release PDFs" below.
+  - A release message embeds the entry when the server sends it. The `drawings` state in a message is often `pending`. Read `GET /releases/{id}` for the current state.
 - `GET /releases/{id}` → one entry, in the same shape. `404` for an unknown release or one of another organization.
 - `GET /releases/{id}/bom?offset=&limit=` → `{ release, bom, counts, warnings, lines, total, offset, limit }`. The BOM that the release wrote at its release: one line for each reference of the released version, and one line for each name that the PDM does not hold. `release` is the header: `revision_id`, `item_id`, `part_number` (from the release snapshot), `label`, `kind`, `version_id`, `version`, `released_at`, `bom_recorded_at`, `bom_source` and `references_reported`. `bom` is `{ recorded_at, source }`, with `source` `release`, or `null` when no BOM was recorded. A `made_later` source means that `pdm-cli make-release-boms` wrote the BOM after the release, for a release made before the BOM table, so each child shows the release it had at the release time, and the part numbers and descriptions are today's values. The lines are frozen. A later release of a child does not change them. `counts` is `{ parts, drawings, unresolved, warnings }`: `parts` counts the resolved `model` and `assembly` lines, `drawings` the resolved `drawing` lines, `unresolved` the name lines and `warnings` the warnings. `warnings` and `counts` cover all lines, not only the page. `offset` defaults to 0. `limit` defaults to 200 and is kept between 1 and 500, else `400`. `total` counts all lines. `404` for an unknown release and one of another organization.
   - A resolved line has `child_item_id`, `child_version_id`, `version` (the child's `seq`), `kind` (`model`, `assembly` or `drawing`), `occurrences`, `part_number` and `description` (of the child at the release), `release_id`, `release_label` and `release_kind` (the child version's release at the release: production first, then preliminary, else `null`), `newer_release_label` and `newer_release_version` (the child item's newest production release with a later `seq` than the pinned one, else `null`), `has_children`, `references_reported` (of the child version) and `obsolete` (the child item is obsolete).
@@ -392,7 +394,7 @@ An ERP sees releases only: work in progress never leaves the PDM. The PDM owns t
 
 Service accounts are the accounts outside systems sign in with, not people. An org admin creates one, issues it a token, and gives the token to the system. The token carries only the integration scopes (`releases.read`, `files.read`): it reads the feed, the BOM of each release and the released files, and it cannot check out, check in, release or write anything. The token value is shown once, at creation; the server stores only its hash.
 
-A token carries a space-separated list of scopes. `full` — what every user token carries — grants everything. A token without `full` reaches only the feed and the released-file download; every other route answers `403`, so a route added later is closed to scoped tokens until it is listed in `crates/pdm-api/src/scopes.rs`.
+A token carries a space-separated list of scopes. `full` grants everything, and every user token carries it. A token without `full` reaches only the feed, the released-file download and the release PDFs (`GET /releases/{id}/drawings` and `GET /releases/{id}/drawings/{output_id}`). Every other route answers `403`. A route added later is closed to scoped tokens until it is listed in `crates/pdm-api/src/scopes.rs`.
 
   - `view` is `level` (the default) or `flat`. Any other value gives `400`. `format` is `json` (the default) or `csv`. Any other value gives `400`.
   - `view=level` with `parent={version_id}` gives the lines of that version, paged as above. The answer adds `parent`. Each child release is the release as it stood at this release. It is the newest release of the child version made at or before the release time, with a production release first. The `part_number` and `description` are today's values. A `parent` that is not a version of the organization gives `404`. A `parent` that is not an id gives `400`. `parent` with `view=flat` gives `400`.
@@ -412,6 +414,19 @@ A token carries a space-separated list of scopes. `full` — what every user tok
 - `DELETE /service-accounts/{id}/tokens/{token_id}` → `{ ok: true }`. Org admin. Revokes one token; it stops working at once. `404` for an unknown or already revoked token. Audited as `service_account.token_deleted`.
 
 A scoped token downloads released files only: `GET /versions/{version_id}/blob` answers `404` unless the version is one a release of the organization released, so ids cannot be probed.
+
+The server gives a scoped token two more routes for release PDFs:
+
+- `GET /releases/{revision_id}/drawings` (`releases.read`) → `{ release_id, state, error, job_id, drawings }`. `state` is one of four values:
+  - `pending`: the newest `drawing.pdf` job is queued or running.
+  - `failed`: the newest job failed or died. `error` holds its last error, or null when it is empty.
+  - `ready`: the release has PDFs.
+  - `none`: the release has no PDFs and no job is open.
+
+  A cancelled job counts as ended. The state then follows the PDFs, as for a done job. `job_id` is the newest job, or null. Each drawing has `output_id`, `drawing`, `name` (the drawing's name in its file), `source_version_id`, `sha256`, `size_bytes`, `created_at`, `made_later` (`false` when the job did not record it) and `url`.
+- `GET /releases/{revision_id}/drawings/{output_id}` (`files.read`) → the PDF bytes, `Content-Type: application/pdf`, with `Content-Digest` and a `Content-Disposition` file name made of the part number, the release label and the drawing name. The server checks the bytes against the recorded SHA-256. It answers `409` when they changed outside the PDM, and `404` when the file is gone.
+
+The server answers `404` for another organization's release. It also answers `404` for an output that is not a PDF of this release.
 
 ### ERP release messages (`crates/pdm-api/src/release_messages.rs`, `crates/pdm-erp`)
 
@@ -795,6 +810,7 @@ release data goes in the title block of the copy.
   queued or running, and **404** for another organization's release or an unknown release. It
   also makes the PDFs of releases made before this change (`inputs.made_later` is true). It never
   replaces a PDF that exists.
+- `GET /releases/{revision_id}/drawings` lists the PDFs of a release with their `state` (scope `releases.read`). `GET /releases/{revision_id}/drawings/{output_id}` downloads one (scope `files.read`). The routes are listed with the service token routes in "ERP release feed and service accounts" above.
 - A release gets a PDF for each of these drawings:
   1. The released version, when it is a `.scdwg`.
   2. Each drawing in the released version, when it is a `.sc`, `.scprt` or `.scasm`.

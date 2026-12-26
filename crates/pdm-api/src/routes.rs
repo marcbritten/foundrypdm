@@ -10834,12 +10834,47 @@ pub async fn list_item_outputs(
     }).into())
 }
 
+/// The verified bytes of one recorded output. The bytes are checked against the recorded
+/// SHA-256: an output whose blob changed outside the PDM is refused (409) instead of being
+/// served as if it were the verified generated file, and one whose blob is gone answers 404.
+/// The bytes are read once: the same read verifies them against the record and returns them.
+pub(crate) async fn read_verified_output(
+    state: &AppState,
+    out: &pdm_core::ItemOutput,
+) -> Result<Vec<u8>, AppError> {
+    // A recorded output whose blob is gone is not found: say so instead of
+    // failing with a storage error.
+    if !state.store.exists(&out.sha256).await {
+        return Err(AppError(PdmError::NotFound(format!(
+            "output {} is recorded, but its stored file is missing",
+            out.id
+        ))));
+    }
+    state
+        .store
+        .get_verified_by_sha(&out.sha256)
+        .await
+        .map_err(|e| match e {
+            // A release PDF is never made again, so the fix is the file from a backup.
+            pdm_storage::StorageError::IntegrityMismatch { .. } if out.revision_id.is_some() => {
+                AppError(PdmError::Conflict(
+                    "this release PDF was changed outside the PDM (it no longer matches its \
+                     recorded SHA-256). Restore the stored file from a backup."
+                        .into(),
+                ))
+            }
+            pdm_storage::StorageError::IntegrityMismatch { .. } => AppError(PdmError::Conflict(
+                "this output was modified outside the PDM (it no longer matches its recorded \
+                 SHA-256); regenerate it"
+                    .into(),
+            )),
+            other => AppError(PdmError::Storage(other.to_string())),
+        })
+}
+
 /// GET /items/{item_id}/outputs/{output_id} — download one recorded output.
-/// The stored bytes are checked against the recorded SHA-256 first: an output
-/// whose blob changed outside the PDM is refused (409) instead of being served
-/// as if it were the verified generated file, and one whose blob is gone
-/// answers 404. The bytes are read once: the same read verifies them against
-/// the record and serves them.
+/// The stored bytes are checked against the recorded SHA-256 first (see
+/// [`read_verified_output`]).
 pub async fn download_item_output(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -10855,25 +10890,7 @@ pub async fn download_item_output(
             "output {output_id} is not on item {item_id}"
         ))));
     }
-    // A recorded output whose blob is gone is not found: say so instead of
-    // failing with a storage error.
-    if !state.store.exists(&out.sha256).await {
-        return Err(AppError(PdmError::NotFound(format!(
-            "output {output_id} is recorded, but its stored file is missing"
-        ))));
-    }
-    let data = state
-        .store
-        .get_verified_by_sha(&out.sha256)
-        .await
-        .map_err(|e| match e {
-            pdm_storage::StorageError::IntegrityMismatch { .. } => AppError(PdmError::Conflict(
-                "this output was modified outside the PDM (it no longer matches its recorded \
-                 SHA-256); regenerate it"
-                    .into(),
-            )),
-            other => AppError(PdmError::Storage(other.to_string())),
-        })?;
+    let data = read_verified_output(&state, &out).await?;
     // A release PDF is named for its release and drawing, the others for the part.
     let file_name = match out.revision_id {
         Some(rid) => {
@@ -14426,7 +14443,11 @@ pub fn api_router() -> Router<AppState> {
         .route("/releases/{revision_id}/bom", get(releases::get_release_bom))
         .route(
             "/releases/{revision_id}/drawings",
-            post(releases::make_release_drawings),
+            get(releases::list_release_drawings).post(releases::make_release_drawings),
+        )
+        .route(
+            "/releases/{revision_id}/drawings/{output_id}",
+            get(releases::download_release_drawing),
         )
         .route(
             "/projects/{project_id}/jobs",
