@@ -517,6 +517,7 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "references_reported",
         "release_bom",
         "release_bom_check",
+        "release_bom_compare",
         "release_bom_flat",
         "release_messages",
         "restore_as_of_date",
@@ -5534,6 +5535,76 @@ pub async fn list_revisions(
         out.push(v);
     }
     Ok(serde_json::json!({ "revisions": out }).into())
+}
+
+/// Query of `GET /items/{item_id}/revisions/compare`.
+#[derive(Deserialize)]
+pub struct CompareRevisionsQuery {
+    /// The release to compare from.
+    pub a: Uuid,
+    /// The release to compare to.
+    pub b: Uuid,
+}
+
+/// The header and the lines of one release for a BOM comparison. 404 for an unknown release, 400
+/// with reason `not_this_item` for a release of another item, and 409 with reason `no_bom` for a
+/// release with no BOM recorded.
+async fn compare_release(
+    state: &AppState,
+    org: Uuid,
+    item_id: Uuid,
+    revision_id: Uuid,
+) -> Result<(pdm_db::BomHeader, Vec<pdm_core::BomLine>), AppError> {
+    let (header, lines) = pdm_db::release_bom(&state.pool, org, revision_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("release {revision_id}"))))?;
+    if header.item_id != item_id {
+        return Err(AppError(PdmError::BadRequestBecause {
+            reason: "not_this_item",
+            message: format!(
+                "Release {revision_id} is not a release of this item. Choose two releases of this item."
+            ),
+        }));
+    }
+    if header.bom_recorded_at.is_none() {
+        let label = header.label.clone().unwrap_or_default();
+        return Err(AppError(PdmError::ConflictBecause {
+            reason: "no_bom",
+            message: format!(
+                "Release {label} has no recorded BOM. Compare two releases that recorded a BOM."
+            ),
+        }));
+    }
+    Ok((header, lines))
+}
+
+/// GET /items/{item_id}/revisions/compare?a={id}&b={id}: the level 1 BOMs of two releases of one
+/// item, as each release froze them. The answer has the header of each release, the entries of
+/// `pdm_core::bom_compare` and the count of each status. 404, 400 and 409 as `compare_release`.
+pub async fn compare_revisions(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+    Query(q): Query<CompareRevisionsQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    owned_item(&state, org, item_id).await?;
+    let (header_a, lines_a) = compare_release(&state, org, item_id, q.a).await?;
+    let (header_b, lines_b) = compare_release(&state, org, item_id, q.b).await?;
+    let entries = pdm_core::bom_compare(&lines_a, &lines_b);
+    let count = |status: &str| entries.iter().filter(|e| e.status == status).count();
+    Ok(serde_json::json!({
+        "a": header_a,
+        "b": header_b,
+        "entries": entries,
+        "counts": {
+            "added": count("added"),
+            "removed": count("removed"),
+            "changed": count("changed"),
+            "same": count("same"),
+        },
+    })
+    .into())
 }
 
 /// GET /items/{item_id}/revisions/{label}/blob — original design bytes pinned by the release.
@@ -14370,6 +14441,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/items/{item_id}/release", post(release))
         .route("/items/{item_id}/revisions", get(list_revisions))
         .route("/items/{item_id}/revisions/next", get(next_revision))
+        .route("/items/{item_id}/revisions/compare", get(compare_revisions))
         .route(
             "/items/{item_id}/revisions/{label}/blob",
             get(download_revision_blob),
@@ -14790,6 +14862,13 @@ mod tests {
     fn capability_features_lists_release_bom_flat() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"release_bom_flat"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_release_bom_compare() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"release_bom_compare"));
         }
     }
 

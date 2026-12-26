@@ -13082,7 +13082,7 @@ function tabRevisions(box){
     "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>A revision is a label that a release puts on one version. " +
     "It never changes, and a release never overwrites a version. Each release keeps the part number, description and properties that it released, " +
     "and pins the exact version of every document of the part. " +
-    "A preliminary release sends a version out for approval. It does not mark the item released.</div>" :
+    "A preliminary release sends a version out for approval. It does not mark the item released.</div>" + bomCompareFormHTML(revs) :
     "<div class='empty'>No revisions yet. Use “Release revision” in the header to release the current version " +
     "using your organization’s revision scheme.</div>";
   box.querySelectorAll("[data-revision-download]").forEach(button => button.addEventListener("click", () => {
@@ -13102,6 +13102,7 @@ function tabRevisions(box){
   box.querySelectorAll("[data-revision-bom]").forEach(button => button.addEventListener("click", () => {
     return showRevisionBom(box, button.dataset.revisionBom);
   }));
+  box.querySelectorAll("[data-bom-compare]").forEach(button => button.addEventListener("click", () => compareReleaseBoms(box)));
 }
 
 // ── BOM of a release (issue #220) ──
@@ -13314,6 +13315,89 @@ async function showRevisionBom(box, revisionId){
     box.appendChild(out);
   }
   return renderReleaseBom(out, revisionId, "level");
+}
+
+// The controls that compare the BOMs of two releases. They show under the table when two or more
+// releases have a BOM. The older release starts first and the newer release starts last.
+function bomCompareFormHTML(revs){
+  const withBom = revs.filter(r => r.bom_recorded_at);
+  if (withBom.length < 2) return "";
+  const options = selected => withBom.map((r, i) => "<option value='" + esc(r.id) + "'" +
+    (i === selected ? " selected" : "") + ">" + esc(r.label) + " " + esc(releaseKindOf(r)) + "</option>").join("");
+  return "<div class='bom-compare' style='margin-top:12px'>" +
+    "<div style='font-weight:600;margin-bottom:4px'>Compare BOMs</div>" +
+    "<div class='row' style='align-items:center'>" +
+    "<label for='bom-cmp-a'>Older release</label> <select id='bom-cmp-a'>" + options(0) + "</select> " +
+    "<label for='bom-cmp-b'>Newer release</label> <select id='bom-cmp-b'>" + options(withBom.length - 1) + "</select> " +
+    "<button class='small' data-bom-compare='1'>Compare</button>" +
+    "</div></div>";
+}
+
+// Compares the BOMs of the two chosen releases. The result shows in the BOM box under the table.
+async function compareReleaseBoms(box){
+  const older = box.querySelector("#bom-cmp-a"), newer = box.querySelector("#bom-cmp-b");
+  if (!older || !newer) return;
+  let out = box.querySelector("#revbom");
+  if (!out){
+    out = document.createElement("div");
+    out.id = "revbom";
+    box.appendChild(out);
+  }
+  out.onclick = null;
+  out.innerHTML = "<div class='dim' style='margin-top:12px'>Comparing the BOMs…</div>";
+  try {
+    const d = await api("GET", "/items/" + encodeURIComponent(DETAIL.id) + "/revisions/compare?a=" +
+      encodeURIComponent(older.value) + "&b=" + encodeURIComponent(newer.value));
+    out.innerHTML = bomCompareHTML(d);
+  } catch(e){
+    out.innerHTML = "<div class='empty'>Could not compare the BOMs: " + esc(e.message) + "</div>";
+  }
+}
+
+// The result of a BOM comparison: the heading and the counts, then a table of the lines that changed,
+// were added or were removed. The lines that did not change fold under a details element. A value that
+// changed is bold. `d` is the answer of GET /items/{id}/revisions/compare.
+function bomCompareHTML(d){
+  const c = d.counts || {};
+  const entries = d.entries || [];
+  const a = d.a || {}, b = d.b || {};
+  const statusText = { added: "Added", removed: "Removed", changed: "Changed", same: "Same" };
+  const mark = (text, on) => on ? "<b>" + text + "</b>" : text;
+  const versionText = list => (list || []).length
+    ? (list.length > 1 ? "Versions " : "Version ") + list.map(v => "v" + esc(v)).join(", ")
+    : "No version";
+  const sideCell = (side, changes) => {
+    if (!side) return "<span class='dim'>Not in this release</span>";
+    const release = side.release_label
+      ? "Release " + esc(side.release_label) + " " + revisionKindCell({ kind: side.release_kind })
+      : "No release";
+    return mark("Quantity " + esc(side.quantity), changes.includes("quantity")) + "<br>" +
+      mark(versionText(side.versions), changes.includes("version")) + "<br>" +
+      mark(release, changes.includes("release"));
+  };
+  const rowHTML = e => {
+    const part = e.child_item_id
+      ? "<a href='#/items/" + esc(e.child_item_id) + "'><span class='mono'>" + esc(e.part_number) + "</span></a>"
+      : "<span class='mono'>" + esc(e.name) + "</span>";
+    const changes = e.changes || [];
+    return "<tr><td>" + part + "</td><td>" + esc(statusText[e.status] || e.status) + "</td>" +
+      "<td>" + esc(changes.join(", ")) + "</td>" +
+      "<td>" + sideCell(e.a, changes) + "</td><td>" + sideCell(e.b, changes) + "</td></tr>";
+  };
+  const tableHTML = rows => "<table><thead><tr><th>Part number</th><th>Status</th><th>Change</th>" +
+    "<th>Before</th><th>After</th></tr></thead><tbody>" + rows.map(rowHTML).join("") + "</tbody></table>";
+  const changed = entries.filter(e => e.status !== "same");
+  const same = entries.filter(e => e.status === "same");
+  let html = "<div style='font-weight:600;margin:16px 0 4px'>BOM compare of " + esc(a.part_number || "") +
+    " revisions " + esc(a.label || "") + " and " + esc(b.label || "") + "</div>" +
+    "<div class='dim'>" + esc(c.changed || 0) + " changed, " + esc(c.added || 0) + " added, " +
+    esc(c.removed || 0) + " removed, " + esc(c.same || 0) + " same.</div>";
+  html += changed.length ? tableHTML(changed) : "<div class='dim' style='margin-top:8px'>No line changed.</div>";
+  if (same.length){
+    html += "<details style='margin-top:8px'><summary>Show the " + esc(same.length) +
+      " lines that did not change</summary>" + tableHTML(same) + "</details>";
+  }
+  return html;
 }
 
 // The bill of materials page. It shows the newest production release of the main assembly of the
