@@ -25,6 +25,8 @@ Foundry PDM server. Dates are UTC.
   A new **Release checks** setting (Settings) refuses a production release with a part that has no
   production release or is not in the PDM. The default is to warn. New routes:
   `GET/PUT /settings/release-bom` (admin to change).
+  The BOM box opens the lower levels, shows a flat list with the total counts, and downloads a
+  CSV. The page `#/bom` shows the BOM of the main assembly of a project.
 - **Check-outs: ask the holder for a handoff, and send the events to chat or webhooks** (issue
   #189). A **Request handoff** button on an item another user holds asks that user to hand it
   over: the request shows on the item page for the holder (with an Answer box), the holder is

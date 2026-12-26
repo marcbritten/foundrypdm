@@ -1391,6 +1391,14 @@ pub struct BomLine {
     pub references_reported: Option<bool>,
     /// True when the child item is obsolete.
     pub obsolete: bool,
+    /// The flat quantity of the line. Set on a flat view only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub quantity: Option<i64>,
+    /// The smallest level of the line. Set on a flat view only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub level: Option<i32>,
 }
 
 /// One warning of a BOM. `code` is `unresolved_reference`, `child_obsolete`, `child_unreleased`
@@ -1467,6 +1475,161 @@ pub fn bom_counts(lines: &[BomLine]) -> BomCounts {
         }
     }
     counts
+}
+
+/// The most levels that a BOM walk follows. A reference at level 33 is refused.
+pub const MAX_BOM_LEVELS: usize = 32;
+/// The most entries in a flat BOM. A longer list is refused.
+pub const MAX_FLAT_BOM_LINES: usize = 20_000;
+
+/// One reference of a version, read for a BOM walk. A resolved reference sets `child_item_id` and
+/// `child_version_id`. A name that the PDM does not hold sets `name` only.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct BomEdge {
+    /// The version that holds the reference.
+    pub from: Uuid,
+    /// The child item. None on a name.
+    pub child_item_id: Option<Uuid>,
+    /// The pinned child version. None on a name.
+    pub child_version_id: Option<Uuid>,
+    /// The name of a file that the PDM does not hold. None on a resolved reference.
+    pub name: Option<String>,
+    /// "model", "assembly" or "drawing".
+    pub kind: String,
+    /// How many times the child is used.
+    pub occurrences: i32,
+}
+
+/// Why a flat BOM walk is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BomWalkError {
+    TooDeep,
+    Overflow,
+    TooLarge,
+}
+
+impl BomWalkError {
+    /// The `reason` of the 400 answer.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::TooDeep => "bom_too_deep",
+            Self::Overflow => "bom_overflow",
+            Self::TooLarge => "bom_too_large",
+        }
+    }
+
+    /// The message of the 400 answer, in plain words.
+    pub fn message(&self) -> String {
+        match self {
+            Self::TooDeep => format!(
+                "The BOM has more than {MAX_BOM_LEVELS} levels. Read the BOM one level at a time."
+            ),
+            Self::Overflow => "A flat quantity in the BOM is too large to count.".to_string(),
+            Self::TooLarge => format!(
+                "The flat BOM has more than {MAX_FLAT_BOM_LINES} lines. Read the BOM one level at a time."
+            ),
+        }
+    }
+}
+
+/// One entry of a flat BOM. It is one child version, or one name that the PDM does not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatEntry {
+    pub child_item_id: Option<Uuid>,
+    pub child_version_id: Option<Uuid>,
+    pub name: Option<String>,
+    /// The sum over all paths from the root of the product of the occurrences on the path.
+    pub quantity: i64,
+    /// The smallest level where the entry is found. Level 1 holds the children of the root.
+    pub level: usize,
+}
+
+/// Walks a BOM level by level and gives its flat list. `levels[0]` holds the edges from `root`,
+/// and `levels[n]` holds the edges from the versions that level `n` reaches. Only `model` and
+/// `assembly` edges count, so a `drawing` edge is not walked and not counted. The entries are
+/// sorted by level, then by item id, version id and name.
+pub fn bom_flatten(root: Uuid, levels: &[Vec<BomEdge>]) -> Result<Vec<FlatEntry>, BomWalkError> {
+    if levels.len() > MAX_BOM_LEVELS {
+        return Err(BomWalkError::TooDeep);
+    }
+    type Key = (Option<Uuid>, Option<Uuid>, Option<String>);
+    let mut entries: std::collections::HashMap<Key, FlatEntry> = std::collections::HashMap::new();
+    // The sum of the path products to each version of the current level.
+    let mut paths: std::collections::HashMap<Uuid, i64> = std::collections::HashMap::new();
+    paths.insert(root, 1);
+    for (index, edges) in levels.iter().enumerate() {
+        let level = index + 1;
+        let mut next: std::collections::HashMap<Uuid, i64> = std::collections::HashMap::new();
+        for edge in edges {
+            if edge.kind != "model" && edge.kind != "assembly" {
+                continue;
+            }
+            let Some(&multiplier) = paths.get(&edge.from) else {
+                continue;
+            };
+            let contribution = multiplier
+                .checked_mul(i64::from(edge.occurrences))
+                .ok_or(BomWalkError::Overflow)?;
+            let key: Key = (edge.child_item_id, edge.child_version_id, edge.name.clone());
+            match entries.get_mut(&key) {
+                Some(entry) => {
+                    entry.quantity =
+                        entry.quantity.checked_add(contribution).ok_or(BomWalkError::Overflow)?;
+                }
+                None => {
+                    let entry = FlatEntry {
+                        child_item_id: edge.child_item_id,
+                        child_version_id: edge.child_version_id,
+                        name: edge.name.clone(),
+                        quantity: contribution,
+                        level,
+                    };
+                    entries.insert(key, entry);
+                    if entries.len() > MAX_FLAT_BOM_LINES {
+                        return Err(BomWalkError::TooLarge);
+                    }
+                }
+            }
+            if let Some(version) = edge.child_version_id {
+                let sum = next.entry(version).or_insert(0);
+                *sum = sum.checked_add(contribution).ok_or(BomWalkError::Overflow)?;
+            }
+        }
+        paths = next;
+    }
+    let mut out: Vec<FlatEntry> = entries.into_values().collect();
+    out.sort_by(|a, b| {
+        (a.level, a.child_item_id, a.child_version_id, &a.name).cmp(&(
+            b.level,
+            b.child_item_id,
+            b.child_version_id,
+            &b.name,
+        ))
+    });
+    Ok(out)
+}
+
+/// One CSV cell, as RFC 4180 says. A value with a comma, a quote, a CR or a LF is quoted, and
+/// each quote in it is doubled. A value that starts with `=`, `+`, `-`, `@`, a tab or a CR gets a
+/// leading `'`, so that a spreadsheet does not run it as a formula.
+pub fn csv_cell(value: &str) -> String {
+    let guarded = match value.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{value}"),
+        _ => value.to_string(),
+    };
+    if guarded.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
+    }
+}
+
+/// One CSV row: the cells, joined by commas and ended by CRLF. The cells must already be made by
+/// [`csv_cell`].
+pub fn csv_row(cells: &[String]) -> String {
+    let mut row = cells.join(",");
+    row.push_str("\r\n");
+    row
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -3118,6 +3281,8 @@ mod bom_tests {
             has_children: false,
             references_reported: Some(true),
             obsolete: false,
+            quantity: None,
+            level: None,
         }
     }
 
@@ -3139,6 +3304,8 @@ mod bom_tests {
             has_children: false,
             references_reported: None,
             obsolete: false,
+            quantity: None,
+            level: None,
         }
     }
 
@@ -3230,5 +3397,219 @@ mod bom_tests {
         assert_eq!(counts.unresolved, 1);
         assert_eq!(counts.warnings, 0);
         assert_eq!(counts.parts, 0);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod bom_flat_tests {
+    use super::*;
+
+    fn id(n: u128) -> Uuid {
+        Uuid::from_u128(n)
+    }
+
+    /// A resolved edge from `from` to the child with item `item` and version `version`.
+    fn edge(from: Uuid, item: Uuid, version: Uuid, kind: &str, occurrences: i32) -> BomEdge {
+        BomEdge {
+            from,
+            child_item_id: Some(item),
+            child_version_id: Some(version),
+            name: None,
+            kind: kind.to_string(),
+            occurrences,
+        }
+    }
+
+    /// A model edge from `from` to a child whose item and version share the number `n`.
+    fn model(from: Uuid, n: u128, occurrences: i32) -> BomEdge {
+        edge(from, id(n), id(n), "model", occurrences)
+    }
+
+    /// A name edge from `from` to a file that the PDM does not hold.
+    fn name_edge(from: Uuid, name: &str, kind: &str, occurrences: i32) -> BomEdge {
+        BomEdge {
+            from,
+            child_item_id: None,
+            child_version_id: None,
+            name: Some(name.to_string()),
+            kind: kind.to_string(),
+            occurrences,
+        }
+    }
+
+    fn find(entries: &[FlatEntry], n: u128) -> &FlatEntry {
+        entries
+            .iter()
+            .find(|e| e.child_version_id == Some(id(n)))
+            .expect("the entry")
+    }
+
+    #[test]
+    fn two_levels_multiply_and_add_the_direct_use() {
+        let root = id(1);
+        // Root uses A 3 times and C once. A uses C 2 times, so C is 3 x 2 + 1 = 7.
+        let levels = vec![
+            vec![model(root, 10, 3), model(root, 30, 1)],
+            vec![model(id(10), 30, 2)],
+        ];
+        let flat = bom_flatten(root, &levels).expect("a flat list");
+        assert_eq!(flat.len(), 2);
+        assert_eq!(find(&flat, 10).quantity, 3);
+        assert_eq!(find(&flat, 10).level, 1);
+        assert_eq!(find(&flat, 30).quantity, 7);
+        assert_eq!(find(&flat, 30).level, 1);
+    }
+
+    #[test]
+    fn one_item_at_two_versions_gives_two_entries() {
+        let root = id(1);
+        let levels = vec![vec![
+            edge(root, id(50), id(51), "model", 1),
+            edge(root, id(50), id(52), "model", 1),
+        ]];
+        let flat = bom_flatten(root, &levels).expect("a flat list");
+        assert_eq!(flat.len(), 2);
+        assert_eq!(flat[0].child_item_id, Some(id(50)));
+        assert_eq!(flat[1].child_item_id, Some(id(50)));
+        assert_ne!(flat[0].child_version_id, flat[1].child_version_id);
+    }
+
+    #[test]
+    fn a_drawing_edge_is_not_walked_and_not_counted() {
+        let root = id(1);
+        // Drawing 20 has an edge to 21. That edge is not walked, because 20 is a drawing.
+        let levels = vec![
+            vec![model(root, 10, 1), edge(root, id(20), id(20), "drawing", 1)],
+            vec![model(id(10), 11, 1), model(id(20), 21, 1)],
+        ];
+        let flat = bom_flatten(root, &levels).expect("a flat list");
+        let versions: Vec<Option<Uuid>> = flat.iter().map(|e| e.child_version_id).collect();
+        assert_eq!(versions.len(), 2);
+        assert!(versions.contains(&Some(id(10))));
+        assert!(versions.contains(&Some(id(11))));
+        assert!(!versions.contains(&Some(id(20))));
+        assert!(!versions.contains(&Some(id(21))));
+    }
+
+    #[test]
+    fn a_drawing_name_is_not_counted() {
+        let root = id(1);
+        let levels = vec![vec![name_edge(root, "sheet.dxf", "drawing", 2)]];
+        let flat = bom_flatten(root, &levels).expect("a flat list");
+        assert!(flat.is_empty());
+    }
+
+    #[test]
+    fn a_name_below_level_one_gets_the_product() {
+        let root = id(1);
+        let levels = vec![
+            vec![model(root, 10, 2)],
+            vec![name_edge(id(10), "plate.step", "model", 5)],
+        ];
+        let flat = bom_flatten(root, &levels).expect("a flat list");
+        assert_eq!(flat.len(), 2);
+        let name = flat.iter().find(|e| e.name.is_some()).expect("the name entry");
+        assert_eq!(name.name.as_deref(), Some("plate.step"));
+        assert_eq!(name.quantity, 10);
+        assert_eq!(name.level, 2);
+        assert_eq!(name.child_version_id, None);
+    }
+
+    #[test]
+    fn the_smallest_level_is_kept() {
+        let root = id(1);
+        // Part 30 is at level 1 through the root and at level 2 through 10.
+        let levels = vec![
+            vec![model(root, 10, 1), model(root, 30, 1)],
+            vec![model(id(10), 30, 1)],
+        ];
+        let flat = bom_flatten(root, &levels).expect("a flat list");
+        let part = find(&flat, 30);
+        assert_eq!(part.level, 1);
+        assert_eq!(part.quantity, 2);
+    }
+
+    #[test]
+    fn a_version_reached_at_two_levels_counts_each_path() {
+        let root = id(1);
+        // Part 10 is at level 1 (through the root) and at level 2 (through 20). Part 40 is used by
+        // 10 at both places, so its quantity is 2 and its level is 2.
+        let levels = vec![
+            vec![model(root, 10, 1), model(root, 20, 1)],
+            vec![model(id(20), 10, 1), model(id(10), 40, 1)],
+            vec![model(id(10), 40, 1)],
+        ];
+        let flat = bom_flatten(root, &levels).expect("a flat list");
+        assert_eq!(find(&flat, 10).quantity, 2);
+        assert_eq!(find(&flat, 10).level, 1);
+        assert_eq!(find(&flat, 40).quantity, 2);
+        assert_eq!(find(&flat, 40).level, 2);
+    }
+
+    #[test]
+    fn thirty_two_levels_pass_and_thirty_three_are_too_deep() {
+        let root = id(1);
+        let chain = |n: usize| -> Vec<Vec<BomEdge>> {
+            (0..n).map(|i| vec![model(id(i as u128 + 1), i as u128 + 2, 1)]).collect()
+        };
+        assert!(bom_flatten(root, &chain(MAX_BOM_LEVELS)).is_ok());
+        assert_eq!(
+            bom_flatten(root, &chain(MAX_BOM_LEVELS + 1)),
+            Err(BomWalkError::TooDeep)
+        );
+    }
+
+    #[test]
+    fn an_i64_overflow_is_refused() {
+        let root = id(1);
+        let big = i32::MAX;
+        // 1 x big x big x big is more than an i64 holds.
+        let levels = vec![
+            vec![model(root, 10, big)],
+            vec![model(id(10), 11, big)],
+            vec![model(id(11), 12, big)],
+        ];
+        assert_eq!(bom_flatten(root, &levels), Err(BomWalkError::Overflow));
+    }
+
+    #[test]
+    fn twenty_thousand_entries_pass_and_one_more_is_too_large() {
+        let root = id(1);
+        let level = |n: u128| -> Vec<BomEdge> {
+            (0..n).map(|i| model(root, i + 100, 1)).collect()
+        };
+        let ok = bom_flatten(root, &[level(MAX_FLAT_BOM_LINES as u128)]);
+        assert_eq!(ok.expect("a flat list").len(), MAX_FLAT_BOM_LINES);
+        assert_eq!(
+            bom_flatten(root, &[level(MAX_FLAT_BOM_LINES as u128 + 1)]),
+            Err(BomWalkError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn the_reasons_and_messages_name_the_limit() {
+        assert_eq!(BomWalkError::TooDeep.reason(), "bom_too_deep");
+        assert_eq!(BomWalkError::Overflow.reason(), "bom_overflow");
+        assert_eq!(BomWalkError::TooLarge.reason(), "bom_too_large");
+        assert!(BomWalkError::TooLarge.message().contains("one level at a time"));
+    }
+
+    #[test]
+    fn csv_cell_quotes_and_guards() {
+        assert_eq!(csv_cell("a,b"), "\"a,b\"");
+        assert_eq!(csv_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_cell("line\nfeed"), "\"line\nfeed\"");
+        assert_eq!(csv_cell("=1+1"), "'=1+1");
+        assert_eq!(csv_cell("-2"), "'-2");
+        assert_eq!(csv_cell("@x"), "'@x");
+        assert_eq!(csv_cell("\tx"), "'\tx");
+        assert_eq!(csv_cell("plain"), "plain");
+    }
+
+    #[test]
+    fn csv_row_joins_cells_and_ends_with_crlf() {
+        let cells = vec!["a".to_string(), "b c".to_string(), String::new()];
+        assert_eq!(csv_row(&cells), "a,b c,\r\n");
     }
 }
