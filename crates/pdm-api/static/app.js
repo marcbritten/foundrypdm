@@ -11103,8 +11103,9 @@ function tabWhereUsed(box){
   const head = DETAIL.data.head_version, w = used.where_used;
   const rows = whereUsedRows(w, head ? head.seq : null);
   const asm = w.assemblies || [];
+  const relParents = w.released_parents || [];
   const docParts = w.document_parts || [];
-  if (!rows.length && !asm.length && !docParts.length){
+  if (!rows.length && !asm.length && !relParents.length && !docParts.length){
     box.innerHTML = "<div class='empty'>No NC program, nest or production job uses this item yet. " +
       "Make NC programs and production jobs on the Manufacturing page, and nests on the Nesting page.</div>";
     return;
@@ -11131,6 +11132,22 @@ function tabWhereUsed(box){
         "<td>v" + esc(a.version) + "</td></tr>").join("") +
       "</tbody></table>" +
       (asm.length >= used.limit ? "<div class='dim' style='margin-top:8px'>The list shows its first " + used.limit + " assemblies.</div>" : "");
+  }
+  // The released parents: the releases that pin a version of this item. Each row shows the
+  // parent's release, the version it uses, and any newer release of this item.
+  if (relParents.length){
+    html += "<h3 class='sec'>Released parents</h3>" +
+      "<table><thead><tr><th>Parent</th><th>Revision</th><th>State</th><th>Uses</th>" +
+      "<th>Release of this part then</th><th>Newer release</th></tr></thead><tbody>" +
+      relParents.map(p => "<tr><td><a href='#/items/" + esc(p.item_id) + "'>" + esc(p.part_number || "Open the part") + "</a></td>" +
+        "<td>" + esc(p.label) + " <span class='dim'>" + esc(p.kind) + "</span></td>" +
+        "<td>" + esc(p.state) + "</td>" +
+        "<td>v" + esc(p.uses_version) + ", " + esc(p.kind_of_use) + ", " + esc(p.occurrences) +
+          (p.occurrences === 1 ? " occurrence" : " occurrences") + "</td>" +
+        "<td>" + (p.child_release_label ? esc(p.child_release_label) : "None") + "</td>" +
+        "<td>" + (p.newer_release ? "<strong>" + esc(p.newer_release.label) + " v" + esc(p.newer_release.version) + "</strong>" : "") + "</td></tr>").join("") +
+      "</tbody></table>" +
+      (relParents.length >= used.limit ? "<div class='dim' style='margin-top:8px'>The list shows its first " + used.limit + " released parents.</div>" : "");
   }
   if (docParts.length){
     // The parts that use this item as a document: the part it belongs to, and the parts that

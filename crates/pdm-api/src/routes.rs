@@ -525,6 +525,7 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "version_compare",
         "version_references",
         "version_retention",
+        "where_used_releases",
     ];
     if company_sign_in {
         features.push("company_sign_in");
@@ -14937,6 +14938,13 @@ mod tests {
     fn capability_features_lists_property_delete() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"property_delete"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_where_used_releases() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"where_used_releases"));
         }
     }
 

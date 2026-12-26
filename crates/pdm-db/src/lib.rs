@@ -11179,6 +11179,8 @@ pub struct WhereUsed {
     pub production_jobs: Vec<WhereUsedJob>,
     /// The items whose newest version uses a version of this item.
     pub assemblies: Vec<WhereUsedAssembly>,
+    /// The released parents: the releases whose version pins a version of this item.
+    pub released_parents: Vec<WhereUsedRelease>,
     /// The parts that use this item as a document: the part it belongs to (issue #83 owned
     /// documents) and the parts that link to it as a shared document.
     pub document_parts: Vec<WhereUsedDocument>,
@@ -11201,6 +11203,41 @@ pub struct WhereUsedAssembly {
     pub item_id: Uuid,
     pub item_number: String,
     pub version_id: Uuid,
+    pub version: i32,
+}
+
+/// A release of a part that pins a version of an item. The JSON shows the item's newer release as
+/// `newer_release`. The two raw fields hold it while the query runs.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct WhereUsedRelease {
+    pub revision_id: Uuid,
+    pub item_id: Uuid,
+    pub part_number: String,
+    pub label: String,
+    pub kind: String,
+    pub released_at: DateTime<Utc>,
+    pub state: String,
+    pub version_id: Uuid,
+    pub version: i32,
+    pub uses_version_id: Uuid,
+    pub uses_version: i32,
+    pub kind_of_use: String,
+    pub occurrences: i32,
+    pub child_release_label: Option<String>,
+    pub child_release_kind: Option<String>,
+    #[serde(skip)]
+    pub newer_release_label: Option<String>,
+    #[serde(skip)]
+    pub newer_release_version: Option<i32>,
+    /// The item's newest production release, when its version is newer than the one pinned.
+    #[sqlx(skip)]
+    pub newer_release: Option<WhereUsedNewerRelease>,
+}
+
+/// The newer production release of an item that a released parent pins an older version of.
+#[derive(Debug, Clone, Serialize)]
+pub struct WhereUsedNewerRelease {
+    pub label: String,
     pub version: i32,
 }
 
@@ -11303,12 +11340,14 @@ pub async fn where_used(pool: &PgPool, org_id: Uuid, item_id: Uuid) -> Result<Wh
     .await
     .map_err(PdmError::Db)?;
     let assemblies = where_used_assemblies(pool, org_id, item_id).await?;
+    let released_parents = where_used_releases(pool, org_id, item_id).await?;
     let document_parts = document_where_used(pool, org_id, item_id).await?;
     Ok(WhereUsed {
         nc_programs,
         nests,
         production_jobs,
         assemblies,
+        released_parents,
         document_parts,
     })
 }
@@ -11343,6 +11382,77 @@ pub async fn where_used_assemblies(
     .fetch_all(pool)
     .await
     .map_err(PdmError::Db)
+}
+
+/// The released parents of `item_id`: each release whose version pins a version of the item. A
+/// release made before the BOM table has no line here, so its child release is None. Each release
+/// has one row. When it pins more than one version of the item, the row shows the newest one. The
+/// list holds `WHERE_USED_LIMIT` rows: current releases first, then by part number, newest first.
+pub async fn where_used_releases(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+) -> Result<Vec<WhereUsedRelease>, PdmError> {
+    let mut rows = sqlx::query_as::<_, WhereUsedRelease>(
+        "SELECT x.revision_id, x.item_id, x.part_number, x.label, x.kind, x.released_at, x.state,
+                x.version_id, x.version, x.uses_version_id, x.uses_version, x.kind_of_use,
+                x.occurrences, x.child_release_label, x.child_release_kind,
+                x.newer_release_label, x.newer_release_version
+           FROM (
+             SELECT DISTINCT ON (r.id)
+                    r.id AS revision_id, r.item_id,
+                    COALESCE(NULLIF(r.snapshot->>'part_number', ''), pi.part_number) AS part_number,
+                    r.label, r.kind, r.released_at,
+                    CASE WHEN pi.lifecycle_state = 'obsolete' THEN 'obsolete'
+                         WHEN r.id = (SELECT r2.id FROM file_revisions r2
+                                       WHERE r2.item_id = r.item_id
+                                         AND r2.kind = r.kind
+                                       ORDER BY r2.released_at DESC, r2.id DESC LIMIT 1)
+                         THEN 'current'
+                         ELSE 'superseded' END AS state,
+                    pv.id AS version_id, pv.seq AS version,
+                    uv.id AS uses_version_id, uv.seq AS uses_version,
+                    vr.kind AS kind_of_use, vr.occurrences,
+                    bl.child_revision_label AS child_release_label,
+                    bl.child_revision_kind AS child_release_kind,
+                    CASE WHEN n.seq > uv.seq THEN n.label END AS newer_release_label,
+                    CASE WHEN n.seq > uv.seq THEN n.seq END AS newer_release_version
+               FROM file_revisions r
+               JOIN items pi ON pi.id = r.item_id AND pi.org_id = $1
+               JOIN file_versions pv ON pv.id = r.version_id
+               JOIN version_references vr ON vr.from_version_id = pv.id
+               JOIN file_versions uv ON uv.id = vr.to_version_id
+               JOIN files uf ON uf.id = uv.file_id AND uf.item_id = $2
+               JOIN items ci ON ci.id = uf.item_id AND ci.org_id = $1
+               LEFT JOIN LATERAL (SELECT l.child_revision_label, l.child_revision_kind
+                                    FROM release_bom_lines l
+                                   WHERE l.revision_id = r.id AND l.child_version_id = uv.id
+                                   LIMIT 1) bl ON TRUE
+               LEFT JOIN LATERAL (SELECT nr.label, nv.seq
+                                    FROM file_revisions nr
+                                    JOIN file_versions nv ON nv.id = nr.version_id
+                                   WHERE nr.item_id = $2 AND nr.kind = 'production'
+                                   ORDER BY nv.seq DESC, nr.released_at DESC, nr.id DESC
+                                   LIMIT 1) n ON TRUE
+              ORDER BY r.id, uv.seq DESC
+           ) x
+          ORDER BY (x.state = 'current') DESC, x.part_number, x.released_at DESC, x.revision_id
+          LIMIT $3",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .bind(WHERE_USED_LIMIT)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    for row in &mut rows {
+        row.newer_release = row
+            .newer_release_label
+            .clone()
+            .zip(row.newer_release_version)
+            .map(|(label, version)| WhereUsedNewerRelease { label, version });
+    }
+    Ok(rows)
 }
 
 /// The parts that use `item_id` as a document (issue #83): the part the document belongs to
@@ -21398,6 +21508,98 @@ mod release_bom_db_tests {
 
         // 7. Another organization gets no BOM.
         assert!(release_bom(&pool, other.id, asm_rev.id).await?.is_none());
+        Ok(())
+    }
+
+    /// The released parents of an item follow the pins. A newer production release of the item
+    /// shows as newer, a preliminary one does not, and a superseded parent release comes last.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn released_parents_follow_the_pins() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("rp-{stamp}")).await?;
+        let other = create_org(&pool, &format!("rp-other-{stamp}")).await?;
+        let org_id = org.id;
+        let editor = create_user(&pool, org_id, "rp@test.invalid", "RP", "editor", None).await?;
+        let project = create_project(&pool, org_id, "RP", "").await?;
+        let parent = create_item(&pool, org_id, project.id, None, "RP-P", "Parent", "BE", None).await?;
+        let child = create_item(&pool, org_id, project.id, None, "RP-C", "Child", "BE", None).await?;
+        let p_file = ensure_file(&pool, parent.id, "p.sc", "application/octet-stream").await?;
+        let c_file = ensure_file(&pool, child.id, "c.sc", "application/octet-stream").await?;
+        let blob = |n: u32| {
+            let pool = pool.clone();
+            let sha = format!("{}{:032}", stamp.simple(), n);
+            async move { upload_blob(&pool, org_id, &sha, 1, &sha).await.map(|b| b.id) }
+        };
+
+        // 1. The parent v1 uses the child v1 twice as a model. Both are released for production.
+        let c1 = create_version(&pool, c_file.id, blob(1).await?, editor.id, "", None, "", false).await?;
+        let p1 = create_version(&pool, p_file.id, blob(2).await?, editor.id, "", None, "", false).await?;
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'model', 2)")
+            .bind(p1.id).bind(c1.id).execute(&pool).await?;
+        release_revision(&pool, org_id, child.id, None, c1.id, Some(editor.id), "", "alpha", ReleaseKind::Production).await?;
+        let p_rev = release_revision(&pool, org_id, parent.id, None, p1.id, Some(editor.id), "", "alpha", ReleaseKind::Production).await?;
+
+        // 2. The child has one released parent: the parent's release, with the pinned version and
+        // no newer release.
+        let rows = where_used_releases(&pool, org_id, child.id).await?;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].revision_id, p_rev.id);
+        assert_eq!(rows[0].uses_version, 1);
+        assert_eq!(rows[0].uses_version_id, c1.id);
+        assert_eq!(rows[0].kind_of_use, "model");
+        assert_eq!(rows[0].occurrences, 2);
+        assert_eq!(rows[0].child_release_kind.as_deref(), Some("production"));
+        assert!(rows[0].newer_release.is_none());
+        assert_eq!(rows[0].state, "current");
+
+        // 3. A preliminary release of the child v2 sets no newer release. A production release does.
+        let c2 = create_version(&pool, c_file.id, blob(3).await?, editor.id, "", Some(c1.id), "", true).await?;
+        release_revision(&pool, org_id, child.id, None, c2.id, Some(editor.id), "", "alpha", ReleaseKind::Preliminary).await?;
+        let rows = where_used_releases(&pool, org_id, child.id).await?;
+        assert!(rows[0].newer_release.is_none(), "{rows:?}");
+        let c2_rev = release_revision(&pool, org_id, child.id, None, c2.id, Some(editor.id), "", "alpha", ReleaseKind::Production).await?;
+        let rows = where_used_releases(&pool, org_id, child.id).await?;
+        let newer = rows[0].newer_release.as_ref().ok_or("the newer release")?;
+        assert_eq!(newer.version, 2);
+        assert_eq!(newer.label, c2_rev.label);
+        assert_eq!(rows[0].newer_release_version, Some(2));
+
+        // 4. The parent's release was made before the BOM table. It has no BOM lines and no BOM
+        // stamp, and the row still lists it, with no child release.
+        sqlx::query("DELETE FROM release_bom_lines WHERE revision_id = $1")
+            .bind(p_rev.id).execute(&pool).await?;
+        sqlx::query("UPDATE file_revisions SET bom_recorded_at = NULL, bom_source = NULL WHERE id = $1")
+            .bind(p_rev.id).execute(&pool).await?;
+        let rows = where_used_releases(&pool, org_id, child.id).await?;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].revision_id, p_rev.id);
+        assert!(rows[0].child_release_label.is_none());
+        assert!(rows[0].child_release_kind.is_none());
+
+        // 5. The parent v2 uses the child v2 and is released. The v1 release is superseded and
+        // comes last. The v2 release is current and comes first.
+        let p2 = create_version(&pool, p_file.id, blob(4).await?, editor.id, "", Some(p1.id), "", true).await?;
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'model', 2)")
+            .bind(p2.id).bind(c2.id).execute(&pool).await?;
+        let p2_rev = release_revision(&pool, org_id, parent.id, None, p2.id, Some(editor.id), "", "alpha", ReleaseKind::Production).await?;
+        let rows = where_used_releases(&pool, org_id, child.id).await?;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].revision_id, p2_rev.id);
+        assert_eq!(rows[0].state, "current");
+        assert_eq!(rows[0].uses_version, 2);
+        assert!(rows[0].newer_release.is_none());
+        assert_eq!(rows[1].revision_id, p_rev.id);
+        assert_eq!(rows[1].state, "superseded");
+        assert_eq!(rows[1].newer_release_version, Some(2));
+
+        // 6. Another organization gets no rows for this item.
+        assert!(where_used_releases(&pool, other.id, child.id).await?.is_empty());
         Ok(())
     }
 }
