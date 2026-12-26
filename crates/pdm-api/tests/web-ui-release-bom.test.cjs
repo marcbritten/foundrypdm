@@ -346,3 +346,128 @@ test("the Open button shows the lines below and the flat view shows its own mess
   assert.equal(out.dataset.view, "flat");
   assert.equal(typeof out.onclick, "function");
 });
+
+// The BOM compare of two releases (issue #220, release BOM compare).
+const compareNames = ["esc", "releaseKindOf", "revisionKindCell", "bomCompareHTML"];
+
+const side = (over) => ({ kind: "model", quantity: 1, versions: [1], release_label: null, release_kind: null, ...over });
+
+const comparePage = {
+  a: { part_number: "PN-1", label: "A" },
+  b: { part_number: "PN-1", label: "B" },
+  counts: { added: 1, removed: 1, changed: 2, same: 1 },
+  entries: [
+    { child_item_id: "item-bolt", name: null, part_number: "BOLT-1", description: "Bolt", status: "changed",
+      changes: ["quantity", "version", "release"],
+      a: side({ quantity: 2, versions: [1] }),
+      b: side({ quantity: 3, versions: [2], release_label: "B", release_kind: "production" }) },
+    { child_item_id: "item-plate", name: null, part_number: "PLATE-1", description: "Plate", status: "changed",
+      changes: ["release"],
+      a: side({ versions: [1] }),
+      b: side({ versions: [1], release_label: "A", release_kind: "production" }) },
+    { child_item_id: "item-washer", name: null, part_number: "WASH-1", description: "Washer", status: "added",
+      changes: [], a: null, b: side({ quantity: 1, versions: [1] }) },
+    { child_item_id: null, name: "far<b>.sc", part_number: "", description: "", status: "removed",
+      changes: [], a: side({ quantity: 1, versions: [] }), b: null },
+    { child_item_id: "item-same", name: null, part_number: "SAME-1", description: "Same", status: "same",
+      changes: [], a: side({ quantity: 4, versions: [3] }), b: side({ quantity: 4, versions: [3] }) },
+  ],
+};
+
+test("bomCompareHTML shows the heading, the counts and one row for each status", () => {
+  const c = loadFunctions(compareNames, {});
+  const html = c.bomCompareHTML(comparePage);
+  assert.match(html, /BOM compare of PN-1 revisions A and B/);
+  assert.match(html, /2 changed, 1 added, 1 removed, 1 same\./);
+  assert.match(html, /<td>Changed<\/td>/);
+  assert.match(html, /<td>Added<\/td>/);
+  assert.match(html, /<td>Removed<\/td>/);
+  assert.match(html, /<td>quantity, version, release<\/td>/);
+  assert.match(html, /<th>Part number<\/th><th>Status<\/th><th>Change<\/th><th>Before<\/th><th>After<\/th>/);
+});
+
+test("bomCompareHTML bolds only the values that changed", () => {
+  const c = loadFunctions(compareNames, {});
+  const html = c.bomCompareHTML(comparePage);
+  assert.match(html, /<b>Quantity 2<\/b>/);
+  assert.match(html, /<b>Quantity 3<\/b>/);
+  assert.match(html, /<b>Version v1<\/b>/);
+  assert.match(html, /<b>Version v2<\/b>/);
+  assert.match(html, /<b>Release B Production<\/b>/);
+  assert.match(html, /<b>Release A Production<\/b>/);
+  assert.doesNotMatch(html, /<b>Quantity 1<\/b>/, "the PLATE quantity did not change");
+});
+
+test("bomCompareHTML folds the same lines under a details element", () => {
+  const c = loadFunctions(compareNames, {});
+  const html = c.bomCompareHTML(comparePage);
+  assert.match(html, /<details style='margin-top:8px'><summary>Show the 1 lines that did not change<\/summary>/);
+  const folded = html.slice(html.indexOf("<details"));
+  assert.match(folded, /SAME-1/);
+  assert.match(folded, /<td>Same<\/td>/);
+  assert.doesNotMatch(html.slice(0, html.indexOf("<details")), /SAME-1/, "a same line is not in the open table");
+});
+
+test("bomCompareHTML says so when no line changed, and shows no details when none is the same", () => {
+  const c = loadFunctions(compareNames, {});
+  const onlySame = c.bomCompareHTML({ ...comparePage, entries: [comparePage.entries[4]], counts: { changed: 0, added: 0, removed: 0, same: 1 } });
+  assert.match(onlySame, /No line changed\./);
+  assert.match(onlySame, /Show the 1 lines that did not change/);
+  const none = c.bomCompareHTML({ a: {}, b: {}, entries: [], counts: {} });
+  assert.match(none, /No line changed\./);
+  assert.doesNotMatch(none, /<details/);
+});
+
+test("bomCompareHTML escapes a name, a part number and a release label", () => {
+  const c = loadFunctions(compareNames, {});
+  const html = c.bomCompareHTML({
+    ...comparePage,
+    a: { part_number: "<img src=x>", label: "<A>" },
+    entries: [
+      comparePage.entries[3],
+      { ...comparePage.entries[0], part_number: "<script>", a: side({ release_label: "<i>" }) },
+    ],
+  });
+  assert.doesNotMatch(html, /far<b>|<script>|<img src=x>|<i>/);
+  assert.match(html, /far&lt;b&gt;\.sc/);
+  assert.match(html, /&lt;script&gt;/);
+  assert.match(html, /&lt;img src=x&gt;/);
+  assert.match(html, /&lt;i&gt;/);
+});
+
+test("bomCompareFormHTML shows two selects and a Compare button for two releases with a BOM", () => {
+  const c = loadFunctions(["esc", "releaseKindOf", "bomCompareFormHTML"], {});
+  const revs = [
+    { id: "r1", label: "A", kind: "production", bom_recorded_at: "2026-12-01T00:00:00Z" },
+    { id: "r2", label: "P1", kind: "preliminary", bom_recorded_at: "2026-12-02T00:00:00Z" },
+    { id: "r3", label: "B", kind: "production", bom_recorded_at: null },
+    { id: "r4", label: "C", kind: "production", bom_recorded_at: "2026-12-03T00:00:00Z" },
+  ];
+  const html = c.bomCompareFormHTML(revs);
+  assert.match(html, /<select id='bom-cmp-a'>/);
+  assert.match(html, /<select id='bom-cmp-b'>/);
+  assert.match(html, /data-bom-compare='1'>Compare</);
+  assert.match(html, /<option value='r1'>A production<\/option>/);
+  assert.match(html, /<option value='r2'>P1 preliminary<\/option>/);
+  assert.match(html, /<option value='r4' selected>C production<\/option>/);
+  assert.doesNotMatch(html, /value='r3'/, "a release with no BOM is not offered");
+  assert.doesNotMatch(html.slice(html.indexOf("bom-cmp-b")), /value='r1' selected/, "the newer select does not start on the first release");
+});
+
+test("bomCompareFormHTML shows nothing with fewer than two releases that have a BOM", () => {
+  const c = loadFunctions(["esc", "releaseKindOf", "bomCompareFormHTML"], {});
+  assert.equal(c.bomCompareFormHTML([]), "");
+  assert.equal(c.bomCompareFormHTML([{ id: "r1", label: "A", bom_recorded_at: "x" }, { id: "r2", label: "B", bom_recorded_at: null }]), "");
+});
+
+test("the portal puts the compare controls under the revisions table and wires the button", () => {
+  const start = app.indexOf("function tabRevisions(");
+  const end = app.indexOf("// ── comments / activity", start);
+  const body = app.slice(start, end);
+  assert.match(body, /bomCompareFormHTML\(revs\)/);
+  assert.match(body, /box\.querySelectorAll\("\[data-bom-compare\]"\)/);
+  assert.match(body, /compareReleaseBoms\(box\)/);
+  const compare = app.slice(app.indexOf("async function compareReleaseBoms("), app.indexOf("function bomCompareHTML("));
+  assert.match(compare, /\/revisions\/compare\?a=/);
+  assert.match(compare, /id = "revbom"/);
+});

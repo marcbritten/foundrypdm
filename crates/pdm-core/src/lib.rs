@@ -1477,6 +1477,184 @@ pub fn bom_counts(lines: &[BomLine]) -> BomCounts {
     counts
 }
 
+/// One side of a BOM comparison: what the level 1 lines of one release say about one child.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BomCompareSide {
+    /// "model", "assembly" or "drawing".
+    pub kind: String,
+    /// The sum of the occurrences of the child's lines.
+    pub quantity: i64,
+    /// The `seq` of each version of the child in the BOM, in order. Empty on a name line.
+    pub versions: Vec<i32>,
+    /// The label of the child's release that the line shows.
+    pub release_label: Option<String>,
+    /// "production" or "preliminary" for that release.
+    pub release_kind: Option<String>,
+}
+
+/// One entry of a BOM comparison. `status` is "added", "removed", "changed" or "same". `changes`
+/// lists the fields that differ, in this order: "kind", "quantity", "version", "release".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BomCompareEntry {
+    pub child_item_id: Option<Uuid>,
+    pub name: Option<String>,
+    /// The child's part number. The side b value when the entry is in b, else the side a value.
+    pub part_number: String,
+    /// The child's description, with the same rule as `part_number`.
+    pub description: String,
+    pub status: String,
+    pub changes: Vec<String>,
+    pub a: Option<BomCompareSide>,
+    pub b: Option<BomCompareSide>,
+}
+
+/// The key that matches the lines of two BOMs: the child item and whether the line is a drawing,
+/// or the name of a line without an item.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum BomCompareKey {
+    /// A resolved line: the child item, and whether the line is a `drawing` line. A drawing never
+    /// counts as a quantity, so a part line and a drawing line of one item are two entries.
+    Item(Uuid, bool),
+    Name(String),
+}
+
+/// The lines of one side that share a key. The part number and the description come from the line
+/// of the highest version. So do the kind and the release.
+struct BomCompareGroup {
+    part_number: String,
+    description: String,
+    side: BomCompareSide,
+}
+
+/// Groups the lines of one BOM by key. The quantity sums the occurrences. The versions are sorted
+/// and listed once. A line with a higher version than the one kept takes its place.
+fn bom_compare_groups(
+    lines: &[BomLine],
+) -> std::collections::BTreeMap<BomCompareKey, BomCompareGroup> {
+    let mut groups: std::collections::BTreeMap<BomCompareKey, BomCompareGroup> =
+        std::collections::BTreeMap::new();
+    for line in lines {
+        let key = match line.child_item_id {
+            Some(id) => BomCompareKey::Item(id, line.kind == "drawing"),
+            None => BomCompareKey::Name(line.name.clone().unwrap_or_default()),
+        };
+        let group = groups.entry(key).or_insert_with(|| BomCompareGroup {
+            part_number: line.part_number.clone(),
+            description: line.description.clone(),
+            side: BomCompareSide {
+                kind: line.kind.clone(),
+                quantity: 0,
+                versions: Vec::new(),
+                release_label: line.release_label.clone(),
+                release_kind: line.release_kind.clone(),
+            },
+        });
+        group.side.quantity += i64::from(line.occurrences);
+        if let Some(seq) = line.version {
+            let is_newest = group.side.versions.iter().all(|v| *v < seq);
+            if is_newest {
+                group.part_number = line.part_number.clone();
+                group.description = line.description.clone();
+                group.side.kind = line.kind.clone();
+                group.side.release_label = line.release_label.clone();
+                group.side.release_kind = line.release_kind.clone();
+            }
+            if !group.side.versions.contains(&seq) {
+                group.side.versions.push(seq);
+            }
+        }
+    }
+    for group in groups.values_mut() {
+        group.side.versions.sort_unstable();
+    }
+    groups
+}
+
+/// The fields that differ between two sides of one child, in the order of `BomCompareEntry`.
+fn bom_compare_changes(a: &BomCompareSide, b: &BomCompareSide) -> Vec<String> {
+    let mut changes = Vec::new();
+    if a.kind != b.kind {
+        changes.push("kind".to_string());
+    }
+    if a.quantity != b.quantity {
+        changes.push("quantity".to_string());
+    }
+    if a.versions != b.versions {
+        changes.push("version".to_string());
+    }
+    if a.release_label != b.release_label || a.release_kind != b.release_kind {
+        changes.push("release".to_string());
+    }
+    changes
+}
+
+/// The order of a comparison entry: changed, added, removed, then same.
+fn bom_compare_rank(status: &str) -> u8 {
+    match status {
+        "changed" => 0,
+        "added" => 1,
+        "removed" => 2,
+        _ => 3,
+    }
+}
+
+/// The text that orders the entries of one status: the part number, or the name of a name line.
+fn bom_compare_sort_text(entry: &BomCompareEntry) -> &str {
+    if entry.part_number.is_empty() {
+        entry.name.as_deref().unwrap_or("")
+    } else {
+        &entry.part_number
+    }
+}
+
+/// Compares the level 1 lines of two releases of one item. Lines match by the child item, or by
+/// the name of a name line, so a version change is one changed entry. A child in both with no
+/// change is "same". A child only in `b` is "added", and only in `a` is "removed". The entries
+/// come in the order changed, added, removed, then same. Each group sorts by part number, or by
+/// name for a name line.
+pub fn bom_compare(a: &[BomLine], b: &[BomLine]) -> Vec<BomCompareEntry> {
+    let groups_a = bom_compare_groups(a);
+    let groups_b = bom_compare_groups(b);
+    let mut keys: Vec<&BomCompareKey> = groups_a.keys().chain(groups_b.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    let mut entries = Vec::new();
+    for key in keys {
+        let ga = groups_a.get(key);
+        let gb = groups_b.get(key);
+        let (status, changes) = match (ga, gb) {
+            (Some(x), Some(y)) => {
+                let changes = bom_compare_changes(&x.side, &y.side);
+                let status = if changes.is_empty() { "same" } else { "changed" };
+                (status, changes)
+            }
+            (None, Some(_)) => ("added", Vec::new()),
+            (Some(_), None) => ("removed", Vec::new()),
+            (None, None) => continue,
+        };
+        let shown = gb.or(ga);
+        let (child_item_id, name) = match key {
+            BomCompareKey::Item(id, _) => (Some(*id), None),
+            BomCompareKey::Name(text) => (None, Some(text.clone())),
+        };
+        entries.push(BomCompareEntry {
+            child_item_id,
+            name,
+            part_number: shown.map(|g| g.part_number.clone()).unwrap_or_default(),
+            description: shown.map(|g| g.description.clone()).unwrap_or_default(),
+            status: status.to_string(),
+            changes,
+            a: ga.map(|g| g.side.clone()),
+            b: gb.map(|g| g.side.clone()),
+        });
+    }
+    entries.sort_by(|x, y| {
+        (bom_compare_rank(&x.status), bom_compare_sort_text(x))
+            .cmp(&(bom_compare_rank(&y.status), bom_compare_sort_text(y)))
+    });
+    entries
+}
+
 /// The most levels that a BOM walk follows. A reference at level 33 is refused.
 pub const MAX_BOM_LEVELS: usize = 32;
 /// The most entries in a flat BOM. A longer list is refused.
@@ -3611,5 +3789,215 @@ mod bom_flat_tests {
     fn csv_row_joins_cells_and_ends_with_crlf() {
         let cells = vec!["a".to_string(), "b c".to_string(), String::new()];
         assert_eq!(csv_row(&cells), "a,b c,\r\n");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod bom_compare_tests {
+    use super::*;
+
+    /// A resolved line of `item` at `seq`, used `occurrences` times, released as `release`.
+    fn child(item: Uuid, part_number: &str, seq: i32, occurrences: i32, release: Option<&str>) -> BomLine {
+        BomLine {
+            child_item_id: Some(item),
+            child_version_id: Some(Uuid::new_v4()),
+            version: Some(seq),
+            name: None,
+            kind: "model".to_string(),
+            occurrences,
+            part_number: part_number.to_string(),
+            description: format!("{part_number} part"),
+            release_id: release.map(|_| Uuid::new_v4()),
+            release_label: release.map(str::to_string),
+            release_kind: release.map(|_| "production".to_string()),
+            newer_release_label: None,
+            newer_release_version: None,
+            has_children: false,
+            references_reported: Some(true),
+            obsolete: false,
+            quantity: None,
+            level: None,
+        }
+    }
+
+    fn named(name: &str, occurrences: i32) -> BomLine {
+        BomLine {
+            child_item_id: None,
+            child_version_id: None,
+            version: None,
+            name: Some(name.to_string()),
+            kind: "model".to_string(),
+            occurrences,
+            part_number: String::new(),
+            description: String::new(),
+            release_id: None,
+            release_label: None,
+            release_kind: None,
+            newer_release_label: None,
+            newer_release_version: None,
+            has_children: false,
+            references_reported: None,
+            obsolete: false,
+            quantity: None,
+            level: None,
+        }
+    }
+
+    fn status_of(entries: &[BomCompareEntry], part_number: &str) -> (String, Vec<String>) {
+        let entry = entries
+            .iter()
+            .find(|e| e.part_number == part_number)
+            .expect("an entry for the part number");
+        (entry.status.clone(), entry.changes.clone())
+    }
+
+    #[test]
+    fn a_child_only_in_b_is_added_and_only_in_a_is_removed() {
+        let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
+        let entries = bom_compare(&[child(x, "OLD", 1, 1, None)], &[child(y, "NEW", 1, 1, None)]);
+        assert_eq!(status_of(&entries, "NEW"), ("added".to_string(), vec![]));
+        assert_eq!(status_of(&entries, "OLD"), ("removed".to_string(), vec![]));
+        assert!(entries.iter().all(|e| e.changes.is_empty()));
+        let added = entries.iter().find(|e| e.status == "added").expect("added entry");
+        assert!(added.a.is_none() && added.b.is_some(), "{added:?}");
+        let removed = entries.iter().find(|e| e.status == "removed").expect("removed entry");
+        assert!(removed.a.is_some() && removed.b.is_none(), "{removed:?}");
+    }
+
+    #[test]
+    fn a_quantity_change_is_one_changed_entry() {
+        let x = Uuid::new_v4();
+        let entries = bom_compare(&[child(x, "BOLT", 1, 2, None)], &[child(x, "BOLT", 1, 3, None)]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(status_of(&entries, "BOLT"), ("changed".to_string(), vec!["quantity".to_string()]));
+    }
+
+    #[test]
+    fn a_version_change_is_one_entry_and_takes_the_b_part_number() {
+        let x = Uuid::new_v4();
+        let entries = bom_compare(&[child(x, "BOLT", 1, 2, None)], &[child(x, "BOLT-B", 2, 2, None)]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(status_of(&entries, "BOLT-B"), ("changed".to_string(), vec!["version".to_string()]));
+        assert_eq!(entries[0].description, "BOLT-B part", "the b side shows its own description");
+        let entry = &entries[0];
+        assert_eq!(entry.a.as_ref().map(|s| s.versions.clone()), Some(vec![1]));
+        assert_eq!(entry.b.as_ref().map(|s| s.versions.clone()), Some(vec![2]));
+    }
+
+    #[test]
+    fn a_release_change_is_reported_as_release() {
+        let x = Uuid::new_v4();
+        let entries = bom_compare(&[child(x, "PLATE", 1, 1, None)], &[child(x, "PLATE", 1, 1, Some("A"))]);
+        assert_eq!(status_of(&entries, "PLATE"), ("changed".to_string(), vec!["release".to_string()]));
+    }
+
+    #[test]
+    fn a_kind_change_is_reported_as_kind() {
+        let x = Uuid::new_v4();
+        let mut drawn = child(x, "PANEL", 1, 1, None);
+        drawn.kind = "assembly".to_string();
+        let entries = bom_compare(&[child(x, "PANEL", 1, 1, None)], &[drawn]);
+        assert_eq!(status_of(&entries, "PANEL"), ("changed".to_string(), vec!["kind".to_string()]));
+    }
+
+    #[test]
+    fn all_changes_list_in_the_order_kind_quantity_version_release() {
+        let x = Uuid::new_v4();
+        let mut drawn = child(x, "BOLT", 2, 3, Some("B"));
+        drawn.kind = "assembly".to_string();
+        let entries = bom_compare(&[child(x, "BOLT", 1, 2, None)], &[drawn]);
+        assert_eq!(
+            status_of(&entries, "BOLT").1,
+            vec!["kind", "quantity", "version", "release"]
+        );
+    }
+
+    #[test]
+    fn a_drawing_line_and_a_part_line_of_one_item_are_two_entries() {
+        let item = Uuid::new_v4();
+        let part = child(item, "BR-1", 1, 2, Some("A"));
+        let mut drawn = child(item, "BR-1", 2, 1, Some("A"));
+        drawn.kind = "drawing".to_string();
+        // In a, the item is a part and also drawn. In b, it is only drawn.
+        let entries = bom_compare(&[part.clone(), drawn.clone()], &[drawn]);
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        let statuses: Vec<&str> = entries.iter().map(|e| e.status.as_str()).collect();
+        assert!(statuses.contains(&"removed") && statuses.contains(&"same"), "{statuses:?}");
+        let kept = entries.iter().find(|e| e.status == "same").map(|e| e.b.as_ref().map(|b| b.kind.clone()));
+        assert_eq!(kept, Some(Some("drawing".to_string())));
+    }
+
+    #[test]
+    fn a_name_line_matches_by_name() {
+        let entries = bom_compare(&[named("far.sc", 1)], &[named("far.sc", 1)]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status, "same");
+        assert_eq!(entries[0].name.as_deref(), Some("far.sc"));
+        assert!(entries[0].child_item_id.is_none());
+
+        let changed = bom_compare(&[named("far.sc", 1)], &[named("far.sc", 2)]);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].changes, vec!["quantity".to_string()]);
+    }
+
+    #[test]
+    fn two_versions_of_one_item_in_one_release_sum_and_list_in_order() {
+        let x = Uuid::new_v4();
+        // The b side holds the higher version first, so the order comes from the sort.
+        let a = [child(x, "BOLT", 2, 1, None), child(x, "BOLT", 1, 2, None)];
+        let b = [child(x, "BOLT", 1, 3, None), child(x, "BOLT", 2, 1, None)];
+        let entries = bom_compare(&a, &b);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let side = entries[0].a.clone().expect("a side");
+        assert_eq!(side.quantity, 3);
+        assert_eq!(side.versions, vec![1, 2]);
+        assert_eq!(entries[0].b.as_ref().map(|s| s.quantity), Some(4));
+        assert_eq!(entries[0].b.as_ref().map(|s| s.versions.clone()), Some(vec![1, 2]));
+        assert_eq!(entries[0].status, "changed");
+        assert_eq!(entries[0].changes, vec!["quantity".to_string()]);
+    }
+
+    #[test]
+    fn entries_are_ordered_changed_added_removed_then_same() {
+        let (same, gone, new, c1, c2) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let a = [
+            child(same, "P-0", 1, 1, None),
+            child(gone, "P-9", 1, 1, None),
+            child(c1, "P-2", 1, 1, None),
+            child(c2, "P-1", 1, 1, None),
+        ];
+        let b = [
+            child(same, "P-0", 1, 1, None),
+            child(new, "P-5", 1, 1, None),
+            child(c1, "P-2", 1, 2, None),
+            child(c2, "P-1", 1, 2, None),
+        ];
+        let entries = bom_compare(&a, &b);
+        let order: Vec<(String, String)> = entries
+            .iter()
+            .map(|e| (e.status.clone(), e.part_number.clone()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("changed".to_string(), "P-1".to_string()),
+                ("changed".to_string(), "P-2".to_string()),
+                ("added".to_string(), "P-5".to_string()),
+                ("removed".to_string(), "P-9".to_string()),
+                ("same".to_string(), "P-0".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_comparison_has_no_entries() {
+        assert!(bom_compare(&[], &[]).is_empty());
     }
 }
