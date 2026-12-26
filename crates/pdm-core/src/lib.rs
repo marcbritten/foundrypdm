@@ -1344,6 +1344,129 @@ pub struct FileRevision {
     /// The approval request this release came from, when an approval made it. `None` for a direct
     /// release that needed no approval.
     pub approval_request_id: Option<Uuid>,
+    /// When the release recorded its BOM. None for a release made before BOMs.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub bom_recorded_at: Option<DateTime<Utc>>,
+    /// "release" at the release, or "made_later". None when no BOM was recorded.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub bom_source: Option<String>,
+}
+
+/// One line of a BOM. It is a release line, or a line of the BOM of a version now. A resolved
+/// line is a version the PDM holds. A name line is a file the PDM does not hold. The computed
+/// fields are set when the line is read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct BomLine {
+    /// The child item. None on a name line.
+    pub child_item_id: Option<Uuid>,
+    /// The pinned child version. None on a name line.
+    pub child_version_id: Option<Uuid>,
+    /// The `seq` of the pinned child version. None on a name line.
+    pub version: Option<i32>,
+    /// The name as the referencing file holds it. Set on a name line only.
+    pub name: Option<String>,
+    /// "model", "assembly" or "drawing".
+    pub kind: String,
+    /// How many times the child is used.
+    pub occurrences: i32,
+    /// The child's part number. Empty on a name line.
+    pub part_number: String,
+    /// The child's description. Empty on a name line.
+    pub description: String,
+    /// The child's release that the line shows. None when the child has no release.
+    pub release_id: Option<Uuid>,
+    /// The label of that release.
+    pub release_label: Option<String>,
+    /// "production" or "preliminary" for that release.
+    pub release_kind: Option<String>,
+    /// The label of the newest production release of the child, when it is newer than the pin.
+    pub newer_release_label: Option<String>,
+    /// The `seq` of the version of that newer release.
+    pub newer_release_version: Option<i32>,
+    /// True when the child version has its own references or name lines.
+    pub has_children: bool,
+    /// Whether the client that made the child version reported its references. None on a name line.
+    pub references_reported: Option<bool>,
+    /// True when the child item is obsolete.
+    pub obsolete: bool,
+}
+
+/// One warning of a BOM. `code` is `unresolved_reference`, `child_obsolete`, `child_unreleased`
+/// or `child_preliminary`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BomWarning {
+    pub code: String,
+    pub child_item_id: Option<Uuid>,
+    pub part_number: String,
+    pub version: Option<i32>,
+    pub name: Option<String>,
+}
+
+/// The totals of a BOM. `parts` counts the resolved model and assembly lines. `drawings` counts
+/// the resolved drawing lines. `unresolved` counts the name lines of any kind. `warnings` counts
+/// the warnings of [`bom_warnings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BomCounts {
+    pub parts: usize,
+    pub drawings: usize,
+    pub unresolved: usize,
+    pub warnings: usize,
+}
+
+/// The warnings of a BOM, in line order. Only lines of kind `model` or `assembly` give warnings.
+/// A name line gives `unresolved_reference` and nothing else. A resolved line gives
+/// `child_obsolete` when its child is obsolete, then `child_unreleased` or `child_preliminary`.
+pub fn bom_warnings(lines: &[BomLine]) -> Vec<BomWarning> {
+    let mut out = Vec::new();
+    for line in lines {
+        if line.kind != "model" && line.kind != "assembly" {
+            continue;
+        }
+        if let Some(name) = &line.name {
+            out.push(BomWarning {
+                code: "unresolved_reference".to_string(),
+                child_item_id: None,
+                part_number: String::new(),
+                version: None,
+                name: Some(name.clone()),
+            });
+            continue;
+        }
+        let mut codes = Vec::new();
+        if line.obsolete {
+            codes.push("child_obsolete");
+        }
+        if line.release_id.is_none() {
+            codes.push("child_unreleased");
+        } else if line.release_kind.as_deref() == Some("preliminary") {
+            codes.push("child_preliminary");
+        }
+        for code in codes {
+            out.push(BomWarning {
+                code: code.to_string(),
+                child_item_id: line.child_item_id,
+                part_number: line.part_number.clone(),
+                version: line.version,
+                name: None,
+            });
+        }
+    }
+    out
+}
+
+/// The totals of a BOM, with the warning count of [`bom_warnings`].
+pub fn bom_counts(lines: &[BomLine]) -> BomCounts {
+    let mut counts = BomCounts { warnings: bom_warnings(lines).len(), ..BomCounts::default() };
+    for line in lines {
+        match (line.name.is_some(), line.kind.as_str()) {
+            (true, _) => counts.unresolved += 1,
+            (false, "drawing") => counts.drawings += 1,
+            (false, _) => counts.parts += 1,
+        }
+    }
+    counts
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -2970,5 +3093,142 @@ mod unresolved_reference_tests {
     fn missing_count_and_kind_take_the_defaults() {
         let parsed = serde_json::from_str::<UnresolvedReference>(r#"{"name":"plate.step"}"#);
         assert!(parsed.is_ok_and(|r| r == unresolved("plate.step", 1, "model")), "the defaults apply");
+    }
+}
+
+#[cfg(test)]
+mod bom_tests {
+    use super::*;
+
+    fn resolved(part_number: &str, kind: &str) -> BomLine {
+        BomLine {
+            child_item_id: Some(Uuid::new_v4()),
+            child_version_id: Some(Uuid::new_v4()),
+            version: Some(1),
+            name: None,
+            kind: kind.to_string(),
+            occurrences: 1,
+            part_number: part_number.to_string(),
+            description: String::new(),
+            release_id: Some(Uuid::new_v4()),
+            release_label: Some("A".to_string()),
+            release_kind: Some("production".to_string()),
+            newer_release_label: None,
+            newer_release_version: None,
+            has_children: false,
+            references_reported: Some(true),
+            obsolete: false,
+        }
+    }
+
+    fn name_line(name: &str, kind: &str) -> BomLine {
+        BomLine {
+            child_item_id: None,
+            child_version_id: None,
+            version: None,
+            name: Some(name.to_string()),
+            kind: kind.to_string(),
+            occurrences: 1,
+            part_number: String::new(),
+            description: String::new(),
+            release_id: None,
+            release_label: None,
+            release_kind: None,
+            newer_release_label: None,
+            newer_release_version: None,
+            has_children: false,
+            references_reported: None,
+            obsolete: false,
+        }
+    }
+
+    fn codes(lines: &[BomLine]) -> Vec<String> {
+        bom_warnings(lines).into_iter().map(|w| w.code).collect()
+    }
+
+    #[test]
+    fn a_released_current_child_gives_no_warning() {
+        assert!(codes(&[resolved("A", "model")]).is_empty());
+    }
+
+    #[test]
+    fn a_drawing_line_gives_no_warning() {
+        let mut drawing = resolved("B", "drawing");
+        drawing.release_id = None;
+        drawing.release_kind = None;
+        drawing.obsolete = true;
+        assert!(codes(&[drawing]).is_empty());
+    }
+
+    #[test]
+    fn a_name_line_gives_unresolved_reference() {
+        let warnings = bom_warnings(&[name_line("far.sc", "model")]);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "unresolved_reference");
+        assert_eq!(warnings[0].name.as_deref(), Some("far.sc"));
+        assert!(warnings[0].child_item_id.is_none());
+    }
+
+    #[test]
+    fn a_child_without_release_gives_child_unreleased() {
+        let mut child = resolved("C", "model");
+        child.release_id = None;
+        child.release_label = None;
+        child.release_kind = None;
+        assert_eq!(codes(&[child]), vec!["child_unreleased"]);
+    }
+
+    #[test]
+    fn a_preliminary_child_gives_child_preliminary() {
+        let mut child = resolved("C", "assembly");
+        child.release_kind = Some("preliminary".to_string());
+        assert_eq!(codes(&[child]), vec!["child_preliminary"]);
+    }
+
+    #[test]
+    fn an_obsolete_child_without_release_gives_two_warnings_in_order() {
+        let mut child = resolved("D", "model");
+        child.obsolete = true;
+        child.release_id = None;
+        child.release_kind = None;
+        assert_eq!(codes(&[child]), vec!["child_obsolete", "child_unreleased"]);
+    }
+
+    #[test]
+    fn an_obsolete_preliminary_child_gives_obsolete_then_preliminary() {
+        let mut child = resolved("D", "model");
+        child.obsolete = true;
+        child.release_kind = Some("preliminary".to_string());
+        assert_eq!(codes(&[child]), vec!["child_obsolete", "child_preliminary"]);
+    }
+
+    #[test]
+    fn warnings_follow_the_line_order() {
+        let mut unreleased = resolved("B", "model");
+        unreleased.release_id = None;
+        unreleased.release_kind = None;
+        let lines = [unreleased, name_line("far.sc", "model")];
+        assert_eq!(codes(&lines), vec!["child_unreleased", "unresolved_reference"]);
+    }
+
+    #[test]
+    fn counts_split_parts_drawings_and_names() {
+        let mut preliminary = resolved("C", "model");
+        preliminary.release_kind = Some("preliminary".to_string());
+        let lines = [
+            resolved("A", "model"),
+            preliminary,
+            resolved("B", "drawing"),
+            name_line("far.sc", "model"),
+        ];
+        assert_eq!(bom_counts(&lines), BomCounts { parts: 2, drawings: 1, unresolved: 1, warnings: 2 });
+    }
+
+    #[test]
+    fn a_name_drawing_counts_as_unresolved_without_a_warning() {
+        let counts = bom_counts(&[name_line("sheet.dxf", "drawing")]);
+        assert_eq!(counts.unresolved, 1);
+        assert_eq!(counts.warnings, 0);
+        assert_eq!(counts.parts, 0);
     }
 }

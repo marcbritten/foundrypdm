@@ -29,6 +29,8 @@ pub const SCOPED_ROUTES: &[(&str, &str, &str)] = &[
     // The feed: the record an ERP reads (issue #156 part 1).
     ("GET", "/releases", "releases.read"),
     ("GET", "/releases/{revision_id}", "releases.read"),
+    // The BOM of a release (issue #220).
+    ("GET", "/releases/{revision_id}/bom", "releases.read"),
     // The released files the feed links to. The gate checks the version is a released one, so
     // the token reads released files and no others.
     ("GET", "/versions/{version_id}/blob", "files.read"),
@@ -149,6 +151,7 @@ mod tests {
     fn only_the_listed_routes_are_open_and_only_with_their_scope() {
         assert_eq!(required("GET", "/releases"), Some("releases.read"));
         assert_eq!(required("GET", "/releases/{revision_id}"), Some("releases.read"));
+        assert_eq!(required("GET", "/releases/{revision_id}/bom"), Some("releases.read"));
         assert_eq!(required("GET", "/versions/{version_id}/blob"), Some("files.read"));
         assert_eq!(required("POST", "/items/x/release"), None);
         assert_eq!(required("GET", "/items/{item_id}"), None);

@@ -69,6 +69,7 @@ Living document. Updated as work lands. See `toDo-Old.txt` (this folder) for the
   stable identity.)
 - 2026-10-09: Cross-document assembly references (`pdm://`), where-used, and the EBOM engine are
   Phase 3; the schema tables exist now (`file_references`, `bom_snapshots`) but are unwired.
+  Since migration 0073 each release records its BOM in `release_bom_lines`, and the two tables stay unused.
 - 2026-10-09: Web portal is a single self-contained HTML/JS page for Phase 1 (no build step);
   the full React/TS portal is a later upgrade.
 

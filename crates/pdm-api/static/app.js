@@ -12851,6 +12851,15 @@ async function releaseItemNow(){
   // Say exactly which version is released; the server releases the head at that moment.
   const lock = DETAIL.data.lock;
   const unresolved = await unresolvedWarningHTML(head);
+  // The BOM warnings of the version (issue #220). A failed read shows nothing, and the release goes ahead.
+  const bomDoc = await api("GET", "/versions/" + head.id + "/bom?limit=500").catch(() => null);
+  const bomList = bomDoc && Array.isArray(bomDoc.warnings) ? bomDoc.warnings : [];
+  const bomTexts = { unresolved_reference: "is not in the PDM", child_obsolete: "is obsolete",
+    child_unreleased: "has no release", child_preliminary: "has only a preliminary release" };
+  const bomWarn = !bomList.length ? "" : "<div class='modal-note' style='margin-bottom:10px;color:var(--warn)'>" +
+    "Warnings about the parts of this version:<ul>" + bomList.map(w => "<li>" +
+      esc(w.code === "unresolved_reference" ? (w.name || "A name") : (w.part_number || "A part")) + " " +
+      esc(bomTexts[w.code] || "has a warning") + "</li>").join("") + "</ul></div>";
   // The documents the release also pins (issue #83): every document of the part at its head
   // version now. The server pins them in the same transaction as the revision.
   const docs = DETAIL.docs || [];
@@ -12865,7 +12874,7 @@ async function releaseItemNow(){
   const kindNote = (prelim ? "<br>v" + esc(head.seq) + " has preliminary release " + esc(prelim.label) +
     ". A production release of v" + esc(head.seq) + " is possible." : "") +
     "<br>A preliminary release sends v" + esc(head.seq) + " out for approval. It gets the next P label and does not mark the item released.";
-  const note = unresolved + docsNote + "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
+  const note = unresolved + bomWarn + docsNote + "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
     esc(head.author_name || "someone") + " at " + clockTime(head.committed_at) + "." +
     (lock ? "<br><span style='color:var(--warn)'>This item is " + esc(lockSummary(lock)) +
       ". If a newer version is checked in first, this release stops so you can look at it.</span>" : "") +
@@ -13003,7 +13012,7 @@ function tabRevisions(box){
   const revs = DETAIL.revs, vs = DETAIL.data.versions || [];
   const byId = {}; vs.forEach(v => byId[v.id] = v);
   box.innerHTML = revs.length ?
-    "<table><thead><tr><th>Revision</th><th>Release kind</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>Values</th><th>Documents</th><th>File</th></tr></thead><tbody>" +
+    "<table><thead><tr><th>Revision</th><th>Release kind</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>Values</th><th>Documents</th><th>BOM</th><th>File</th></tr></thead><tbody>" +
     revs.map(r => {
       const vv = byId[r.version_id];
       return "<tr>" +
@@ -13017,6 +13026,7 @@ function tabRevisions(box){
       "<td class='muted'>" + esc(r.release_note || "") + "</td>" +
       "<td>" + revisionValuesCell(r) + "</td>" +
       "<td>" + revisionDocumentsCell(r) + "</td>" +
+      "<td>" + (r.bom_recorded_at ? "<button class='small' data-revision-bom='" + esc(r.id) + "'>View BOM</button>" : "—") + "</td>" +
       "<td>" + (canPromote(r, revs) ? "<button class='small' data-revision-promote='" + esc(r.id) + "'>Release as production</button> " : "") +
       (vv ? "<button class='small' data-revision-download='" + esc(r.id) + "'>Download</button>" : "") + "</td></tr>";
     }).join("") +
@@ -13041,6 +13051,95 @@ function tabRevisions(box){
     const revision = revs.find(r => r.id === button.dataset.revisionPromote);
     if (revision) return promoteRevision(revision);
   }));
+  box.querySelectorAll("[data-revision-bom]").forEach(button => button.addEventListener("click", () => {
+    return showRevisionBom(box, button.dataset.revisionBom);
+  }));
+}
+
+// ── BOM of a release (issue #220) ──
+// The BOM that a release wrote: the lines of each reference, frozen at the release. The lower
+// levels are not stored. The server computes them from the pinned references of each child.
+
+// One warning as one line of plain text. Only the part number or the name, then what is wrong.
+function bomWarningText(w){
+  const texts = {
+    unresolved_reference: "is not in the PDM",
+    child_obsolete: "is obsolete",
+    child_unreleased: "has no release",
+    child_preliminary: "has only a preliminary release"
+  };
+  const what = w.code === "unresolved_reference" ? (w.name || "A name") : (w.part_number || "A part");
+  return esc(what) + " " + esc(texts[w.code] || "has a warning");
+}
+
+// The BOM box of a release: the heading, the counts, the warnings, then the parts, the drawings
+// and the names that the PDM does not hold. `d` is the answer of GET /releases/{id}/bom.
+function bomBoxHTML(d){
+  const h = d.release || {};
+  const c = d.counts || {};
+  const warnings = d.warnings || [];
+  const lines = d.lines || [];
+  const resolved = lines.filter(l => l.child_item_id);
+  const parts = resolved.filter(l => l.kind === "model" || l.kind === "assembly");
+  const drawings = resolved.filter(l => l.kind === "drawing");
+  const names = lines.filter(l => !l.child_item_id);
+  const bom = d.bom || null;
+  const count = (n, one, many) => esc(n) + " " + (n === 1 ? one : many);
+  let html = "<div style='font-weight:600;margin:16px 0 4px'>BOM of " + esc(h.part_number) +
+    " revision " + esc(h.label || "") + "</div>" +
+    "<div class='dim'>" + count(c.parts, "part", "parts") + ", " + count(c.drawings, "drawing", "drawings") + ", " +
+    esc(c.unresolved) + " not in the PDM, " + count(c.warnings, "warning", "warnings") + ".</div>" +
+    (bom ? "<div class='dim'>Recorded at " + esc(fmtDate(bom.recorded_at)) + "</div>" : "");
+  if (warnings.length){
+    html += "<ul>" + warnings.map(w => "<li>" + bomWarningText(w) + "</li>").join("") + "</ul>";
+  }
+  html += "<table><thead><tr><th>Part number</th><th>Description</th><th>Version</th><th>Quantity</th><th>Release</th><th>Note</th></tr></thead><tbody>" +
+    (parts.length ? parts.map(l => {
+      const notes = [];
+      if (l.newer_release_label) notes.push("Newer release " + esc(l.newer_release_label));
+      if (l.has_children) notes.push("Has parts");
+      return "<tr><td><a href='#/items/" + esc(l.child_item_id) + "'><span class='mono'>" + esc(l.part_number) + "</span></a></td>" +
+        "<td>" + esc(l.description) + "</td>" +
+        "<td>v" + esc(l.version) + "</td>" +
+        "<td>" + esc(l.occurrences) + "</td>" +
+        "<td>" + (l.release_label ? esc(l.release_label) + " " + revisionKindCell({ kind: l.release_kind }) : "None") + "</td>" +
+        "<td class='muted'>" + notes.join("<br>") + "</td></tr>";
+    }).join("") : "<tr><td colspan='6' class='dim'>No parts.</td></tr>") +
+    "</tbody></table>";
+  if (drawings.length){
+    html += "<div style='font-weight:600;margin:12px 0 4px'>Drawn sources</div>" +
+      "<table><thead><tr><th>Part number</th><th>Version</th><th>Drawings</th></tr></thead><tbody>" +
+      drawings.map(l => "<tr><td><a href='#/items/" + esc(l.child_item_id) + "'><span class='mono'>" + esc(l.part_number) + "</span></a></td>" +
+        "<td>v" + esc(l.version) + "</td><td>" + esc(l.occurrences) + "</td></tr>").join("") +
+      "</tbody></table>";
+  }
+  if (names.length){
+    html += "<div style='font-weight:600;margin:12px 0 4px'>Not in the PDM</div>" +
+      "<table><thead><tr><th>Name</th><th>Kind</th><th>Uses</th></tr></thead><tbody>" +
+      names.map(l => "<tr><td class='mono'>" + esc(l.name) + "</td><td>" + esc(l.kind) + "</td><td>" + esc(l.occurrences) + "</td></tr>").join("") +
+      "</tbody></table>";
+  }
+  if ((d.total || 0) > lines.length){
+    html += "<div class='dim' style='margin-top:8px'>Showing " + esc(lines.length) + " of " + esc(d.total) + " lines.</div>";
+  }
+  return html;
+}
+
+// Loads the BOM of a release and shows it below the revisions table. A failed read says so in the box.
+async function showRevisionBom(box, revisionId){
+  let out = box.querySelector("#revbom");
+  if (!out){
+    out = document.createElement("div");
+    out.id = "revbom";
+    box.appendChild(out);
+  }
+  out.innerHTML = "<div class='dim' style='margin-top:12px'>Loading the BOM…</div>";
+  try {
+    const d = await api("GET", "/releases/" + encodeURIComponent(revisionId) + "/bom?limit=500");
+    out.innerHTML = bomBoxHTML(d);
+  } catch(e){
+    out.innerHTML = "<div class='empty'>Could not load the BOM: " + esc(e.message) + "</div>";
+  }
 }
 
 // ── comments / activity / permissions tabs ──

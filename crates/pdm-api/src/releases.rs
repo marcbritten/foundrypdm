@@ -114,6 +114,83 @@ pub async fn get_release(
     Ok(Json(pdm_db::feed_entry_json(&row)))
 }
 
+// ── The BOM of a release (issue #220) ──────────────────────────────────────
+
+/// The default and the cap of a BOM page.
+const BOM_DEFAULT_LIMIT: i64 = 200;
+const BOM_MAX_LIMIT: i64 = 500;
+
+/// The `offset` and `limit` of a BOM read.
+#[derive(Deserialize)]
+pub struct BomPageQuery {
+    pub offset: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+/// The `offset` and `limit` of a BOM page, checked. `limit` defaults to 200 and is at most 500.
+pub fn bom_paging(query: &BomPageQuery) -> Result<(i64, i64), AppError> {
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(BOM_DEFAULT_LIMIT);
+    if offset < 0 {
+        return Err(AppError(PdmError::BadRequest("offset must be 0 or more".into())));
+    }
+    if !(1..=BOM_MAX_LIMIT).contains(&limit) {
+        return Err(AppError(PdmError::BadRequest("limit must be from 1 to 500".into())));
+    }
+    Ok((offset, limit))
+}
+
+/// A BOM read cut to its page. The counts and warnings cover every line, not only the page.
+pub struct BomPage {
+    pub counts: pdm_core::BomCounts,
+    pub warnings: Vec<pdm_core::BomWarning>,
+    pub lines: Vec<pdm_core::BomLine>,
+    pub total: usize,
+}
+
+/// Cuts the lines of a BOM to one page.
+pub fn bom_page(lines: Vec<pdm_core::BomLine>, offset: i64, limit: i64) -> BomPage {
+    let counts = pdm_core::bom_counts(&lines);
+    let warnings = pdm_core::bom_warnings(&lines);
+    let total = lines.len();
+    let lines = lines
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .collect();
+    BomPage { counts, warnings, lines, total }
+}
+
+/// GET /releases/{revision_id}/bom?offset=&limit=: the BOM that the release wrote, with one line for
+/// each reference of its version, with the child's release at the release. `bom` is null for a
+/// release with no BOM recorded. 404 for an unknown release and for another organization's.
+pub async fn get_release_bom(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(revision_id): Path<Uuid>,
+    Query(query): Query<BomPageQuery>,
+) -> Result<Json<Value>, AppError> {
+    let org = require_org(&authed);
+    let (offset, limit) = bom_paging(&query)?;
+    let (header, lines) = pdm_db::release_bom(&state.pool, org, revision_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("release {revision_id}"))))?;
+    let bom = header
+        .bom_recorded_at
+        .map(|at| json!({ "recorded_at": at, "source": header.bom_source }));
+    let page = bom_page(lines, offset, limit);
+    Ok(Json(json!({
+        "release": header,
+        "bom": bom,
+        "counts": page.counts,
+        "warnings": page.warnings,
+        "lines": page.lines,
+        "total": page.total,
+        "offset": offset,
+        "limit": limit,
+    })))
+}
+
 // ── Service accounts ───────────────────────────────────────────────────────
 
 /// POST /service-accounts — an org admin creates the account an outside system signs in with.

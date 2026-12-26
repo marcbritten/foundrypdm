@@ -124,6 +124,19 @@ releases in `revisions/<label>/` — and treats this database as an index that c
 the tree (`pdm-cli vault reindex`) and migrated to/from it (`pdm-cli vault export`,
 `pdm-cli vault verify`).
 
+## Release BOM (issue #220)
+A release writes its BOM in the same transaction. **release_bom_lines** (`0073_release_bom.sql`) holds
+one row for each reference of the released version (`child_item_id`, `child_version_id`, `child_seq`,
+`kind`, `occurrences`, `part_number`, `description`) and one row for each name that the PDM does not
+hold (`name`, `kind`, `occurrences`). A row also freezes the child's release at that moment
+(`child_revision_id`, `child_revision_label`, `child_revision_kind`). The child version id is a
+deferred foreign key, so a pinned version cannot be hard-deleted alone (409 `version_in_use`). Rows
+live exactly as long as their revision. A later release of a child does not change them.
+**file_revisions.bom_recorded_at** and **file_revisions.bom_source** say when the release wrote its
+BOM and how (`release`). NULL means no BOM was recorded. Warnings, the newer release, `has_children`
+and `obsolete` are computed when a route reads them, not stored. `GET /versions/{id}/bom` computes the
+same lines from `version_references` and `version_unresolved_references` for a version now.
+
 ## Target-model tables (present, not yet wired)
 - **BOM:** `bom_snapshots` (+ `file_references`).
 - **Change management:** `change_requests`, `change_orders`, `change_notices`, `change_affected_items`.
