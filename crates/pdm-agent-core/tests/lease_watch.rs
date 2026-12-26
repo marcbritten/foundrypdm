@@ -209,11 +209,12 @@ fn an_open_document_is_taken_back_not_ended() {
     let s = MemoryServer::new();
     let root = tempfile::tempdir().unwrap();
     let mut a = Workspace::open(root.path(), &s, designer()).unwrap();
-    let locks: Vec<Arc<dyn pdm_agent_core::lock::LockConvention>> = vec![Arc::new(AlwaysOpen)];
-    a.set_lock_conventions(locks);
     let path = p("Lease/I.sc");
     write(&a, &path, b"v1");
+    // The file is added before the program has it open: an add of an open file is refused.
     let item = a.add(&path).unwrap();
+    let locks: Vec<Arc<dyn pdm_agent_core::lock::LockConvention>> = vec![Arc::new(AlwaysOpen)];
+    a.set_lock_conventions(locks);
     a.check_out(&path).unwrap();
 
     // The portal undid the check-out. The file is open in a program, so the check-out is not ended.

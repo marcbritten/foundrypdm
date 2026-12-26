@@ -24,7 +24,7 @@ use crate::lock::{LockConvention, LockState, now_secs};
 use crate::paths::{ProjectPath, same_file};
 use crate::props::{Conflict, DESCRIPTION, DesignProperties, PART_NUMBER, Side};
 use crate::registry::Registry;
-use crate::server::{Holder, Item, ItemFields, Link, Server, ServerError, Uses, Version};
+use crate::server::{Holder, Item, ItemFields, Link, PathCheck, Server, ServerError, Uses, Version};
 use crate::stamp::{DesignStamp, StampRead};
 use crate::store::{DesignRecord, LocalFile, State};
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,6 +54,12 @@ pub enum WorkspaceError {
     ChangedWithoutCheckOut(ProjectPath),
     /// A file the agent has no record of is at the item's place, with other content.
     Untracked(ProjectPath),
+    /// The project of the path is not on the PDM server. Nothing was changed on this computer.
+    NoProject { path: ProjectPath, project: String },
+    /// The PDM server refuses the path, for `why`. Nothing was changed on this computer.
+    PathRefused { path: ProjectPath, why: String },
+    /// The file has no bytes, so it can't be added. Nothing was changed.
+    Empty(ProjectPath),
     /// A file links files that are not ready: changed here or on the server, or open in a program.
     /// Nothing was added or checked in.
     LinkedNotReady { path: ProjectPath, changed: Vec<ProjectPath>, open: Vec<ProjectPath> },
@@ -121,6 +127,18 @@ impl fmt::Display for WorkspaceError {
                 f,
                 "a file the agent has no record of is already at {p}, with other content; move it elsewhere, then try again"
             ),
+            NoProject { path, project } => {
+                if path.as_str().contains('/') {
+                    write!(f, "project {project:?} is not on the PDM server, so {path} was not added. Projects are made in the portal first")
+                } else {
+                    write!(
+                        f,
+                        "{path} is in the local root, not in a project folder. Put it in the folder of a project. Projects are made in the portal first"
+                    )
+                }
+            }
+            PathRefused { path, why } => write!(f, "the PDM server does not take the path {path}: {why}"),
+            Empty(p) => write!(f, "{p} is empty (0 bytes), so it was not added"),
             LinkedNotReady { path, changed, open } => {
                 let list = |paths: &[ProjectPath]| paths.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
                 let mut text = format!("{path} links files that are not ready.");
@@ -1008,7 +1026,13 @@ impl<'s> Workspace<'s> {
     /// The add of [`Workspace::add_noting`]. `adding` holds the files that the add of a file
     /// further up is adding (a link cycle is cut there). Nothing of this file stays in `adding`.
     pub(super) fn add_inner(&mut self, path: &ProjectPath, adding: &mut BTreeSet<String>) -> Result<Added> {
-        if self.state.get(path).is_some() || self.server.find(path)?.is_some() {
+        if self.state.get(path).is_some() {
+            return Err(WorkspaceError::AlreadyInPdm(path.clone()));
+        }
+        if let Some(refused) = path_refusal(path, self.server.path_check(path)?) {
+            return Err(refused);
+        }
+        if self.server.find(path)?.is_some() {
             return Err(WorkspaceError::AlreadyInPdm(path.clone()));
         }
         let local = self.local_path(path);
@@ -1017,10 +1041,8 @@ impl<'s> Workspace<'s> {
         }
         self.refuse_link(path)?;
         let bytes = std::fs::read(&local)?;
+        self.refuse_before_change(path, &bytes)?;
         let link_plan = self.plan_ready(path, &bytes, adding)?;
-        if self.stamper(path).is_some() || self.props_for(path).is_some() {
-            self.ensure_not_open(path)?;
-        }
         adding.insert(path.key());
         let mut references = ReferenceNote::default();
         let uses = self.add_linked(link_plan, adding, &mut references);
@@ -1033,6 +1055,15 @@ impl<'s> Workspace<'s> {
             }
             Err(e) => Err(after_adding(path, &references, e)),
         }
+    }
+
+    /// The checks that refuse an add before anything on this computer changes: empty bytes and a
+    /// file open in its program. They write nothing.
+    fn refuse_before_change(&self, path: &ProjectPath, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Err(WorkspaceError::Empty(path.clone()));
+        }
+        self.ensure_not_open(path)
     }
 
     /// The upload of an add, after its linked files are in the PDM: the design property path, or
@@ -1530,10 +1561,39 @@ fn recovered_path(root: &Path, stamp: &str, path: &ProjectPath) -> PathBuf {
     }
 }
 
+/// The refusal for what `Server::path_check` answered about `path`, or `None` when the server can take it.
+/// A file in the local root itself is in no project. The server refuses its path, and the agent says why in its own words.
+pub(super) fn path_refusal(path: &ProjectPath, check: PathCheck) -> Option<WorkspaceError> {
+    match check {
+        PathCheck::Ok => None,
+        PathCheck::NoProject(project) => Some(WorkspaceError::NoProject { path: path.clone(), project }),
+        PathCheck::Refused(_) if !path.as_str().contains('/') => Some(WorkspaceError::NoProject { path: path.clone(), project: String::new() }),
+        PathCheck::Refused(why) => Some(WorkspaceError::PathRefused { path: path.clone(), why }),
+    }
+}
+
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_refusal_says_why_the_path_is_refused() {
+        let loose = ProjectPath::new("Loose.dsg").unwrap();
+        let nested = ProjectPath::new("A/x.dsg").unwrap();
+        assert!(path_refusal(&nested, PathCheck::Ok).is_none());
+        match path_refusal(&nested, PathCheck::NoProject("A".into())) {
+            Some(WorkspaceError::NoProject { project, .. }) => assert_eq!(project, "A"),
+            other => panic!("{other:?}"),
+        }
+        let root = path_refusal(&loose, PathCheck::Refused("bad".into())).unwrap();
+        assert!(matches!(&root, WorkspaceError::NoProject { project, .. } if project.is_empty()), "{root}");
+        assert!(root.to_string().contains("the local root"), "{root}");
+        match path_refusal(&nested, PathCheck::Refused("bad".into())) {
+            Some(WorkspaceError::PathRefused { why, .. }) => assert_eq!(why, "bad"),
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     fn an_existing_kept_file_gets_a_suffixed_folder() {

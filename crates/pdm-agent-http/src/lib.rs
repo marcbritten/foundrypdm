@@ -20,8 +20,8 @@ use pdm_agent_core::config::is_loopback_url;
 use pdm_agent_core::hash::sha256_bytes;
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::server::{
-    AgentJob, AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, ItemFields, Lease, Link, LinkKind, MAX_OCCURRENCES, NestInfo, NestMount, Result,
-    Server, ServerError, Unresolved, Uses, Version, collapse_links, collapse_unresolved,
+    AgentJob, AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, ItemFields, Lease, Link, LinkKind, MAX_OCCURRENCES, NestInfo, NestMount, PathCheck,
+    Result, Server, ServerError, Unresolved, Uses, Version, collapse_links, collapse_unresolved,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -487,6 +487,23 @@ impl Server for HttpServer {
         }
         let stored = v["path"].as_str().unwrap_or(path.as_str());
         Ok(Some(self.item_at(&text(&v["item"], "id")?, stored, &v)?))
+    }
+
+    fn path_check(&self, path: &ProjectPath) -> Result<PathCheck> {
+        let reply = self.send("GET", &format!("/items/by-path?path={}", query(path.as_str())), Body::Empty)?;
+        if reply.ok() {
+            return Ok(PathCheck::Ok);
+        }
+        match (reply.status, reply.reason().as_deref()) {
+            (404, Some("no_item")) => Ok(PathCheck::Ok),
+            (404, Some("no_project")) => Ok(PathCheck::NoProject(path.as_str().split('/').next().unwrap_or_default().to_string())),
+            (400, _) => {
+                // The message is read as `refusal` reads it.
+                let message = reply.json()["error"]["message"].as_str().unwrap_or_default().to_string();
+                Ok(PathCheck::Refused(if message.is_empty() { "the PDM server refused the path".into() } else { message }))
+            }
+            _ => Err(refusal(&reply)),
+        }
     }
 
     fn version_of(&self, item: &str, id: &str) -> Result<Version> {

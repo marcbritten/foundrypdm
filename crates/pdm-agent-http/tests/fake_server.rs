@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use pdm_agent_core::paths::ProjectPath;
-use pdm_agent_core::server::{CamEvent, CamFileRef, CamPieceRef, CamRecord, EditLine, Holder, ItemFields, Link, LinkKind, Server, ServerError, Unresolved, Uses};
+use pdm_agent_core::server::{CamEvent, CamFileRef, CamPieceRef, CamRecord, EditLine, Holder, ItemFields, Link, LinkKind, PathCheck, Server, ServerError, Unresolved, Uses};
 use pdm_agent_core::workspace::Workspace;
 use pdm_agent_solidcraft::split::flow::{SplitCli, split_design};
 use pdm_agent_solidcraft::links::SolidCraftLinks;
@@ -594,6 +594,51 @@ fn refusals_are_read_by_reason() {
     no_token(&e);
     // Ids that aren't the server's are refused before anything is sent.
     assert!(matches!(server.item("../me"), Err(ServerError::NotFound(_))));
+}
+
+#[test]
+fn path_check_reads_the_items_by_path_answers() {
+    let fake = serve(Arc::new(|method, path, _| match (method, path) {
+        (_, "/me") => me(),
+        ("GET", p) if p.starts_with("/items/by-path?path=Job/here.sc") => {
+            json(200, serde_json::json!({ "item": { "id": ITEM, "owner_id": ME }, "head_version": { "id": V1 }, "path": "Job/here.sc" }))
+        }
+        ("GET", p) if p.starts_with("/items/by-path?path=Job/none.sc") => json(404, serde_json::json!({ "error": { "reason": "no_item" } })),
+        ("GET", p) if p.starts_with("/items/by-path?path=Gone/part.sc") => {
+            json(404, serde_json::json!({ "error": { "code": "not_found", "reason": "no_project", "message": "not found: project" } }))
+        }
+        ("GET", p) if p.starts_with("/items/by-path?path=Job/bad.sc") => {
+            json(400, serde_json::json!({ "error": { "code": "bad_request", "message": "a name can't end in a dot" } }))
+        }
+        _ => json(500, serde_json::json!({})),
+    }));
+    let server = connect(&fake);
+    let at = |text: &str| ProjectPath::new(text).unwrap();
+    assert_eq!(server.path_check(&at("Job/here.sc")).unwrap(), PathCheck::Ok);
+    assert_eq!(server.path_check(&at("Job/none.sc")).unwrap(), PathCheck::Ok, "no item yet, the path is fine");
+    assert_eq!(server.path_check(&at("Gone/part.sc")).unwrap(), PathCheck::NoProject("Gone".into()));
+    assert_eq!(server.path_check(&at("Job/bad.sc")).unwrap(), PathCheck::Refused("a name can't end in a dot".into()));
+}
+
+#[test]
+fn a_file_in_the_local_root_is_refused_without_a_post_by_path() {
+    use pdm_agent_core::workspace::WorkspaceError;
+    let fake = serve(Arc::new(|method, path, _| match (method, path) {
+        (_, "/me") => me(),
+        ("GET", p) if p.starts_with("/items/by-path?path=root-file.sc") => {
+            json(400, serde_json::json!({ "error": { "code": "bad_request", "message": "path \"root-file.sc\" needs a project and a file name" } }))
+        }
+        _ => json(500, serde_json::json!({})),
+    }));
+    let server = connect(&fake);
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("root-file.sc"), b"part").unwrap();
+    let mut ws = Workspace::open(root.path(), &server, server.holder("PC-A")).unwrap();
+    let e = ws.add(&ProjectPath::new("root-file.sc").unwrap()).unwrap_err();
+    assert!(matches!(&e, WorkspaceError::NoProject { project, .. } if project.is_empty()), "{e}");
+    assert!(e.to_string().contains("the local root"), "{e}");
+    let seen = fake.seen.lock().unwrap();
+    assert!(!seen.iter().any(|s| s == "POST /items/by-path"), "{seen:?}");
 }
 
 #[test]

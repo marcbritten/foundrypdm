@@ -14,7 +14,7 @@ use crate::hash::sha256_bytes;
 use crate::lock::now_secs;
 use crate::paths::ProjectPath;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -557,11 +557,28 @@ pub struct AuditPage {
     pub more: bool,
 }
 
+/// Whether the server can take an item at a path. See [`Server::path_check`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathCheck {
+    /// The project exists and the path follows the server's rules.
+    Ok,
+    /// The project (the first part of the path) is not on the server.
+    NoProject(String),
+    /// The server refuses the path, for this reason.
+    Refused(String),
+}
+
 /// The PDM server, as the agent uses it.
 pub trait Server: Send + Sync {
     fn item(&self, id: &str) -> Result<Item>;
     /// The item at a project path, if there is one.
     fn find(&self, path: &ProjectPath) -> Result<Option<Item>>;
+    /// Whether the server can take an item at `path`: the project exists and the path follows the
+    /// server's rules. It changes nothing on the server.
+    fn path_check(&self, path: &ProjectPath) -> Result<PathCheck> {
+        let _ = path;
+        Ok(PathCheck::Ok)
+    }
     /// A kept version of `item`, by its id. A server with no route for one version finds it in
     /// the item's versions, so the caller names the item.
     fn version_of(&self, item: &str, id: &str) -> Result<Version>;
@@ -782,6 +799,9 @@ struct Inner {
     /// Test switch: the server keeps no version links, as upstream without `version_references`.
     #[serde(skip)]
     no_links: bool,
+    /// Test switch: the project names on the server, keys in lower case. None: every project exists.
+    #[serde(skip)]
+    projects: Option<BTreeSet<String>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -800,6 +820,14 @@ impl ItemRecord {
     fn item(&self) -> Option<Item> {
         Some(Item { id: self.id.clone(), path: self.path.clone(), current: self.versions.last()?.clone(), lease: self.lease.clone() })
     }
+}
+
+/// The first part of a path (the project name), when the server has a project list and the path's
+/// project is not on it.
+fn missing_project(inner: &Inner, path: &ProjectPath) -> Option<String> {
+    let projects = inner.projects.as_ref()?;
+    let project = path.as_str().split('/').next().unwrap_or_default();
+    (!projects.contains(&project.to_lowercase())).then(|| project.to_string())
 }
 
 /// The server's rules in memory, for tests and development. With a folder, everything is saved
@@ -906,6 +934,14 @@ impl MemoryServer {
     pub fn add_nest(&self, info: NestInfo, sheets: Vec<(u32, Vec<u8>)>) {
         if let Ok(mut i) = self.inner.lock() {
             i.nests.insert(info.id.clone(), (info, sheets.into_iter().collect()));
+        }
+    }
+
+    /// Test switch: only these projects exist on the server, compared without case. Without a call,
+    /// every project exists.
+    pub fn set_projects(&self, names: &[&str]) {
+        if let Ok(mut i) = self.inner.lock() {
+            i.projects = Some(names.iter().map(|n| n.to_lowercase()).collect());
         }
     }
 
@@ -1252,6 +1288,9 @@ impl Server for MemoryServer {
         // The part number is chosen under the lock, then `first` runs without it.
         let number = {
             let inner = self.lock()?;
+            if let Some(project) = missing_project(&inner, path) {
+                return Err(ServerError::Other(format!("project {project:?} isn't on the PDM server; projects are made in the portal first")));
+            }
             if inner.items.values().any(|i| i.path.key() == path.key()) {
                 return Err(ServerError::Exists(path.clone()));
             }
@@ -1394,6 +1433,14 @@ impl Server for MemoryServer {
 
     fn find(&self, path: &ProjectPath) -> Result<Option<Item>> {
         Ok(self.lock()?.items.values().find(|i| i.path.key() == path.key()).and_then(ItemRecord::item))
+    }
+
+    fn path_check(&self, path: &ProjectPath) -> Result<PathCheck> {
+        let inner = self.lock()?;
+        Ok(match missing_project(&inner, path) {
+            Some(project) => PathCheck::NoProject(project),
+            None => PathCheck::Ok,
+        })
     }
 
     fn version_of(&self, _item: &str, id: &str) -> Result<Version> {
