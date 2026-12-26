@@ -14856,14 +14856,68 @@ pub async fn list_release_drawings(
     org_id: Uuid,
     revision_id: Uuid,
 ) -> Result<Vec<pdm_core::ItemOutput>, PdmError> {
+    let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
+    list_release_drawings_in(&mut conn, org_id, revision_id).await
+}
+
+/// [`list_release_drawings`] on the caller's connection.
+pub async fn list_release_drawings_in(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Vec<pdm_core::ItemOutput>, PdmError> {
     sqlx::query_as::<_, pdm_core::ItemOutput>(
         "SELECT * FROM item_outputs WHERE org_id = $1 AND revision_id = $2 ORDER BY created_at",
     )
     .bind(org_id)
     .bind(revision_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(PdmError::Db)
+}
+
+/// The name a release PDF has in its download name: the drawing's name, or "" when it has none.
+pub fn release_drawing_name(out: &pdm_core::ItemOutput) -> &str {
+    out.inputs
+        .get("drawing")
+        .and_then(|d| d.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+}
+
+/// The release PDFs of one release as the API and the release messages carry them, oldest first.
+pub async fn release_drawings_json(
+    pool: &PgPool,
+    org_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Vec<serde_json::Value>, PdmError> {
+    let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
+    release_drawings_json_in(&mut conn, org_id, revision_id).await
+}
+
+/// [`release_drawings_json`] on the caller's connection.
+pub async fn release_drawings_json_in(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Vec<serde_json::Value>, PdmError> {
+    let rows = list_release_drawings_in(conn, org_id, revision_id).await?;
+    Ok(rows
+        .iter()
+        .map(|o| {
+            serde_json::json!({
+                "output_id": o.id,
+                "drawing": o.drawing,
+                "name": release_drawing_name(o),
+                "source_version_id": o.source_version_id,
+                "sha256": o.sha256,
+                "size_bytes": o.size_bytes,
+                "created_at": o.created_at,
+                "made_later": o.inputs.get("made_later").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                "url": format!("/releases/{revision_id}/drawings/{}", o.id),
+            })
+        })
+        .collect())
 }
 
 /// What a release PDF shows: the release, its part, and who released it.

@@ -22,6 +22,7 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
 - `0074_release_drawings.sql`: `item_outputs.revision_id` and `item_outputs.drawing`, the release
   and the drawing of a release PDF, with a unique index on `(revision_id, source_version_id,
   drawing)`, and an index on the release of each `drawing.pdf` job.
+- `0075_release_drawings_message.sql`: a partial index on the waiting `release.drawings` rows of `integration_outbox`.
 
 ## Tenancy & identity
 - **organizations** — top-level tenant. `settings` (JSONB) holds org-wide settings, one top-level

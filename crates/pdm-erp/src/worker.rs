@@ -26,11 +26,11 @@ const LANE_CAP: usize = 20;
 const LEASE_SECS: i32 = 60;
 
 /// Dispatches the release rows that wait. The claim matches the partial indexes of migration
-/// 0067 (the release kinds) and 0071 (the event kinds).
+/// 0067 (the release kinds), 0071 (the event kinds) and 0075 (the drawings kind).
 const CLAIM_OUTBOX_SQL: &str =
     "SELECT id, org_id, kind, payload, created_at FROM integration_outbox
     WHERE status = 'pending'
-      AND (kind IN ('item.released', 'release.superseded', 'item.checked_in',
+      AND (kind IN ('item.released', 'release.superseded', 'release.drawings', 'item.checked_in',
                     'checkout.handoff_requested', 'approval.requested')
            OR (kind = 'item.lifecycle_transitioned' AND payload->>'to' = 'obsolete'))
     ORDER BY created_at, id
@@ -484,6 +484,34 @@ async fn dispatch_row(conn: &mut PgConnection, row: &OutboxRow) -> Result<(), Pd
                 "release": pdm_db::feed_entry_json(&entry),
             })
         }
+        "release.drawings" => {
+            let Some(rev) = payload_uuid(&row.payload, "revision_id") else {
+                return Ok(());
+            };
+            let Some(entry) = pdm_db::get_release_feed_in(&mut *conn, row.org_id, rev).await?
+            else {
+                return Ok(());
+            };
+            // The state and the error are the job's at its end. The list is read now, so it holds
+            // the PDFs made by then.
+            let drawings = pdm_db::release_drawings_json_in(&mut *conn, row.org_id, rev).await?;
+            let state = row.payload.get("state").cloned().unwrap_or(Value::Null);
+            // The job can still read as running when this row goes out, so the embedded entry
+            // takes the state and the count of this message.
+            let mut release = pdm_db::feed_entry_json(&entry);
+            if let Some(summary) = release.get_mut("drawings") {
+                summary["state"] = state.clone();
+                summary["count"] = json!(drawings.len());
+            }
+            json!({
+                "release_id": rev,
+                "state": state,
+                "error": row.payload.get("error").cloned().unwrap_or(Value::Null),
+                "drawings": drawings,
+                "part_number": entry.part_number,
+                "release": release,
+            })
+        }
         "item.obsoleted" => {
             let Some(item) = payload_uuid(&row.payload, "item_id") else {
                 return Ok(());
@@ -822,6 +850,85 @@ mod tests {
             releases.iter().all(|r| r["state"] == "obsolete"),
             "{releases:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn release_drawings_rows_carry_the_state_and_the_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        pdm_db::migrate(&pool).await?;
+        let stamp = Uuid::new_v4();
+        let org = pdm_db::create_org(&pool, &format!("erp-drw-{stamp}")).await?;
+        let user =
+            pdm_db::create_user(&pool, org.id, "erp-drw@test.invalid", "E", "editor", None).await?;
+        let project = pdm_db::create_project(&pool, org.id, "D", "").await?;
+        let item = pdm_db::create_item(&pool, org.id, project.id, None, "ERP-2", "Erp", "BE", None)
+            .await?;
+        let file =
+            pdm_db::ensure_file(&pool, item.id, "d.scdesign", "application/octet-stream").await?;
+        let endpoint_id = endpoint(&pool, org.id, &["release.drawings"]).await?;
+
+        let sha = format!("{}{:032}", stamp.simple(), 3);
+        let blob = pdm_db::upload_blob(&pool, org.id, &sha, 1, &sha).await?;
+        let version =
+            pdm_db::create_version(&pool, file.id, blob.id, user.id, "", None, "", false).await?;
+        let rev = pdm_db::release_revision(
+            &pool,
+            org.id,
+            item.id,
+            None,
+            version.id,
+            Some(user.id),
+            "",
+            "alpha",
+            ReleaseKind::Production,
+        )
+        .await?;
+
+        // A run that made no PDF ends with `none`. The list is empty and the error is null.
+        pdm_db::enqueue_outbox(
+            &pool,
+            org.id,
+            "release.drawings",
+            &json!({ "revision_id": rev.id, "item_id": item.id, "state": "none", "job_id": Uuid::new_v4() }),
+        )
+        .await?;
+        // The last try of a failed job ends with `failed` and the error text.
+        pdm_db::enqueue_outbox(
+            &pool,
+            org.id,
+            "release.drawings",
+            &json!({ "revision_id": rev.id, "item_id": item.id, "state": "failed", "error": "boom", "job_id": Uuid::new_v4() }),
+        )
+        .await?;
+        drain(&pool).await?;
+
+        let messages = bodies(&pool, endpoint_id, "release.drawings").await?;
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        let none = messages
+            .iter()
+            .find(|m| m["data"]["state"] == "none")
+            .expect("a none message");
+        assert_eq!(none["data"]["release_id"], json!(rev.id.to_string()));
+        assert_eq!(none["data"]["error"], Value::Null);
+        assert_eq!(none["data"]["drawings"], json!([]));
+        assert_eq!(none["data"]["part_number"], json!("ERP-2"));
+        assert_eq!(none["data"]["release"]["id"], json!(rev.id.to_string()));
+        // The embedded entry takes the message's state, whatever the job reads at dispatch.
+        assert_eq!(none["data"]["release"]["drawings"]["state"], json!("none"));
+        assert_eq!(none["data"]["release"]["drawings"]["count"], json!(0));
+        let failed = messages
+            .iter()
+            .find(|m| m["data"]["state"] == "failed")
+            .expect("a failed message");
+        assert_eq!(failed["data"]["error"], json!("boom"));
+        assert_eq!(failed["data"]["release"]["drawings"]["state"], json!("failed"));
+        assert_eq!(failed["type"], json!("release.drawings"));
         Ok(())
     }
 }
