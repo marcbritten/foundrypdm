@@ -30,6 +30,7 @@ Foundry PDM server. Dates are UTC.
   **Compare BOMs** on the Revisions tab shows what changed between two releases of an item. New
   route: `GET /items/{id}/revisions/compare`.
   The Where used tab lists the released parents of an item, with the newer release of the item.
+  `pdm-cli make-release-boms` makes the BOMs of the releases from before this change.
 - **Check-outs: ask the holder for a handoff, and send the events to chat or webhooks** (issue
   #189). A **Request handoff** button on an item another user holds asks that user to hand it
   over: the request shows on the item page for the holder (with an Answer box), the holder is
