@@ -39,6 +39,7 @@ mod project_image;
 pub mod public_url;
 mod reading_font;
 mod release_approval;
+mod release_bom_check;
 mod revision_scheme;
 pub mod release_messages;
 mod releases;

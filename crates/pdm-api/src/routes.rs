@@ -516,6 +516,7 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "property_delete",
         "references_reported",
         "release_bom",
+        "release_bom_check",
         "release_messages",
         "restore_as_of_date",
         "unresolved_references",
@@ -6607,6 +6608,18 @@ pub async fn release(
     // the revision + WIP -> Released flip happen on `POST /approvals/{id}/decide` approve.
     let gated = pdm_db::org_setting_bool(&state.pool, org, crate::release_approval::KEY).await?;
     if gated {
+        // A strict organization refuses a production release now, while the request is made.
+        // The approval checks it again.
+        if kind == pdm_core::revision::ReleaseKind::Production
+            && pdm_db::org_setting_text(&state.pool, org, pdm_db::RELEASE_BOM_CHECK_KEY)
+                .await?
+                .as_deref()
+                == Some("strict")
+            && let Some((_, lines)) = pdm_db::version_bom(&state.pool, org, target_id).await?
+            && let Some(message) = pdm_db::bom_release_refusal(&lines)
+        {
+            return Err(AppError(PdmError::conflict_because("bom_unreleased", message)));
+        }
         let assignees = body.assignee_ids.clone().unwrap_or_default();
         let assignees = if assignees.is_empty() {
             pdm_db::list_users(&state.pool, org)
@@ -14191,6 +14204,11 @@ pub fn api_router() -> Router<AppState> {
                 .put(crate::release_approval::put_release_approval),
         )
         .route(
+            "/settings/release-bom",
+            get(crate::release_bom_check::get_release_bom_check)
+                .put(crate::release_bom_check::put_release_bom_check),
+        )
+        .route(
             "/settings/revision-scheme",
             get(crate::revision_scheme::get_revision_scheme)
                 .put(crate::revision_scheme::put_revision_scheme),
@@ -14759,6 +14777,13 @@ mod tests {
     fn capability_features_lists_release_bom() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"release_bom"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_release_bom_check() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"release_bom_check"));
         }
     }
 
