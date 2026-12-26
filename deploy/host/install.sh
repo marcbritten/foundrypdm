@@ -211,7 +211,11 @@ cat <<MSG
 The server is running on $listen.
 Through your reverse proxy, it is at https://${name:-<PDM_HOSTNAME>}/
 
-First time only, make the organization and its first administrator (INSTALL.md, step 4):
+First time only, make the organization and its first administrator (INSTALL.md, section 5).
+Use one way only.
+Setup page: open https://${name:-<PDM_HOSTNAME>}/ and enter the code from this command:
+  sudo journalctl -u foundrypdm-server --no-pager | grep "first-run setup" | tail -n 1
+Or, on the host:
   foundrypdm-cli create-org --name "<organization name>"
   foundrypdm-cli create-user --org "<organization name>" --email <you@...> \\
       --display-name "<your name>" --role admin --password='<a password>'

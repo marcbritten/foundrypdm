@@ -134,7 +134,23 @@ for that start only.
 
 ### 7. Create the organization and the first administrator
 
-Run these commands on the server:
+Use one way only.
+
+First way: the setup page in the browser.
+
+1. Print the setup code on the server:
+   ```
+   sudo docker compose logs pdm | grep "first-run setup" | tail -n 1
+   ```
+   The code is the word before "(it works once".
+2. Open `https://<PDM_HOSTNAME>/` in a browser. The setup page opens.
+3. Enter the organization name, your name, your email and a password.
+4. Enter the setup code in the setup code field.
+5. Select Finish setup. The browser signs you in as the first administrator.
+
+The code works once. The setup page closes when an account exists.
+
+Second way: the command line on the server. Run these commands:
 
 ```
 sudo docker compose exec pdm pdm-cli create-org --name "<organization name>"
