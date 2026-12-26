@@ -1,6 +1,6 @@
 //! The files a design links, sent as the references of each new version at add and check-in.
 
-use super::{Result, Workspace, WorkspaceError};
+use super::{AddMode, Result, Workspace, WorkspaceError};
 use crate::links::{DesignLinks, LinkTarget, link_target, real_target};
 use crate::paths::ProjectPath;
 use crate::server::{Link, LinkKind, MAX_REFERENCES, Unresolved, Uses, collapse_links, collapse_unresolved, unresolved_name_fault};
@@ -262,7 +262,7 @@ impl Workspace<'_> {
 
     /// Add the plan's files first (rule 4), and build the uses of the new version. A file that a
     /// sibling already added is linked as it is. A failed add becomes an unresolved name.
-    pub(super) fn add_linked(&mut self, plan: LinkPlan, adding: &mut BTreeSet<String>, note: &mut ReferenceNote) -> Uses {
+    pub(super) fn add_linked(&mut self, plan: LinkPlan, adding: &mut BTreeSet<String>, note: &mut ReferenceNote, mode: AddMode) -> Uses {
         let mut links = plan.links;
         let mut unresolved = plan.unresolved;
         note.notes.extend(plan.notes);
@@ -273,7 +273,7 @@ impl Workspace<'_> {
                 }
                 continue;
             }
-            match self.add_inner(&child, adding) {
+            match self.add_inner(&child, adding, mode) {
                 Ok(added) => {
                     for kind in kinds {
                         links.push(Link { item: added.item.id.clone(), version: added.item.current.id.clone(), kind });

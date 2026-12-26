@@ -374,3 +374,98 @@ fn the_import_dry_run_plans_a_folder_without_the_agent() {
     assert!(s.find(&ProjectPath::new("Project A/New.sc").unwrap()).unwrap().is_none());
     assert!(!bed.root.path().join(".pdm-agent").join("state.json").exists());
 }
+
+/// The import of a folder with no agent running, twice: the first run adds the new file and
+/// records the one that the PDM has with the same bytes; the second run skips every file.
+#[test]
+fn the_import_adds_a_folder_then_skips_it_with_the_agent_stopped() {
+    let bed = Bed { data: tempfile::tempdir().unwrap(), root: tempfile::tempdir().unwrap(), server: tempfile::tempdir().unwrap() };
+    {
+        let s = MemoryServer::open_dir(bed.server.path()).unwrap();
+        let who = Holder { user: "engineer".into(), host: "PC2".into() };
+        s.add(&ProjectPath::new("Project A/Plate.sc").unwrap(), b"plate v1", &who, &[]).unwrap();
+    }
+    std::fs::create_dir_all(bed.root.path().join("Project A")).unwrap();
+    std::fs::write(bed.root.path().join("Project A").join("Plate.sc"), b"plate v1").unwrap();
+    std::fs::write(bed.root.path().join("Project A").join("New.sc"), b"new part").unwrap();
+    std::fs::write(bed.root.path().join("Project A").join("Old.bak"), b"old").unwrap();
+    let first = bed.data.path().join("first.tsv");
+    let second = bed.data.path().join("second.tsv");
+
+    let out = bed.pdm(&["import", "Project A", "--report", first.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(text(&out).contains("3 paths: 1 added, 2 skipped, 0 refused, 0 failed."), "{}", text(&out));
+    let rows = std::fs::read_to_string(&first).unwrap();
+    assert!(rows.lines().any(|l| l.starts_with("Project A/New.sc\tadded\t")), "{rows}");
+    assert!(rows.lines().any(|l| l.starts_with("Project A/Plate.sc\tskipped\tin the PDM with the same bytes. This computer records it now as version 1\t")), "{rows}");
+    assert!(rows.lines().any(|l| l.starts_with("Project A/Old.bak\tskipped\ton the skip list (*.bak)")), "{rows}");
+    let s = MemoryServer::open_dir(bed.server.path()).unwrap();
+    assert!(s.find(&ProjectPath::new("Project A/New.sc").unwrap()).unwrap().is_some());
+
+    let out = bed.pdm(&["import", "Project A", "--report", second.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(text(&out).contains("3 paths: 0 added, 3 skipped, 0 refused, 0 failed."), "{}", text(&out));
+    let rows = std::fs::read_to_string(&second).unwrap();
+    assert!(rows.lines().skip(1).all(|l| l.split('\t').nth(1) == Some("skipped")), "{rows}");
+}
+
+/// The import through a running agent: its steps go over the pipe, and the agent answers another
+/// request (a search through the MCP bridge) while it is up. The check-out through the CLI cannot
+/// run while the agent holds the root, and an MCP check-out is denied under `deny`, so this test
+/// uses a search.
+#[cfg(any(windows, unix))] // The agent's pipe on Windows, its socket on Unix
+#[test]
+fn the_import_runs_through_the_always_running_agent() {
+    let bed = Bed { data: tempfile::tempdir().unwrap(), root: tempfile::tempdir().unwrap(), server: tempfile::tempdir().unwrap() };
+    {
+        let s = MemoryServer::open_dir(bed.server.path()).unwrap();
+        let who = Holder { user: "engineer".into(), host: "PC2".into() };
+        s.add(&ProjectPath::new("Project A/Plate.sc").unwrap(), b"plate v1", &who, &[]).unwrap();
+    }
+    std::fs::create_dir_all(bed.root.path().join("Project B")).unwrap();
+    std::fs::write(bed.root.path().join("Project B").join("B1.sc"), b"one").unwrap();
+    std::fs::write(bed.root.path().join("Project B").join("B2.sc"), b"two").unwrap();
+    let first = bed.data.path().join("pipe-first.tsv");
+    let second = bed.data.path().join("pipe-second.tsv");
+
+    let mut serve = serve_child(&bed);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_for(20, "the agent to be ready", || ready(&bed));
+        let mut bridge = McpClient::start(
+            Box::new(LineTransport::spawn_command({
+                let mut c = bed.cmd();
+                c.arg("mcp");
+                c
+            })
+            .unwrap()),
+            Duration::from_secs(20),
+        )
+        .unwrap();
+
+        let out = bed.pdm(&["import", "Project B", "--report", first.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        assert!(text(&out).contains("2 paths: 2 added, 0 skipped, 0 refused, 0 failed."), "{}", text(&out));
+        let rows = std::fs::read_to_string(&first).unwrap();
+        assert!(rows.lines().any(|l| l.starts_with("Project B/B1.sc\tadded\t")), "{rows}");
+        assert!(rows.lines().any(|l| l.starts_with("Project B/B2.sc\tadded\t")), "{rows}");
+
+        // The agent does its other work after the import: a search through the bridge.
+        let found = bridge.call_tool("pdm_search", json!({"query": "plate"})).unwrap();
+        assert!(!found.is_error, "{}", found.text);
+
+        let again = bed.pdm(&["import", "Project B", "--report", second.to_str().unwrap()]);
+        assert_eq!(again.status.code(), Some(0), "{}", text(&again));
+        assert!(text(&again).contains("2 paths: 0 added, 2 skipped, 0 refused, 0 failed."), "{}", text(&again));
+
+        let stopped = bed.agent(&["stop"]);
+        assert!(stopped.status.success(), "{}", text(&stopped));
+        wait_for(15, "the serve process to exit", || serve.try_wait().unwrap().is_some());
+    }));
+    ensure_gone(&mut serve);
+    if let Err(e) = result {
+        eprintln!("agent log:\n{}", log(&bed));
+        std::panic::resume_unwind(e);
+    }
+    let s = MemoryServer::open_dir(bed.server.path()).unwrap();
+    assert!(s.find(&ProjectPath::new("Project B/B2.sc").unwrap()).unwrap().is_some());
+}
