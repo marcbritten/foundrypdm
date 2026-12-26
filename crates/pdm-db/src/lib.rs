@@ -14964,6 +14964,7 @@ pub async fn release_drawing_targets(
                 {AUTHOR} AS author_name, 'drawn_from' AS role
            FROM file_revisions r
            JOIN file_versions rv ON rv.id = r.version_id
+           JOIN items ri ON ri.id = r.item_id AND ri.org_id = $2
            JOIN version_references vr ON vr.kind = 'drawing'
            JOIN file_versions tv ON tv.id = vr.to_version_id AND tv.file_id = rv.file_id
            JOIN file_versions v ON v.id = vr.from_version_id

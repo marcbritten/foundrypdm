@@ -1741,11 +1741,19 @@ impl ItemOutput {
 
     /// The file name of a release PDF: the part number, the release label and
     /// the drawing name, each cleaned as [`Self::download_name`] cleans the part
-    /// number. An empty drawing name leaves out its part and its dash.
+    /// number. A quote or a control character becomes `_` too, because the name
+    /// goes in a quoted `Content-Disposition` header. An empty drawing name
+    /// leaves out its part and its dash.
     pub fn release_download_name(part_number: &str, label: &str, drawing_name: &str) -> String {
         let clean = |text: &str| -> String {
             text.chars()
-                .map(|c| if matches!(c, '/' | '\\' | ':') { '_' } else { c })
+                .map(|c| {
+                    if matches!(c, '/' | '\\' | ':' | '"') || c.is_control() {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
                 .collect()
         };
         let mut name = format!("{}-{}", clean(part_number), clean(label));
@@ -1779,6 +1787,14 @@ mod release_download_name_tests {
         assert_eq!(
             ItemOutput::release_download_name("PD/1\\2:3", "P1", "Side:A/B"),
             "PD_1_2_3-P1-Side_A_B.pdf"
+        );
+    }
+
+    #[test]
+    fn a_quote_or_a_newline_in_the_drawing_name_becomes_an_underscore() {
+        assert_eq!(
+            ItemOutput::release_download_name("PD-100", "A", "Say \"hi\"\r\nNow"),
+            "PD-100-A-Say _hi___Now.pdf"
         );
     }
 }

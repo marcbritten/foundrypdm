@@ -431,6 +431,31 @@ pub(crate) async fn make_release_drawings(
         .and_then(|text| Uuid::parse_str(text).ok())
         .ok_or_else(|| PdmError::Validation("missing or bad revision_id".into()))?;
     let made_later = job.payload.get("made_later").and_then(Value::as_bool) == Some(true);
+    let release = pdm_db::release_drawing_context(pool, job.org_id, revision_id)
+        .await?
+        .ok_or_else(|| PdmError::NotFound("release".into()))?;
+    let targets = pdm_db::release_drawing_targets(pool, job.org_id, revision_id).await?;
+
+    // First pass: each target's blob and its drawings, read once and kept for the loop below.
+    let mut read: Vec<TargetRead> = Vec::with_capacity(targets.len());
+    for target in &targets {
+        let entry = match store.get_by_sha(&target.sha256).await {
+            Ok(bytes) => read_drawings(&bytes, &target.filename).map(|drawings| (bytes, drawings)),
+            Err(e) => Err(e.to_string()),
+        };
+        read.push(entry);
+    }
+    // A release with no drawing needs no CLI. A target that cannot be read may hold a drawing,
+    // so it keeps the job going and fails in the loop below.
+    let has_drawing = read.iter().any(|entry| match entry {
+        Ok((_, drawings)) => !drawings.is_empty(),
+        Err(_) => true,
+    });
+    if !has_drawing {
+        info!(revision = %revision_id, "release has no drawings");
+        return Ok(());
+    }
+
     let cli = cfg
         .solve_cli
         .as_deref()
@@ -441,10 +466,6 @@ pub(crate) async fn make_release_drawings(
             "SolidCraft CLI is turned off in Settings › System".into(),
         ));
     }
-    let release = pdm_db::release_drawing_context(pool, job.org_id, revision_id)
-        .await?
-        .ok_or_else(|| PdmError::NotFound("release".into()))?;
-    let targets = pdm_db::release_drawing_targets(pool, job.org_id, revision_id).await?;
 
     let work = tempfile::Builder::new()
         .prefix("pdm-dwg-")
@@ -461,17 +482,9 @@ pub(crate) async fn make_release_drawings(
     let mut total = 0usize;
     let mut made = 0usize;
     let mut failures: Vec<String> = Vec::new();
-    for (n, target) in targets.iter().enumerate() {
-        let bytes = match store.get_by_sha(&target.sha256).await {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                total += 1;
-                failures.push(format!("{}: {e}", target.filename));
-                continue;
-            }
-        };
-        let drawings = match read_drawings(&bytes, &target.filename) {
-            Ok(drawings) => drawings,
+    for (n, (target, entry)) in targets.iter().zip(read).enumerate() {
+        let (bytes, drawings) = match entry {
+            Ok(entry) => entry,
             Err(reason) => {
                 total += 1;
                 failures.push(format!("{}: {reason}", target.filename));
@@ -556,6 +569,10 @@ pub(crate) async fn make_release_drawings(
                                 break;
                             }
                         };
+                        if let Err(reason) = check_not_target(&path, &target_file) {
+                            p.failure = Some(reason);
+                            break;
+                        }
                         if let Err(reason) = stage_source(store, &sha, &path, &mut written).await {
                             p.failure = Some(reason);
                             break;
@@ -611,6 +628,9 @@ pub(crate) async fn make_release_drawings(
     info!(revision = %revision_id, made, "release drawing PDFs made");
     Ok(())
 }
+
+/// One target's blob and its drawings, or the reason it cannot be read.
+type TargetRead = Result<(Vec<u8>, Vec<DrawingEntry>), String>;
 
 /// One drawing of one target, between the layout and the export.
 struct Pending {
@@ -759,6 +779,15 @@ fn set_read_only(perms: &mut std::fs::Permissions) {
     perms.set_readonly(true);
 }
 
+/// A linked file may not be the drawing's own file. Staged at that path, it
+/// would take the place of the drawing file, so the drawing fails instead.
+fn check_not_target(path: &Path, target_file: &Path) -> Result<(), String> {
+    if path == target_file {
+        return Err("a source has the same path as the drawing file".into());
+    }
+    Ok(())
+}
+
 /// Put a linked file (a pinned version's blob) at `path`, once.
 async fn stage_source(
     store: &Arc<BlobStore>,
@@ -822,7 +851,29 @@ async fn run_script(
     let bytes = tokio::fs::read(&json_path)
         .await
         .map_err(|e| format!("the results were not written: {e}"))?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("the results are not JSON: {e}"))
+    let results: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("the results are not JSON: {e}"))?;
+    match failed_step(&results) {
+        Some(reason) => Err(reason),
+        None => Ok(results),
+    }
+}
+
+/// The failed step of a results object, or none. The CLI writes
+/// `{results, error: {step, command, error}}` when a step fails. The error
+/// text is 500 characters at most.
+fn failed_step(results: &Value) -> Option<String> {
+    let error = results.as_object()?.get("error")?;
+    let command = error
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown command");
+    let text = match error.get("error") {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    };
+    Some(format!("step {command} failed: {}", cap(&text, 500)))
 }
 
 /// One result of a results array.
@@ -1259,5 +1310,34 @@ mod tests {
     fn safe_file_name_keeps_extension_and_drops_odd_characters() {
         assert_eq!(safe_file_name("Plate 1 (rev).scdwg"), "Plate_1__rev_.scdwg");
         assert_eq!(safe_file_name(".."), "drawing");
+    }
+
+    #[test]
+    fn a_source_on_the_drawing_file_path_is_refused() {
+        let target = Path::new("/job/t0/d0/Plate.scdwg");
+        assert_eq!(
+            check_not_target(Path::new("/job/t0/d0/Plate.scdwg"), target),
+            Err("a source has the same path as the drawing file".to_string())
+        );
+        assert!(check_not_target(Path::new("/job/t0/Lib/bolt.sc"), target).is_ok());
+    }
+
+    #[test]
+    fn a_failed_step_in_the_results_is_an_error() {
+        let failed = json!({
+            "results": [],
+            "error": {"step": 2, "command": "drawing.export", "error": "no sheet"}
+        });
+        assert_eq!(
+            failed_step(&failed),
+            Some("step drawing.export failed: no sheet".to_string())
+        );
+        let long = json!({"error": {"command": "drawing.open", "error": "x".repeat(600)}});
+        assert_eq!(
+            failed_step(&long),
+            Some(format!("step drawing.open failed: {}", "x".repeat(500)))
+        );
+        assert!(failed_step(&json!([{"command": "doc.open"}])).is_none());
+        assert!(failed_step(&json!({"results": []})).is_none());
     }
 }
