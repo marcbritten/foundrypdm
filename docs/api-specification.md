@@ -19,7 +19,7 @@ Base URL in the dev image: `http://<host>:8080`.
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
   that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
   `events_stream`, `item_impact`, `item_paths`, `item_relink`, `laser_nests`, `lease_holders`,
-  `nc_programs`, `part_documents`, `preliminary_release`, `preview_model`, `references_reported`, `release_messages`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list. `tools` maps each bundled tool's API name (`cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`) to `{ enabled, installed }`: the Install switch from Settings › System and whether its files are on this host.
+  `nc_programs`, `part_documents`, `preliminary_release`, `preview_model`, `references_reported`, `release_bom`, `release_messages`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list. `tools` maps each bundled tool's API name (`cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`) to `{ enabled, installed }`: the Install switch from Settings › System and whether its files are on this host.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org, password_min_length }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -268,8 +268,8 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
   `item.property_deleted` audit event with `key`, `old_value` and `value_type`. The change and its audit event
   commit together. An unknown key, or an item of another organization, answers `404`. `GET /capabilities` lists `property_delete`.
   Both audit events reach `GET /events/stream`.
-- `POST /items/{id}/release` `{ version_id?, label?, note?, assignee_ids?, kind? }` → `{ revision }`. No label (or a blank one)
-  takes the next label. `kind` is `production` (the default) or `preliminary`. Any other text gets `400`.
+- `POST /items/{id}/release` `{ version_id?, label?, note?, assignee_ids?, kind? }` → `{ revision, bom }`. No label (or a blank one)
+  takes the next label. `bom` is `{ lines, counts, warnings }` for the BOM that the release wrote (see `GET /releases/{id}/bom`). `kind` is `production` (the default) or `preliminary`. Any other text gets `400`.
   A preliminary release gets the next label P1, P2 and so on. The number counts over the life of the item, so the labels can run P1, P2, A, P3, B. The next production label follows production labels only.
   A typed production label of the form P and a number (P1, P01) gets `400` with reason `label_kind`. A typed preliminary label must have the form P and a number with no leading zero, and otherwise gets `400` with reason `label_kind`.
   A version gets at most one preliminary release and one production release. A production release ends it: a second release of either kind is `409`. A second pending approval request for the same version is `409`, as before.
@@ -364,8 +364,19 @@ An ERP sees releases only: work in progress never leaves the PDM. The PDM owns t
   - `snapshot` — the part number, description and properties frozen at the release. Null for a release made before snapshots.
   - `version` — `id`, `seq`, `sha256`, `size_bytes`, `filename`, `mime_type` — and `download_url`, `/versions/{version_id}/blob`, which returns the released bytes.
 - `GET /releases/{id}` → one entry, in the same shape. `404` for an unknown release or one of another organization.
+- `GET /releases/{id}/bom?offset=&limit=` → `{ release, bom, counts, warnings, lines, total, offset, limit }`. The BOM that the release wrote at its release: one line for each reference of the released version, and one line for each name that the PDM does not hold. `release` is the header: `revision_id`, `item_id`, `part_number` (from the release snapshot), `label`, `kind`, `version_id`, `version`, `released_at`, `bom_recorded_at`, `bom_source` and `references_reported`. `bom` is `{ recorded_at, source }`, with `source` `release`, or `null` when no BOM was recorded. The lines are frozen. A later release of a child does not change them. `counts` is `{ parts, drawings, unresolved, warnings }`: `parts` counts the resolved `model` and `assembly` lines, `drawings` the resolved `drawing` lines, `unresolved` the name lines and `warnings` the warnings. `warnings` and `counts` cover all lines, not only the page. `offset` defaults to 0. `limit` defaults to 200 and is kept between 1 and 500, else `400`. `total` counts all lines. `404` for an unknown release and one of another organization.
+  - A resolved line has `child_item_id`, `child_version_id`, `version` (the child's `seq`), `kind` (`model`, `assembly` or `drawing`), `occurrences`, `part_number` and `description` (of the child at the release), `release_id`, `release_label` and `release_kind` (the child version's release at the release: production first, then preliminary, else `null`), `newer_release_label` and `newer_release_version` (the child item's newest production release with a later `seq` than the pinned one, else `null`), `has_children`, `references_reported` (of the child version) and `obsolete` (the child item is obsolete).
+  - A name line has `name`, `kind` and `occurrences`. Its `part_number` and `description` are empty, and it has no item or version.
+  - The order is the resolved `model` and `assembly` lines, then the resolved `drawing` lines, then the name lines. Each group is sorted by part number (or name), then by `version`.
+  - A line with `has_children` `true` opens a lower level: the BOM of its child version is `GET /versions/{child_version_id}/bom`. The lower levels are not stored. They come from the pinned references of each child version, which never change.
+  - Warnings are given for `model` and `assembly` lines only. A `drawing` line gives none. The codes come in this order for each line, and a line can give `child_obsolete` with one of the next two codes:
+    1. `unresolved_reference`: a name line. The name is not in the PDM.
+    2. `child_obsolete`: the child item is obsolete.
+    3. `child_unreleased`: the child has no release.
+    4. `child_preliminary`: the child's release is preliminary.
+  - Each warning has `code`, `child_item_id`, `part_number`, `version` and `name`, with `null` for the fields that the line does not have.
 
-Service accounts are the accounts outside systems sign in with, not people. An org admin creates one, issues it a token, and gives the token to the system. The token carries only the integration scopes (`releases.read`, `files.read`): it reads the feed and downloads the released files, and it cannot check out, check in, release or write anything. The token value is shown once, at creation; the server stores only its hash.
+Service accounts are the accounts outside systems sign in with, not people. An org admin creates one, issues it a token, and gives the token to the system. The token carries only the integration scopes (`releases.read`, `files.read`): it reads the feed, the BOM of each release and the released files, and it cannot check out, check in, release or write anything. The token value is shown once, at creation; the server stores only its hash.
 
 A token carries a space-separated list of scopes. `full` — what every user token carries — grants everything. A token without `full` reaches only the feed and the released-file download; every other route answers `403`, so a route added later is closed to scoped tokens until it is listed in `crates/pdm-api/src/scopes.rs`.
 
@@ -610,6 +621,7 @@ The audit rows keep the endpoint URL without its query and fragment, because eve
 - `GET /versions/{id}` → `{ version: Version }`. The version has the same fields as a row of
   `GET /items/{id}/versions`, including `workstation`. An unknown version, and a version of another
   organization, give 404.
+- `GET /versions/{id}/bom?offset=&limit=` → `{ version, counts, warnings, lines, total, offset, limit }`. The BOM of a version now. It has the same lines, warnings, counts, order and paging as `GET /releases/{id}/bom`, and `version` is the header of the version with no release fields. The lines are computed when the route is read, from the version's references and the current release of each child, so a later release of a child changes them. They are not stored. `404` for an unknown version and one of another organization. Outside accounts cannot call this route.
 - `GET /versions/{id}/blob` — raw bytes + `Content-Digest: sha-256=…`.
 - `GET /versions/{id}/thumbnail`, `GET /items/{id}/thumbnail` — PNG preview (**auth-gated**; 401 without
   a token, 404 when none). `PUT /versions/{id}/thumbnail` — store a client-rendered preview (raw PNG body).

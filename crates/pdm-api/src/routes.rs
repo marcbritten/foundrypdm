@@ -515,6 +515,7 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "preview_model",
         "property_delete",
         "references_reported",
+        "release_bom",
         "release_messages",
         "restore_as_of_date",
         "unresolved_references",
@@ -5787,6 +5788,33 @@ pub async fn get_version(
     Ok(serde_json::json!({ "version": version }).into())
 }
 
+/// GET /versions/{version_id}/bom?offset=&limit=: the BOM of a version now. Its lines are its
+/// references, each with the child's release at this moment. The lines are not stored, so a later
+/// release of a child changes them. 404 for an unknown version and for another organization's.
+pub async fn get_version_bom(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(version_id): Path<Uuid>,
+    Query(query): Query<releases::BomPageQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let (offset, limit) = releases::bom_paging(&query)?;
+    let (header, lines) = pdm_db::version_bom(&state.pool, org, version_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("version {version_id}"))))?;
+    let page = releases::bom_page(lines, offset, limit);
+    Ok(serde_json::json!({
+        "version": header,
+        "counts": page.counts,
+        "warnings": page.warnings,
+        "lines": page.lines,
+        "total": page.total,
+        "offset": offset,
+        "limit": limit,
+    })
+    .into())
+}
+
 // ── History: restore as of a date, compare versions, retention ──────────
 
 /// Body of `POST /projects/{project_id}/restore-as-of`.
@@ -6686,7 +6714,16 @@ pub async fn release(
     )
     .await?;
 
-    Ok(serde_json::json!({ "revision": revision }).into())
+    // The BOM that the release wrote (issue #220): its counts and warnings over all its lines.
+    let (_, bom_lines) = pdm_db::release_bom(&state.pool, org, revision.id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("release {}", revision.id))))?;
+    let bom = serde_json::json!({
+        "lines": bom_lines.len(),
+        "counts": pdm_core::bom_counts(&bom_lines),
+        "warnings": pdm_core::bom_warnings(&bom_lines),
+    });
+    Ok(serde_json::json!({ "revision": revision, "bom": bom }).into())
 }
 
 // ── Auth (login / logout) ───────────────────────────────────────────────
@@ -14243,6 +14280,7 @@ pub fn api_router() -> Router<AppState> {
         // The ERP feed (issue #156): the organization's releases, oldest first, and one entry.
         .route("/releases", get(releases::list_releases))
         .route("/releases/{revision_id}", get(releases::get_release))
+        .route("/releases/{revision_id}/bom", get(releases::get_release_bom))
         .route(
             "/projects/{project_id}/jobs",
             get(list_project_jobs_handler),
@@ -14339,6 +14377,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/blobs", put(upload_blob))
         .route("/versions/{version_id}", get(get_version))
+        .route("/versions/{version_id}/bom", get(get_version_bom))
         .route("/versions/{version_id}/references", get(get_version_references))
         .route("/versions/{version_id}/used-by", get(get_version_used_by))
         .route("/versions/{version_id}/unresolved-references", get(get_version_unresolved_references))
@@ -14711,6 +14750,13 @@ mod tests {
     fn capability_features_lists_version_references() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"version_references"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_release_bom() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"release_bom"));
         }
     }
 
