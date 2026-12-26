@@ -280,7 +280,7 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
   commit together. An unknown key, or an item of another organization, answers `404`. `GET /capabilities` lists `property_delete`.
   Both audit events reach `GET /events/stream`.
 - `POST /items/{id}/release` `{ version_id?, label?, note?, assignee_ids?, kind? }` → `{ revision, bom }`. No label (or a blank one)
-  takes the next label. `bom` is `{ lines, counts, warnings }` for the BOM that the release wrote (see `GET /releases/{id}/bom`). `kind` is `production` (the default) or `preliminary`. Any other text gets `400`.
+  takes the next label. `bom` is `{ lines, counts, warnings }` for the BOM that the release wrote (see `GET /releases/{id}/bom`). It is null when the item was deleted right after the release. `kind` is `production` (the default) or `preliminary`. Any other text gets `400`.
   In an organization whose `release_bom_check` is `strict`, a production release is refused with `409` and `reason` `bom_unreleased` when a `model` or `assembly` line of the version refuses (see the rule under `GET /settings/release-bom`). The message lists the parts. The release is not made, and no approval request is made either.
   A preliminary release gets the next label P1, P2 and so on. The number counts over the life of the item, so the labels can run P1, P2, A, P3, B. The next production label follows production labels only.
   A typed production label of the form P and a number (P1, P01) gets `400` with reason `label_kind`. A typed preliminary label must have the form P and a number with no leading zero, and otherwise gets `400` with reason `label_kind`.
