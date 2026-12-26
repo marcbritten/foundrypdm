@@ -471,3 +471,152 @@ async fn e2e_release_drawings_make_one_pdf_per_drawing_and_release() {
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND, "an unknown release is not found");
 }
+
+/// Check in a new version of a drawing that draws the part at `part_version`. Returns the new
+/// head version id. `name` changes the content, so each version has its own hash.
+async fn checkin_drawing(c: &Client, token: &str, item: &str, part_version: &str, name: &str) -> String {
+    let body = format!(
+        r#"{{"format":"solidcraft-drawing/30","id":"d1","name":"{name}","sources":[{{"id":"s1","path":"../plate.sc"}}]}}"#
+    );
+    let refs = json!([{ "version_id": part_version, "kind": "drawing", "occurrences": 1 }]);
+    checkin(c, token, item, body.as_bytes(), "plate.scdwg", Some(refs)).await;
+    head_version(c, token, item).await
+}
+
+/// Set the release drawing PDF setting. Returns the status and the answer.
+async fn set_drawing_setting(c: &Client, token: &str, on: bool) -> (StatusCode, Value) {
+    send(
+        c,
+        Method::PUT,
+        "/settings/release-drawing-pdf",
+        token,
+        Some(json!({ "release_drawing_pdf": on })),
+    )
+    .await
+}
+
+/// Set the release approval gate. The answer is not checked here.
+async fn set_approval_gate(c: &Client, on: bool) {
+    let (s, _) = send(
+        c,
+        Method::PUT,
+        "/settings/release-approval",
+        &admin_token(),
+        Some(json!({ "require_approval_on_release": on })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "release approval gate {on}");
+}
+
+/// Poll the item's outputs (up to 60 s) until a PDF of the release `label` appears.
+async fn wait_pdf_row(c: &Client, token: &str, item: &str, label: &str) -> Value {
+    for _ in 0..60 {
+        let rows = pdf_rows(&outputs_of(c, token, item).await);
+        if let Some(row) = rows.into_iter().find(|o| o["release"]["label"] == label) {
+            return row;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("no PDF of release {label} in 60 s");
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_release_drawings_setting_queues_a_job_at_release() {
+    if std::env::var("PDM_E2E").ok().as_deref() != Some("1") {
+        eprintln!("PDM_E2E not set; skipping");
+        return;
+    }
+    let c = client();
+    let key = uuid::Uuid::new_v4().to_string();
+    let ed = user_with_role(&c, &key, "editor").await;
+    let project = new_project(&c, &ed, &key).await;
+    set_approval_gate(&c, false).await;
+
+    let part = new_item(&c, &ed, &project, "Drawing plate").await;
+    let drawing = new_item(&c, &ed, &project, "Drawing sheet").await;
+    let mut empty_zip = b"PK\x05\x06".to_vec();
+    empty_zip.extend_from_slice(&[0u8; 18]);
+    checkin(&c, &ed, &part, &empty_zip, "plate.sc", None).await;
+    let part_v1 = head_version(&c, &ed, &part).await;
+    let drawing_v1 = checkin_drawing(&c, &ed, &drawing, &part_v1, "PlateDwg1").await;
+
+    // 1. The setting is off (the default is off too). A release queues no job.
+    let (s, v) = set_drawing_setting(&c, &admin_token(), false).await;
+    assert_eq!(s, StatusCode::OK, "setting off: {v}");
+    assert_eq!(v["release_drawing_pdf"], false, "{v}");
+    release(&c, &ed, &drawing, &drawing_v1, "production").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let outs = outputs_of(&c, &ed, &drawing).await;
+    assert!(pdf_rows(&outs).is_empty(), "no PDF while the setting is off: {outs:?}");
+
+    // 2. The setting is on. Only an admin may change it, and any member may read it.
+    let (s, v) = set_drawing_setting(&c, &admin_token(), true).await;
+    assert_eq!(s, StatusCode::OK, "setting on: {v}");
+    let (s, _) = set_drawing_setting(&c, &ed, true).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "an editor may not change the setting");
+    let (s, v) = send(&c, Method::GET, "/settings/release-drawing-pdf", &ed, None).await;
+    assert_eq!(s, StatusCode::OK, "read the setting: {v}");
+    assert_eq!(v["release_drawing_pdf"], true, "{v}");
+    let drawing_v2 = checkin_drawing(&c, &ed, &drawing, &part_v1, "PlateDwg2").await;
+    let (_, prod_label) = release(&c, &ed, &drawing, &drawing_v2, "production").await;
+    wait_pdf_row(&c, &ed, &drawing, &prod_label).await;
+
+    // 3. A preliminary release with the setting on queues a job too. A version that has a
+    //    production release gets no preliminary one, so this uses a new version.
+    let drawing_v2b = checkin_drawing(&c, &ed, &drawing, &part_v1, "PlateDwg2b").await;
+    let (_, prelim_label) = release(&c, &ed, &drawing, &drawing_v2b, "preliminary").await;
+    assert!(prelim_label.starts_with('P'), "a preliminary label: {prelim_label}");
+    wait_pdf_row(&c, &ed, &drawing, &prelim_label).await;
+
+    // 4. An approval decision makes the release, and the release queues its job.
+    set_approval_gate(&c, true).await;
+    let drawing_v3 = checkin_drawing(&c, &ed, &drawing, &part_v1, "PlateDwg3").await;
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{drawing}/release"),
+        &ed,
+        Some(json!({ "version_id": drawing_v3, "kind": "production" })),
+    )
+    .await;
+    assert!(s.is_success(), "gated release: {s} {v}");
+    let request = v["approval_request"]["id"]
+        .as_str()
+        .expect("approval request id")
+        .to_string();
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/approvals/{request}/decide"),
+        &admin_token(),
+        Some(json!({ "decision": "approve" })),
+    )
+    .await;
+    assert!(s.is_success(), "approve: {s} {v}");
+    let approved_label = v["revision"]["label"]
+        .as_str()
+        .expect("approved revision label")
+        .to_string();
+    wait_pdf_row(&c, &ed, &drawing, &approved_label).await;
+    set_approval_gate(&c, false).await;
+
+    // 5. A refused release (a second production release of one version) queues no job.
+    let before = pdf_rows(&outputs_of(&c, &ed, &drawing).await).len();
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{drawing}/release"),
+        &ed,
+        Some(json!({ "version_id": drawing_v2, "kind": "production" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "a second production release is refused: {v}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let after = pdf_rows(&outputs_of(&c, &ed, &drawing).await).len();
+    assert_eq!(after, before, "a refused release adds no PDF");
+
+    // Leave the setting off, as the org had it.
+    let (s, _) = set_drawing_setting(&c, &admin_token(), false).await;
+    assert_eq!(s, StatusCode::OK, "setting off again");
+}

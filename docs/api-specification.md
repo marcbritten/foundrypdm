@@ -745,6 +745,11 @@ release data goes in the title block of the copy.
   its `drawing` names the drawing inside its file. The row also has `release` (`id`, `label`,
   `kind`) and `drawing_name`. A release PDF is never `stale`, because it belongs to its release.
 - One release has one PDF for each drawing. A repeated job makes no second row.
+- With the setting `release_drawing_pdf` on (see `GET /settings/release-drawing-pdf`), each release
+  queues the `drawing.pdf` job in the release transaction. A release that the approval gate makes
+  queues it when the decision makes the release. A refused release queues none. With the setting
+  off, no release queues the job. The admin route below stays for releases made before the setting
+  was on, or while it was off.
 - `POST /releases/{revision_id}/drawings` (admin) queues the missing PDFs of one release. It
   answers `202` with `{job_id}`. It answers **409** while a drawing PDF job of the release is
   queued or running, and **404** for another organization's release or an unknown release. It
@@ -914,6 +919,9 @@ children), with a `manifest.json` naming every file's part number, revision, ver
   `PUT /settings/release-approval` `{ require_approval_on_release: bool }` (admin) — when `true`,
   `POST /items/{id}/release` opens an approval request and puts the item in review instead of
   releasing at once; the revision is made when the request is approved.
+- `GET /settings/release-drawing-pdf` → `{ release_drawing_pdf }` (any member, default `false`).
+  `PUT /settings/release-drawing-pdf` `{ release_drawing_pdf: bool }` (admin). When `true`, each
+  release queues one `drawing.pdf` job (see "Release PDFs"). When `false`, releases queue no job.
 - `GET /settings/mail` (admin) returns the mail settings: `mode`, `host`, `port`, `username`, `from`,
   `tls`, `login_url`, `password_set`, `jmap_session_url`, `jmap_token_set`, `configured`, and `gmail`.
   `password_state` and `jmap_token_state` are each `none`, `plain` (stored in plain text, from before the
