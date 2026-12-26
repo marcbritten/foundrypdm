@@ -7789,6 +7789,45 @@ async function releaseApprovalCard(box, canEdit){
     "When off, Release makes the revision at once. Default: off.</p>" +
     (canEdit ? "<div class='row'><button id='ra-save'>Save release approval</button>" +
       "<span class='dim' id='ra-state' role='status'></span></div>" : "") + "</div>";
+  // The unreleased parts setting (issue #220): a second part of the release approval card.
+  // It loads and saves on its own, so it never redraws the rest of the Settings page.
+  async function releaseBomPart(part, canEdit){
+    if (!part) return;
+    part.innerHTML = "<h2 class='sec'>Release checks</h2><div class='card'><p class='dim'>Loading…</p></div>";
+    let mode;
+    try { mode = (await api("GET", "/settings/release-bom")).release_bom_check === "strict" ? "strict" : "warn"; }
+    catch(e){
+      part.innerHTML = "<h2 class='sec'>Release checks</h2><div class='card'><p>Unreleased parts setting not loaded: " +
+        esc(e.message) + "</p><button id='rb-retry'>Try again</button></div>";
+      $("rb-retry").onclick = () => releaseBomPart(part, canEdit);
+      return;
+    }
+    const sel = (v) => mode === v ? " selected" : "";
+    part.innerHTML = "<h2 class='sec'>Release checks</h2><div class='card'>" +
+      "<div class='row'><label for='rb-mode'>Unreleased parts in a release</label>" +
+      "<select id='rb-mode' aria-describedby='rb-hint'" + (canEdit ? "" : " disabled") + ">" +
+      "<option value='warn'" + sel("warn") + ">Warn and release</option>" +
+      "<option value='strict'" + sel("strict") + ">Refuse a production release</option></select></div>" +
+      "<p class='dim' id='rb-hint'>A production release with a part that has no production release, or a part that is not in the PDM, is refused when this is set to refuse. The default is to warn.</p>" +
+      (canEdit ? "<div class='row'><button id='rb-save'>Save unreleased parts setting</button>" +
+        "<span class='dim' id='rb-state' role='status'></span></div>" : "") + "</div>";
+    const selEl = $("rb-mode"), save = $("rb-save"), state = $("rb-state");
+    if (!save) return;
+    let saved = mode;
+    selEl.onchange = () => { state.textContent = selEl.value !== saved ? "Unsaved changes" : ""; };
+    save.onclick = async () => {
+      if (save.disabled) return;
+      save.disabled = selEl.disabled = true; save.textContent = "Saving…";
+      try {
+        const d = await api("PUT", "/settings/release-bom", { release_bom_check: selEl.value });
+        saved = d.release_bom_check === "strict" ? "strict" : "warn";
+        selEl.value = saved;
+        state.textContent = "Saved";
+      } catch(e){ toast("Unreleased parts setting not saved: " + e.message, "err"); }
+      finally { save.disabled = selEl.disabled = false; save.textContent = "Save unreleased parts setting"; }
+    };
+  }
+  releaseBomPart($("release-bom-check"), canEdit);
   const cb = $("ra-on"), save = $("ra-save"), state = $("ra-state");
   if (!save) return;
   cb.onchange = () => { state.textContent = cb.checked !== on ? "Unsaved changes" : ""; };
@@ -9276,6 +9315,7 @@ async function viewSettings(v){
     "<div id='pn-table'>" + prefixTable(prefixes, canEdit) + "</div>" +
     "<p class='dim muted' style='margin-top:10px'>Existing items keep their part numbers. A new prefix applies only to part numbers that the server assigns after the change.</p></div>" +
     "<div id='release-approval'></div>" +
+    "<div id='release-bom-check'></div>" +
     "<div id='revision-scheme'></div>" +
     (myPasswordAllowed() ? "<h2 class='sec'>My account</h2>" +
     "<div class='card'><p class='dim'>Password for your account (" + esc(myName()) + "). " +
@@ -12856,10 +12896,15 @@ async function releaseItemNow(){
   const bomList = bomDoc && Array.isArray(bomDoc.warnings) ? bomDoc.warnings : [];
   const bomTexts = { unresolved_reference: "is not in the PDM", child_obsolete: "is obsolete",
     child_unreleased: "has no release", child_preliminary: "has only a preliminary release" };
+  const obs = bomList.filter(w => w.code === "child_obsolete").map(w => w.child_item_id);
+  const bomStrict = bomList.some(w => w.code === "unresolved_reference" ||
+    (w.code.startsWith("child_") && w.code !== "child_obsolete" && !obs.includes(w.child_item_id))) &&
+    (await api("GET", "/settings/release-bom").catch(() => ({}))).release_bom_check === "strict";
+  const bomStrictNote = bomStrict ? "<div id='bom-strict-note'>This organization refuses a production release while a part has no production release or is not in the PDM.</div>" : "";
   const bomWarn = !bomList.length ? "" : "<div class='modal-note' style='margin-bottom:10px;color:var(--warn)'>" +
     "Warnings about the parts of this version:<ul>" + bomList.map(w => "<li>" +
       esc(w.code === "unresolved_reference" ? (w.name || "A name") : (w.part_number || "A part")) + " " +
-      esc(bomTexts[w.code] || "has a warning") + "</li>").join("") + "</ul></div>";
+      esc(bomTexts[w.code] || "has a warning") + "</li>").join("") + "</ul>" + bomStrictNote + "</div>";
   // The documents the release also pins (issue #83): every document of the part at its head
   // version now. The server pins them in the same transaction as the revision.
   const docs = DETAIL.docs || [];
@@ -12887,6 +12932,8 @@ async function releaseItemNow(){
     { id:"kind", label:"Release kind", type:"select", value:"production", options:[
       { value:"production", label:"Production release" }, { value:"preliminary", label:"Preliminary release" } ],
       onChange: (v, inputs) => {
+        const strictNote = typeof document !== "undefined" && document.getElementById("bom-strict-note");
+        if (strictNote) strictNote.style.display = v === "production" ? "" : "none";
         if (inputs.label.value !== filled && inputs.label.value !== "") return;
         filled = next[v] || "";
         inputs.label.value = filled;

@@ -19,7 +19,7 @@ Base URL in the dev image: `http://<host>:8080`.
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
   that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
   `events_stream`, `item_impact`, `item_paths`, `item_relink`, `laser_nests`, `lease_holders`,
-  `nc_programs`, `part_documents`, `preliminary_release`, `preview_model`, `references_reported`, `release_bom`, `release_messages`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list. `tools` maps each bundled tool's API name (`cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`) to `{ enabled, installed }`: the Install switch from Settings › System and whether its files are on this host.
+  `nc_programs`, `part_documents`, `preliminary_release`, `preview_model`, `references_reported`, `release_bom`, `release_bom_check`, `release_messages`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list. `tools` maps each bundled tool's API name (`cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`) to `{ enabled, installed }`: the Install switch from Settings › System and whether its files are on this host.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org, password_min_length }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -270,6 +270,7 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
   Both audit events reach `GET /events/stream`.
 - `POST /items/{id}/release` `{ version_id?, label?, note?, assignee_ids?, kind? }` → `{ revision, bom }`. No label (or a blank one)
   takes the next label. `bom` is `{ lines, counts, warnings }` for the BOM that the release wrote (see `GET /releases/{id}/bom`). `kind` is `production` (the default) or `preliminary`. Any other text gets `400`.
+  In an organization whose `release_bom_check` is `strict`, a production release is refused with `409` and `reason` `bom_unreleased` when a `model` or `assembly` line of the version refuses (see the rule under `GET /settings/release-bom`). The message lists the parts. The release is not made, and no approval request is made either.
   A preliminary release gets the next label P1, P2 and so on. The number counts over the life of the item, so the labels can run P1, P2, A, P3, B. The next production label follows production labels only.
   A typed production label of the form P and a number (P1, P01) gets `400` with reason `label_kind`. A typed preliminary label must have the form P and a number with no leading zero, and otherwise gets `400` with reason `label_kind`.
   A version gets at most one preliminary release and one production release. A production release ends it: a second release of either kind is `409`. A second pending approval request for the same version is `409`, as before.
@@ -880,6 +881,13 @@ children), with a `manifest.json` naming every file's part number, revision, ver
   answer (a hung mount) answers `502` and leaves the stored report and any write block
   untouched. `pdm-cli vault-check
   [FOLDER] [--json]` runs the same checks from the command line before a deployment.
+- `GET /settings/release-bom` → `{ release_bom_check }` (any member). The value is `warn` or `strict`. Default `warn`.
+  `PUT /settings/release-bom` `{ release_bom_check }` (admin) answers with the stored value. Any other value gives `422`.
+  With `warn`, every release works as before, and its answer lists the warnings.
+  With `strict`, a production release is refused with `409` and `reason` `bom_unreleased`. The refusal applies to a `model` or `assembly` line of the released version that is a name the PDM does not hold, has no release, or has only a preliminary release.
+  A `drawing` line and an obsolete child never refuse. A preliminary release is never refused.
+  The message names the parts in line order, for example `2 part(s) of this version are not released: CH-2 v1 (no release), far.sc (not in the PDM)`.
+  With `require_approval_on_release` on, the check runs when the request is made and again when it is approved. It runs in the release transaction, after the BOM lines are written.
 - `GET /settings/release-approval` → `{ require_approval_on_release }` (any member; default `false`).
   `PUT /settings/release-approval` `{ require_approval_on_release: bool }` (admin) — when `true`,
   `POST /items/{id}/release` opens an approval request and puts the item in review instead of

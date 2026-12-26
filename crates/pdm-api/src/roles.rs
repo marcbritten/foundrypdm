@@ -253,6 +253,7 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("PUT", "/settings/worker-limits", Admin),
     ("PUT", "/settings/preview-style", Admin),
     ("PUT", "/settings/release-approval", Admin),
+    ("PUT", "/settings/release-bom", Admin),
     ("PUT", "/settings/revision-scheme", Admin),
     // Version retention: the policy and the pruning that removes what it does not keep.
     ("PUT", "/settings/retention", Admin),

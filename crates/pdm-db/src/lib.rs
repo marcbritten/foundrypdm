@@ -1190,6 +1190,48 @@ pub async fn org_setting_bool(pool: &PgPool, org_id: Uuid, key: &str) -> Result<
     Ok(v.unwrap_or(false))
 }
 
+/// Set a text value in the org's `settings` JSONB. It is stored as a JSON string, which
+/// [`org_setting_text`] reads back as the same value.
+pub async fn set_org_setting_text(
+    pool: &PgPool,
+    org_id: Uuid,
+    key: &str,
+    value: &str,
+) -> Result<(), PdmError> {
+    sqlx::query(
+        "UPDATE organizations SET settings = jsonb_set(COALESCE(settings, '{}'::jsonb), ARRAY[$1::text], to_jsonb($2::text), true) WHERE id = $3",
+    )
+    .bind(key)
+    .bind(value)
+    .bind(org_id)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// Read a text value from the org's `settings` JSONB. A missing value gives None.
+pub async fn org_setting_text(
+    pool: impl sqlx::PgExecutor<'_>,
+    org_id: Uuid,
+    key: &str,
+) -> Result<Option<String>, PdmError> {
+    // The org row always exists. The value itself may be missing, which gives None.
+    let v: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT settings->>$1 FROM organizations WHERE id = $2",
+    )
+    .bind(key)
+    .bind(org_id)
+    .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    Ok(v)
+}
+
+/// The key in the organization's `settings` that holds the release BOM check: `warn` or `strict`.
+/// Missing means `warn`.
+pub const RELEASE_BOM_CHECK_KEY: &str = "release_bom_check";
+
 /// The key in the organization's `settings` that holds the revision scheme.
 pub const REVISION_SCHEME_KEY: &str = "revision_scheme";
 
@@ -8377,6 +8419,17 @@ async fn release_revision_in(
     let bom_recorded_at = record_release_bom(&mut *tx, org_id, revision.id, version_id).await?;
     revision.bom_recorded_at = Some(bom_recorded_at);
     revision.bom_source = Some("release".into());
+    // A strict organization refuses a production release with a part that is not released. The
+    // check reads the lines just written, so it sees what the release holds. The caller's
+    // transaction then rolls back.
+    if kind == ReleaseKind::Production
+        && org_setting_text(&mut *tx, org_id, RELEASE_BOM_CHECK_KEY).await?.as_deref()
+            == Some("strict")
+        && let Some((_, lines)) = release_bom_in(&mut *tx, org_id, revision.id).await?
+        && let Some(message) = bom_release_refusal(&lines)
+    {
+        return Err(PdmError::conflict_because("bom_unreleased", message));
+    }
     Ok(revision)
 }
 
@@ -12563,6 +12616,17 @@ pub async fn release_bom(
     org_id: Uuid,
     revision_id: Uuid,
 ) -> Result<Option<(BomHeader, Vec<pdm_core::BomLine>)>, PdmError> {
+    let mut conn = pool.acquire().await.map_err(PdmError::Db)?;
+    release_bom_in(&mut conn, org_id, revision_id).await
+}
+
+/// `release_bom` on the caller's connection, so a release can read its own lines inside its
+/// transaction.
+async fn release_bom_in(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Option<(BomHeader, Vec<pdm_core::BomLine>)>, PdmError> {
     let header = sqlx::query_as::<_, BomHeader>(
         "SELECT fr.id AS revision_id, i.id AS item_id,
                 COALESCE(NULLIF(fr.snapshot->>'part_number', ''), i.part_number) AS part_number,
@@ -12575,7 +12639,7 @@ pub async fn release_bom(
     )
     .bind(revision_id)
     .bind(org_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(PdmError::Db)?;
     let Some(header) = header else {
@@ -12584,7 +12648,7 @@ pub async fn release_bom(
     let lines = sqlx::query_as::<_, pdm_core::BomLine>(&bom_lines_sql(BOM_RELEASE_SOURCE))
         .bind(revision_id)
         .bind(org_id)
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(PdmError::Db)?;
     Ok(Some((header, lines)))
@@ -12621,6 +12685,156 @@ pub async fn version_bom(
         .await
         .map_err(PdmError::Db)?;
     Ok(Some((header, lines)))
+}
+
+/// The reason a strict organization refuses a production release, or None when no line refuses.
+/// A `model` or `assembly` line refuses when it is a name the PDM does not hold, when its child
+/// has no release, or when its child has only a preliminary release. Drawing lines and obsolete
+/// children never refuse. The message lists the refusing lines in order.
+pub fn bom_release_refusal(lines: &[pdm_core::BomLine]) -> Option<String> {
+    let mut parts = Vec::new();
+    for line in lines {
+        if (line.kind != "model" && line.kind != "assembly") || line.obsolete {
+            continue;
+        }
+        if let Some(name) = &line.name {
+            parts.push(format!("{name} (not in the PDM)"));
+        } else if line.release_id.is_none() {
+            parts.push(format!(
+                "{} v{} (no release)",
+                line.part_number,
+                line.version.unwrap_or_default()
+            ));
+        } else if line.release_kind.as_deref() == Some("preliminary") {
+            parts.push(format!(
+                "{} v{} (preliminary)",
+                line.part_number,
+                line.version.unwrap_or_default()
+            ));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} part(s) of this version are not released: {}",
+        parts.len(),
+        parts.join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod bom_release_refusal_tests {
+    use super::*;
+
+    /// A resolved line of `kind` for a child part `pn`, version 1, with the given release kind.
+    fn resolved(kind: &str, pn: &str, release_kind: Option<&str>) -> pdm_core::BomLine {
+        pdm_core::BomLine {
+            child_item_id: Some(Uuid::nil()),
+            child_version_id: Some(Uuid::nil()),
+            version: Some(1),
+            name: None,
+            kind: kind.to_string(),
+            occurrences: 1,
+            part_number: pn.to_string(),
+            description: String::new(),
+            release_id: release_kind.map(|_| Uuid::nil()),
+            release_label: release_kind.map(|_| "A".to_string()),
+            release_kind: release_kind.map(str::to_string),
+            newer_release_label: None,
+            newer_release_version: None,
+            has_children: false,
+            references_reported: Some(true),
+            obsolete: false,
+        }
+    }
+
+    fn name_line(kind: &str, name: &str) -> pdm_core::BomLine {
+        pdm_core::BomLine {
+            child_item_id: None,
+            child_version_id: None,
+            version: None,
+            name: Some(name.to_string()),
+            kind: kind.to_string(),
+            occurrences: 1,
+            part_number: String::new(),
+            description: String::new(),
+            release_id: None,
+            release_label: None,
+            release_kind: None,
+            newer_release_label: None,
+            newer_release_version: None,
+            has_children: false,
+            references_reported: None,
+            obsolete: false,
+        }
+    }
+
+    #[test]
+    fn no_lines_and_released_children_do_not_refuse() {
+        assert_eq!(bom_release_refusal(&[]), None);
+        let lines = [resolved("model", "CH-1", Some("production"))];
+        assert_eq!(bom_release_refusal(&lines), None);
+    }
+
+    #[test]
+    fn a_child_with_no_release_refuses() {
+        let lines = [resolved("assembly", "CH-2", None)];
+        assert_eq!(
+            bom_release_refusal(&lines).as_deref(),
+            Some("1 part(s) of this version are not released: CH-2 v1 (no release)")
+        );
+    }
+
+    #[test]
+    fn a_child_with_only_a_preliminary_release_refuses() {
+        let lines = [resolved("model", "CH-3", Some("preliminary"))];
+        assert_eq!(
+            bom_release_refusal(&lines).as_deref(),
+            Some("1 part(s) of this version are not released: CH-3 v1 (preliminary)")
+        );
+    }
+
+    #[test]
+    fn a_name_the_pdm_does_not_hold_refuses() {
+        let lines = [name_line("model", "far.sc")];
+        assert_eq!(
+            bom_release_refusal(&lines).as_deref(),
+            Some("1 part(s) of this version are not released: far.sc (not in the PDM)")
+        );
+    }
+
+    #[test]
+    fn a_drawing_never_refuses() {
+        let lines = [resolved("drawing", "DW-1", None), name_line("drawing", "sheet.pdf")];
+        assert_eq!(bom_release_refusal(&lines), None);
+    }
+
+    #[test]
+    fn an_obsolete_child_never_refuses() {
+        let mut line = resolved("model", "CH-4", None);
+        line.obsolete = true;
+        assert_eq!(bom_release_refusal(&[line]), None);
+        let mut released = resolved("assembly", "CH-5", Some("preliminary"));
+        released.obsolete = true;
+        assert_eq!(bom_release_refusal(&[released]), None);
+    }
+
+    #[test]
+    fn the_message_lists_the_refusing_lines_in_order() {
+        let lines = [
+            resolved("model", "CH-1", Some("production")),
+            resolved("model", "CH-2", None),
+            resolved("drawing", "DW-1", None),
+            name_line("assembly", "far.sc"),
+        ];
+        assert_eq!(
+            bom_release_refusal(&lines).as_deref(),
+            Some(
+                "2 part(s) of this version are not released: CH-2 v1 (no release), far.sc (not in the PDM)"
+            )
+        );
+    }
 }
 
 /// The CAM client that made an NC program, the messages it raised, and the input versions it
