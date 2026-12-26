@@ -749,4 +749,29 @@ async fn e2e_release_drawings_read_routes_and_feed() {
         .expect("unknown download");
     assert_eq!(r.status(), StatusCode::NOT_FOUND, "an unknown release has no PDF file");
 
+    // 6. Another drawing has a second release and its PDF. Each release route refuses the PDF
+    //    of the other release, although both releases are in this organization.
+    let drawing2 = new_item(&c, &ed, &project, "Drawing sheet two").await;
+    let drawing2_v1 = checkin_drawing(&c, &ed, &drawing2, &part_v1, "PlateDwgReadTwo").await;
+    let (rev2, _) = release(&c, &ed, &drawing2, &drawing2_v1, "production").await;
+    let job = make_drawings(&c, &rev2).await;
+    assert_eq!(job["status"], "done", "second release PDF job: {job}");
+    let (s, v2) = send(&c, Method::GET, &format!("/releases/{rev2}/drawings"), &ed, None).await;
+    assert_eq!(s, StatusCode::OK, "list the second release: {v2}");
+    let out2 = v2["drawings"][0]["output_id"].as_str().expect("second PDF id").to_string();
+    let out1 = d["output_id"].as_str().expect("first PDF id").to_string();
+    let r = c
+        .get(format!("{}/releases/{rev}/drawings/{out2}", base()))
+        .bearer_auth(&ed)
+        .send()
+        .await
+        .expect("PDF of the second release on the first release");
+    assert_eq!(r.status(), StatusCode::NOT_FOUND, "a PDF of another release is not found");
+    let r = c
+        .get(format!("{}/releases/{rev2}/drawings/{out1}", base()))
+        .bearer_auth(&ed)
+        .send()
+        .await
+        .expect("PDF of the first release on the second release");
+    assert_eq!(r.status(), StatusCode::NOT_FOUND, "a PDF of another release is not found");
 }

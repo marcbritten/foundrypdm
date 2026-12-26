@@ -384,11 +384,11 @@ The server gives a scoped token two more routes for release PDFs:
 
 - `GET /releases/{revision_id}/drawings` (`releases.read`) → `{ release_id, state, error, job_id, drawings }`. `state` is one of four values:
   - `pending`: the newest `drawing.pdf` job is queued or running.
-  - `failed`: the newest job failed or died. `error` holds its last error.
+  - `failed`: the newest job failed or died. `error` holds its last error, or null when it is empty.
   - `ready`: the release has PDFs.
   - `none`: the release has no PDFs and no job is open.
 
-  `job_id` is the newest job, or null. Each drawing has `output_id`, `drawing`, `name` (the drawing's name in its file), `source_version_id`, `sha256`, `size_bytes`, `created_at`, `made_later` (`false` when the job did not record it) and `url`.
+  A cancelled job counts as ended. The state then follows the PDFs, as for a done job. `job_id` is the newest job, or null. Each drawing has `output_id`, `drawing`, `name` (the drawing's name in its file), `source_version_id`, `sha256`, `size_bytes`, `created_at`, `made_later` (`false` when the job did not record it) and `url`.
 - `GET /releases/{revision_id}/drawings/{output_id}` (`files.read`) → the PDF bytes, `Content-Type: application/pdf`, with `Content-Digest` and a `Content-Disposition` file name made of the part number, the release label and the drawing name. The server checks the bytes against the recorded SHA-256. It answers `409` when they changed outside the PDM, and `404` when the file is gone.
 
 The server answers `404` for another organization's release. It also answers `404` for an output that is not a PDF of this release.

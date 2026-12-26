@@ -1769,11 +1769,12 @@ impl ItemOutput {
 /// `None` when no job was ever queued) and the number of release PDFs it has.
 /// `pending` while the job is queued or running, `failed` when it died or failed, `ready` when
 /// the release has PDFs and no job is open, and `none` when it has no PDFs and no job is open.
+/// A cancelled job counts as ended, so it gives `ready` or `none` like a done job.
 pub fn release_drawings_state(job_status: Option<&str>, count: i64) -> &'static str {
     match job_status {
         Some("queued") | Some("running") => "pending",
         Some("dead") | Some("failed") => "failed",
-        None | Some("done") => {
+        None | Some("done") | Some("cancelled") => {
             if count > 0 {
                 "ready"
             } else {
@@ -1809,8 +1810,14 @@ mod release_drawings_state_tests {
     }
 
     #[test]
+    fn a_cancelled_job_is_ended_with_pdfs_and_without() {
+        assert_eq!(release_drawings_state(Some("cancelled"), 1), "ready");
+        assert_eq!(release_drawings_state(Some("cancelled"), 0), "none");
+    }
+
+    #[test]
     fn any_other_status_is_pending() {
-        assert_eq!(release_drawings_state(Some("paused"), 0), "pending");
+        assert_eq!(release_drawings_state(Some("stuck_unknown_status"), 0), "pending");
         assert_eq!(release_drawings_state(Some(""), 5), "pending");
     }
 }

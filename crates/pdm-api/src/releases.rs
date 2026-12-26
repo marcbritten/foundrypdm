@@ -186,7 +186,7 @@ pub async fn list_release_drawings(
     let job_status = job.as_ref().map(|(_, status, _)| status.as_str());
     let drawings_state = pdm_core::release_drawings_state(job_status, rows.len() as i64);
     let error = match (&job, drawings_state) {
-        (Some((_, _, last_error)), "failed") => Some(last_error.clone()),
+        (Some((_, _, last_error)), "failed") if !last_error.is_empty() => Some(last_error.clone()),
         _ => None,
     };
     let drawings: Vec<Value> = rows
