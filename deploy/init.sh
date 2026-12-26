@@ -81,7 +81,10 @@ cat <<MSG
 
 The server is running at https://$host/
 
-First time only, make the organization and its first administrator (DEPLOY.md, step 7):
+First time only, make the organization and its first administrator (DEPLOY.md, step 7).
+Setup page: open https://$host/ and enter the code from this command:
+  docker compose logs pdm | grep "first-run setup" | tail -n 1
+Or, on the server:
   docker compose exec pdm pdm-cli create-org --name "<organization name>"
   docker compose exec pdm pdm-cli create-user --org "<organization name>" --email <you@...> \\
       --display-name "<your name>" --role admin --password='<a password>'

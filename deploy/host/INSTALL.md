@@ -92,6 +92,24 @@ The settings are in `/etc/foundrypdm`, readable by root only:
 
 ## 5. The organization and the first administrator
 
+Use one way only.
+
+First way: the setup page in the browser. Set up the reverse proxy in section 6 first.
+
+1. Print the setup code on the host:
+   ```
+   sudo journalctl -u foundrypdm-server --no-pager | grep "first-run setup" | tail -n 1
+   ```
+   The code is the word before "(it works once".
+2. Open `https://<PDM_HOSTNAME>/` in a browser. The setup page opens.
+3. Enter the organization name, your name, your email and a password.
+4. Enter the setup code in the setup code field.
+5. Select Finish setup. The browser signs you in as the first administrator.
+
+The code works once. The setup page closes when an account exists.
+
+Second way: the command line on the host. Run these commands:
+
 ```
 sudo foundrypdm-cli create-org --name "<organization name>"
 sudo foundrypdm-cli create-user --org "<organization name>" --email <you@...> \
