@@ -82,75 +82,74 @@ pub(crate) fn is_upload_temp_name(name: &str) -> bool {
     base.len() == 32 && base.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Removes what a streamed upload left behind, unless the upload finished. A server drops the
-/// request future when the client goes away, so no code after an `.await` runs then: `Drop`
-/// spawns the cleanup.
+/// Aborts the open multipart upload of a streamed upload that did not reach its end. A server
+/// drops the request future when the client goes away, so no code after an `.await` runs then:
+/// `Drop` spawns the abort.
 struct UploadCleanup {
-    inner: Arc<dyn ObjectStore>,
-    temp: OsPath,
-    /// The open multipart upload, until it completes.
+    /// The open multipart upload, until the end of the stream hands it to [`finish_upload`].
     upload: Option<Box<dyn MultipartUpload>>,
-    /// The upload completed, so the temporary object exists until the move.
-    completed: bool,
 }
 
 impl UploadCleanup {
-    fn new(inner: Arc<dyn ObjectStore>, temp: OsPath) -> Self {
-        Self {
-            inner,
-            temp,
-            upload: None,
-            completed: false,
-        }
-    }
-
-    /// Abort the open upload and delete the temporary object, when they exist.
+    /// Abort the open upload, when there is one.
     async fn clean(&mut self) {
         if let Some(mut upload) = self.upload.take() {
             let _ = upload.abort().await;
-        }
-        if self.completed {
-            let _ = self.inner.delete(&self.temp).await;
-            self.completed = false;
         }
     }
 }
 
 impl Drop for UploadCleanup {
     fn drop(&mut self) {
-        if self.upload.is_none() && !self.completed {
-            return;
-        }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let Some(mut upload) = self.upload.take() else {
             return;
         };
-        // The task owns plain values, not a guard, so dropping the task cannot spawn again.
-        let upload = self.upload.take();
-        let completed = std::mem::take(&mut self.completed);
-        let inner = Arc::clone(&self.inner);
-        let temp = self.temp.clone();
-        handle.spawn(async move {
-            // A drop during `complete` leaves the upload here although the temporary object
-            // may exist already, so the delete also follows an abort.
-            let aborted = upload.is_some();
-            if let Some(mut upload) = upload {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
                 let _ = upload.abort().await;
-            }
-            if completed || aborted {
-                let _ = inner.delete(&temp).await;
-            }
-        });
+            });
+        }
     }
+}
+
+/// The end of a streamed upload that used parts: send the last part, complete the upload to the
+/// temporary object, then move the object to its key, or delete it when the key exists. It runs
+/// in a task of its own, so a dropped request cannot stop it between these steps. On a failure
+/// it aborts the upload and deletes the temporary object.
+async fn finish_upload(
+    inner: Arc<dyn ObjectStore>,
+    mut upload: Box<dyn MultipartUpload>,
+    last: Bytes,
+    temp: OsPath,
+    key: OsPath,
+) -> Result<(), StreamPutError> {
+    let completed = async {
+        if !last.is_empty() {
+            upload.put_part(PutPayload::from(last)).await?;
+        }
+        upload.complete().await
+    }
+    .await;
+    if let Err(e) = completed {
+        // `complete` can fail after the local backend renamed its staged file, so the delete
+        // follows the abort.
+        let _ = upload.abort().await;
+        let _ = inner.delete(&temp).await;
+        return Err(store_error(e));
+    }
+    if inner.head(&key).await.is_ok() {
+        let _ = inner.delete(&temp).await;
+        return Ok(());
+    }
+    if let Err(e) = inner.rename(&temp, &key).await {
+        let _ = inner.delete(&temp).await;
+        return Err(store_error(e));
+    }
+    Ok(())
 }
 
 fn store_error(e: object_store::Error) -> StreamPutError {
     StreamPutError::Storage(StorageError::ObjectStore(e))
-}
-
-fn upload_lost() -> StreamPutError {
-    StreamPutError::Storage(StorageError::Validation(
-        "the multipart upload was lost".into(),
-    ))
 }
 
 /// Backend configuration.
@@ -357,25 +356,19 @@ impl BlobStore {
             "{UPLOAD_TEMP_PREFIX}{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let mut guard = UploadCleanup::new(Arc::clone(&self.inner), temp.clone());
-        match self
+        let mut guard = UploadCleanup { upload: None };
+        let result = self
             .write_stream(&mut stream, limit, &temp, &mut guard)
-            .await
-        {
-            Ok(stored) => {
-                guard.upload = None;
-                guard.completed = false;
-                Ok(stored)
-            }
-            Err(e) => {
-                guard.clean().await;
-                Err(e)
-            }
+            .await;
+        if result.is_err() {
+            guard.clean().await;
         }
+        result
     }
 
-    /// The work of [`BlobStore::put_stream_content_addressed`]. Every failure returns to the caller,
-    /// which cleans up through `guard`.
+    /// The work of [`BlobStore::put_stream_content_addressed`]. A failure before the end of the
+    /// stream returns to the caller, which aborts the upload through `guard`. The end of an upload
+    /// with parts runs in [`finish_upload`], which cleans up after itself.
     async fn write_stream<S, E>(
         &self,
         stream: &mut S,
@@ -425,7 +418,7 @@ impl BlobStore {
         let sha = hex::encode(hasher.finalize());
         let key = Self::key_for(&sha);
 
-        if guard.upload.is_none() {
+        let Some(upload) = guard.upload.take() else {
             // The whole upload fit in the buffer: the same write as put_content_addressed.
             if self.inner.head(&key).await.is_err() {
                 self.inner
@@ -434,34 +427,21 @@ impl BlobStore {
                     .map_err(store_error)?;
             }
             return Ok((sha, size));
-        }
-
-        if !buffer.is_empty() {
-            let last = buffer.split().freeze();
-            if let Some(upload) = guard.upload.as_mut() {
-                upload
-                    .put_part(PutPayload::from(last))
-                    .await
-                    .map_err(store_error)?;
-            }
-        }
-        let Some(upload) = guard.upload.as_mut() else {
-            return Err(upload_lost());
         };
-        upload.complete().await.map_err(store_error)?;
-        guard.upload = None;
-        guard.completed = true;
-
-        if self.inner.head(&key).await.is_ok() {
-            guard.clean().await;
-            return Ok((sha, size));
+        let finish = finish_upload(
+            Arc::clone(&self.inner),
+            upload,
+            buffer.split().freeze(),
+            temp.clone(),
+            key,
+        );
+        match tokio::spawn(finish).await {
+            Ok(Ok(())) => Ok((sha, size)),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(StreamPutError::Storage(StorageError::Validation(format!(
+                "the upload task failed: {e}"
+            )))),
         }
-        self.inner
-            .rename(temp, &key)
-            .await
-            .map_err(store_error)?;
-        guard.completed = false;
-        Ok((sha, size))
     }
 
     /// Store a file without retaining the whole object in memory.
