@@ -578,6 +578,21 @@ impl BlobStore {
         Ok(data)
     }
 
+    /// Open an object by SHA-256 hex for a read in chunks. The object is opened here, so a missing
+    /// object gives the same error as [`BlobStore::get_by_sha`]. The stream reads the bytes when it is
+    /// polled, so the caller holds one chunk at a time.
+    pub async fn open_by_sha(&self, sha: &str) -> Result<BlobRead, StorageError> {
+        let result = self
+            .inner
+            .get(&Self::key_for(sha))
+            .await
+            .map_err(StorageError::ObjectStore)?;
+        Ok(BlobRead {
+            size: result.meta.size,
+            stream: result.into_stream(),
+        })
+    }
+
     /// Read object bytes by SHA-256 and verify them in one pass: returns the
     /// bytes when they hash to `sha`, `IntegrityMismatch` when they do not.
     /// One read serves both the integrity check and the payload.
@@ -613,6 +628,15 @@ impl BlobStore {
     pub async fn exists(&self, sha: &str) -> bool {
         self.inner.head(&Self::key_for(sha)).await.is_ok()
     }
+}
+
+/// A stored object opened for a read: its size, and its bytes as a stream that reads the object
+/// as it is polled.
+pub struct BlobRead {
+    /// The size of the object in bytes.
+    pub size: u64,
+    /// The bytes of the object, in the order of the object.
+    pub stream: futures::stream::BoxStream<'static, Result<Bytes, object_store::Error>>,
 }
 
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
@@ -1142,5 +1166,122 @@ mod tests {
         assert!(!is_upload_temp_name(&format!("upload-{id}#")));
         assert!(!is_upload_temp_name(&format!("upload-{id}#a")));
         assert!(!is_upload_temp_name(&format!("upload-{id}x")));
+    }
+
+    /// The number of open file descriptors of this process that point at `path`.
+    fn open_fds_to(path: &Path) -> usize {
+        let Ok(listing) = std::fs::read_dir("/proc/self/fd") else {
+            return 0;
+        };
+        listing
+            .flatten()
+            .filter(|e| std::fs::read_link(e.path()).is_ok_and(|target| target == path))
+            .count()
+    }
+
+    /// Poll `open_fds_to` for 5 s. Return 0 as soon as no file descriptor is open to `path`,
+    /// else the last count.
+    async fn fds_settle_to_zero(path: &Path) -> usize {
+        let mut last = open_fds_to(path);
+        for _ in 0..250 {
+            if last == 0 {
+                return 0;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            last = open_fds_to(path);
+        }
+        last
+    }
+
+    /// Read every chunk of an opened blob into one buffer.
+    async fn read_all(read: BlobRead) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let mut got = Vec::new();
+        let mut stream = read.stream;
+        while let Some(chunk) = stream.try_next().await? {
+            got.extend_from_slice(&chunk);
+        }
+        Ok(got)
+    }
+
+    #[tokio::test]
+    async fn open_by_sha_reads_the_whole_object() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = store_dir();
+        let store = new_store(&dir).await?;
+        let data = pattern(20 * MIB + 7);
+        let (sha, _) = store.put_content_addressed(&data).await?;
+        let read = store.open_by_sha(&sha).await?;
+        assert_eq!(read.size, data.len() as u64);
+        let mut stream = read.stream;
+        let mut got = Vec::new();
+        while let Some(chunk) = stream.try_next().await? {
+            assert!(chunk.len() <= MIB, "chunk of {} bytes", chunk.len());
+            got.extend_from_slice(&chunk);
+        }
+        assert_eq!(got, data);
+        tokio::fs::remove_dir_all(&dir).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_by_sha_missing_gives_the_get_by_sha_error() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = store_dir();
+        let store = new_store(&dir).await?;
+        let sha = "a".repeat(64);
+        let open_err = match store.open_by_sha(&sha).await {
+            Ok(_) => return Err("open_by_sha must fail on a missing object".into()),
+            Err(e) => e,
+        };
+        let get_err = match store.get_by_sha(&sha).await {
+            Ok(_) => return Err("get_by_sha must fail on a missing object".into()),
+            Err(e) => e,
+        };
+        assert_eq!(open_err.to_string(), get_err.to_string());
+        assert!(
+            matches!(open_err, StorageError::ObjectStore(object_store::Error::NotFound { .. })),
+            "{open_err}"
+        );
+        assert!(
+            matches!(get_err, StorageError::ObjectStore(object_store::Error::NotFound { .. })),
+            "{get_err}"
+        );
+        tokio::fs::remove_dir_all(&dir).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_by_sha_dropped_part_way_closes_the_file() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = store_dir();
+        let store = new_store(&dir).await?;
+        let data = pattern(20 * MIB);
+        let (sha, _) = store.put_content_addressed(&data).await?;
+        let path = std::fs::canonicalize(dir.join(&sha))?;
+        for _ in 0..5 {
+            let mut read = store.open_by_sha(&sha).await?;
+            for _ in 0..3 {
+                assert!(matches!(read.stream.next().await, Some(Ok(_))));
+            }
+            assert!(open_fds_to(&path) >= 1, "the open stream holds the file");
+            drop(read);
+            assert_eq!(fds_settle_to_zero(&path).await, 0);
+        }
+        let got = read_all(store.open_by_sha(&sha).await?).await?;
+        assert_eq!(got, data);
+        assert_eq!(entries(&dir), vec![sha.clone()]);
+        tokio::fs::remove_dir_all(&dir).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_by_sha_reads_while_writes_are_blocked() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = store_dir();
+        let store = new_store(&dir).await?;
+        let data = pattern(MIB + 3);
+        let (sha, _) = store.put_content_addressed(&data).await?;
+        store.block_writes("test");
+        let got = read_all(store.open_by_sha(&sha).await?).await?;
+        assert_eq!(got, data);
+        store.allow_writes();
+        tokio::fs::remove_dir_all(&dir).await?;
+        Ok(())
     }
 }

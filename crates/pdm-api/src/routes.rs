@@ -4574,19 +4574,15 @@ async fn version_blob_response(state: &AppState, version_id: Uuid) -> Result<Res
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound("blob for version".into())))?;
 
-    let data = state
-        .store
-        .get_by_sha(&blob.sha256)
-        .await
-        .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+    let (size, body) = crate::blob_download::stored_body(&state.store, &blob.sha256).await?;
 
     let digest = format!("sha-256={}", blob.sha256);
     let response = axum::http::Response::builder()
         .status(200)
         .header("content-type", "application/octet-stream")
-        .header("content-length", data.len().to_string())
+        .header("content-length", size.to_string())
         .header("content-digest", digest)
-        .body(axum::body::Body::from(data))
+        .body(body)
         .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))?;
 
     Ok(response)
@@ -4608,18 +4604,14 @@ pub async fn download_version_derived_step(
             )))
         })?;
 
-    let data = state
-        .store
-        .get_by_sha(&derived.sha256)
-        .await
-        .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+    let (size, body) = crate::blob_download::stored_body(&state.store, &derived.sha256).await?;
     let digest = format!("sha-256={}", derived.sha256);
     let response = axum::http::Response::builder()
         .status(200)
         .header("content-type", "application/octet-stream")
-        .header("content-length", data.len().to_string())
+        .header("content-length", size.to_string())
         .header("content-digest", digest)
-        .body(axum::body::Body::from(data))
+        .body(body)
         .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))?;
     Ok(response)
 }
@@ -4646,18 +4638,14 @@ pub async fn download_version_model(
             "version {version_id} has no 3D model{why}",
         ))));
     };
-    let data = state
-        .store
-        .get_by_sha(&sha)
-        .await
-        .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+    let (size, body) = crate::blob_download::stored_body(&state.store, &sha).await?;
     let digest = format!("sha-256={sha}");
     let response = axum::http::Response::builder()
         .status(200)
         .header("content-type", "application/octet-stream")
-        .header("content-length", data.len().to_string())
+        .header("content-length", size.to_string())
         .header("content-digest", digest)
-        .body(axum::body::Body::from(data))
+        .body(body)
         .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))?;
     Ok(response)
 }
@@ -4777,15 +4765,11 @@ pub async fn download_solidcraft_artifact(
             "SolidCraft artifact is not ready".into(),
         ))
     })?;
-    let data = state
-        .store
-        .get_by_sha(&sha)
-        .await
-        .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+    let (size, body) = crate::blob_download::stored_body(&state.store, &sha).await?;
     axum::http::Response::builder()
         .status(200)
         .header("content-type", "application/octet-stream")
-        .header("content-length", data.len().to_string())
+        .header("content-length", size.to_string())
         .header("content-digest", format!("sha-256={sha}"))
         .header(
             "content-disposition",
@@ -4794,7 +4778,7 @@ pub async fn download_solidcraft_artifact(
                 pdm_core::solidcraft_artifact_filename(&source.filename, source.seq)
             ),
         )
-        .body(axum::body::Body::from(data))
+        .body(body)
         .map_err(|e| AppError(PdmError::Internal(e.to_string())))
 }
 
@@ -4903,22 +4887,18 @@ pub async fn public_design_download(
     if filename != expected {
         return Err(not_found());
     }
-    let data = state
-        .store
-        .get_by_sha(&sha)
-        .await
-        .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+    let (size, body) = crate::blob_download::stored_body(&state.store, &sha).await?;
     let response = axum::http::Response::builder()
         .status(200)
         .header("content-type", "application/octet-stream")
-        .header("content-length", data.len().to_string())
+        .header("content-length", size.to_string())
         .header("content-digest", format!("sha-256={sha}"))
         .header("cache-control", "no-store")
         .header(
             "content-disposition",
             format!("attachment; filename=\"{expected}\""),
         )
-        .body(axum::body::Body::from(data))
+        .body(body)
         .map_err(|e| AppError(PdmError::Internal(e.to_string())))?;
     Ok(response)
 }
@@ -5288,18 +5268,14 @@ async fn version_thumbnail_response(
             version.id
         ))));
     };
-    let data = state
-        .store
-        .get_by_sha(&sha)
-        .await
-        .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+    let (size, body) = crate::blob_download::stored_body(&state.store, &sha).await?;
     let digest = format!("sha-256={sha}");
     let response = axum::http::Response::builder()
         .status(200)
         .header("content-type", "image/png")
-        .header("content-length", data.len().to_string())
+        .header("content-length", size.to_string())
         .header("content-digest", digest)
-        .body(axum::body::Body::from(data))
+        .body(body)
         .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))?;
     Ok(response)
 }
@@ -9234,11 +9210,7 @@ pub async fn download_tool_document(
     let blob = pdm_db::get_blob_by_id(&state.pool, doc.blob_id)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound("blob for document".into())))?;
-    let data = state
-        .store
-        .get_by_sha(&blob.sha256)
-        .await
-        .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+    let (size, body) = crate::blob_download::stored_body(&state.store, &blob.sha256).await?;
     let filename = doc.filename.replace('"', "");
     let response = axum::http::Response::builder()
         .status(200)
@@ -9248,12 +9220,12 @@ pub async fn download_tool_document(
                 .clone()
                 .unwrap_or_else(|| "application/octet-stream".into()),
         )
-        .header("content-length", data.len().to_string())
+        .header("content-length", size.to_string())
         .header(
             "content-disposition",
             format!("attachment; filename=\"{filename}\""),
         )
-        .body(axum::body::Body::from(data))
+        .body(body)
         .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))?;
     Ok(response)
 }
@@ -9763,11 +9735,7 @@ pub async fn download_nc_program_file(
         })?;
 
     let (length, body) = if method == axum::http::Method::GET {
-        let data = state
-            .store
-            .get_by_sha(&blob.sha256)
-            .await
-            .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+        let (size, body) = crate::blob_download::stored_body(&state.store, &blob.sha256).await?;
         pdm_db::record_nc_program_pull(
             &state.pool,
             org,
@@ -9776,7 +9744,7 @@ pub async fn download_nc_program_file(
             authed.user.as_ref().map(|u| u.id),
         )
         .await?;
-        (data.len().to_string(), axum::body::Body::from(data))
+        (size.to_string(), body)
     } else {
         (blob.size_bytes.to_string(), axum::body::Body::empty())
     };
@@ -14110,11 +14078,7 @@ pub async fn download_laser_nest_sheet_dxf(
     let blob = pdm_db::get_blob_by_sha(&state.pool, org, &sha)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound("sheet DXF blob".into())))?;
-    let data = state
-        .store
-        .get_by_sha(&blob.sha256)
-        .await
-        .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+    let (size, body) = crate::blob_download::stored_body(&state.store, &blob.sha256).await?;
     let safe: String = nest
         .name
         .chars()
@@ -14129,12 +14093,12 @@ pub async fn download_laser_nest_sheet_dxf(
     axum::http::Response::builder()
         .status(200)
         .header("content-type", "application/dxf")
-        .header("content-length", data.len().to_string())
+        .header("content-length", size.to_string())
         .header(
             "content-disposition",
             format!("attachment; filename=\"{safe}-sheet{index}.dxf\""),
         )
-        .body(axum::body::Body::from(data))
+        .body(body)
         .map_err(|e| AppError(PdmError::Internal(e.to_string())))
 }
 
@@ -14157,16 +14121,12 @@ pub async fn download_laser_nest_sheet_preview(
     let blob = pdm_db::get_blob_by_sha(&state.pool, org, &sha)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound("preview blob".into())))?;
-    let data = state
-        .store
-        .get_by_sha(&blob.sha256)
-        .await
-        .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+    let (size, body) = crate::blob_download::stored_body(&state.store, &blob.sha256).await?;
     axum::http::Response::builder()
         .status(200)
         .header("content-type", "image/svg+xml")
-        .header("content-length", data.len().to_string())
-        .body(axum::body::Body::from(data))
+        .header("content-length", size.to_string())
+        .body(body)
         .map_err(|e| AppError(PdmError::Internal(e.to_string())))
 }
 
