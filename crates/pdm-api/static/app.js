@@ -10245,6 +10245,8 @@ async function projectSettingsTab(box){
             "<button class='small' id='ma-clear'>Clear</button>" +
           "</div>"
         : "<div class='row'><button class='cta' id='ma-set'>Set main assembly…</button></div>") +
+      (p.main_assembly_id
+        ? "<p style='margin:10px 0 0'><a id='ma-bom' href='#/bom?project=" + encodeURIComponent(pid) + "'>Open the bill of materials</a></p>" : "") +
     "</div>";
   box.innerHTML =
     "<div class='card' style='max-width:640px'>" +

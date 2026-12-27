@@ -27,6 +27,7 @@ Foundry PDM server. Dates are UTC.
   `GET/PUT /settings/release-bom` (admin to change).
   The BOM box opens the lower levels, shows a flat list with the total counts, and downloads a
   CSV. The page `#/bom` shows the BOM of the main assembly of a project.
+  The project settings link to it.
   **Compare BOMs** on the Revisions tab shows what changed between two releases of an item. New
   route: `GET /items/{id}/revisions/compare`.
   The Where used tab lists the released parents of an item, with the newer release of the item.
