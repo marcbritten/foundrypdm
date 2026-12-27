@@ -9,6 +9,7 @@
 //!   PDM_E2E_DATABASE_URL     (optional) the server's database, for the partial-upload step
 //!
 //! Run against a disposable server, never one people use: it creates blobs in the organization.
+//! After the run, the store folder must hold no `upload-<32 hex>` name (the runner checks it).
 
 mod common;
 
@@ -186,13 +187,15 @@ async fn blob_upload_streams() -> E2eResult {
         println!("step 5: skipped, PDM_E2E_MAX_UPLOAD_BYTES is not set to 64 MiB or less");
     }
 
-    // Step 6: an upload that stops part way leaves no blob. Then the full upload works.
-    let total_bytes = 16 * MIB;
+    // Step 6: an upload that stops part way leaves no blob. It sends 12 MiB, more than one 8 MiB
+    // part, so the server has a multipart upload open when the client goes away. Then the full
+    // upload works.
+    let total_bytes = 24 * MIB;
     let full = pattern(total_bytes, 7);
     let mut s = TcpStream::connect(host_port()).await?;
     let head = request_head(&format!("Content-Length: {total_bytes}\r\n"), &token);
     s.write_all(head.as_bytes()).await?;
-    s.write_all(&full[..4 * MIB]).await?;
+    s.write_all(&full[..12 * MIB]).await?;
     drop(s);
     tokio::time::sleep(Duration::from_secs(2)).await;
     match std::env::var("PDM_E2E_DATABASE_URL") {
@@ -210,6 +213,6 @@ async fn blob_upload_streams() -> E2eResult {
     let (s6, v6) = upload(&c, &token, full.clone()).await;
     assert_eq!(s6, StatusCode::OK, "{v6}");
     assert_eq!(v6["blob"]["sha256"].as_str(), Some(sha_hex(&full).as_str()));
-    println!("step 6: full 16 MiB upload gives 200 with its sha256");
+    println!("step 6: full 24 MiB upload gives 200 with its sha256");
     Ok(())
 }

@@ -873,6 +873,81 @@ mod tests {
         Ok(())
     }
 
+    /// Wait until the store folder holds no temporary name, 5 s at most. The cleanup and the end
+    /// of an upload run in tasks of their own.
+    async fn settled(dir: &Path) -> Vec<String> {
+        for _ in 0..100 {
+            let names = entries(dir);
+            if !names.iter().any(|n| n.starts_with(UPLOAD_TEMP_PREFIX)) {
+                return names;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        entries(dir)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_put_dropped_near_the_end() -> Result<(), Box<dyn std::error::Error>> {
+        // A stream that ends, dropped after different times: before, during and after the end
+        // task. Each time the folder holds nothing or the blob, never a temporary name.
+        let data = pattern(20 * MIB);
+        let sha = sha_hex(&data);
+        for millis in [0u64, 1, 2, 5, 10, 20, 50, 100] {
+            let dir = store_dir();
+            let store = new_store(&dir).await?;
+            let body = futures::stream::iter(chunks_of(&data, MIB));
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(millis),
+                store.put_stream_content_addressed(body, u64::MAX),
+            )
+            .await;
+            let names = settled(&dir).await;
+            assert!(
+                names.is_empty() || names == vec![sha.clone()],
+                "{millis} ms: {names:?}"
+            );
+            tokio::fs::remove_dir_all(&dir).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_put_temporary_names_match_the_vault_check() -> Result<(), Box<dyn std::error::Error>> {
+        // While an upload waits after 12 MiB, the folder holds its staged part file. The vault
+        // check's rule must know that name.
+        let dir = store_dir();
+        let store = new_store(&dir).await?;
+        let data = pattern(12 * MIB);
+        let body = futures::stream::iter(chunks_of(&data, MIB)).chain(futures::stream::pending());
+        // Boxed, so that `drop(put)` below drops the upload itself.
+        let mut put = Box::pin(store.put_stream_content_addressed(body, u64::MAX));
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                _ = &mut put => Vec::new(),
+                names = async {
+                    loop {
+                        let names = entries(&dir);
+                        if !names.is_empty() {
+                            return names;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                } => names,
+            }
+        })
+        .await?;
+        assert!(!seen.is_empty(), "no staged file while the upload waited");
+        for name in &seen {
+            assert!(is_upload_temp_name(name), "{name}");
+            assert!(name.contains('#'), "a staged part file: {name}");
+        }
+        drop(put);
+        let names = settled(&dir).await;
+        assert!(names.is_empty(), "{names:?}");
+        tokio::fs::remove_dir_all(&dir).await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn stream_put_blocked_writes() -> Result<(), Box<dyn std::error::Error>> {
         let dir = store_dir();
