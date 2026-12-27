@@ -5,6 +5,7 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Fixed
+- **The first-run setup page closes when the setup is done.** After **Finish setup**, the portal opened below the setup form, so the form stayed on the screen with its button off until a reload. The page now hides the form when it opens the portal.
 - **The Dutchman repository can be changed again in images built from `docker/Dockerfile.dev`.**
   The dev image baked `PDM_DUTCHMAN_REPO=ocpistol-bec/dutchman` (an old fork stuck at v0.4.0)
   into its environment, and a set `PDM_DUTCHMAN_REPO` locks Settings › System › Dutchman
