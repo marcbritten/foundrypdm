@@ -23,7 +23,8 @@ Foundry PDM server. Dates are UTC.
   `file_versions.references_reported`, and migration 0073 adds `release_bom_lines`.
   The release feed and the release messages carry a `bom` summary and the link to its lines.
   A new **Release checks** setting (Settings) refuses a production release with a part that has no
-  production release or is not in the PDM. The default is to warn. New routes:
+  production release or is not in the PDM. This includes an obsolete part with no production
+  release. The default is to warn. New routes:
   `GET/PUT /settings/release-bom` (admin to change).
   The BOM box opens the lower levels, shows a flat list with the total counts, and downloads a
   CSV. The page `#/bom` shows the BOM of the main assembly of a project.
