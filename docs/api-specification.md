@@ -978,7 +978,7 @@ children), with a `manifest.json` naming every file's part number, revision, ver
   `PUT /settings/release-bom` `{ release_bom_check }` (admin) answers with the stored value. Any other value gives `422`.
   With `warn`, every release works as before, and its answer lists the warnings.
   With `strict`, a production release is refused with `409` and `reason` `bom_unreleased`. The refusal applies to a `model` or `assembly` line of the released version that is a name the PDM does not hold, has no release, or has only a preliminary release.
-  A `drawing` line and an obsolete child never refuse. A preliminary release is never refused.
+  A `drawing` line never refuses. An obsolete child follows the same rule. With a production release it does not refuse, and it gives the warning `child_obsolete`. A preliminary release of the item itself is never refused.
   The message names the parts in line order, for example `2 part(s) of this version are not released: CH-2 v1 (no release), far.sc (not in the PDM)`.
   With `require_approval_on_release` on, the check runs when the request is made and again when it is approved. It runs in the release transaction, after the BOM lines are written.
 - `GET /settings/release-approval` → `{ require_approval_on_release }` (any member; default `false`).

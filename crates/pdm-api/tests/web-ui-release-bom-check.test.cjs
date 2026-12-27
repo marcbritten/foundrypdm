@@ -155,11 +155,23 @@ test("a warn organization lists the warnings with no strict sentence", async () 
   assert.doesNotMatch(h.modals[0].extra, /refuses a production release/);
 });
 
-test("an obsolete child never gets the strict sentence, even with no release", async () => {
-  // The obsolete child also has no release, so it gives both codes for one child item.
+test("an obsolete child gets the strict sentence only when it has no production release", async () => {
+  // An obsolete child with no release gives both codes for one child item.
   const both = { ...unreleased, child_item_id: "item-c", part_number: "CH-3" };
-  const h = dialogHarness("strict", [obsolete, both]);
-  await h.ctx.releaseItem();
-  assert.doesNotMatch(h.modals[0].extra, /refuses a production release/);
-  assert.match(h.modals[0].extra, /CH-3 is obsolete/);
+  const noRelease = dialogHarness("strict", [obsolete, both]);
+  await noRelease.ctx.releaseItem();
+  assert.match(noRelease.modals[0].extra, new RegExp(STRICT_SENTENCE));
+  assert.match(noRelease.modals[0].extra, /CH-3 is obsolete/);
+  assert.match(noRelease.modals[0].extra, /CH-3 has no release/);
+  // An obsolete child with a production release gives only child_obsolete.
+  const released = dialogHarness("strict", [obsolete]);
+  await released.ctx.releaseItem();
+  assert.doesNotMatch(released.modals[0].extra, /refuses a production release/);
+  assert.match(released.modals[0].extra, /CH-3 is obsolete/);
+  // A warn organization lists both codes and gives no strict sentence.
+  const warn = dialogHarness("warn", [obsolete, both]);
+  await warn.ctx.releaseItem();
+  assert.doesNotMatch(warn.modals[0].extra, /refuses a production release/);
+  assert.match(warn.modals[0].extra, /CH-3 is obsolete/);
+  assert.match(warn.modals[0].extra, /CH-3 has no release/);
 });

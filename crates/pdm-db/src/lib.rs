@@ -13219,12 +13219,13 @@ pub async fn release_bom_below(
 
 /// The reason a strict organization refuses a production release, or None when no line refuses.
 /// A `model` or `assembly` line refuses when it is a name the PDM does not hold, when its child
-/// has no release, or when its child has only a preliminary release. Drawing lines and obsolete
-/// children never refuse. The message lists the refusing lines in order.
+/// has no release, or when its child has only a preliminary release. An obsolete child refuses
+/// in the same way, by its release. A drawing line never refuses. The message lists the
+/// refusing lines in order.
 pub fn bom_release_refusal(lines: &[pdm_core::BomLine]) -> Option<String> {
     let mut parts = Vec::new();
     for line in lines {
-        if (line.kind != "model" && line.kind != "assembly") || line.obsolete {
+        if line.kind != "model" && line.kind != "assembly" {
             continue;
         }
         if let Some(name) = &line.name {
@@ -13345,13 +13346,25 @@ mod bom_release_refusal_tests {
     }
 
     #[test]
-    fn an_obsolete_child_never_refuses() {
+    fn an_obsolete_child_refuses_only_without_a_production_release() {
         let mut line = resolved("model", "CH-4", None);
         line.obsolete = true;
-        assert_eq!(bom_release_refusal(&[line]), None);
-        let mut released = resolved("assembly", "CH-5", Some("preliminary"));
+        assert_eq!(
+            bom_release_refusal(&[line]).as_deref(),
+            Some("1 part(s) of this version are not released: CH-4 v1 (no release)")
+        );
+        let mut preliminary = resolved("assembly", "CH-4", Some("preliminary"));
+        preliminary.obsolete = true;
+        assert_eq!(
+            bom_release_refusal(&[preliminary]).as_deref(),
+            Some("1 part(s) of this version are not released: CH-4 v1 (preliminary)")
+        );
+        let mut released = resolved("model", "CH-5", Some("production"));
         released.obsolete = true;
         assert_eq!(bom_release_refusal(&[released]), None);
+        let mut drawing = resolved("drawing", "DW-2", None);
+        drawing.obsolete = true;
+        assert_eq!(bom_release_refusal(&[drawing]), None);
     }
 
     #[test]

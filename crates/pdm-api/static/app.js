@@ -12967,9 +12967,7 @@ async function releaseItemNow(){
   const bomList = bomDoc && Array.isArray(bomDoc.warnings) ? bomDoc.warnings : [];
   const bomTexts = { unresolved_reference: "is not in the PDM", child_obsolete: "is obsolete",
     child_unreleased: "has no release", child_preliminary: "has only a preliminary release" };
-  const obs = bomList.filter(w => w.code === "child_obsolete").map(w => w.child_item_id);
-  const bomStrict = bomList.some(w => w.code === "unresolved_reference" ||
-    (w.code.startsWith("child_") && w.code !== "child_obsolete" && !obs.includes(w.child_item_id))) &&
+  const bomStrict = bomList.some(w => ["unresolved_reference", "child_unreleased", "child_preliminary"].includes(w.code)) &&
     (await api("GET", "/settings/release-bom").catch(() => ({}))).release_bom_check === "strict";
   const bomStrictNote = bomStrict ? "<div id='bom-strict-note'>This organization refuses a production release while a part has no production release or is not in the PDM.</div>" : "";
   const bomWarn = !bomList.length ? "" : "<div class='modal-note' style='margin-bottom:10px;color:var(--warn)'>" +
