@@ -116,7 +116,9 @@ A part's documents come in two kinds, and a release pins their exact versions.
   `version_id` → `file_versions`, plus `role`, `shared`, `filename`, `seq`, `sha256`). The version
   id is a deferred foreign key, so an item whose version a release pinned cannot be hard-deleted
   alone (409 `version_in_use`, like `version_references`, or `release_pdf_in_use` when the release
-  has a PDF made from it); a later version of a document never touches an earlier release. Rows live exactly as long as their revision.
+  has a PDF made from it). A project delete answers 409 `project_version_in_use` when the project
+  holds the document and the released part is outside it. A later version of a document never touches
+  an earlier release. Rows live exactly as long as their revision.
 - **approval_requests.release_documents** (`0061_part_documents.sql`) — the documents a release
   request would pin, captured when the request is made (the same shape a pin row carries).
   Approving the request pins exactly what the approver saw; a document added, removed or checked in
@@ -136,8 +138,10 @@ one row for each reference of the released version (`child_item_id`, `child_vers
 `kind`, `occurrences`, `part_number`, `description`) and one row for each name that the PDM does not
 hold (`name`, `kind`, `occurrences`). A row also freezes the child's release at that moment
 (`child_revision_id`, `child_revision_label`, `child_revision_kind`). The child version id is a
-deferred foreign key, so a pinned version cannot be hard-deleted alone (409 `version_in_use`). Rows
-live exactly as long as their revision. A later release of a child does not change them.
+deferred foreign key, so a pinned version cannot be hard-deleted alone (409 `version_in_use`). A
+project delete answers 409 `project_version_in_use` when the project holds the child and the released
+item is outside it. Rows live exactly as long as their revision. A later release of a child does not
+change them.
 **file_revisions.bom_recorded_at** and **file_revisions.bom_source** say when the release wrote its
 BOM and how (`release`). NULL means no BOM was recorded. Warnings, the newer release, `has_children`
 and `obsolete` are computed when a route reads them, not stored. `GET /versions/{id}/bom` computes the

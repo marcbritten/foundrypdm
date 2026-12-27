@@ -10,6 +10,10 @@ Foundry PDM server. Dates are UTC.
   answer 409 with reason `release_pdf_in_use` when another item's release has a PDF made from a drawing
   that the delete would remove. Before, the delete removed that PDF with the drawing. The message names
   the item or project and the releases, and says to archive it instead.
+- **A project delete says which items of other projects use its items.** `DELETE /projects/{id}` answers
+  409 with reason `project_version_in_use` when an item outside the project uses a version of an item in
+  it, or has a release that pins one. Before, it answered 500 with the database error. The message names
+  the outside items and the parts they use, and says to archive the project or delete those items first.
 - **The Dutchman repository can be changed again in images built from `docker/Dockerfile.dev`.**
   The dev image baked `PDM_DUTCHMAN_REPO=ocpistol-bec/dutchman` (an old fork stuck at v0.4.0)
   into its environment, and a set `PDM_DUTCHMAN_REPO` locks Settings › System › Dutchman

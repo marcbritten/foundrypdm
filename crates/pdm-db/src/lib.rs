@@ -2899,6 +2899,9 @@ pub async fn unarchive_project(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<
 /// Hard-delete a project. Child folders/items cascade via the foreign keys. It refuses
 /// (`release_pdf_in_use`) when a release of an item outside the project has a PDF made from a
 /// drawing of the project or of a document in it. A release of an item in the project goes with it.
+/// It refuses (`project_version_in_use`) when an item outside the project uses a version of an item
+/// in it, through a version reference, a BOM line or a release document. The release PDF check runs
+/// first. An item in the project that uses another item in it goes with it.
 pub async fn delete_project(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Project, PdmError> {
     let project = get_project(pool, id, org_id)
         .await?
@@ -2923,6 +2926,7 @@ pub async fn delete_project(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Pro
     .await
     .map_err(PdmError::Db)?;
     refuse_release_pdf_loss(&mut tx, &gone, HardDelete::Project(&project.name)).await?;
+    refuse_versions_used_outside(&mut tx, &gone, &project.name).await?;
     let res = sqlx::query("DELETE FROM projects WHERE id = $1 AND org_id = $2")
         .bind(id)
         .bind(org_id)
@@ -4907,6 +4911,101 @@ fn release_pdf_message(what: &HardDelete<'_>, releases: &[(String, String)]) -> 
     )
 }
 
+/// Refuse a project delete that an item outside the project blocks. An item that stays uses a
+/// version of an item in `gone`: through a version reference, a BOM line or a release document.
+/// `gone` is every item that the delete removes. The caller has locked their versions (through
+/// `refuse_release_pdf_loss`), so a reference that is stored at the same moment is seen here, or
+/// its own commit fails. The deferred foreign keys then have nothing left to refuse. A document is
+/// named by the part that owns it, because the item lists hide documents. The query gives one row
+/// for each outside item, with the first part it uses by part number.
+async fn refuse_versions_used_outside(
+    conn: &mut sqlx::PgConnection,
+    gone: &[Uuid],
+    project_name: &str,
+) -> Result<(), PdmError> {
+    let rows: Vec<(String, Uuid, String)> = sqlx::query_as(
+        "WITH gone_versions AS (
+            SELECT v.id AS version_id, f.item_id
+              FROM file_versions v JOIN files f ON f.id = v.file_id
+             WHERE f.item_id = ANY($1)
+         ),
+         uses AS (
+            SELECT f.item_id AS user_item, g.item_id AS used_item
+              FROM version_references r
+              JOIN gone_versions g ON g.version_id = r.to_version_id
+              JOIN file_versions v ON v.id = r.from_version_id
+              JOIN files f ON f.id = v.file_id
+            UNION
+            SELECT rv.item_id, g.item_id
+              FROM release_bom_lines b
+              JOIN gone_versions g ON g.version_id = b.child_version_id
+              JOIN file_revisions rv ON rv.id = b.revision_id
+            UNION
+            SELECT rv.item_id, g.item_id
+              FROM release_documents d
+              JOIN gone_versions g ON g.version_id = d.version_id
+              JOIN file_revisions rv ON rv.id = d.revision_id
+         ),
+         outside AS (
+            SELECT COALESCE(ui.document_of, ui.id) AS owner_id,
+                   COALESCE(ud.document_of, ud.id) AS used_id
+              FROM uses u
+              JOIN items ui ON ui.id = u.user_item
+              JOIN items ud ON ud.id = u.used_item
+             WHERE u.user_item <> ALL($1)
+         )
+         SELECT owner_number, owner_id, used_number FROM (
+            SELECT DISTINCT ON (o.owner_id) ow.part_number AS owner_number, o.owner_id,
+                   uo.part_number AS used_number
+              FROM outside o
+              JOIN items ow ON ow.id = o.owner_id
+              JOIN items uo ON uo.id = o.used_id
+             ORDER BY o.owner_id, uo.part_number, uo.id
+         ) first_used
+         ORDER BY owner_number, owner_id",
+    )
+    .bind(gone)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(PdmError::Db)?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let uses: Vec<(String, String)> = rows
+        .into_iter()
+        .map(|(owner_number, _, used_number)| (owner_number, used_number))
+        .collect();
+    Err(PdmError::conflict_because(
+        "project_version_in_use",
+        project_version_message(project_name, &uses),
+    ))
+}
+
+/// The text of a refused project delete. Each pair is an outside item and the part it uses. It
+/// names at most two pairs and the number of the others. As in `release_pdf_message`, each name is
+/// cut and the whole text stays within 280 characters.
+fn project_version_message(project_name: &str, uses: &[(String, String)]) -> String {
+    const NAME_CHARS: usize = 24;
+    const PART_CHARS: usize = 20;
+    const NAMED: usize = 2;
+    let name = cut_text(project_name, NAME_CHARS);
+    let mut list = uses
+        .iter()
+        .take(NAMED)
+        .map(|(outside, used)| {
+            format!("{} uses {}", cut_text(outside, PART_CHARS), cut_text(used, PART_CHARS))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if uses.len() > NAMED {
+        list.push_str(&format!(" and {} more", uses.len() - NAMED));
+    }
+    format!(
+        "items outside {name} use its items in a version or a release: {list}. \
+         Archive {name} instead to hide it, or delete the outside items first."
+    )
+}
+
 /// `text` as it is when it has `max_chars` characters or fewer. A longer text keeps its first
 /// `max_chars - 1` characters and ends with `…`. The cut counts characters, not bytes.
 fn cut_text(text: &str, max_chars: usize) -> String {
@@ -4934,6 +5033,71 @@ fn is_version_reference_violation(err: &sqlx::Error) -> bool {
 fn is_release_document_violation(err: &sqlx::Error) -> bool {
     err.as_database_error().and_then(|db| db.constraint())
         == Some("release_documents_version_id_fkey")
+}
+
+#[cfg(test)]
+mod project_version_message_tests {
+    use super::*;
+
+    fn outside(item: &str, used: &str) -> (String, String) {
+        (item.to_string(), used.to_string())
+    }
+
+    #[test]
+    fn one_use_gives_the_exact_text() {
+        let text = project_version_message("Jigs", &[outside("BE-7", "BE-1")]);
+        assert_eq!(
+            text,
+            "items outside Jigs use its items in a version or a release: BE-7 uses BE-1. Archive Jigs instead to hide it, or delete the outside items first."
+        );
+    }
+
+    #[test]
+    fn two_uses_are_both_named() {
+        let text = project_version_message(
+            "Jigs",
+            &[outside("BE-7", "BE-1"), outside("BE-8", "BE-2")],
+        );
+        assert_eq!(
+            text,
+            "items outside Jigs use its items in a version or a release: BE-7 uses BE-1, BE-8 uses BE-2. Archive Jigs instead to hide it, or delete the outside items first."
+        );
+    }
+
+    #[test]
+    fn more_than_two_uses_name_the_rest_by_count() {
+        let uses = [
+            outside("BE-7", "BE-1"),
+            outside("BE-8", "BE-1"),
+            outside("BE-9", "BE-1"),
+            outside("BE-10", "BE-1"),
+            outside("BE-11", "BE-1"),
+        ];
+        let text = project_version_message("Jigs", &uses);
+        assert_eq!(
+            text,
+            "items outside Jigs use its items in a version or a release: BE-7 uses BE-1, BE-8 uses BE-1 and 3 more. Archive Jigs instead to hide it, or delete the outside items first."
+        );
+    }
+
+    #[test]
+    fn worst_case_stays_within_280_characters() {
+        // Long names with characters outside ASCII, and a count of five digits.
+        let long = "Ä".repeat(80);
+        let uses: Vec<(String, String)> = (0..12346)
+            .map(|i| (format!("{long}{i}"), long.clone()))
+            .collect();
+        let text = project_version_message(&long, &uses);
+        assert!(text.chars().count() <= 280, "{} characters", text.chars().count());
+        let cut_name = format!("{}…", "Ä".repeat(23));
+        assert!(
+            text.ends_with(&format!(
+                "Archive {cut_name} instead to hide it, or delete the outside items first."
+            )),
+            "{text}"
+        );
+        assert!(text.contains(" and 12344 more. "), "{text}");
+    }
 }
 
 #[cfg(test)]
@@ -22946,6 +23110,204 @@ mod release_drawing_db_tests {
 
         let message = refusal_message(delete_item(&pool, org.id, used).await, "version_in_use")?;
         assert!(message.contains("used by another item"), "{message}");
+        assert!(item_exists(&pool, used).await?);
+        assert!(item_exists(&pool, user_item).await?);
+        Ok(())
+    }
+
+    /// Part RP-A in project P1 uses the version of RP-B in project P2. The delete of P2 refuses and
+    /// names the pair. Then both projects go, in that order.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn delete_project_refuses_when_an_item_outside_uses_a_version()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = test_pool().await?;
+        let stamp = Uuid::new_v4();
+        let (org, user) = test_org(&pool, stamp).await?;
+        let project1 = test_project(&pool, org.id, "P1").await?;
+        let project2 = test_project(&pool, org.id, "P2").await?;
+        let (user_item, user_version) = test_item(&pool, org.id, project1, user, "RP-A").await?;
+        let (used, used_version) = test_item(&pool, org.id, project2, user, "RP-B").await?;
+        let (used2, used2_version) = test_item(&pool, org.id, project2, user, "RP-B2").await?;
+        for to_version in [used_version, used2_version] {
+            sqlx::query(
+                "INSERT INTO version_references (from_version_id, to_version_id) VALUES ($1, $2)",
+            )
+            .bind(user_version)
+            .bind(to_version)
+            .execute(&pool)
+            .await?;
+        }
+
+        // RP-A is one outside item, so the message names it once, with the first part it uses. The
+        // full stop tells RP-B from RP-B2.
+        let message =
+            refusal_message(delete_project(&pool, org.id, project2).await, "project_version_in_use")?;
+        assert!(message.contains("items outside P2 "), "{message}");
+        assert!(message.contains(": RP-A uses RP-B. "), "{message}");
+        assert!(item_exists(&pool, used).await?);
+        assert!(item_exists(&pool, used2).await?);
+
+        delete_project(&pool, org.id, project1).await?;
+        assert!(!item_exists(&pool, user_item).await?);
+        delete_project(&pool, org.id, project2).await?;
+        assert!(!item_exists(&pool, used).await?);
+        assert!(!item_exists(&pool, used2).await?);
+        Ok(())
+    }
+
+    /// A release of RP-A in project P1 pins the version of RP-B in project P2, through a BOM line
+    /// (case bom) or a release document (case document). Each case has an organization of its own.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn delete_project_refuses_a_version_that_an_outside_release_pins()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = test_pool().await?;
+        for case in ["bom", "document"] {
+            let stamp = Uuid::new_v4();
+            let (org, user) = test_org(&pool, stamp).await?;
+            let project1 = test_project(&pool, org.id, "P1").await?;
+            let project2 = test_project(&pool, org.id, "P2").await?;
+            let (part, part_version) = test_item(&pool, org.id, project1, user, "RP-A").await?;
+            let release = test_revision(&pool, part, part_version, "A").await?;
+            let (used, used_version) = test_item(&pool, org.id, project2, user, "RP-B").await?;
+            if case == "bom" {
+                sqlx::query(
+                    "INSERT INTO release_bom_lines
+                       (org_id, revision_id, child_item_id, child_version_id, child_seq, kind, occurrences)
+                     VALUES ($1, $2, $3, $4, 1, 'model', 1)",
+                )
+                .bind(org.id)
+                .bind(release)
+                .bind(used)
+                .bind(used_version)
+                .execute(&pool)
+                .await?;
+            } else {
+                sqlx::query(
+                    "INSERT INTO release_documents
+                       (org_id, revision_id, item_id, document_id, version_id, seq)
+                     VALUES ($1, $2, $3, $4, $5, 1)",
+                )
+                .bind(org.id)
+                .bind(release)
+                .bind(part)
+                .bind(used)
+                .bind(used_version)
+                .execute(&pool)
+                .await?;
+            }
+
+            let message =
+                refusal_message(delete_project(&pool, org.id, project2).await, "project_version_in_use")?;
+            assert!(message.contains("RP-A uses RP-B"), "{case}: {message}");
+            assert!(item_exists(&pool, used).await?, "{case}");
+        }
+        Ok(())
+    }
+
+    /// Part RP-A in a project uses the version of RP-B in the same project. The project goes with
+    /// both of them. Only RP-A uses RP-B here.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn delete_project_takes_an_item_and_its_user_together()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = test_pool().await?;
+        let stamp = Uuid::new_v4();
+        let (org, user) = test_org(&pool, stamp).await?;
+        let project = test_project(&pool, org.id, "P").await?;
+        let (item_a, version_a) = test_item(&pool, org.id, project, user, "RP-A").await?;
+        let (item_b, version_b) = test_item(&pool, org.id, project, user, "RP-B").await?;
+        sqlx::query(
+            "INSERT INTO version_references (from_version_id, to_version_id) VALUES ($1, $2)",
+        )
+        .bind(version_a)
+        .bind(version_b)
+        .execute(&pool)
+        .await?;
+
+        delete_project(&pool, org.id, project).await?;
+        assert!(!item_exists(&pool, item_a).await?);
+        assert!(!item_exists(&pool, item_b).await?);
+        Ok(())
+    }
+
+    /// Part RP-A in P1 owns the document RP-DOC-A, and part RP-B in P2 owns RP-DOC-B. RP-DOC-A uses
+    /// the version of RP-DOC-B. The refusal names the two parts, not the documents.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn delete_project_names_the_parts_that_own_the_documents()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = test_pool().await?;
+        let stamp = Uuid::new_v4();
+        let (org, user) = test_org(&pool, stamp).await?;
+        let project1 = test_project(&pool, org.id, "P1").await?;
+        let project2 = test_project(&pool, org.id, "P2").await?;
+        let mut documents = Vec::new();
+        for (project, part_number, document_number) in
+            [(project1, "RP-A", "RP-DOC-A"), (project2, "RP-B", "RP-DOC-B")]
+        {
+            let (part, _) = test_item(&pool, org.id, project, user, part_number).await?;
+            let (document, version) =
+                test_item(&pool, org.id, project, user, document_number).await?;
+            sqlx::query("UPDATE items SET document_of = $1 WHERE id = $2")
+                .bind(part)
+                .bind(document)
+                .execute(&pool)
+                .await?;
+            documents.push((document, version));
+        }
+        let [(_, user_version), (used, used_version)] = documents[..] else {
+            return Err("two documents".into());
+        };
+        sqlx::query(
+            "INSERT INTO version_references (from_version_id, to_version_id) VALUES ($1, $2)",
+        )
+        .bind(user_version)
+        .bind(used_version)
+        .execute(&pool)
+        .await?;
+
+        let message =
+            refusal_message(delete_project(&pool, org.id, project2).await, "project_version_in_use")?;
+        assert!(message.contains(": RP-A uses RP-B. "), "{message}");
+        assert!(item_exists(&pool, used).await?);
+        Ok(())
+    }
+
+    /// A check-in commits a reference to the version of RP-B while the delete of P2 runs. The check
+    /// of the deferred foreign key locks the version at that commit. `SET CONSTRAINTS` runs the same
+    /// check early, so that the test can hold the commit open. The delete waits, then refuses.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn delete_project_waits_for_a_reference_being_committed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = test_pool().await?;
+        let stamp = Uuid::new_v4();
+        let (org, user) = test_org(&pool, stamp).await?;
+        let project1 = test_project(&pool, org.id, "P1").await?;
+        let project2 = test_project(&pool, org.id, "P2").await?;
+        let (user_item, user_version) = test_item(&pool, org.id, project1, user, "RP-A").await?;
+        let (used, used_version) = test_item(&pool, org.id, project2, user, "RP-B").await?;
+
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO version_references (from_version_id, to_version_id) VALUES ($1, $2)",
+        )
+        .bind(user_version)
+        .bind(used_version)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("SET CONSTRAINTS ALL IMMEDIATE").execute(&mut *tx).await?;
+        let task_pool = pool.clone();
+        let org_id = org.id;
+        let task = tokio::spawn(async move { delete_project(&task_pool, org_id, project2).await });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!task.is_finished(), "the delete did not wait for the open transaction");
+        tx.commit().await?;
+
+        let message = refusal_message(task.await?, "project_version_in_use")?;
+        assert!(message.contains("RP-A uses RP-B"), "{message}");
         assert!(item_exists(&pool, used).await?);
         assert!(item_exists(&pool, user_item).await?);
         Ok(())
