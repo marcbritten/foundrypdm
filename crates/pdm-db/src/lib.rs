@@ -2896,20 +2896,43 @@ pub async fn unarchive_project(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<
         .ok_or_else(|| PdmError::NotFound(format!("project {id}")))
 }
 
-/// Hard-delete a project. Child folders/items cascade via the foreign keys.
+/// Hard-delete a project. Child folders/items cascade via the foreign keys. It refuses
+/// (`release_pdf_in_use`) when a release of an item outside the project has a PDF made from a
+/// drawing of the project or of a document in it. A release of an item in the project goes with it.
 pub async fn delete_project(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Project, PdmError> {
     let project = get_project(pool, id, org_id)
         .await?
         .ok_or_else(|| PdmError::NotFound(format!("project {id}")))?;
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    // The locks go in the order of the delete itself: the project, its items (a part before its
+    // documents), their files and versions.
+    sqlx::query("SELECT id FROM projects WHERE id = $1 AND org_id = $2 FOR UPDATE")
+        .bind(id)
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    let gone: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT i.id FROM items i LEFT JOIN items p ON p.id = i.document_of
+          WHERE i.org_id = $1 AND (i.project_id = $2 OR p.project_id = $2)
+          ORDER BY i.document_of IS NOT NULL, i.id FOR UPDATE OF i",
+    )
+    .bind(org_id)
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    refuse_release_pdf_loss(&mut tx, &gone, HardDelete::Project(&project.name)).await?;
     let res = sqlx::query("DELETE FROM projects WHERE id = $1 AND org_id = $2")
         .bind(id)
         .bind(org_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(PdmError::Db)?;
     if res.rows_affected() == 0 {
         return Err(PdmError::NotFound(format!("project {id}")));
     }
+    tx.commit().await.map_err(PdmError::Db)?;
     Ok(project)
 }
 
@@ -4713,6 +4736,9 @@ pub async fn unarchive_item(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Ite
 /// Hard-delete an item. Child files/versions/locks/etc. cascade via the foreign
 /// keys. Refuses (Conflict) when the item still holds a live checkout lock, and when one of
 /// the documents it owns does: the cascade would delete that document's checkout with it.
+/// It also refuses (`release_pdf_in_use`) when a release of another item has a PDF made from
+/// a drawing version of this item or of a document it owns. The item's own releases and their
+/// PDFs go with it.
 pub async fn delete_item(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Item, PdmError> {
     let locked: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM file_locks WHERE item_id = $1 AND lease_expires_at > now())",
@@ -4745,31 +4771,151 @@ pub async fn delete_item(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Item, 
     let item = get_item(pool, id, org_id)
         .await?
         .ok_or_else(|| PdmError::NotFound(format!("item {id}")))?;
-    let res = match sqlx::query("DELETE FROM items WHERE id = $1 AND org_id = $2")
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    // The item's row is locked before its files and versions, as a release of the item does.
+    let gone: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM items WHERE org_id = $1 AND (id = $2 OR document_of = $2)
+          ORDER BY id <> $2, id FOR UPDATE",
+    )
+    .bind(org_id)
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    let what = if gone.len() > 1 {
+        HardDelete::ItemWithDocuments(&item.part_number)
+    } else {
+        HardDelete::Item(&item.part_number)
+    };
+    refuse_release_pdf_loss(&mut tx, &gone, what).await?;
+    let res = sqlx::query("DELETE FROM items WHERE id = $1 AND org_id = $2")
         .bind(id)
         .bind(org_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
-    {
-        Ok(res) => res,
-        Err(e) if is_version_reference_violation(&e) => {
-            return Err(PdmError::conflict_because(
-                "version_in_use",
-                "a version of this item is used by another item: delete that item first",
-            ));
-        }
-        Err(e) if is_release_document_violation(&e) => {
-            return Err(PdmError::conflict_because(
-                "version_in_use",
-                "a version of this item is pinned by a release; the release keeps it",
-            ));
-        }
-        Err(e) => return Err(PdmError::Db(e)),
-    };
+        .map_err(delete_item_error)?;
     if res.rows_affected() == 0 {
         return Err(PdmError::NotFound(format!("item {id}")));
     }
+    tx.commit().await.map_err(delete_item_error)?;
     Ok(item)
+}
+
+/// The error of a hard delete of an item. The version checks are deferred, so the refusal can
+/// come from the `DELETE` or from the commit of its transaction.
+fn delete_item_error(e: sqlx::Error) -> PdmError {
+    if is_version_reference_violation(&e) {
+        PdmError::conflict_because(
+            "version_in_use",
+            "a version of this item is used by another item: delete that item first",
+        )
+    } else if is_release_document_violation(&e) {
+        PdmError::conflict_because(
+            "version_in_use",
+            "a version of this item is pinned by a release; the release keeps it",
+        )
+    } else {
+        PdmError::Db(e)
+    }
+}
+
+/// What a hard delete removes, by its part number or its project name.
+enum HardDelete<'a> {
+    Item(&'a str),
+    ItemWithDocuments(&'a str),
+    Project(&'a str),
+}
+
+/// Refuse a hard delete that would take a release PDF from an item that stays. A release PDF
+/// belongs to the released item, but it goes with the drawing version it was made from, and the
+/// drawing can be another item. `gone` is every item that the delete removes, and the caller has
+/// locked them. The files and then the versions are locked first, in the order of the delete and of
+/// a new version. So a PDF that is stored at the same moment is seen here, or is refused itself.
+async fn refuse_release_pdf_loss(
+    conn: &mut sqlx::PgConnection,
+    gone: &[Uuid],
+    what: HardDelete<'_>,
+) -> Result<(), PdmError> {
+    sqlx::query("SELECT id FROM files WHERE item_id = ANY($1) ORDER BY id FOR UPDATE")
+        .bind(gone)
+        .execute(&mut *conn)
+        .await
+        .map_err(PdmError::Db)?;
+    sqlx::query(
+        "SELECT v.id FROM file_versions v JOIN files f ON f.id = v.file_id
+          WHERE f.item_id = ANY($1) ORDER BY v.id FOR UPDATE OF v",
+    )
+    .bind(gone)
+    .execute(&mut *conn)
+    .await
+    .map_err(PdmError::Db)?;
+    let rows: Vec<(String, String, Uuid)> = sqlx::query_as(
+        "SELECT DISTINCT ri.part_number, r.label, r.id
+           FROM files f
+           JOIN file_versions v ON v.file_id = f.id
+           JOIN item_outputs o ON o.source_version_id = v.id
+           JOIN file_revisions r ON r.id = o.revision_id
+           JOIN items ri ON ri.id = r.item_id
+          WHERE f.item_id = ANY($1) AND r.item_id <> ALL($1)
+          ORDER BY ri.part_number, r.label, r.id",
+    )
+    .bind(gone)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(PdmError::Db)?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let releases: Vec<(String, String)> = rows
+        .into_iter()
+        .map(|(part_number, label, _)| (part_number, label))
+        .collect();
+    Err(PdmError::conflict_because(
+        "release_pdf_in_use",
+        release_pdf_message(&what, &releases),
+    ))
+}
+
+/// The text of a refused hard delete. It names at most two releases and the number of the
+/// others. The portal replaces a server text over 300 characters with a general one, so each name
+/// is cut and the whole text stays within 280 characters.
+fn release_pdf_message(what: &HardDelete<'_>, releases: &[(String, String)]) -> String {
+    const NAME_CHARS: usize = 27;
+    const PART_CHARS: usize = 30;
+    const LABEL_CHARS: usize = 12;
+    const NAMED: usize = 2;
+    let mut list = releases
+        .iter()
+        .take(NAMED)
+        .map(|(part_number, label)| {
+            format!("{} release {}", cut_text(part_number, PART_CHARS), cut_text(label, LABEL_CHARS))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if releases.len() > NAMED {
+        list.push_str(&format!(" and {} more", releases.len() - NAMED));
+    }
+    let (name, before, after) = match what {
+        HardDelete::Item(name) => (name, "", ""),
+        HardDelete::ItemWithDocuments(name) => (name, "", " or its documents"),
+        HardDelete::Project(name) => (name, "drawings of ", ""),
+    };
+    let name = cut_text(name, NAME_CHARS);
+    format!(
+        "other items have release PDFs made from {before}{name}{after}: {list}. \
+         Archive {name} instead to hide it and keep the PDFs."
+    )
+}
+
+/// `text` as it is when it has `max_chars` characters or fewer. A longer text keeps its first
+/// `max_chars - 1` characters and ends with `…`. The cut counts characters, not bytes.
+fn cut_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
 }
 
 /// Is `err` the refusal to delete a version that another version uses? The check is deferred, so
@@ -4788,6 +4934,97 @@ fn is_version_reference_violation(err: &sqlx::Error) -> bool {
 fn is_release_document_violation(err: &sqlx::Error) -> bool {
     err.as_database_error().and_then(|db| db.constraint())
         == Some("release_documents_version_id_fkey")
+}
+
+#[cfg(test)]
+mod release_pdf_message_tests {
+    use super::*;
+
+    fn release(part: &str, label: &str) -> (String, String) {
+        (part.to_string(), label.to_string())
+    }
+
+    #[test]
+    fn one_release_gives_the_exact_text() {
+        let text = release_pdf_message(&HardDelete::Item("BE-1"), &[release("BE-7", "A")]);
+        assert_eq!(
+            text,
+            "other items have release PDFs made from BE-1: BE-7 release A. Archive BE-1 instead to hide it and keep the PDFs."
+        );
+    }
+
+    #[test]
+    fn two_releases_are_both_named() {
+        let text = release_pdf_message(
+            &HardDelete::Item("BE-1"),
+            &[release("BE-7", "A"), release("BE-8", "B")],
+        );
+        assert_eq!(
+            text,
+            "other items have release PDFs made from BE-1: BE-7 release A, BE-8 release B. Archive BE-1 instead to hide it and keep the PDFs."
+        );
+    }
+
+    #[test]
+    fn more_than_two_releases_name_the_rest_by_count() {
+        let releases = [
+            release("BE-7", "A"),
+            release("BE-8", "A"),
+            release("BE-9", "A"),
+            release("BE-10", "A"),
+            release("BE-11", "A"),
+        ];
+        let text = release_pdf_message(&HardDelete::Item("BE-1"), &releases);
+        assert_eq!(
+            text,
+            "other items have release PDFs made from BE-1: BE-7 release A, BE-8 release A and 3 more. Archive BE-1 instead to hide it and keep the PDFs."
+        );
+    }
+
+    #[test]
+    fn worst_case_stays_within_280_characters() {
+        // Long names with characters outside ASCII, and a count of five digits.
+        let long = "Ä".repeat(80);
+        let releases: Vec<(String, String)> = (0..12346)
+            .map(|i| (format!("{long}{i}"), long.clone()))
+            .collect();
+        for what in [
+            HardDelete::Item(&long),
+            HardDelete::ItemWithDocuments(&long),
+            HardDelete::Project(&long),
+        ] {
+            let text = release_pdf_message(&what, &releases);
+            assert!(text.chars().count() <= 280, "{} characters", text.chars().count());
+            assert!(text.contains(" and 12344 more. Archive "));
+            assert!(text.contains('…'));
+        }
+    }
+
+    #[test]
+    fn a_long_part_number_keeps_the_release_label() {
+        let part = "Long part number from an import of a part name";
+        let text = release_pdf_message(&HardDelete::Item("BE-1"), &[release(part, "A"), release(part, "B")]);
+        assert!(
+            text.contains("Long part number from an impo… release A, Long part number from an impo… release B."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_text_names_the_documents_and_the_project() {
+        let releases = [release("BE-7", "A")];
+        let text = release_pdf_message(&HardDelete::ItemWithDocuments("BE-1"), &releases);
+        assert!(text.contains("made from BE-1 or its documents: BE-7 release A. Archive BE-1 "), "{text}");
+        let text = release_pdf_message(&HardDelete::Project("Jigs"), &releases);
+        assert!(text.contains("made from drawings of Jigs: BE-7 release A. Archive Jigs "), "{text}");
+    }
+
+    #[test]
+    fn cut_text_counts_characters_and_ends_with_an_ellipsis() {
+        assert_eq!(cut_text("abcde", 5), "abcde");
+        assert_eq!(cut_text("abcdef", 5), "abcd…");
+        assert_eq!(cut_text("ééééé", 3), "éé…");
+    }
 }
 
 // ── Lifecycle state machine ──────────────────────────────────────────────
@@ -22241,19 +22478,23 @@ mod release_drawing_db_tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
 
-    #[tokio::test]
-    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
-    async fn a_second_release_drawing_for_the_same_version_is_not_stored()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn test_pool() -> Result<PgPool, Box<dyn std::error::Error>> {
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
             .await?;
         migrate(&pool).await?;
-        let stamp = Uuid::new_v4();
-        let org = create_org(&pool, &format!("release-pdf-{stamp}")).await?;
+        Ok(pool)
+    }
+
+    /// An organization with one editor. Returns the organization and the editor's id.
+    async fn test_org(
+        pool: &PgPool,
+        stamp: Uuid,
+    ) -> Result<(Organization, Uuid), Box<dyn std::error::Error>> {
+        let org = create_org(pool, &format!("release-pdf-{stamp}")).await?;
         let user = create_user(
-            &pool,
+            pool,
             org.id,
             &format!("rp-{stamp}@test.invalid"),
             "RP",
@@ -22261,32 +22502,42 @@ mod release_drawing_db_tests {
             None,
         )
         .await?;
-        let project = create_project(&pool, org.id, "P", "").await?;
-        let item = create_item(
-            &pool,
-            org.id,
-            project.id,
-            None,
-            &format!("RP-{stamp}"),
-            "",
-            "BE",
-            None,
-        )
-        .await?;
+        Ok((org, user.id))
+    }
+
+    async fn test_project(
+        pool: &PgPool,
+        org_id: Uuid,
+        name: &str,
+    ) -> Result<Uuid, Box<dyn std::error::Error>> {
+        Ok(create_project(pool, org_id, name, "").await?.id)
+    }
+
+    /// An item with one file that has one version. Returns the item and the version.
+    async fn test_item(
+        pool: &PgPool,
+        org_id: Uuid,
+        project_id: Uuid,
+        user_id: Uuid,
+        part_number: &str,
+    ) -> Result<(Uuid, Uuid), Box<dyn std::error::Error>> {
+        let item = create_item(pool, org_id, project_id, None, part_number, "", "BE", None).await?;
         let blob: Uuid = sqlx::query_scalar(
             "INSERT INTO file_blobs (org_id, sha256, size_bytes, storage_key)
              VALUES ($1, $2, 1, $3) RETURNING id",
         )
-        .bind(org.id)
-        .bind(format!("{stamp:x}"))
-        .bind(format!("test/{stamp}"))
-        .fetch_one(&pool)
+        .bind(org_id)
+        .bind(format!("{:x}", Uuid::new_v4()))
+        .bind(format!("test/{}", Uuid::new_v4()))
+        .fetch_one(pool)
         .await?;
+        // The file name becomes the item's path key, which is unique within a project.
         let file: Uuid = sqlx::query_scalar(
-            "INSERT INTO files (item_id, filename) VALUES ($1, 'part.scdwg') RETURNING id",
+            "INSERT INTO files (item_id, filename) VALUES ($1, $2) RETURNING id",
         )
         .bind(item.id)
-        .fetch_one(&pool)
+        .bind(format!("{part_number}.scdwg"))
+        .fetch_one(pool)
         .await?;
         let version: Uuid = sqlx::query_scalar(
             "INSERT INTO file_versions (file_id, seq, blob_id, author_id)
@@ -22294,31 +22545,396 @@ mod release_drawing_db_tests {
         )
         .bind(file)
         .bind(blob)
-        .bind(user.id)
-        .fetch_one(&pool)
+        .bind(user_id)
+        .fetch_one(pool)
         .await?;
-        let revision: Uuid = sqlx::query_scalar(
+        Ok((item.id, version))
+    }
+
+    /// A release of an item, made from one of its versions.
+    async fn test_revision(
+        pool: &PgPool,
+        item_id: Uuid,
+        version_id: Uuid,
+        label: &str,
+    ) -> Result<Uuid, Box<dyn std::error::Error>> {
+        Ok(sqlx::query_scalar(
             "INSERT INTO file_revisions (item_id, label, version_id)
-             VALUES ($1, 'A', $2) RETURNING id",
+             VALUES ($1, $2, $3) RETURNING id",
         )
-        .bind(item.id)
-        .bind(version)
-        .fetch_one(&pool)
-        .await?;
+        .bind(item_id)
+        .bind(label)
+        .bind(version_id)
+        .fetch_one(pool)
+        .await?)
+    }
+
+    /// A release PDF of `revision_id` that was made from `version_id`.
+    async fn test_release_pdf(
+        pool: &PgPool,
+        org_id: Uuid,
+        item_id: Uuid,
+        version_id: Uuid,
+        revision_id: Uuid,
+        drawing: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        create_release_drawing(
+            pool,
+            org_id,
+            item_id,
+            "abc",
+            1,
+            version_id,
+            revision_id,
+            drawing,
+            "test",
+            &serde_json::json!({}),
+        )
+        .await?
+        .ok_or("the release PDF was not stored")?;
+        Ok(())
+    }
+
+    /// The message of a refusal with `reason`. Any other result fails the test.
+    fn refusal_message<T>(
+        result: Result<T, PdmError>,
+        reason: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        match result {
+            Err(PdmError::ConflictBecause { reason: got, message }) if got == reason => Ok(message),
+            Err(other) => Err(format!("expected the {reason} refusal, got: {other}").into()),
+            Ok(_) => Err(format!("expected the {reason} refusal, but the delete worked").into()),
+        }
+    }
+
+    /// How many output rows were made from this version, release PDFs and others.
+    async fn outputs_from(
+        pool: &PgPool,
+        version_id: Uuid,
+    ) -> Result<i64, Box<dyn std::error::Error>> {
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) FROM item_outputs WHERE source_version_id = $1",
+        )
+        .bind(version_id)
+        .fetch_one(pool)
+        .await?)
+    }
+
+    async fn item_exists(pool: &PgPool, item_id: Uuid) -> Result<bool, Box<dyn std::error::Error>> {
+        Ok(
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM items WHERE id = $1)")
+                .bind(item_id)
+                .fetch_one(pool)
+                .await?,
+        )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn a_second_release_drawing_for_the_same_version_is_not_stored()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = test_pool().await?;
+        let stamp = Uuid::new_v4();
+        let (org, user) = test_org(&pool, stamp).await?;
+        let project = test_project(&pool, org.id, "P").await?;
+        let (item, version) =
+            test_item(&pool, org.id, project, user, &format!("RP-{stamp}")).await?;
+        let revision = test_revision(&pool, item, version, "A").await?;
         let inputs = serde_json::json!({});
 
         let first = create_release_drawing(
-            &pool, org.id, item.id, "abc", 1, version, revision, "d1", "test", &inputs,
+            &pool, org.id, item, "abc", 1, version, revision, "d1", "test", &inputs,
         )
         .await?;
         assert!(first.is_some());
         let second = create_release_drawing(
-            &pool, org.id, item.id, "abc", 1, version, revision, "d1", "test", &inputs,
+            &pool, org.id, item, "abc", 1, version, revision, "d1", "test", &inputs,
         )
         .await?;
         assert!(second.is_none());
         assert!(release_drawing_exists(&pool, revision, version, "d1").await?);
         assert_eq!(list_release_drawings(&pool, org.id, revision).await?.len(), 1);
+        Ok(())
+    }
+
+    /// Part P has release A. Drawing D makes the release PDF of A from its version.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn delete_item_refuses_a_drawing_whose_version_is_in_another_items_release_pdf()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = test_pool().await?;
+        let stamp = Uuid::new_v4();
+        let (org, user) = test_org(&pool, stamp).await?;
+        let project = test_project(&pool, org.id, "P").await?;
+        let (part, part_version) =
+            test_item(&pool, org.id, project, user, "RP-P").await?;
+        let release = test_revision(&pool, part, part_version, "A").await?;
+        let (drawing, drawing_version) =
+            test_item(&pool, org.id, project, user, "RP-D").await?;
+        test_release_pdf(&pool, org.id, part, drawing_version, release, "d1").await?;
+
+        let message = refusal_message(
+            delete_item(&pool, org.id, drawing).await,
+            "release_pdf_in_use",
+        )?;
+        assert!(message.contains("RP-D"), "{message}");
+        assert!(message.contains("RP-P release A"), "{message}");
+        assert!(item_exists(&pool, drawing).await?);
+        assert_eq!(outputs_from(&pool, drawing_version).await?, 1);
+        Ok(())
+    }
+
+    /// A drawing with a release of its own is deleted with the PDF of that release. A drawing
+    /// with no release PDF is deleted too.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn delete_item_takes_the_release_pdfs_of_its_own_releases()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = test_pool().await?;
+        let stamp = Uuid::new_v4();
+        let (org, user) = test_org(&pool, stamp).await?;
+        let project = test_project(&pool, org.id, "P").await?;
+        let (drawing, drawing_version) =
+            test_item(&pool, org.id, project, user, "RP-D").await?;
+        let own_release = test_revision(&pool, drawing, drawing_version, "A").await?;
+        test_release_pdf(&pool, org.id, drawing, drawing_version, own_release, "d1").await?;
+
+        delete_item(&pool, org.id, drawing).await?;
+        assert!(!item_exists(&pool, drawing).await?);
+        assert_eq!(outputs_from(&pool, drawing_version).await?, 0);
+
+        let (plain, _) = test_item(&pool, org.id, project, user, "RP-E").await?;
+        delete_item(&pool, org.id, plain).await?;
+        assert!(!item_exists(&pool, plain).await?);
+        Ok(())
+    }
+
+    /// Document D belongs to part X. The release PDF of a release of another item, made from D,
+    /// refuses the delete of X. A release PDF of X's own release does not.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn delete_item_counts_the_documents_of_the_item()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = test_pool().await?;
+        let stamp = Uuid::new_v4();
+        let (org, user) = test_org(&pool, stamp).await?;
+        let project = test_project(&pool, org.id, "P").await?;
+        let (part, part_version) = test_item(&pool, org.id, project, user, "RP-P").await?;
+        let release = test_revision(&pool, part, part_version, "A").await?;
+        let (owner, _) = test_item(&pool, org.id, project, user, "RP-X").await?;
+        let (document, document_version) =
+            test_item(&pool, org.id, project, user, "RP-D").await?;
+        sqlx::query("UPDATE items SET document_of = $1 WHERE id = $2")
+            .bind(owner)
+            .bind(document)
+            .execute(&pool)
+            .await?;
+        test_release_pdf(&pool, org.id, part, document_version, release, "d1").await?;
+
+        let message = refusal_message(
+            delete_item(&pool, org.id, owner).await,
+            "release_pdf_in_use",
+        )?;
+        assert!(message.contains("RP-X or its documents"), "{message}");
+        assert!(message.contains("RP-P release A"), "{message}");
+        assert!(item_exists(&pool, owner).await?);
+
+        // The same document, but the PDF belongs to a release of X itself.
+        let (org2, user2) = test_org(&pool, Uuid::new_v4()).await?;
+        let project2 = test_project(&pool, org2.id, "P").await?;
+        let (owner2, owner2_version) =
+            test_item(&pool, org2.id, project2, user2, "RP-X").await?;
+        let (document2, document2_version) =
+            test_item(&pool, org2.id, project2, user2, "RP-D").await?;
+        sqlx::query("UPDATE items SET document_of = $1 WHERE id = $2")
+            .bind(owner2)
+            .bind(document2)
+            .execute(&pool)
+            .await?;
+        let own_release = test_revision(&pool, owner2, owner2_version, "A").await?;
+        test_release_pdf(&pool, org2.id, owner2, document2_version, own_release, "d1").await?;
+
+        delete_item(&pool, org2.id, owner2).await?;
+        assert!(!item_exists(&pool, owner2).await?);
+        assert!(!item_exists(&pool, document2).await?);
+        Ok(())
+    }
+
+    /// Drawing D is in project 2 and part P, which has release A, is in project 1. Deleting
+    /// project 2 refuses. Deleting project 1 works, and then D can go. With P and D in one
+    /// project, deleting the project works.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn delete_project_refuses_a_drawing_in_another_project()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = test_pool().await?;
+        let stamp = Uuid::new_v4();
+        let (org, user) = test_org(&pool, stamp).await?;
+        let project1 = test_project(&pool, org.id, "P1").await?;
+        let project2 = test_project(&pool, org.id, "P2").await?;
+        let (part, part_version) = test_item(&pool, org.id, project1, user, "RP-P").await?;
+        let release = test_revision(&pool, part, part_version, "A").await?;
+        let (drawing, drawing_version) =
+            test_item(&pool, org.id, project2, user, "RP-D").await?;
+        test_release_pdf(&pool, org.id, part, drawing_version, release, "d1").await?;
+
+        let message = refusal_message(
+            delete_project(&pool, org.id, project2).await,
+            "release_pdf_in_use",
+        )?;
+        assert!(message.contains("drawings of P2"), "{message}");
+        assert!(message.contains("RP-P release A"), "{message}");
+        assert!(item_exists(&pool, drawing).await?);
+
+        delete_project(&pool, org.id, project1).await?;
+        delete_item(&pool, org.id, drawing).await?;
+        assert!(!item_exists(&pool, drawing).await?);
+
+        let project3 = test_project(&pool, org.id, "P3").await?;
+        let (part3, part3_version) = test_item(&pool, org.id, project3, user, "RP-P3").await?;
+        let release3 = test_revision(&pool, part3, part3_version, "A").await?;
+        let (drawing3, drawing3_version) =
+            test_item(&pool, org.id, project3, user, "RP-D3").await?;
+        test_release_pdf(&pool, org.id, part3, drawing3_version, release3, "d1").await?;
+        delete_project(&pool, org.id, project3).await?;
+        assert!(!item_exists(&pool, drawing3).await?);
+        Ok(())
+    }
+
+    /// The check waits for a release PDF that another transaction stores at the same moment.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn delete_item_waits_for_a_release_pdf_being_stored()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = test_pool().await?;
+        let stamp = Uuid::new_v4();
+        let (org, user) = test_org(&pool, stamp).await?;
+        let project = test_project(&pool, org.id, "P").await?;
+        let (part, part_version) = test_item(&pool, org.id, project, user, "RP-P").await?;
+        let release = test_revision(&pool, part, part_version, "A").await?;
+        let (drawing, drawing_version) =
+            test_item(&pool, org.id, project, user, "RP-D").await?;
+
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO item_outputs
+               (org_id, item_id, kind, sha256, size_bytes, source_version_id, revision_id, drawing)
+             VALUES ($1, $2, 'pdf', 'abc', 1, $3, $4, 'd1')",
+        )
+        .bind(org.id)
+        .bind(part)
+        .bind(drawing_version)
+        .bind(release)
+        .execute(&mut *tx)
+        .await?;
+        let task_pool = pool.clone();
+        let org_id = org.id;
+        let task = tokio::spawn(async move { delete_item(&task_pool, org_id, drawing).await });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!task.is_finished(), "the delete did not wait for the open transaction");
+        tx.commit().await?;
+
+        let message = refusal_message(task.await?, "release_pdf_in_use")?;
+        assert!(message.contains("RP-P release A"), "{message}");
+        assert!(item_exists(&pool, drawing).await?);
+        assert_eq!(outputs_from(&pool, drawing_version).await?, 1);
+        Ok(())
+    }
+
+    /// A release of the item locks the item's row, and then its version. The delete takes the two
+    /// locks in the same order, so it waits for the release, and no deadlock ends one of them.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn delete_item_waits_for_a_release_of_the_item()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = test_pool().await?;
+        let stamp = Uuid::new_v4();
+        let (org, user) = test_org(&pool, stamp).await?;
+        let project = test_project(&pool, org.id, "P").await?;
+        let (item, version) = test_item(&pool, org.id, project, user, "RP-I").await?;
+
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT id FROM items WHERE id = $1 FOR UPDATE")
+            .bind(item)
+            .execute(&mut *tx)
+            .await?;
+        let task_pool = pool.clone();
+        let org_id = org.id;
+        let task = tokio::spawn(async move { delete_item(&task_pool, org_id, item).await });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!task.is_finished(), "the delete did not wait for the release");
+        sqlx::query("INSERT INTO file_revisions (item_id, label, version_id) VALUES ($1, 'A', $2)")
+            .bind(item)
+            .bind(version)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        task.await??;
+        assert!(!item_exists(&pool, item).await?);
+        Ok(())
+    }
+
+    /// A new version locks its file, and then the version it is based on. The delete takes the two
+    /// locks in the same order, so it waits for the new version, and no deadlock ends one of them.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn delete_item_waits_for_a_new_version_of_its_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = test_pool().await?;
+        let stamp = Uuid::new_v4();
+        let (org, user) = test_org(&pool, stamp).await?;
+        let project = test_project(&pool, org.id, "P").await?;
+        let (item, version) = test_item(&pool, org.id, project, user, "RP-I").await?;
+
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT id FROM files WHERE item_id = $1 FOR KEY SHARE")
+            .bind(item)
+            .execute(&mut *tx)
+            .await?;
+        let task_pool = pool.clone();
+        let org_id = org.id;
+        let task = tokio::spawn(async move { delete_item(&task_pool, org_id, item).await });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!task.is_finished(), "the delete did not wait for the new version");
+        sqlx::query(
+            "INSERT INTO file_versions (file_id, seq, blob_id, author_id, base_version_id)
+             SELECT file_id, 2, blob_id, author_id, id FROM file_versions WHERE id = $1",
+        )
+        .bind(version)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        task.await??;
+        assert!(!item_exists(&pool, item).await?);
+        Ok(())
+    }
+
+    /// A version that another version uses still refuses the delete with `version_in_use`.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn delete_item_keeps_the_version_in_use_refusal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = test_pool().await?;
+        let stamp = Uuid::new_v4();
+        let (org, user) = test_org(&pool, stamp).await?;
+        let project = test_project(&pool, org.id, "P").await?;
+        let (user_item, user_version) =
+            test_item(&pool, org.id, project, user, "RP-A").await?;
+        let (used, used_version) = test_item(&pool, org.id, project, user, "RP-B").await?;
+        sqlx::query(
+            "INSERT INTO version_references (from_version_id, to_version_id) VALUES ($1, $2)",
+        )
+        .bind(user_version)
+        .bind(used_version)
+        .execute(&pool)
+        .await?;
+
+        let message = refusal_message(delete_item(&pool, org.id, used).await, "version_in_use")?;
+        assert!(message.contains("used by another item"), "{message}");
+        assert!(item_exists(&pool, used).await?);
+        assert!(item_exists(&pool, user_item).await?);
         Ok(())
     }
 }

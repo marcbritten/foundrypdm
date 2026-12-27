@@ -84,7 +84,7 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
   SHA-256) are computed when outputs are read, not stored. `flat_pattern_artifacts` (0021) stays
   the nesting resolution's table; this registry is the provenance view. Two columns link a
   release PDF: `revision_id` (the release, null for other outputs) and `drawing` (the drawing's id
-  inside its file).
+  inside its file). A release PDF goes with the drawing version it was made from, so a hard delete of that drawing is refused while another item's release holds the PDF.
 - **file_references** — cross-document refs (`pdm://`), where-used.
 - **file_locks** — exclusive checkout: `item_id`, `user_id`, `workstation`, `lease_expires_at`.
 
@@ -115,8 +115,8 @@ A part's documents come in two kinds, and a release pins their exact versions.
   released part, at the head version it had at release time (`revision_id` → `file_revisions`,
   `version_id` → `file_versions`, plus `role`, `shared`, `filename`, `seq`, `sha256`). The version
   id is a deferred foreign key, so an item whose version a release pinned cannot be hard-deleted
-  alone (409 `version_in_use`, like `version_references`); a later version of a document never
-  touches an earlier release. Rows live exactly as long as their revision.
+  alone (409 `version_in_use`, like `version_references`, or `release_pdf_in_use` when the release
+  has a PDF made from it); a later version of a document never touches an earlier release. Rows live exactly as long as their revision.
 - **approval_requests.release_documents** (`0061_part_documents.sql`) — the documents a release
   request would pin, captured when the request is made (the same shape a pin row carries).
   Approving the request pins exactly what the approver saw; a document added, removed or checked in

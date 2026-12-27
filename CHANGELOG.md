@@ -5,6 +5,10 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Fixed
+- **A hard delete keeps the release PDFs of other items.** `DELETE /items/{id}` and `DELETE /projects/{id}`
+  answer 409 with reason `release_pdf_in_use` when another item's release has a PDF made from a drawing
+  that the delete would remove. Before, the delete removed that PDF with the drawing. The message names
+  the item or project and the releases, and says to archive it instead.
 - **The Dutchman repository can be changed again in images built from `docker/Dockerfile.dev`.**
   The dev image baked `PDM_DUTCHMAN_REPO=ocpistol-bec/dutchman` (an old fork stuck at v0.4.0)
   into its environment, and a set `PDM_DUTCHMAN_REPO` locks Settings › System › Dutchman

@@ -3,6 +3,7 @@
 //! row, a download is named for the release and the drawing, and a release of a part makes the
 //! PDF of the drawing that is drawn from its version. A newer version of a drawing gives no
 //! second PDF to a release that already has one or that pins the drawing (steps 7c and 7d).
+//! A hard delete never takes a release PDF from an item that stays (the last test of the file).
 //!
 //! Requires:
 //!   PDM_E2E=1
@@ -775,4 +776,98 @@ async fn e2e_release_drawings_read_routes_and_feed() {
         .await
         .expect("PDF of the first release on the second release");
     assert_eq!(r.status(), StatusCode::NOT_FOUND, "a PDF of another release is not found");
+}
+
+/// The part number of an item, as GET /items/{id} gives it.
+async fn item_part_number(c: &Client, token: &str, item: &str) -> String {
+    let (s, v) = send(c, Method::GET, &format!("/items/{item}"), token, None).await;
+    assert_eq!(s, StatusCode::OK, "read item: {v}");
+    v["item"]["part_number"].as_str().expect("part number").to_string()
+}
+
+/// The SHA-256 of a release PDF as the server sends it at `url`.
+async fn download_digest(c: &Client, token: &str, url: &str) -> String {
+    let r = c
+        .get(format!("{}{url}", base()))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("download");
+    assert_eq!(r.status(), StatusCode::OK, "download {url}");
+    let bytes = r.bytes().await.expect("PDF bytes");
+    format!("{:x}", sha2::Sha256::digest(&bytes))
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_a_hard_delete_keeps_the_release_pdfs_of_other_items() {
+    let _settings = ORG_SETTINGS.lock().await;
+    if std::env::var("PDM_E2E").ok().as_deref() != Some("1") {
+        eprintln!("PDM_E2E not set; skipping");
+        return;
+    }
+    let c = client();
+    let key = uuid::Uuid::new_v4().to_string();
+    let ed = user_with_role(&c, &key, "editor").await;
+    let project = new_project(&c, &ed, &key).await;
+    set_approval_gate(&c, false).await;
+    // The setting is off, so the releases here queue no job. The admin makes the PDF below.
+    let (s, v) = set_drawing_setting(&c, &admin_token(), false).await;
+    assert_eq!(s, StatusCode::OK, "setting off: {v}");
+
+    // 1. A part, and a drawing that draws it. A release of the part makes the PDF of the drawing.
+    let part = new_item(&c, &ed, &project, "Drawing plate").await;
+    let drawing = new_item(&c, &ed, &project, "Drawing sheet").await;
+    let mut empty_zip = b"PK\x05\x06".to_vec();
+    empty_zip.extend_from_slice(&[0u8; 18]);
+    checkin(&c, &ed, &part, &empty_zip, "plate.sc", None).await;
+    let part_v1 = head_version(&c, &ed, &part).await;
+    checkin_drawing(&c, &ed, &drawing, &part_v1, "PlateDwgKeep").await;
+    let (part_rel, part_label) = release(&c, &ed, &part, &part_v1, "production").await;
+    let job = make_drawings(&c, &part_rel).await;
+    assert_eq!(job["status"], "done", "part release PDF job: {job}");
+    let (s, v) = send(&c, Method::GET, &format!("/releases/{part_rel}/drawings"), &ed, None).await;
+    assert_eq!(s, StatusCode::OK, "list the release PDFs: {v}");
+    let listed = v["drawings"].as_array().expect("drawings").clone();
+    assert_eq!(listed.len(), 1, "one PDF of the part release: {v}");
+    let url = listed[0]["url"].as_str().expect("url").to_string();
+    let before = download_digest(&c, &ed, &url).await;
+    let part_pn = item_part_number(&c, &ed, &part).await;
+    let drawing_pn = item_part_number(&c, &ed, &drawing).await;
+
+    // 2. An admin deletes the drawing. The PDF of another item's release is made from it, so
+    //    the delete refuses and names both items and the release.
+    let (s, v) = send(&c, Method::DELETE, &format!("/items/{drawing}"), &admin_token(), None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "the delete refuses: {v}");
+    assert_eq!(v["error"]["reason"], "release_pdf_in_use", "{v}");
+    let message = v["error"]["message"].as_str().expect("message");
+    assert!(message.chars().count() <= 300, "the message is too long: {message}");
+    assert!(message.contains(&drawing_pn), "{message}");
+    assert!(message.contains(&format!("{part_pn} release {part_label}")), "{message}");
+
+    // 3. The drawing stays, and the PDF still downloads with the same bytes.
+    let (s, v) = send(&c, Method::GET, &format!("/items/{drawing}"), &ed, None).await;
+    assert_eq!(s, StatusCode::OK, "the drawing stays: {v}");
+    assert_eq!(download_digest(&c, &ed, &url).await, before, "the PDF bytes changed");
+
+    // 4. A drawing with a release of its own: the delete works, and its release goes with it.
+    let own = new_item(&c, &ed, &project, "Drawing own").await;
+    let own_v1 = checkin_drawing(&c, &ed, &own, &part_v1, "PlateDwgOwn").await;
+    let (own_rel, _) = release(&c, &ed, &own, &own_v1, "production").await;
+    let job = make_drawings(&c, &own_rel).await;
+    assert_eq!(job["status"], "done", "own release PDF job: {job}");
+    let (s, v) = send(&c, Method::DELETE, &format!("/items/{own}"), &admin_token(), None).await;
+    assert_eq!(s, StatusCode::OK, "the drawing with its own release goes: {v}");
+    let (s, v) = send(&c, Method::GET, &format!("/releases/{own_rel}/drawings"), &ed, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "its release is gone: {v}");
+
+    // 5. A drawing with a version and no release goes too.
+    let plain = new_item(&c, &ed, &project, "Drawing plain").await;
+    checkin_drawing(&c, &ed, &plain, &part_v1, "PlateDwgPlain").await;
+    let (s, v) = send(&c, Method::DELETE, &format!("/items/{plain}"), &admin_token(), None).await;
+    assert_eq!(s, StatusCode::OK, "the drawing with no release goes: {v}");
+
+    // 6. The project goes with its part and its drawing.
+    let (s, v) = send(&c, Method::DELETE, &format!("/projects/{project}"), &admin_token(), None).await;
+    assert_eq!(s, StatusCode::OK, "the project goes: {v}");
 }
