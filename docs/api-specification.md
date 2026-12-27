@@ -670,6 +670,11 @@ The audit rows keep the endpoint URL without its query and fragment, because eve
   organization, give 404.
 - `GET /versions/{id}/bom?offset=&limit=` → `{ version, counts, warnings, lines, total, offset, limit }`. The BOM of a version now. It has the same lines, warnings, counts, order and paging as `GET /releases/{id}/bom`, and `version` is the header of the version with no release fields. The lines are computed when the route is read, from the version's references and the current release of each child, so a later release of a child changes them. They are not stored. `404` for an unknown version and one of another organization. Outside accounts cannot call this route.
 - `GET /versions/{id}/blob` — raw bytes + `Content-Digest: sha-256=…`.
+  The server sends the file as the store reads it, with `Content-Length`, so its memory does not
+  grow with the file. `HEAD` gives the same headers and no body. A file that is missing in the
+  store gets `502` (`storage_error`). If the store fails after the first bytes, the server ends
+  the connection before the last byte. The other routes that send a stored file with no change
+  (for example `/versions/{id}/model` and `/nc-programs/{id}/file`) do the same.
 - `GET /versions/{id}/thumbnail`, `GET /items/{id}/thumbnail` — PNG preview (**auth-gated**; 401 without
   a token, 404 when none). `PUT /versions/{id}/thumbnail` — store a client-rendered preview (raw PNG body).
 - `GET /versions/{id}/model` — the version's interactive 3D model (an OBJ mesh the worker's `preview.model`
