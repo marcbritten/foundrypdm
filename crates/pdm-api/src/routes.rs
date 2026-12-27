@@ -4526,30 +4526,21 @@ pub async fn checkin(
 
 // ── Blob upload / download ──────────────────────────────────────────────
 
-/// PUT /blobs — upload raw bytes, content-address by SHA-256.
+/// PUT /blobs: upload raw bytes, content-addressed by SHA-256. The server writes the bytes to the
+/// store as they arrive (`blob_upload::store_upload`), so its memory does not grow with the upload.
 pub async fn upload_blob(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
-    body: Bytes,
-) -> Result<Json<serde_json::Value>, AppError> {
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Result<Response, AppError> {
     require_role(&authed, "editor")?;
     let org = require_org(&authed);
-    if body.len() as u64 > state.max_upload {
-        return Err(AppError(PdmError::Validation(format!(
-            "upload size {} exceeds limit {}",
-            body.len(),
-            state.max_upload
-        ))));
-    }
-    if body.is_empty() {
-        return Err(AppError(PdmError::Validation("empty upload".into())));
-    }
-
-    let (sha, size) = state
-        .store
-        .put_content_addressed(&body)
-        .await
-        .map_err(|e| AppError(PdmError::Storage(e.to_string())))?;
+    let (sha, size) =
+        match crate::blob_upload::store_upload(&state.store, &headers, body, state.max_upload).await {
+            Ok(stored) => stored,
+            Err(answer) => return Ok(*answer),
+        };
     let storage_key = sha.clone();
 
     let blob = pdm_db::upload_blob(
@@ -4561,7 +4552,7 @@ pub async fn upload_blob(
     )
     .await?;
 
-    Ok(serde_json::json!({ "blob": blob }).into())
+    Ok(Json(serde_json::json!({ "blob": blob })).into_response())
 }
 
 /// GET /versions/{version_id}/blob

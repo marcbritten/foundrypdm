@@ -13,15 +13,16 @@
 
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bytes::Bytes;
-use futures::TryStreamExt;
-use object_store::ObjectStore;
+use bytes::{Bytes, BytesMut};
+use futures::{StreamExt, TryStreamExt};
 use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as OsPath;
+use object_store::{MultipartUpload, ObjectStore, PutPayload};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -38,6 +39,118 @@ pub enum StorageError {
     IntegrityMismatch { expected: String, actual: String },
     #[error("validation: {0}")]
     Validation(String),
+}
+
+/// Why [`BlobStore::put_stream_content_addressed`] stored nothing.
+#[derive(Error, Debug)]
+pub enum StreamPutError {
+    /// The stream ended with no bytes.
+    #[error("empty upload")]
+    Empty,
+    /// The stream had more bytes than the limit.
+    #[error("the upload is larger than {limit} bytes")]
+    TooLarge { limit: u64 },
+    /// The stream failed, for example because the client went away.
+    #[error("{0}")]
+    Source(Box<dyn std::error::Error + Send + Sync>),
+    /// The store failed.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+/// The bytes of one part of a streamed upload. S3 needs 5 MiB or more for each part but the last.
+const STREAM_PART_BYTES: usize = 8 * 1024 * 1024;
+
+/// The name of a streamed upload's temporary object starts with this text.
+pub(crate) const UPLOAD_TEMP_PREFIX: &str = "upload-";
+
+/// True for the name of a streamed upload's temporary object, with or without the `#<digits>`
+/// suffix of a staged local part: `upload-` and 32 hex digits.
+pub(crate) fn is_upload_temp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(UPLOAD_TEMP_PREFIX) else {
+        return false;
+    };
+    let base = match rest.split_once('#') {
+        Some((base, digits)) => {
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            base
+        }
+        None => rest,
+    };
+    base.len() == 32 && base.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Removes what a streamed upload left behind, unless the upload finished. A server drops the
+/// request future when the client goes away, so no code after an `.await` runs then: `Drop`
+/// spawns the cleanup.
+struct UploadCleanup {
+    inner: Arc<dyn ObjectStore>,
+    temp: OsPath,
+    /// The open multipart upload, until it completes.
+    upload: Option<Box<dyn MultipartUpload>>,
+    /// The upload completed, so the temporary object exists until the move.
+    completed: bool,
+}
+
+impl UploadCleanup {
+    fn new(inner: Arc<dyn ObjectStore>, temp: OsPath) -> Self {
+        Self {
+            inner,
+            temp,
+            upload: None,
+            completed: false,
+        }
+    }
+
+    /// Abort the open upload and delete the temporary object, when they exist.
+    async fn clean(&mut self) {
+        if let Some(mut upload) = self.upload.take() {
+            let _ = upload.abort().await;
+        }
+        if self.completed {
+            let _ = self.inner.delete(&self.temp).await;
+            self.completed = false;
+        }
+    }
+}
+
+impl Drop for UploadCleanup {
+    fn drop(&mut self) {
+        if self.upload.is_none() && !self.completed {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        // The task owns plain values, not a guard, so dropping the task cannot spawn again.
+        let upload = self.upload.take();
+        let completed = std::mem::take(&mut self.completed);
+        let inner = Arc::clone(&self.inner);
+        let temp = self.temp.clone();
+        handle.spawn(async move {
+            // A drop during `complete` leaves the upload here although the temporary object
+            // may exist already, so the delete also follows an abort.
+            let aborted = upload.is_some();
+            if let Some(mut upload) = upload {
+                let _ = upload.abort().await;
+            }
+            if completed || aborted {
+                let _ = inner.delete(&temp).await;
+            }
+        });
+    }
+}
+
+fn store_error(e: object_store::Error) -> StreamPutError {
+    StreamPutError::Storage(StorageError::ObjectStore(e))
+}
+
+fn upload_lost() -> StreamPutError {
+    StreamPutError::Storage(StorageError::Validation(
+        "the multipart upload was lost".into(),
+    ))
 }
 
 /// Backend configuration.
@@ -94,7 +207,7 @@ impl Backend {
 /// validation ([`vault_check`]): reads keep working, but every store operation that writes
 /// or removes a blob answers with the block's reason until [`BlobStore::allow_writes`].
 pub struct BlobStore {
-    inner: Box<dyn ObjectStore>,
+    inner: Arc<dyn ObjectStore>,
     /// Set when the vault folder failed validation; see `block_writes`.
     writes_blocked: AtomicBool,
     /// The reason writes are blocked, kept for the error message.
@@ -103,11 +216,11 @@ pub struct BlobStore {
 
 impl BlobStore {
     pub async fn create(backend: &Backend) -> Result<Self, StorageError> {
-        let inner: Box<dyn ObjectStore> = match backend {
+        let inner: Arc<dyn ObjectStore> = match backend {
             Backend::Local(path) => {
                 let fs =
                     LocalFileSystem::new_with_prefix(path).map_err(StorageError::ObjectStore)?;
-                Box::new(fs)
+                Arc::new(fs)
             }
             Backend::S3 {
                 endpoint,
@@ -130,7 +243,7 @@ impl BlobStore {
                 }
                 builder = builder.with_allow_http(true);
                 let s3 = builder.build().map_err(StorageError::ObjectStore)?;
-                Box::new(s3)
+                Arc::new(s3)
             }
         };
         Ok(Self {
@@ -225,6 +338,130 @@ impl BlobStore {
             .await
             .map_err(StorageError::ObjectStore)?;
         Ok((sha, data.len() as u64))
+    }
+
+    /// Store a stream of bytes, keyed by their SHA-256, without holding the whole object in memory.
+    /// Returns (sha_hex, size). Dedups on existing key. Nothing is stored when the stream fails, is
+    /// empty, has more than `limit` bytes, or is dropped part way.
+    pub async fn put_stream_content_addressed<S, E>(
+        &self,
+        mut stream: S,
+        limit: u64,
+    ) -> Result<(String, u64), StreamPutError>
+    where
+        S: futures::Stream<Item = Result<Bytes, E>> + Unpin,
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        self.check_writes_allowed().map_err(StreamPutError::Storage)?;
+        let temp = OsPath::from(format!(
+            "{UPLOAD_TEMP_PREFIX}{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut guard = UploadCleanup::new(Arc::clone(&self.inner), temp.clone());
+        match self
+            .write_stream(&mut stream, limit, &temp, &mut guard)
+            .await
+        {
+            Ok(stored) => {
+                guard.upload = None;
+                guard.completed = false;
+                Ok(stored)
+            }
+            Err(e) => {
+                guard.clean().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// The work of [`BlobStore::put_stream_content_addressed`]. Every failure returns to the caller,
+    /// which cleans up through `guard`.
+    async fn write_stream<S, E>(
+        &self,
+        stream: &mut S,
+        limit: u64,
+        temp: &OsPath,
+        guard: &mut UploadCleanup,
+    ) -> Result<(String, u64), StreamPutError>
+    where
+        S: futures::Stream<Item = Result<Bytes, E>> + Unpin,
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let mut hasher = Sha256::new();
+        let mut size: u64 = 0;
+        let mut buffer = BytesMut::new();
+        while let Some(item) = stream.next().await {
+            let chunk = match item {
+                Ok(chunk) => chunk,
+                Err(e) => return Err(StreamPutError::Source(e.into())),
+            };
+            size += chunk.len() as u64;
+            if size > limit {
+                return Err(StreamPutError::TooLarge { limit });
+            }
+            hasher.update(&chunk);
+            buffer.extend_from_slice(&chunk);
+            while buffer.len() >= STREAM_PART_BYTES {
+                if guard.upload.is_none() {
+                    guard.upload = Some(
+                        self.inner
+                            .put_multipart(temp)
+                            .await
+                            .map_err(store_error)?,
+                    );
+                }
+                let part = buffer.split_to(STREAM_PART_BYTES).freeze();
+                if let Some(upload) = guard.upload.as_mut() {
+                    upload
+                        .put_part(PutPayload::from(part))
+                        .await
+                        .map_err(store_error)?;
+                }
+            }
+        }
+        if size == 0 {
+            return Err(StreamPutError::Empty);
+        }
+        let sha = hex::encode(hasher.finalize());
+        let key = Self::key_for(&sha);
+
+        if guard.upload.is_none() {
+            // The whole upload fit in the buffer: the same write as put_content_addressed.
+            if self.inner.head(&key).await.is_err() {
+                self.inner
+                    .put(&key, PutPayload::from(buffer.freeze()))
+                    .await
+                    .map_err(store_error)?;
+            }
+            return Ok((sha, size));
+        }
+
+        if !buffer.is_empty() {
+            let last = buffer.split().freeze();
+            if let Some(upload) = guard.upload.as_mut() {
+                upload
+                    .put_part(PutPayload::from(last))
+                    .await
+                    .map_err(store_error)?;
+            }
+        }
+        let Some(upload) = guard.upload.as_mut() else {
+            return Err(upload_lost());
+        };
+        upload.complete().await.map_err(store_error)?;
+        guard.upload = None;
+        guard.completed = true;
+
+        if self.inner.head(&key).await.is_ok() {
+            guard.clean().await;
+            return Ok((sha, size));
+        }
+        self.inner
+            .rename(temp, &key)
+            .await
+            .map_err(store_error)?;
+        guard.completed = false;
+        Ok((sha, size))
     }
 
     /// Store a file without retaining the whole object in memory.
@@ -478,5 +715,209 @@ mod tests {
 
         tokio::fs::remove_dir_all(&dir).await?;
         Ok(())
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    fn store_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join(uuid::Uuid::new_v4().to_string())
+    }
+
+    async fn new_store(dir: &Path) -> Result<BlobStore, Box<dyn std::error::Error>> {
+        tokio::fs::create_dir_all(dir).await?;
+        Ok(BlobStore::create(&Backend::Local(dir.to_path_buf())).await?)
+    }
+
+    /// The names in the store folder.
+    fn entries(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|listing| {
+                listing
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn chunks_of(data: &[u8], size: usize) -> Vec<Result<Bytes, std::io::Error>> {
+        data.chunks(size)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect()
+    }
+
+    fn sha_hex(data: &[u8]) -> String {
+        hex::encode(Sha256::digest(data))
+    }
+
+    #[tokio::test]
+    async fn stream_put_whole_upload() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = store_dir();
+        let store = new_store(&dir).await?;
+        let data = pattern(20 * MIB + 123);
+        let want = (sha_hex(&data), data.len() as u64);
+        let got = store
+            .put_stream_content_addressed(futures::stream::iter(chunks_of(&data, 64 * 1024)), u64::MAX)
+            .await?;
+        assert_eq!(got, want);
+        assert_eq!(store.get_by_sha(&want.0).await?, data);
+        store.verify_by_sha(&want.0).await?;
+        assert_eq!(entries(&dir), vec![want.0.clone()]);
+        let again = store
+            .put_stream_content_addressed(futures::stream::iter(chunks_of(&data, 64 * 1024)), u64::MAX)
+            .await?;
+        assert_eq!(again, want);
+        assert_eq!(entries(&dir), vec![want.0.clone()]);
+        tokio::fs::remove_dir_all(&dir).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_put_small_upload() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = store_dir();
+        let store = new_store(&dir).await?;
+        let data = pattern(1000);
+        let streamed = store
+            .put_stream_content_addressed(futures::stream::iter(chunks_of(&data, 334)), u64::MAX)
+            .await?;
+        assert_eq!(streamed, store.put_content_addressed(&data).await?);
+        assert_eq!(entries(&dir), vec![sha_hex(&data)]);
+        tokio::fs::remove_dir_all(&dir).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_put_answers_the_hash_of_what_arrived() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = store_dir();
+        let store = new_store(&dir).await?;
+        let first = pattern(9 * MIB);
+        let mut second = first.clone();
+        second[4_000_000] ^= 0xff;
+        let (sha_first, _) = store
+            .put_stream_content_addressed(futures::stream::iter(chunks_of(&first, MIB)), u64::MAX)
+            .await?;
+        let (sha_second, _) = store
+            .put_stream_content_addressed(futures::stream::iter(chunks_of(&second, MIB)), u64::MAX)
+            .await?;
+        assert_ne!(sha_first, sha_second);
+        assert_eq!(sha_first, sha_hex(&first));
+        assert_eq!(sha_second, sha_hex(&second));
+        tokio::fs::remove_dir_all(&dir).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_put_stops_part_way() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = store_dir();
+        let store = new_store(&dir).await?;
+        let data = pattern(12 * MIB);
+        let mut items = chunks_of(&data, MIB);
+        items.push(Err(std::io::Error::other("client went away")));
+        let res = store
+            .put_stream_content_addressed(futures::stream::iter(items), u64::MAX)
+            .await;
+        assert!(matches!(res, Err(StreamPutError::Source(_))), "{res:?}");
+        assert!(entries(&dir).is_empty(), "{:?}", entries(&dir));
+        tokio::fs::remove_dir_all(&dir).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_put_over_the_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = store_dir();
+        let store = new_store(&dir).await?;
+        let limit = (10 * MIB) as u64;
+        let too_big = pattern(10 * MIB + 1);
+        let res = store
+            .put_stream_content_addressed(futures::stream::iter(chunks_of(&too_big, MIB)), limit)
+            .await;
+        assert!(matches!(res, Err(StreamPutError::TooLarge { limit: l }) if l == limit), "{res:?}");
+        assert!(entries(&dir).is_empty(), "{:?}", entries(&dir));
+
+        let exact = pattern(10 * MIB);
+        let (sha, size) = store
+            .put_stream_content_addressed(futures::stream::iter(chunks_of(&exact, MIB)), limit)
+            .await?;
+        assert_eq!((sha.clone(), size), (sha_hex(&exact), exact.len() as u64));
+        assert_eq!(entries(&dir), vec![sha]);
+        tokio::fs::remove_dir_all(&dir).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_put_empty() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = store_dir();
+        let store = new_store(&dir).await?;
+        let none: Vec<Result<Bytes, std::io::Error>> = Vec::new();
+        let res = store
+            .put_stream_content_addressed(futures::stream::iter(none), u64::MAX)
+            .await;
+        assert!(matches!(res, Err(StreamPutError::Empty)), "{res:?}");
+        let one_empty = vec![Ok::<Bytes, std::io::Error>(Bytes::new())];
+        let res = store
+            .put_stream_content_addressed(futures::stream::iter(one_empty), u64::MAX)
+            .await;
+        assert!(matches!(res, Err(StreamPutError::Empty)), "{res:?}");
+        assert!(entries(&dir).is_empty(), "{:?}", entries(&dir));
+        tokio::fs::remove_dir_all(&dir).await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_put_dropped_part_way() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = store_dir();
+        let store = new_store(&dir).await?;
+        let data = pattern(12 * MIB);
+        let body = futures::stream::iter(chunks_of(&data, MIB))
+            .chain(futures::stream::pending());
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            store.put_stream_content_addressed(body, u64::MAX),
+        )
+        .await;
+        assert!(res.is_err(), "the put must not finish");
+        let mut empty = false;
+        for _ in 0..100 {
+            if entries(&dir).is_empty() {
+                empty = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(empty, "{:?}", entries(&dir));
+        tokio::fs::remove_dir_all(&dir).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_put_blocked_writes() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = store_dir();
+        let store = new_store(&dir).await?;
+        store.block_writes("test");
+        let data = pattern(1000);
+        let res = store
+            .put_stream_content_addressed(futures::stream::iter(chunks_of(&data, 334)), u64::MAX)
+            .await;
+        assert!(matches!(res, Err(StreamPutError::Storage(_))), "{res:?}");
+        assert!(entries(&dir).is_empty(), "{:?}", entries(&dir));
+        tokio::fs::remove_dir_all(&dir).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn upload_temp_names() {
+        let id = "a".repeat(32);
+        assert!(is_upload_temp_name(&format!("upload-{id}")));
+        assert!(is_upload_temp_name(&format!("upload-{id}#1")));
+        assert!(is_upload_temp_name(&format!("upload-{id}#12")));
+        assert!(!is_upload_temp_name(&"a".repeat(64)));
+        assert!(!is_upload_temp_name(&format!("upload-{}", "a".repeat(31))));
+        assert!(!is_upload_temp_name(&format!("upload-{id}#")));
+        assert!(!is_upload_temp_name(&format!("upload-{id}#a")));
+        assert!(!is_upload_temp_name(&format!("upload-{id}x")));
     }
 }
