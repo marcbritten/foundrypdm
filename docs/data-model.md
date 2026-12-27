@@ -19,6 +19,10 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
 - `0068_item_outputs.sql` — `item_outputs`, the registry of generated outputs (issue #86): one
   append-only row per generated file (flat pattern DXF, STEP, PDF) with its exact source version,
   the inputs the generator saw and whether a person attached it by hand.
+- `0074_release_drawings.sql`: `item_outputs.revision_id` and `item_outputs.drawing`, the release
+  and the drawing of a release PDF, with a unique index on `(revision_id, source_version_id,
+  drawing)`, and an index on the release of each `drawing.pdf` job.
+- `0075_release_drawings_message.sql`: a partial index on the waiting `release.drawings` rows of `integration_outbox`.
 
 ## Tenancy & identity
 - **organizations** — top-level tenant. `settings` (JSONB) holds org-wide settings, one top-level
@@ -78,7 +82,9 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
   version was released keeps its own row and stays pinned to that release. Staleness (source no
   longer head, inputs changed) and tamper state (the blob no longer hashes to the recorded
   SHA-256) are computed when outputs are read, not stored. `flat_pattern_artifacts` (0021) stays
-  the nesting resolution's table; this registry is the provenance view.
+  the nesting resolution's table; this registry is the provenance view. Two columns link a
+  release PDF: `revision_id` (the release, null for other outputs) and `drawing` (the drawing's id
+  inside its file).
 - **file_references** — cross-document refs (`pdm://`), where-used.
 - **file_locks** — exclusive checkout: `item_id`, `user_id`, `workstation`, `lease_expires_at`.
 
@@ -123,6 +129,19 @@ directory tree authoritative — an item is a folder with an `item.toml`, versio
 releases in `revisions/<label>/` — and treats this database as an index that can be rebuilt from
 the tree (`pdm-cli vault reindex`) and migrated to/from it (`pdm-cli vault export`,
 `pdm-cli vault verify`).
+
+## Release BOM (issue #220)
+A release writes its BOM in the same transaction. **release_bom_lines** (`0073_release_bom.sql`) holds
+one row for each reference of the released version (`child_item_id`, `child_version_id`, `child_seq`,
+`kind`, `occurrences`, `part_number`, `description`) and one row for each name that the PDM does not
+hold (`name`, `kind`, `occurrences`). A row also freezes the child's release at that moment
+(`child_revision_id`, `child_revision_label`, `child_revision_kind`). The child version id is a
+deferred foreign key, so a pinned version cannot be hard-deleted alone (409 `version_in_use`). Rows
+live exactly as long as their revision. A later release of a child does not change them.
+**file_revisions.bom_recorded_at** and **file_revisions.bom_source** say when the release wrote its
+BOM and how (`release`). NULL means no BOM was recorded. Warnings, the newer release, `has_children`
+and `obsolete` are computed when a route reads them, not stored. `GET /versions/{id}/bom` computes the
+same lines from `version_references` and `version_unresolved_references` for a version now.
 
 ## Target-model tables (present, not yet wired)
 - **BOM:** `bom_snapshots` (+ `file_references`).

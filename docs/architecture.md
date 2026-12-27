@@ -24,7 +24,7 @@ Onshape PDM/branching, Fusion Manage, Git-style revision control — implemented
 | `pdm-mcp` | MCP server adapter (stub, Phase 5). |
 | `pdm-erp` | Signed outgoing messages: release messages and event webhooks (check-in, handoff, approval), the chat presets and the delivery worker. |
 | `apps/pdm-server` | Binary: boots the router + optional in-process worker; runs migrations. |
-| `apps/pdm-cli` | Ops CLI: `migrate`, `create-org`, `create-user`, `set-password`, `create-token`. |
+| `apps/pdm-cli` | Ops CLI: `migrate`, `create-org`, `create-user`, `set-password`, `create-token`, `make-release-boms`. `make-release-boms` makes the BOM of releases made before the BOM table, and `--dry-run` only lists them. |
 
 **Layering:** `pdm-core` ← `pdm-db` ← `pdm-api`/`pdm-worker` ← `pdm-server`. The API and the
 worker are the only I/O owners; `pdm-core` stays pure.

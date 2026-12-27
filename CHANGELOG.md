@@ -14,6 +14,37 @@ Foundry PDM server. Dates are UTC.
   compose environment.
 
 ### Added
+- **Releases: a BOM at each release** (issue #220). Each release records the lines of its version:
+  the parts, their counts, and the release, part number and description that each part has at that
+  moment. The Revisions tab gets a **BOM** column. The release dialog lists the parts that are
+  obsolete, have no production release or are not in the PDM. New routes: `GET /releases/{id}/bom`
+  and `GET /versions/{id}/bom`. The answer of `POST /items/{id}/release` has a `bom` summary. A
+  version records whether its client reported its references. Migration 0072 adds
+  `file_versions.references_reported`, and migration 0073 adds `release_bom_lines`.
+  The release feed and the release messages carry a `bom` summary and the link to its lines.
+  A new **Release checks** setting (Settings) refuses a production release with a part that has no
+  production release or is not in the PDM. The default is to warn. New routes:
+  `GET/PUT /settings/release-bom` (admin to change).
+  The BOM box opens the lower levels, shows a flat list with the total counts, and downloads a
+  CSV. The page `#/bom` shows the BOM of the main assembly of a project.
+  **Compare BOMs** on the Revisions tab shows what changed between two releases of an item. New
+  route: `GET /items/{id}/revisions/compare`.
+  The Where used tab lists the released parents of an item, with the newer release of the item.
+  `pdm-cli make-release-boms` makes the BOMs of the releases from before this change.
+- **Release PDFs: a `release.drawings` message when the PDFs of a release are made.** The job that
+  makes the PDFs queues the message at its end, with `ready`, `none` or `failed`. Migration 0075 adds
+  the index of the waiting rows.
+- **Release PDFs can be read.** `GET /releases/{id}/drawings` gives the state and the PDFs of a release. `GET /releases/{id}/drawings/{output_id}` downloads one. Service tokens with `releases.read` and `files.read` can read both. The release feed shows the `drawings` state.
+- **Release PDFs at release, behind the setting `release_drawing_pdf`** (default off). With it on,
+  each release queues the `drawing.pdf` job in the release transaction.
+- **Release PDFs: one PDF for each drawing of a release** (issue #86). The `drawing.pdf` job
+  makes a PDF of each drawing of a release with the SolidCraft CLI `drawing.export`. The release
+  label, the release date, the approver and the drawing's author go in the title block of a copy
+  in memory, and no stored file changes. The job starts from the new admin route
+  `POST /releases/{revision_id}/drawings`, which also makes the PDFs of older releases. The
+  capability `release_drawing_pdf` lists the feature. Migration 0074 adds `item_outputs.revision_id`
+  and `item_outputs.drawing`. `PDM_DRAWING_PDF_TIMEOUT_SECS` sets the time limit of each CLI run
+  (300 s by default).
 - **Check-outs: ask the holder for a handoff, and send the events to chat or webhooks** (issue
   #189). A **Request handoff** button on an item another user holds asks that user to hand it
   over: the request shows on the item page for the holder (with an Answer box), the holder is

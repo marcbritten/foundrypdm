@@ -830,6 +830,12 @@ pub struct VersionDetail {
     /// How many files this version uses that the PDM does not hold (its unresolved references).
     #[serde(default)]
     pub unresolved_references: i64,
+    /// Whether the client that made the version reported its references (`references_reported`):
+    /// `false` for a portal upload or a design whose links did not read, `None` for a version made
+    /// before the server recorded it.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub references_reported: Option<bool>,
 }
 
 /// The most versions one check-in may list as used.
@@ -1338,6 +1344,470 @@ pub struct FileRevision {
     /// The approval request this release came from, when an approval made it. `None` for a direct
     /// release that needed no approval.
     pub approval_request_id: Option<Uuid>,
+    /// When the release recorded its BOM. None for a release made before BOMs.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub bom_recorded_at: Option<DateTime<Utc>>,
+    /// "release" at the release, or "made_later". None when no BOM was recorded.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub bom_source: Option<String>,
+}
+
+/// One line of a BOM. It is a release line, or a line of the BOM of a version now. A resolved
+/// line is a version the PDM holds. A name line is a file the PDM does not hold. The computed
+/// fields are set when the line is read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct BomLine {
+    /// The child item. None on a name line.
+    pub child_item_id: Option<Uuid>,
+    /// The pinned child version. None on a name line.
+    pub child_version_id: Option<Uuid>,
+    /// The `seq` of the pinned child version. None on a name line.
+    pub version: Option<i32>,
+    /// The name as the referencing file holds it. Set on a name line only.
+    pub name: Option<String>,
+    /// "model", "assembly" or "drawing".
+    pub kind: String,
+    /// How many times the child is used.
+    pub occurrences: i32,
+    /// The child's part number. Empty on a name line.
+    pub part_number: String,
+    /// The child's description. Empty on a name line.
+    pub description: String,
+    /// The child's release that the line shows. None when the child has no release.
+    pub release_id: Option<Uuid>,
+    /// The label of that release.
+    pub release_label: Option<String>,
+    /// "production" or "preliminary" for that release.
+    pub release_kind: Option<String>,
+    /// The label of the newest production release of the child, when it is newer than the pin.
+    pub newer_release_label: Option<String>,
+    /// The `seq` of the version of that newer release.
+    pub newer_release_version: Option<i32>,
+    /// True when the child version has its own references or name lines.
+    pub has_children: bool,
+    /// Whether the client that made the child version reported its references. None on a name line.
+    pub references_reported: Option<bool>,
+    /// True when the child item is obsolete.
+    pub obsolete: bool,
+    /// The flat quantity of the line. Set on a flat view only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub quantity: Option<i64>,
+    /// The smallest level of the line. Set on a flat view only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub level: Option<i32>,
+}
+
+/// One warning of a BOM. `code` is `unresolved_reference`, `child_obsolete`, `child_unreleased`
+/// or `child_preliminary`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BomWarning {
+    pub code: String,
+    pub child_item_id: Option<Uuid>,
+    pub part_number: String,
+    pub version: Option<i32>,
+    pub name: Option<String>,
+}
+
+/// The totals of a BOM. `parts` counts the resolved model and assembly lines. `drawings` counts
+/// the resolved drawing lines. `unresolved` counts the name lines of any kind. `warnings` counts
+/// the warnings of [`bom_warnings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BomCounts {
+    pub parts: usize,
+    pub drawings: usize,
+    pub unresolved: usize,
+    pub warnings: usize,
+}
+
+/// The warnings of a BOM, in line order. Only lines of kind `model` or `assembly` give warnings.
+/// A name line gives `unresolved_reference` and nothing else. A resolved line gives
+/// `child_obsolete` when its child is obsolete, then `child_unreleased` or `child_preliminary`.
+pub fn bom_warnings(lines: &[BomLine]) -> Vec<BomWarning> {
+    let mut out = Vec::new();
+    for line in lines {
+        if line.kind != "model" && line.kind != "assembly" {
+            continue;
+        }
+        if let Some(name) = &line.name {
+            out.push(BomWarning {
+                code: "unresolved_reference".to_string(),
+                child_item_id: None,
+                part_number: String::new(),
+                version: None,
+                name: Some(name.clone()),
+            });
+            continue;
+        }
+        let mut codes = Vec::new();
+        if line.obsolete {
+            codes.push("child_obsolete");
+        }
+        if line.release_id.is_none() {
+            codes.push("child_unreleased");
+        } else if line.release_kind.as_deref() == Some("preliminary") {
+            codes.push("child_preliminary");
+        }
+        for code in codes {
+            out.push(BomWarning {
+                code: code.to_string(),
+                child_item_id: line.child_item_id,
+                part_number: line.part_number.clone(),
+                version: line.version,
+                name: None,
+            });
+        }
+    }
+    out
+}
+
+/// The totals of a BOM, with the warning count of [`bom_warnings`].
+pub fn bom_counts(lines: &[BomLine]) -> BomCounts {
+    let mut counts = BomCounts { warnings: bom_warnings(lines).len(), ..BomCounts::default() };
+    for line in lines {
+        match (line.name.is_some(), line.kind.as_str()) {
+            (true, _) => counts.unresolved += 1,
+            (false, "drawing") => counts.drawings += 1,
+            (false, _) => counts.parts += 1,
+        }
+    }
+    counts
+}
+
+/// One side of a BOM comparison: what the level 1 lines of one release say about one child.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BomCompareSide {
+    /// "model", "assembly" or "drawing".
+    pub kind: String,
+    /// The sum of the occurrences of the child's lines.
+    pub quantity: i64,
+    /// The `seq` of each version of the child in the BOM, in order. Empty on a name line.
+    pub versions: Vec<i32>,
+    /// The label of the child's release that the line shows.
+    pub release_label: Option<String>,
+    /// "production" or "preliminary" for that release.
+    pub release_kind: Option<String>,
+}
+
+/// One entry of a BOM comparison. `status` is "added", "removed", "changed" or "same". `changes`
+/// lists the fields that differ, in this order: "kind", "quantity", "version", "release".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BomCompareEntry {
+    pub child_item_id: Option<Uuid>,
+    pub name: Option<String>,
+    /// The child's part number. The side b value when the entry is in b, else the side a value.
+    pub part_number: String,
+    /// The child's description, with the same rule as `part_number`.
+    pub description: String,
+    pub status: String,
+    pub changes: Vec<String>,
+    pub a: Option<BomCompareSide>,
+    pub b: Option<BomCompareSide>,
+}
+
+/// The key that matches the lines of two BOMs: the child item and whether the line is a drawing,
+/// or the name of a line without an item.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum BomCompareKey {
+    /// A resolved line: the child item, and whether the line is a `drawing` line. A drawing never
+    /// counts as a quantity, so a part line and a drawing line of one item are two entries.
+    Item(Uuid, bool),
+    Name(String),
+}
+
+/// The lines of one side that share a key. The part number and the description come from the line
+/// of the highest version. So do the kind and the release.
+struct BomCompareGroup {
+    part_number: String,
+    description: String,
+    side: BomCompareSide,
+}
+
+/// Groups the lines of one BOM by key. The quantity sums the occurrences. The versions are sorted
+/// and listed once. A line with a higher version than the one kept takes its place.
+fn bom_compare_groups(
+    lines: &[BomLine],
+) -> std::collections::BTreeMap<BomCompareKey, BomCompareGroup> {
+    let mut groups: std::collections::BTreeMap<BomCompareKey, BomCompareGroup> =
+        std::collections::BTreeMap::new();
+    for line in lines {
+        let key = match line.child_item_id {
+            Some(id) => BomCompareKey::Item(id, line.kind == "drawing"),
+            None => BomCompareKey::Name(line.name.clone().unwrap_or_default()),
+        };
+        let group = groups.entry(key).or_insert_with(|| BomCompareGroup {
+            part_number: line.part_number.clone(),
+            description: line.description.clone(),
+            side: BomCompareSide {
+                kind: line.kind.clone(),
+                quantity: 0,
+                versions: Vec::new(),
+                release_label: line.release_label.clone(),
+                release_kind: line.release_kind.clone(),
+            },
+        });
+        group.side.quantity += i64::from(line.occurrences);
+        if let Some(seq) = line.version {
+            let is_newest = group.side.versions.iter().all(|v| *v < seq);
+            if is_newest {
+                group.part_number = line.part_number.clone();
+                group.description = line.description.clone();
+                group.side.kind = line.kind.clone();
+                group.side.release_label = line.release_label.clone();
+                group.side.release_kind = line.release_kind.clone();
+            }
+            if !group.side.versions.contains(&seq) {
+                group.side.versions.push(seq);
+            }
+        }
+    }
+    for group in groups.values_mut() {
+        group.side.versions.sort_unstable();
+    }
+    groups
+}
+
+/// The fields that differ between two sides of one child, in the order of `BomCompareEntry`.
+fn bom_compare_changes(a: &BomCompareSide, b: &BomCompareSide) -> Vec<String> {
+    let mut changes = Vec::new();
+    if a.kind != b.kind {
+        changes.push("kind".to_string());
+    }
+    if a.quantity != b.quantity {
+        changes.push("quantity".to_string());
+    }
+    if a.versions != b.versions {
+        changes.push("version".to_string());
+    }
+    if a.release_label != b.release_label || a.release_kind != b.release_kind {
+        changes.push("release".to_string());
+    }
+    changes
+}
+
+/// The order of a comparison entry: changed, added, removed, then same.
+fn bom_compare_rank(status: &str) -> u8 {
+    match status {
+        "changed" => 0,
+        "added" => 1,
+        "removed" => 2,
+        _ => 3,
+    }
+}
+
+/// The text that orders the entries of one status: the part number, or the name of a name line.
+fn bom_compare_sort_text(entry: &BomCompareEntry) -> &str {
+    if entry.part_number.is_empty() {
+        entry.name.as_deref().unwrap_or("")
+    } else {
+        &entry.part_number
+    }
+}
+
+/// Compares the level 1 lines of two releases of one item. Lines match by the child item, or by
+/// the name of a name line, so a version change is one changed entry. A child in both with no
+/// change is "same". A child only in `b` is "added", and only in `a` is "removed". The entries
+/// come in the order changed, added, removed, then same. Each group sorts by part number, or by
+/// name for a name line.
+pub fn bom_compare(a: &[BomLine], b: &[BomLine]) -> Vec<BomCompareEntry> {
+    let groups_a = bom_compare_groups(a);
+    let groups_b = bom_compare_groups(b);
+    let mut keys: Vec<&BomCompareKey> = groups_a.keys().chain(groups_b.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    let mut entries = Vec::new();
+    for key in keys {
+        let ga = groups_a.get(key);
+        let gb = groups_b.get(key);
+        let (status, changes) = match (ga, gb) {
+            (Some(x), Some(y)) => {
+                let changes = bom_compare_changes(&x.side, &y.side);
+                let status = if changes.is_empty() { "same" } else { "changed" };
+                (status, changes)
+            }
+            (None, Some(_)) => ("added", Vec::new()),
+            (Some(_), None) => ("removed", Vec::new()),
+            (None, None) => continue,
+        };
+        let shown = gb.or(ga);
+        let (child_item_id, name) = match key {
+            BomCompareKey::Item(id, _) => (Some(*id), None),
+            BomCompareKey::Name(text) => (None, Some(text.clone())),
+        };
+        entries.push(BomCompareEntry {
+            child_item_id,
+            name,
+            part_number: shown.map(|g| g.part_number.clone()).unwrap_or_default(),
+            description: shown.map(|g| g.description.clone()).unwrap_or_default(),
+            status: status.to_string(),
+            changes,
+            a: ga.map(|g| g.side.clone()),
+            b: gb.map(|g| g.side.clone()),
+        });
+    }
+    entries.sort_by(|x, y| {
+        (bom_compare_rank(&x.status), bom_compare_sort_text(x))
+            .cmp(&(bom_compare_rank(&y.status), bom_compare_sort_text(y)))
+    });
+    entries
+}
+
+/// The most levels that a BOM walk follows. A reference at level 33 is refused.
+pub const MAX_BOM_LEVELS: usize = 32;
+/// The most entries in a flat BOM. A longer list is refused.
+pub const MAX_FLAT_BOM_LINES: usize = 20_000;
+
+/// One reference of a version, read for a BOM walk. A resolved reference sets `child_item_id` and
+/// `child_version_id`. A name that the PDM does not hold sets `name` only.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct BomEdge {
+    /// The version that holds the reference.
+    pub from: Uuid,
+    /// The child item. None on a name.
+    pub child_item_id: Option<Uuid>,
+    /// The pinned child version. None on a name.
+    pub child_version_id: Option<Uuid>,
+    /// The name of a file that the PDM does not hold. None on a resolved reference.
+    pub name: Option<String>,
+    /// "model", "assembly" or "drawing".
+    pub kind: String,
+    /// How many times the child is used.
+    pub occurrences: i32,
+}
+
+/// Why a flat BOM walk is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BomWalkError {
+    TooDeep,
+    Overflow,
+    TooLarge,
+}
+
+impl BomWalkError {
+    /// The `reason` of the 400 answer.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::TooDeep => "bom_too_deep",
+            Self::Overflow => "bom_overflow",
+            Self::TooLarge => "bom_too_large",
+        }
+    }
+
+    /// The message of the 400 answer, in plain words.
+    pub fn message(&self) -> String {
+        match self {
+            Self::TooDeep => format!(
+                "The BOM has more than {MAX_BOM_LEVELS} levels. Read the BOM one level at a time."
+            ),
+            Self::Overflow => "A flat quantity in the BOM is too large to count.".to_string(),
+            Self::TooLarge => format!(
+                "The flat BOM has more than {MAX_FLAT_BOM_LINES} lines. Read the BOM one level at a time."
+            ),
+        }
+    }
+}
+
+/// One entry of a flat BOM. It is one child version, or one name that the PDM does not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatEntry {
+    pub child_item_id: Option<Uuid>,
+    pub child_version_id: Option<Uuid>,
+    pub name: Option<String>,
+    /// The sum over all paths from the root of the product of the occurrences on the path.
+    pub quantity: i64,
+    /// The smallest level where the entry is found. Level 1 holds the children of the root.
+    pub level: usize,
+}
+
+/// Walks a BOM level by level and gives its flat list. `levels[0]` holds the edges from `root`,
+/// and `levels[n]` holds the edges from the versions that level `n` reaches. Only `model` and
+/// `assembly` edges count, so a `drawing` edge is not walked and not counted. The entries are
+/// sorted by level, then by item id, version id and name.
+pub fn bom_flatten(root: Uuid, levels: &[Vec<BomEdge>]) -> Result<Vec<FlatEntry>, BomWalkError> {
+    if levels.len() > MAX_BOM_LEVELS {
+        return Err(BomWalkError::TooDeep);
+    }
+    type Key = (Option<Uuid>, Option<Uuid>, Option<String>);
+    let mut entries: std::collections::HashMap<Key, FlatEntry> = std::collections::HashMap::new();
+    // The sum of the path products to each version of the current level.
+    let mut paths: std::collections::HashMap<Uuid, i64> = std::collections::HashMap::new();
+    paths.insert(root, 1);
+    for (index, edges) in levels.iter().enumerate() {
+        let level = index + 1;
+        let mut next: std::collections::HashMap<Uuid, i64> = std::collections::HashMap::new();
+        for edge in edges {
+            if edge.kind != "model" && edge.kind != "assembly" {
+                continue;
+            }
+            let Some(&multiplier) = paths.get(&edge.from) else {
+                continue;
+            };
+            let contribution = multiplier
+                .checked_mul(i64::from(edge.occurrences))
+                .ok_or(BomWalkError::Overflow)?;
+            let key: Key = (edge.child_item_id, edge.child_version_id, edge.name.clone());
+            match entries.get_mut(&key) {
+                Some(entry) => {
+                    entry.quantity =
+                        entry.quantity.checked_add(contribution).ok_or(BomWalkError::Overflow)?;
+                }
+                None => {
+                    let entry = FlatEntry {
+                        child_item_id: edge.child_item_id,
+                        child_version_id: edge.child_version_id,
+                        name: edge.name.clone(),
+                        quantity: contribution,
+                        level,
+                    };
+                    entries.insert(key, entry);
+                    if entries.len() > MAX_FLAT_BOM_LINES {
+                        return Err(BomWalkError::TooLarge);
+                    }
+                }
+            }
+            if let Some(version) = edge.child_version_id {
+                let sum = next.entry(version).or_insert(0);
+                *sum = sum.checked_add(contribution).ok_or(BomWalkError::Overflow)?;
+            }
+        }
+        paths = next;
+    }
+    let mut out: Vec<FlatEntry> = entries.into_values().collect();
+    out.sort_by(|a, b| {
+        (a.level, a.child_item_id, a.child_version_id, &a.name).cmp(&(
+            b.level,
+            b.child_item_id,
+            b.child_version_id,
+            &b.name,
+        ))
+    });
+    Ok(out)
+}
+
+/// One CSV cell, as RFC 4180 says. A value with a comma, a quote, a CR or a LF is quoted, and
+/// each quote in it is doubled. A value that starts with `=`, `+`, `-`, `@`, a tab or a CR gets a
+/// leading `'`, so that a spreadsheet does not run it as a formula.
+pub fn csv_cell(value: &str) -> String {
+    let guarded = match value.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{value}"),
+        _ => value.to_string(),
+    };
+    if guarded.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
+    }
+}
+
+/// One CSV row: the cells, joined by commas and ended by CRLF. The cells must already be made by
+/// [`csv_cell`].
+pub fn csv_row(cells: &[String]) -> String {
+    let mut row = cells.join(",");
+    row.push_str("\r\n");
+    row
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -1694,6 +2164,10 @@ pub struct ItemOutput {
     pub generator: String,
     /// The inputs the generator saw, snapshotted at generation time.
     pub inputs: serde_json::Value,
+    /// The release this PDF belongs to, null for an output that is not a release PDF.
+    pub revision_id: Option<Uuid>,
+    /// The drawing's id inside its file, for a release PDF.
+    pub drawing: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -1733,6 +2207,122 @@ impl ItemOutput {
             _ => ".bin",
         };
         format!("{clean}{suffix}")
+    }
+
+    /// The file name of a release PDF: the part number, the release label and
+    /// the drawing name, each cleaned as [`Self::download_name`] cleans the part
+    /// number. A quote or a control character becomes `_` too, because the name
+    /// goes in a quoted `Content-Disposition` header. An empty drawing name
+    /// leaves out its part and its dash.
+    pub fn release_download_name(part_number: &str, label: &str, drawing_name: &str) -> String {
+        let clean = |text: &str| -> String {
+            text.chars()
+                .map(|c| {
+                    if matches!(c, '/' | '\\' | ':' | '"') || c.is_control() {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        };
+        let mut name = format!("{}-{}", clean(part_number), clean(label));
+        if !drawing_name.is_empty() {
+            name.push('-');
+            name.push_str(&clean(drawing_name));
+        }
+        format!("{name}.pdf")
+    }
+}
+
+/// The state of a release's PDFs, from the newest `drawing.pdf` job of the release (its status,
+/// `None` when no job was ever queued) and the number of release PDFs it has.
+/// `pending` while the job is queued or running, `failed` when it died or failed, `ready` when
+/// the release has PDFs and no job is open, and `none` when it has no PDFs and no job is open.
+/// A cancelled job counts as ended, so it gives `ready` or `none` like a done job.
+pub fn release_drawings_state(job_status: Option<&str>, count: i64) -> &'static str {
+    match job_status {
+        Some("queued") | Some("running") => "pending",
+        Some("dead") | Some("failed") => "failed",
+        None | Some("done") | Some("cancelled") => {
+            if count > 0 {
+                "ready"
+            } else {
+                "none"
+            }
+        }
+        Some(_) => "pending",
+    }
+}
+
+#[cfg(test)]
+mod release_drawings_state_tests {
+    use super::release_drawings_state;
+
+    #[test]
+    fn a_queued_or_running_job_is_pending() {
+        assert_eq!(release_drawings_state(Some("queued"), 0), "pending");
+        assert_eq!(release_drawings_state(Some("running"), 3), "pending");
+    }
+
+    #[test]
+    fn a_dead_or_failed_job_is_failed() {
+        assert_eq!(release_drawings_state(Some("dead"), 0), "failed");
+        assert_eq!(release_drawings_state(Some("failed"), 2), "failed");
+    }
+
+    #[test]
+    fn a_done_job_or_no_job_is_ready_with_pdfs_and_none_without() {
+        assert_eq!(release_drawings_state(Some("done"), 1), "ready");
+        assert_eq!(release_drawings_state(Some("done"), 0), "none");
+        assert_eq!(release_drawings_state(None, 2), "ready");
+        assert_eq!(release_drawings_state(None, 0), "none");
+    }
+
+    #[test]
+    fn a_cancelled_job_is_ended_with_pdfs_and_without() {
+        assert_eq!(release_drawings_state(Some("cancelled"), 1), "ready");
+        assert_eq!(release_drawings_state(Some("cancelled"), 0), "none");
+    }
+
+    #[test]
+    fn any_other_status_is_pending() {
+        assert_eq!(release_drawings_state(Some("stuck_unknown_status"), 0), "pending");
+        assert_eq!(release_drawings_state(Some(""), 5), "pending");
+    }
+}
+
+#[cfg(test)]
+mod release_download_name_tests {
+    use super::ItemOutput;
+
+    #[test]
+    fn a_release_pdf_name_has_the_part_label_and_drawing() {
+        assert_eq!(
+            ItemOutput::release_download_name("PD-100", "A", "Bracket"),
+            "PD-100-A-Bracket.pdf"
+        );
+    }
+
+    #[test]
+    fn an_empty_drawing_name_leaves_out_its_part_and_dash() {
+        assert_eq!(ItemOutput::release_download_name("PD-100", "A", ""), "PD-100-A.pdf");
+    }
+
+    #[test]
+    fn slashes_backslashes_and_colons_in_names_become_underscores() {
+        assert_eq!(
+            ItemOutput::release_download_name("PD/1\\2:3", "P1", "Side:A/B"),
+            "PD_1_2_3-P1-Side_A_B.pdf"
+        );
+    }
+
+    #[test]
+    fn a_quote_or_a_newline_in_the_drawing_name_becomes_an_underscore() {
+        assert_eq!(
+            ItemOutput::release_download_name("PD-100", "A", "Say \"hi\"\r\nNow"),
+            "PD-100-A-Say _hi___Now.pdf"
+        );
     }
 }
 
@@ -2964,5 +3554,570 @@ mod unresolved_reference_tests {
     fn missing_count_and_kind_take_the_defaults() {
         let parsed = serde_json::from_str::<UnresolvedReference>(r#"{"name":"plate.step"}"#);
         assert!(parsed.is_ok_and(|r| r == unresolved("plate.step", 1, "model")), "the defaults apply");
+    }
+}
+
+#[cfg(test)]
+mod bom_tests {
+    use super::*;
+
+    fn resolved(part_number: &str, kind: &str) -> BomLine {
+        BomLine {
+            child_item_id: Some(Uuid::new_v4()),
+            child_version_id: Some(Uuid::new_v4()),
+            version: Some(1),
+            name: None,
+            kind: kind.to_string(),
+            occurrences: 1,
+            part_number: part_number.to_string(),
+            description: String::new(),
+            release_id: Some(Uuid::new_v4()),
+            release_label: Some("A".to_string()),
+            release_kind: Some("production".to_string()),
+            newer_release_label: None,
+            newer_release_version: None,
+            has_children: false,
+            references_reported: Some(true),
+            obsolete: false,
+            quantity: None,
+            level: None,
+        }
+    }
+
+    fn name_line(name: &str, kind: &str) -> BomLine {
+        BomLine {
+            child_item_id: None,
+            child_version_id: None,
+            version: None,
+            name: Some(name.to_string()),
+            kind: kind.to_string(),
+            occurrences: 1,
+            part_number: String::new(),
+            description: String::new(),
+            release_id: None,
+            release_label: None,
+            release_kind: None,
+            newer_release_label: None,
+            newer_release_version: None,
+            has_children: false,
+            references_reported: None,
+            obsolete: false,
+            quantity: None,
+            level: None,
+        }
+    }
+
+    fn codes(lines: &[BomLine]) -> Vec<String> {
+        bom_warnings(lines).into_iter().map(|w| w.code).collect()
+    }
+
+    #[test]
+    fn a_released_current_child_gives_no_warning() {
+        assert!(codes(&[resolved("A", "model")]).is_empty());
+    }
+
+    #[test]
+    fn a_drawing_line_gives_no_warning() {
+        let mut drawing = resolved("B", "drawing");
+        drawing.release_id = None;
+        drawing.release_kind = None;
+        drawing.obsolete = true;
+        assert!(codes(&[drawing]).is_empty());
+    }
+
+    #[test]
+    fn a_name_line_gives_unresolved_reference() {
+        let warnings = bom_warnings(&[name_line("far.sc", "model")]);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "unresolved_reference");
+        assert_eq!(warnings[0].name.as_deref(), Some("far.sc"));
+        assert!(warnings[0].child_item_id.is_none());
+    }
+
+    #[test]
+    fn a_child_without_release_gives_child_unreleased() {
+        let mut child = resolved("C", "model");
+        child.release_id = None;
+        child.release_label = None;
+        child.release_kind = None;
+        assert_eq!(codes(&[child]), vec!["child_unreleased"]);
+    }
+
+    #[test]
+    fn a_preliminary_child_gives_child_preliminary() {
+        let mut child = resolved("C", "assembly");
+        child.release_kind = Some("preliminary".to_string());
+        assert_eq!(codes(&[child]), vec!["child_preliminary"]);
+    }
+
+    #[test]
+    fn an_obsolete_child_without_release_gives_two_warnings_in_order() {
+        let mut child = resolved("D", "model");
+        child.obsolete = true;
+        child.release_id = None;
+        child.release_kind = None;
+        assert_eq!(codes(&[child]), vec!["child_obsolete", "child_unreleased"]);
+    }
+
+    #[test]
+    fn an_obsolete_preliminary_child_gives_obsolete_then_preliminary() {
+        let mut child = resolved("D", "model");
+        child.obsolete = true;
+        child.release_kind = Some("preliminary".to_string());
+        assert_eq!(codes(&[child]), vec!["child_obsolete", "child_preliminary"]);
+    }
+
+    #[test]
+    fn warnings_follow_the_line_order() {
+        let mut unreleased = resolved("B", "model");
+        unreleased.release_id = None;
+        unreleased.release_kind = None;
+        let lines = [unreleased, name_line("far.sc", "model")];
+        assert_eq!(codes(&lines), vec!["child_unreleased", "unresolved_reference"]);
+    }
+
+    #[test]
+    fn counts_split_parts_drawings_and_names() {
+        let mut preliminary = resolved("C", "model");
+        preliminary.release_kind = Some("preliminary".to_string());
+        let lines = [
+            resolved("A", "model"),
+            preliminary,
+            resolved("B", "drawing"),
+            name_line("far.sc", "model"),
+        ];
+        assert_eq!(bom_counts(&lines), BomCounts { parts: 2, drawings: 1, unresolved: 1, warnings: 2 });
+    }
+
+    #[test]
+    fn a_name_drawing_counts_as_unresolved_without_a_warning() {
+        let counts = bom_counts(&[name_line("sheet.dxf", "drawing")]);
+        assert_eq!(counts.unresolved, 1);
+        assert_eq!(counts.warnings, 0);
+        assert_eq!(counts.parts, 0);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod bom_flat_tests {
+    use super::*;
+
+    fn id(n: u128) -> Uuid {
+        Uuid::from_u128(n)
+    }
+
+    /// A resolved edge from `from` to the child with item `item` and version `version`.
+    fn edge(from: Uuid, item: Uuid, version: Uuid, kind: &str, occurrences: i32) -> BomEdge {
+        BomEdge {
+            from,
+            child_item_id: Some(item),
+            child_version_id: Some(version),
+            name: None,
+            kind: kind.to_string(),
+            occurrences,
+        }
+    }
+
+    /// A model edge from `from` to a child whose item and version share the number `n`.
+    fn model(from: Uuid, n: u128, occurrences: i32) -> BomEdge {
+        edge(from, id(n), id(n), "model", occurrences)
+    }
+
+    /// A name edge from `from` to a file that the PDM does not hold.
+    fn name_edge(from: Uuid, name: &str, kind: &str, occurrences: i32) -> BomEdge {
+        BomEdge {
+            from,
+            child_item_id: None,
+            child_version_id: None,
+            name: Some(name.to_string()),
+            kind: kind.to_string(),
+            occurrences,
+        }
+    }
+
+    fn find(entries: &[FlatEntry], n: u128) -> &FlatEntry {
+        entries
+            .iter()
+            .find(|e| e.child_version_id == Some(id(n)))
+            .expect("the entry")
+    }
+
+    #[test]
+    fn two_levels_multiply_and_add_the_direct_use() {
+        let root = id(1);
+        // Root uses A 3 times and C once. A uses C 2 times, so C is 3 x 2 + 1 = 7.
+        let levels = vec![
+            vec![model(root, 10, 3), model(root, 30, 1)],
+            vec![model(id(10), 30, 2)],
+        ];
+        let flat = bom_flatten(root, &levels).expect("a flat list");
+        assert_eq!(flat.len(), 2);
+        assert_eq!(find(&flat, 10).quantity, 3);
+        assert_eq!(find(&flat, 10).level, 1);
+        assert_eq!(find(&flat, 30).quantity, 7);
+        assert_eq!(find(&flat, 30).level, 1);
+    }
+
+    #[test]
+    fn one_item_at_two_versions_gives_two_entries() {
+        let root = id(1);
+        let levels = vec![vec![
+            edge(root, id(50), id(51), "model", 1),
+            edge(root, id(50), id(52), "model", 1),
+        ]];
+        let flat = bom_flatten(root, &levels).expect("a flat list");
+        assert_eq!(flat.len(), 2);
+        assert_eq!(flat[0].child_item_id, Some(id(50)));
+        assert_eq!(flat[1].child_item_id, Some(id(50)));
+        assert_ne!(flat[0].child_version_id, flat[1].child_version_id);
+    }
+
+    #[test]
+    fn a_drawing_edge_is_not_walked_and_not_counted() {
+        let root = id(1);
+        // Drawing 20 has an edge to 21. That edge is not walked, because 20 is a drawing.
+        let levels = vec![
+            vec![model(root, 10, 1), edge(root, id(20), id(20), "drawing", 1)],
+            vec![model(id(10), 11, 1), model(id(20), 21, 1)],
+        ];
+        let flat = bom_flatten(root, &levels).expect("a flat list");
+        let versions: Vec<Option<Uuid>> = flat.iter().map(|e| e.child_version_id).collect();
+        assert_eq!(versions.len(), 2);
+        assert!(versions.contains(&Some(id(10))));
+        assert!(versions.contains(&Some(id(11))));
+        assert!(!versions.contains(&Some(id(20))));
+        assert!(!versions.contains(&Some(id(21))));
+    }
+
+    #[test]
+    fn a_drawing_name_is_not_counted() {
+        let root = id(1);
+        let levels = vec![vec![name_edge(root, "sheet.dxf", "drawing", 2)]];
+        let flat = bom_flatten(root, &levels).expect("a flat list");
+        assert!(flat.is_empty());
+    }
+
+    #[test]
+    fn a_name_below_level_one_gets_the_product() {
+        let root = id(1);
+        let levels = vec![
+            vec![model(root, 10, 2)],
+            vec![name_edge(id(10), "plate.step", "model", 5)],
+        ];
+        let flat = bom_flatten(root, &levels).expect("a flat list");
+        assert_eq!(flat.len(), 2);
+        let name = flat.iter().find(|e| e.name.is_some()).expect("the name entry");
+        assert_eq!(name.name.as_deref(), Some("plate.step"));
+        assert_eq!(name.quantity, 10);
+        assert_eq!(name.level, 2);
+        assert_eq!(name.child_version_id, None);
+    }
+
+    #[test]
+    fn the_smallest_level_is_kept() {
+        let root = id(1);
+        // Part 30 is at level 1 through the root and at level 2 through 10.
+        let levels = vec![
+            vec![model(root, 10, 1), model(root, 30, 1)],
+            vec![model(id(10), 30, 1)],
+        ];
+        let flat = bom_flatten(root, &levels).expect("a flat list");
+        let part = find(&flat, 30);
+        assert_eq!(part.level, 1);
+        assert_eq!(part.quantity, 2);
+    }
+
+    #[test]
+    fn a_version_reached_at_two_levels_counts_each_path() {
+        let root = id(1);
+        // Part 10 is at level 1 (through the root) and at level 2 (through 20). Part 40 is used by
+        // 10 at both places, so its quantity is 2 and its level is 2.
+        let levels = vec![
+            vec![model(root, 10, 1), model(root, 20, 1)],
+            vec![model(id(20), 10, 1), model(id(10), 40, 1)],
+            vec![model(id(10), 40, 1)],
+        ];
+        let flat = bom_flatten(root, &levels).expect("a flat list");
+        assert_eq!(find(&flat, 10).quantity, 2);
+        assert_eq!(find(&flat, 10).level, 1);
+        assert_eq!(find(&flat, 40).quantity, 2);
+        assert_eq!(find(&flat, 40).level, 2);
+    }
+
+    #[test]
+    fn thirty_two_levels_pass_and_thirty_three_are_too_deep() {
+        let root = id(1);
+        let chain = |n: usize| -> Vec<Vec<BomEdge>> {
+            (0..n).map(|i| vec![model(id(i as u128 + 1), i as u128 + 2, 1)]).collect()
+        };
+        assert!(bom_flatten(root, &chain(MAX_BOM_LEVELS)).is_ok());
+        assert_eq!(
+            bom_flatten(root, &chain(MAX_BOM_LEVELS + 1)),
+            Err(BomWalkError::TooDeep)
+        );
+    }
+
+    #[test]
+    fn an_i64_overflow_is_refused() {
+        let root = id(1);
+        let big = i32::MAX;
+        // 1 x big x big x big is more than an i64 holds.
+        let levels = vec![
+            vec![model(root, 10, big)],
+            vec![model(id(10), 11, big)],
+            vec![model(id(11), 12, big)],
+        ];
+        assert_eq!(bom_flatten(root, &levels), Err(BomWalkError::Overflow));
+    }
+
+    #[test]
+    fn twenty_thousand_entries_pass_and_one_more_is_too_large() {
+        let root = id(1);
+        let level = |n: u128| -> Vec<BomEdge> {
+            (0..n).map(|i| model(root, i + 100, 1)).collect()
+        };
+        let ok = bom_flatten(root, &[level(MAX_FLAT_BOM_LINES as u128)]);
+        assert_eq!(ok.expect("a flat list").len(), MAX_FLAT_BOM_LINES);
+        assert_eq!(
+            bom_flatten(root, &[level(MAX_FLAT_BOM_LINES as u128 + 1)]),
+            Err(BomWalkError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn the_reasons_and_messages_name_the_limit() {
+        assert_eq!(BomWalkError::TooDeep.reason(), "bom_too_deep");
+        assert_eq!(BomWalkError::Overflow.reason(), "bom_overflow");
+        assert_eq!(BomWalkError::TooLarge.reason(), "bom_too_large");
+        assert!(BomWalkError::TooLarge.message().contains("one level at a time"));
+    }
+
+    #[test]
+    fn csv_cell_quotes_and_guards() {
+        assert_eq!(csv_cell("a,b"), "\"a,b\"");
+        assert_eq!(csv_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_cell("line\nfeed"), "\"line\nfeed\"");
+        assert_eq!(csv_cell("=1+1"), "'=1+1");
+        assert_eq!(csv_cell("-2"), "'-2");
+        assert_eq!(csv_cell("@x"), "'@x");
+        assert_eq!(csv_cell("\tx"), "'\tx");
+        assert_eq!(csv_cell("plain"), "plain");
+    }
+
+    #[test]
+    fn csv_row_joins_cells_and_ends_with_crlf() {
+        let cells = vec!["a".to_string(), "b c".to_string(), String::new()];
+        assert_eq!(csv_row(&cells), "a,b c,\r\n");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod bom_compare_tests {
+    use super::*;
+
+    /// A resolved line of `item` at `seq`, used `occurrences` times, released as `release`.
+    fn child(item: Uuid, part_number: &str, seq: i32, occurrences: i32, release: Option<&str>) -> BomLine {
+        BomLine {
+            child_item_id: Some(item),
+            child_version_id: Some(Uuid::new_v4()),
+            version: Some(seq),
+            name: None,
+            kind: "model".to_string(),
+            occurrences,
+            part_number: part_number.to_string(),
+            description: format!("{part_number} part"),
+            release_id: release.map(|_| Uuid::new_v4()),
+            release_label: release.map(str::to_string),
+            release_kind: release.map(|_| "production".to_string()),
+            newer_release_label: None,
+            newer_release_version: None,
+            has_children: false,
+            references_reported: Some(true),
+            obsolete: false,
+            quantity: None,
+            level: None,
+        }
+    }
+
+    fn named(name: &str, occurrences: i32) -> BomLine {
+        BomLine {
+            child_item_id: None,
+            child_version_id: None,
+            version: None,
+            name: Some(name.to_string()),
+            kind: "model".to_string(),
+            occurrences,
+            part_number: String::new(),
+            description: String::new(),
+            release_id: None,
+            release_label: None,
+            release_kind: None,
+            newer_release_label: None,
+            newer_release_version: None,
+            has_children: false,
+            references_reported: None,
+            obsolete: false,
+            quantity: None,
+            level: None,
+        }
+    }
+
+    fn status_of(entries: &[BomCompareEntry], part_number: &str) -> (String, Vec<String>) {
+        let entry = entries
+            .iter()
+            .find(|e| e.part_number == part_number)
+            .expect("an entry for the part number");
+        (entry.status.clone(), entry.changes.clone())
+    }
+
+    #[test]
+    fn a_child_only_in_b_is_added_and_only_in_a_is_removed() {
+        let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
+        let entries = bom_compare(&[child(x, "OLD", 1, 1, None)], &[child(y, "NEW", 1, 1, None)]);
+        assert_eq!(status_of(&entries, "NEW"), ("added".to_string(), vec![]));
+        assert_eq!(status_of(&entries, "OLD"), ("removed".to_string(), vec![]));
+        assert!(entries.iter().all(|e| e.changes.is_empty()));
+        let added = entries.iter().find(|e| e.status == "added").expect("added entry");
+        assert!(added.a.is_none() && added.b.is_some(), "{added:?}");
+        let removed = entries.iter().find(|e| e.status == "removed").expect("removed entry");
+        assert!(removed.a.is_some() && removed.b.is_none(), "{removed:?}");
+    }
+
+    #[test]
+    fn a_quantity_change_is_one_changed_entry() {
+        let x = Uuid::new_v4();
+        let entries = bom_compare(&[child(x, "BOLT", 1, 2, None)], &[child(x, "BOLT", 1, 3, None)]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(status_of(&entries, "BOLT"), ("changed".to_string(), vec!["quantity".to_string()]));
+    }
+
+    #[test]
+    fn a_version_change_is_one_entry_and_takes_the_b_part_number() {
+        let x = Uuid::new_v4();
+        let entries = bom_compare(&[child(x, "BOLT", 1, 2, None)], &[child(x, "BOLT-B", 2, 2, None)]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(status_of(&entries, "BOLT-B"), ("changed".to_string(), vec!["version".to_string()]));
+        assert_eq!(entries[0].description, "BOLT-B part", "the b side shows its own description");
+        let entry = &entries[0];
+        assert_eq!(entry.a.as_ref().map(|s| s.versions.clone()), Some(vec![1]));
+        assert_eq!(entry.b.as_ref().map(|s| s.versions.clone()), Some(vec![2]));
+    }
+
+    #[test]
+    fn a_release_change_is_reported_as_release() {
+        let x = Uuid::new_v4();
+        let entries = bom_compare(&[child(x, "PLATE", 1, 1, None)], &[child(x, "PLATE", 1, 1, Some("A"))]);
+        assert_eq!(status_of(&entries, "PLATE"), ("changed".to_string(), vec!["release".to_string()]));
+    }
+
+    #[test]
+    fn a_kind_change_is_reported_as_kind() {
+        let x = Uuid::new_v4();
+        let mut drawn = child(x, "PANEL", 1, 1, None);
+        drawn.kind = "assembly".to_string();
+        let entries = bom_compare(&[child(x, "PANEL", 1, 1, None)], &[drawn]);
+        assert_eq!(status_of(&entries, "PANEL"), ("changed".to_string(), vec!["kind".to_string()]));
+    }
+
+    #[test]
+    fn all_changes_list_in_the_order_kind_quantity_version_release() {
+        let x = Uuid::new_v4();
+        let mut drawn = child(x, "BOLT", 2, 3, Some("B"));
+        drawn.kind = "assembly".to_string();
+        let entries = bom_compare(&[child(x, "BOLT", 1, 2, None)], &[drawn]);
+        assert_eq!(
+            status_of(&entries, "BOLT").1,
+            vec!["kind", "quantity", "version", "release"]
+        );
+    }
+
+    #[test]
+    fn a_drawing_line_and_a_part_line_of_one_item_are_two_entries() {
+        let item = Uuid::new_v4();
+        let part = child(item, "BR-1", 1, 2, Some("A"));
+        let mut drawn = child(item, "BR-1", 2, 1, Some("A"));
+        drawn.kind = "drawing".to_string();
+        // In a, the item is a part and also drawn. In b, it is only drawn.
+        let entries = bom_compare(&[part.clone(), drawn.clone()], &[drawn]);
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        let statuses: Vec<&str> = entries.iter().map(|e| e.status.as_str()).collect();
+        assert!(statuses.contains(&"removed") && statuses.contains(&"same"), "{statuses:?}");
+        let kept = entries.iter().find(|e| e.status == "same").map(|e| e.b.as_ref().map(|b| b.kind.clone()));
+        assert_eq!(kept, Some(Some("drawing".to_string())));
+    }
+
+    #[test]
+    fn a_name_line_matches_by_name() {
+        let entries = bom_compare(&[named("far.sc", 1)], &[named("far.sc", 1)]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status, "same");
+        assert_eq!(entries[0].name.as_deref(), Some("far.sc"));
+        assert!(entries[0].child_item_id.is_none());
+
+        let changed = bom_compare(&[named("far.sc", 1)], &[named("far.sc", 2)]);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].changes, vec!["quantity".to_string()]);
+    }
+
+    #[test]
+    fn two_versions_of_one_item_in_one_release_sum_and_list_in_order() {
+        let x = Uuid::new_v4();
+        // The b side holds the higher version first, so the order comes from the sort.
+        let a = [child(x, "BOLT", 2, 1, None), child(x, "BOLT", 1, 2, None)];
+        let b = [child(x, "BOLT", 1, 3, None), child(x, "BOLT", 2, 1, None)];
+        let entries = bom_compare(&a, &b);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let side = entries[0].a.clone().expect("a side");
+        assert_eq!(side.quantity, 3);
+        assert_eq!(side.versions, vec![1, 2]);
+        assert_eq!(entries[0].b.as_ref().map(|s| s.quantity), Some(4));
+        assert_eq!(entries[0].b.as_ref().map(|s| s.versions.clone()), Some(vec![1, 2]));
+        assert_eq!(entries[0].status, "changed");
+        assert_eq!(entries[0].changes, vec!["quantity".to_string()]);
+    }
+
+    #[test]
+    fn entries_are_ordered_changed_added_removed_then_same() {
+        let (same, gone, new, c1, c2) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let a = [
+            child(same, "P-0", 1, 1, None),
+            child(gone, "P-9", 1, 1, None),
+            child(c1, "P-2", 1, 1, None),
+            child(c2, "P-1", 1, 1, None),
+        ];
+        let b = [
+            child(same, "P-0", 1, 1, None),
+            child(new, "P-5", 1, 1, None),
+            child(c1, "P-2", 1, 2, None),
+            child(c2, "P-1", 1, 2, None),
+        ];
+        let entries = bom_compare(&a, &b);
+        let order: Vec<(String, String)> = entries
+            .iter()
+            .map(|e| (e.status.clone(), e.part_number.clone()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("changed".to_string(), "P-1".to_string()),
+                ("changed".to_string(), "P-2".to_string()),
+                ("added".to_string(), "P-5".to_string()),
+                ("removed".to_string(), "P-9".to_string()),
+                ("same".to_string(), "P-0".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_comparison_has_no_entries() {
+        assert!(bom_compare(&[], &[]).is_empty());
     }
 }

@@ -1629,6 +1629,7 @@ function routeToHash(r){
       ["page", r._spage > 1 ? String(r._spage) : null]];
   if (n === "approvals") q = [["tab", nd(r._atab, "mine")]];
   if (n === "mfg") q = [["focus", r.focus || null]];
+  if (n === "bom") q = [["project", r.pid || null]];
   return "#/" + n + hashQuery(q);
 }
 function routeFromHash(hash){
@@ -1665,6 +1666,7 @@ function routeFromHash(hash){
       r._page = Math.max(1, parseInt(q.page, 10) || 1);
     }
     if (n === "approvals") r._atab = q.tab || "mine";
+    if (n === "bom") r.pid = q.project || "";
     if (n === "mfg" && /^(nc|pj)-[0-9a-f-]+$/.test(q.focus || "")) r.focus = q.focus;
     return r;
   }
@@ -2349,8 +2351,7 @@ async function renderView(v, skeleton){
       case "jobs": await viewJobs(v); break;
       case "approvals": await viewApprovals(v); break;
       case "activity": await viewActivity(v); break;
-      case "bom": viewSoon(v, bigIcon("ic-bom"), "Bill of materials",
-        "The server does not store parent and child links with quantities yet. Until it does, the portal groups items by folder and category."); break;
+      case "bom": await viewBom(v); break;
       case "search": await viewSearch(v, entering); break;
       case "system": viewSystem(v); break;
       case "settings": await viewSettings(v); break;
@@ -2567,6 +2568,7 @@ const EVENT_LABELS = {
   "item.flat_pattern_generate":"requested a flat pattern for {t}",
   "item.output_regenerate":"requested a regenerated output for {t}",
   "package.created":"built a production package",
+  "release.drawings_requested":"requested the drawing PDFs of a release",
   "approval.requested":"requested approval for {t}",
   "approval.decided":"decided on the release of {t}",
   "approval.approve":"approved the release of {t}",
@@ -7789,6 +7791,45 @@ async function releaseApprovalCard(box, canEdit){
     "When off, Release makes the revision at once. Default: off.</p>" +
     (canEdit ? "<div class='row'><button id='ra-save'>Save release approval</button>" +
       "<span class='dim' id='ra-state' role='status'></span></div>" : "") + "</div>";
+  // The unreleased parts setting (issue #220): a second part of the release approval card.
+  // It loads and saves on its own, so it never redraws the rest of the Settings page.
+  async function releaseBomPart(part, canEdit){
+    if (!part) return;
+    part.innerHTML = "<h2 class='sec'>Release checks</h2><div class='card'><p class='dim'>Loading…</p></div>";
+    let mode;
+    try { mode = (await api("GET", "/settings/release-bom")).release_bom_check === "strict" ? "strict" : "warn"; }
+    catch(e){
+      part.innerHTML = "<h2 class='sec'>Release checks</h2><div class='card'><p>Unreleased parts setting not loaded: " +
+        esc(e.message) + "</p><button id='rb-retry'>Try again</button></div>";
+      $("rb-retry").onclick = () => releaseBomPart(part, canEdit);
+      return;
+    }
+    const sel = (v) => mode === v ? " selected" : "";
+    part.innerHTML = "<h2 class='sec'>Release checks</h2><div class='card'>" +
+      "<div class='row'><label for='rb-mode'>Unreleased parts in a release</label>" +
+      "<select id='rb-mode' aria-describedby='rb-hint'" + (canEdit ? "" : " disabled") + ">" +
+      "<option value='warn'" + sel("warn") + ">Warn and release</option>" +
+      "<option value='strict'" + sel("strict") + ">Refuse a production release</option></select></div>" +
+      "<p class='dim' id='rb-hint'>A production release with a part that has no production release, or a part that is not in the PDM, is refused when this is set to refuse. The default is to warn.</p>" +
+      (canEdit ? "<div class='row'><button id='rb-save'>Save unreleased parts setting</button>" +
+        "<span class='dim' id='rb-state' role='status'></span></div>" : "") + "</div>";
+    const selEl = $("rb-mode"), save = $("rb-save"), state = $("rb-state");
+    if (!save) return;
+    let saved = mode;
+    selEl.onchange = () => { state.textContent = selEl.value !== saved ? "Unsaved changes" : ""; };
+    save.onclick = async () => {
+      if (save.disabled) return;
+      save.disabled = selEl.disabled = true; save.textContent = "Saving…";
+      try {
+        const d = await api("PUT", "/settings/release-bom", { release_bom_check: selEl.value });
+        saved = d.release_bom_check === "strict" ? "strict" : "warn";
+        selEl.value = saved;
+        state.textContent = "Saved";
+      } catch(e){ toast("Unreleased parts setting not saved: " + e.message, "err"); }
+      finally { save.disabled = selEl.disabled = false; save.textContent = "Save unreleased parts setting"; }
+    };
+  }
+  releaseBomPart($("release-bom-check"), canEdit);
   const cb = $("ra-on"), save = $("ra-save"), state = $("ra-state");
   if (!save) return;
   cb.onchange = () => { state.textContent = cb.checked !== on ? "Unsaved changes" : ""; };
@@ -7802,6 +7843,43 @@ async function releaseApprovalCard(box, canEdit){
       state.textContent = "Saved";
     } catch(e){ toast("Release approval not saved: " + e.message, "err"); }
     finally { save.disabled = cb.disabled = false; save.textContent = "Save release approval"; }
+  };
+}
+
+// Settings card: should each release make a fixed PDF of each drawing? (org setting, default off).
+// Like releaseApprovalCard, it loads and saves on its own.
+async function releaseDrawingPdfCard(box, canEdit){
+  if (!box) return;
+  box.innerHTML = "<h2 class='sec'>Release PDFs</h2><div class='card'><p class='dim'>Loading…</p></div>";
+  let on;
+  try { on = !!(await api("GET", "/settings/release-drawing-pdf")).release_drawing_pdf; }
+  catch(e){
+    box.innerHTML = "<h2 class='sec'>Release PDFs</h2><div class='card'><p>Release PDF setting not loaded: " +
+      esc(e.message) + "</p><button id='rp-retry'>Try again</button></div>";
+    $("rp-retry").onclick = () => releaseDrawingPdfCard(box, canEdit);
+    return;
+  }
+  box.innerHTML = "<h2 class='sec'>Release PDFs</h2><div class='card'>" +
+    "<label><input id='rp-on' type='checkbox'" + (on ? " checked" : "") + (canEdit ? "" : " disabled") +
+    " aria-describedby='rp-hint'> Make a PDF of each drawing at release</label>" +
+    "<p class='dim' id='rp-hint'>When on, each release makes a fixed PDF of each drawing of the release, " +
+    "with the release label, kind, date and approver in the title block. " +
+    "The released design files do not change. The server needs the SolidCraft CLI. Default: off.</p>" +
+    (canEdit ? "<div class='row'><button id='rp-save'>Save release PDFs</button>" +
+      "<span class='dim' id='rp-state' role='status'></span></div>" : "") + "</div>";
+  const cb = $("rp-on"), save = $("rp-save"), state = $("rp-state");
+  if (!save) return;
+  cb.onchange = () => { state.textContent = cb.checked !== on ? "Unsaved changes" : ""; };
+  save.onclick = async () => {
+    if (save.disabled) return;
+    save.disabled = cb.disabled = true; save.textContent = "Saving…";
+    try {
+      const d = await api("PUT", "/settings/release-drawing-pdf", { release_drawing_pdf: cb.checked });
+      on = !!d.release_drawing_pdf;
+      cb.checked = on;
+      state.textContent = "Saved";
+    } catch(e){ toast("Release PDFs not saved: " + e.message, "err"); }
+    finally { save.disabled = cb.disabled = false; save.textContent = "Save release PDFs"; }
   };
 }
 
@@ -9276,6 +9354,8 @@ async function viewSettings(v){
     "<div id='pn-table'>" + prefixTable(prefixes, canEdit) + "</div>" +
     "<p class='dim muted' style='margin-top:10px'>Existing items keep their part numbers. A new prefix applies only to part numbers that the server assigns after the change.</p></div>" +
     "<div id='release-approval'></div>" +
+    "<div id='release-bom-check'></div>" +
+    "<div id='release-drawing-pdf'></div>" +
     "<div id='revision-scheme'></div>" +
     (myPasswordAllowed() ? "<h2 class='sec'>My account</h2>" +
     "<div class='card'><p class='dim'>Password for your account (" + esc(myName()) + "). " +
@@ -9286,6 +9366,7 @@ async function viewSettings(v){
   const cpBtn = $("changepw");
   if (cpBtn) cpBtn.onclick = () => changePassword();
   releaseApprovalCard($("release-approval"), canEdit);
+  releaseDrawingPdfCard($("release-drawing-pdf"), canEdit);
   revisionSchemeCard($("revision-scheme"), canEdit, revScheme);
   retentionCard($("retention-section"), canEdit);
   wireFontPicker(v);
@@ -9546,6 +9627,7 @@ function rmKindName(kind){
   switch (kind){
     case "release.published": return "Release published";
     case "release.superseded": return "Release superseded";
+    case "release.drawings": return "Drawing PDFs made";
     case "item.obsoleted": return "Item obsolete";
     case "item.checked_in": return "Check-in";
     case "checkout.handoff_requested": return "Handoff requested";
@@ -9638,6 +9720,8 @@ function wireReleaseMessages(v, rm){
         options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
       { id:"k_sup", label:"Release superseded", type:"select", value:"yes",
         options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
+      { id:"k_drw", label:"Drawing PDFs made", type:"select", value:"yes",
+        options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
       { id:"k_obs", label:"Item obsolete", type:"select", value:"yes",
         options:[{ value:"yes", label:"Send" }, { value:"no", label:"Do not send" }] },
       { id:"k_chk", label:"Check-in", type:"select", value:"yes",
@@ -9657,6 +9741,7 @@ function wireReleaseMessages(v, rm){
       const kinds = [];
       if (f.k_pub === "yes") kinds.push("release.published");
       if (f.k_sup === "yes") kinds.push("release.superseded");
+      if (f.k_drw === "yes") kinds.push("release.drawings");
       if (f.k_obs === "yes") kinds.push("item.obsoleted");
       if (f.k_chk === "yes") kinds.push("item.checked_in");
       if (f.k_ho === "yes") kinds.push("checkout.handoff_requested");
@@ -11062,8 +11147,9 @@ function tabWhereUsed(box){
   const head = DETAIL.data.head_version, w = used.where_used;
   const rows = whereUsedRows(w, head ? head.seq : null);
   const asm = w.assemblies || [];
+  const relParents = w.released_parents || [];
   const docParts = w.document_parts || [];
-  if (!rows.length && !asm.length && !docParts.length){
+  if (!rows.length && !asm.length && !relParents.length && !docParts.length){
     box.innerHTML = "<div class='empty'>No NC program, nest or production job uses this item yet. " +
       "Make NC programs and production jobs on the Manufacturing page, and nests on the Nesting page.</div>";
     return;
@@ -11090,6 +11176,22 @@ function tabWhereUsed(box){
         "<td>v" + esc(a.version) + "</td></tr>").join("") +
       "</tbody></table>" +
       (asm.length >= used.limit ? "<div class='dim' style='margin-top:8px'>The list shows its first " + used.limit + " assemblies.</div>" : "");
+  }
+  // The released parents: the releases that pin a version of this item. Each row shows the
+  // parent's release, the version it uses, and any newer release of this item.
+  if (relParents.length){
+    html += "<h3 class='sec'>Released parents</h3>" +
+      "<table><thead><tr><th>Parent</th><th>Revision</th><th>State</th><th>Uses</th>" +
+      "<th>Release of this part then</th><th>Newer release</th></tr></thead><tbody>" +
+      relParents.map(p => "<tr><td><a href='#/items/" + esc(p.item_id) + "'>" + esc(p.part_number || "Open the part") + "</a></td>" +
+        "<td>" + esc(p.label) + " <span class='dim'>" + esc(p.kind) + "</span></td>" +
+        "<td>" + esc(p.state) + "</td>" +
+        "<td>v" + esc(p.uses_version) + ", " + esc(p.kind_of_use) + ", " + esc(p.occurrences) +
+          (p.occurrences === 1 ? " occurrence" : " occurrences") + "</td>" +
+        "<td>" + (p.child_release_label ? esc(p.child_release_label) : "None") + "</td>" +
+        "<td>" + (p.newer_release ? "<strong>" + esc(p.newer_release.label) + " v" + esc(p.newer_release.version) + "</strong>" : "") + "</td></tr>").join("") +
+      "</tbody></table>" +
+      (relParents.length >= used.limit ? "<div class='dim' style='margin-top:8px'>The list shows its first " + used.limit + " released parents.</div>" : "");
   }
   if (docParts.length){
     // The parts that use this item as a document: the part it belongs to, and the parts that
@@ -11587,10 +11689,17 @@ function outputRowHtml(o, canEdit){
   const inUse = o.in_use
     ? " <span class='badge' title='the current flat pattern of this item'>in use</span>"
     : "";
+  // A release PDF names its release and its drawing.
+  const rel = o.release
+    ? " <span class='badge' title='the release this output belongs to'>Release " + esc(o.release.label) + "</span>" +
+      (o.release.kind === "preliminary" ? " <span class='badge'>preliminary</span>" : "")
+    : "";
+  const drawing = o.drawing_name
+    ? "<div class='dim muted' style='font-size:var(--fs-sm)'>" + esc(o.drawing_name) + "</div>" : "";
   return "<tr>" +
     "<td><span class='badge " + kind.badge + "'>" + esc(kind.tag) + "</span> " + esc(kind.label) +
       (o.origin === "uploaded" ? " <span class='badge' title='attached by hand, not generated'>hand-attached</span>" : "") +
-      inUse + "</td>" +
+      inUse + rel + drawing + "</td>" +
     "<td>" + outputStatePill(o) +
       (o.state_reason && o.state !== "current"
         ? "<div class='dim muted' style='font-size:var(--fs-sm)'>" + esc(o.state_reason) + "</div>" : "") + "</td>" +
@@ -12851,6 +12960,20 @@ async function releaseItemNow(){
   // Say exactly which version is released; the server releases the head at that moment.
   const lock = DETAIL.data.lock;
   const unresolved = await unresolvedWarningHTML(head);
+  // The BOM warnings of the version (issue #220). A failed read shows nothing, and the release goes ahead.
+  const bomDoc = await api("GET", "/versions/" + head.id + "/bom?limit=500").catch(() => null);
+  const bomList = bomDoc && Array.isArray(bomDoc.warnings) ? bomDoc.warnings : [];
+  const bomTexts = { unresolved_reference: "is not in the PDM", child_obsolete: "is obsolete",
+    child_unreleased: "has no release", child_preliminary: "has only a preliminary release" };
+  const obs = bomList.filter(w => w.code === "child_obsolete").map(w => w.child_item_id);
+  const bomStrict = bomList.some(w => w.code === "unresolved_reference" ||
+    (w.code.startsWith("child_") && w.code !== "child_obsolete" && !obs.includes(w.child_item_id))) &&
+    (await api("GET", "/settings/release-bom").catch(() => ({}))).release_bom_check === "strict";
+  const bomStrictNote = bomStrict ? "<div id='bom-strict-note'>This organization refuses a production release while a part has no production release or is not in the PDM.</div>" : "";
+  const bomWarn = !bomList.length ? "" : "<div class='modal-note' style='margin-bottom:10px;color:var(--warn)'>" +
+    "Warnings about the parts of this version:<ul>" + bomList.map(w => "<li>" +
+      esc(w.code === "unresolved_reference" ? (w.name || "A name") : (w.part_number || "A part")) + " " +
+      esc(bomTexts[w.code] || "has a warning") + "</li>").join("") + "</ul>" + bomStrictNote + "</div>";
   // The documents the release also pins (issue #83): every document of the part at its head
   // version now. The server pins them in the same transaction as the revision.
   const docs = DETAIL.docs || [];
@@ -12865,7 +12988,7 @@ async function releaseItemNow(){
   const kindNote = (prelim ? "<br>v" + esc(head.seq) + " has preliminary release " + esc(prelim.label) +
     ". A production release of v" + esc(head.seq) + " is possible." : "") +
     "<br>A preliminary release sends v" + esc(head.seq) + " out for approval. It gets the next P label and does not mark the item released.";
-  const note = unresolved + docsNote + "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
+  const note = unresolved + bomWarn + docsNote + "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
     esc(head.author_name || "someone") + " at " + clockTime(head.committed_at) + "." +
     (lock ? "<br><span style='color:var(--warn)'>This item is " + esc(lockSummary(lock)) +
       ". If a newer version is checked in first, this release stops so you can look at it.</span>" : "") +
@@ -12878,6 +13001,8 @@ async function releaseItemNow(){
     { id:"kind", label:"Release kind", type:"select", value:"production", options:[
       { value:"production", label:"Production release" }, { value:"preliminary", label:"Preliminary release" } ],
       onChange: (v, inputs) => {
+        const strictNote = typeof document !== "undefined" && document.getElementById("bom-strict-note");
+        if (strictNote) strictNote.style.display = v === "production" ? "" : "none";
         if (inputs.label.value !== filled && inputs.label.value !== "") return;
         filled = next[v] || "";
         inputs.label.value = filled;
@@ -12946,6 +13071,22 @@ function revisionDocumentsCell(r){
     "</tbody></table></details>";
 }
 
+// The Drawings cell of a release (pure, so the UI tests can call it): the fixed PDFs the release
+// made, or the state of the job that makes them. `revId` is the release that "Make PDFs" sends.
+function revisionDrawingsCell(d, isAdmin, revId){
+  const state = d && d.state;
+  const pdfs = ((d && d.drawings) || []).map(x => "<button class='small' data-release-pdf='" + esc(x.url) + "' data-release-pdf-name='" + esc(x.name) +
+    "' title='" + esc(bytes(x.size_bytes)) + "'>" +
+    "PDF: " + esc(x.name) + "</button>");
+  const make = isAdmin && (state === "none" || state === "failed") ?
+    "<button class='small' data-release-make-pdfs='" + esc(revId || "") + "'>Make PDFs</button>" : "";
+  let text = "";
+  if (state === "pending") text = "<span class='dim'>Making PDFs…</span>";
+  else if (state === "failed") text = "<span class='dim' title='" + esc(d.error || "") + "'>PDFs failed</span>";
+  else if (!pdfs.length) text = "<span class='dim'>—</span>";
+  return [pdfs.join(" "), text, make].filter(Boolean).join(" ");
+}
+
 // The Release kind cell: Production, or Preliminary for a release that was sent out for approval.
 function revisionKindCell(r){
   return releaseKindOf(r) === "preliminary" ? "<span class='state draft'>Preliminary</span>" : "Production";
@@ -13003,7 +13144,7 @@ function tabRevisions(box){
   const revs = DETAIL.revs, vs = DETAIL.data.versions || [];
   const byId = {}; vs.forEach(v => byId[v.id] = v);
   box.innerHTML = revs.length ?
-    "<table><thead><tr><th>Revision</th><th>Release kind</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>Values</th><th>Documents</th><th>File</th></tr></thead><tbody>" +
+    "<table><thead><tr><th>Revision</th><th>Release kind</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>Values</th><th>Documents</th><th>BOM</th><th>Drawings</th><th>File</th></tr></thead><tbody>" +
     revs.map(r => {
       const vv = byId[r.version_id];
       return "<tr>" +
@@ -13017,6 +13158,8 @@ function tabRevisions(box){
       "<td class='muted'>" + esc(r.release_note || "") + "</td>" +
       "<td>" + revisionValuesCell(r) + "</td>" +
       "<td>" + revisionDocumentsCell(r) + "</td>" +
+      "<td>" + (r.bom_recorded_at ? "<button class='small' data-revision-bom='" + esc(r.id) + "'>View BOM</button>" : "—") + "</td>" +
+      "<td><span data-revision-drawings='" + esc(r.id) + "' class='muted'>…</span></td>" +
       "<td>" + (canPromote(r, revs) ? "<button class='small' data-revision-promote='" + esc(r.id) + "'>Release as production</button> " : "") +
       (vv ? "<button class='small' data-revision-download='" + esc(r.id) + "'>Download</button>" : "") + "</td></tr>";
     }).join("") +
@@ -13024,9 +13167,62 @@ function tabRevisions(box){
     "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>A revision is a label that a release puts on one version. " +
     "It never changes, and a release never overwrites a version. Each release keeps the part number, description and properties that it released, " +
     "and pins the exact version of every document of the part. " +
-    "A preliminary release sends a version out for approval. It does not mark the item released.</div>" :
+    "A preliminary release sends a version out for approval. It does not mark the item released. " +
+    "When the organization makes release PDFs, each release gets a fixed PDF of each drawing, " +
+    "with the release label, kind, date and approver in its title block.</div>" + bomCompareFormHTML(revs) :
     "<div class='empty'>No revisions yet. Use “Release revision” in the header to release the current version " +
     "using your organization’s revision scheme.</div>";
+  // The Drawings cell of each release: one GET per release, and only that cell changes. The cell
+  // follows its job while the state is pending. One click handler on the cell covers its buttons.
+  // An older server answers 404 for the route, so the cell then shows a dash, with no toast.
+  const isAdmin = isRole("admin");
+  const clean = s => String(s || "").replace(/[/\\:]/g, "_");
+  const readDrawings = id => api("GET", "/releases/" + encodeURIComponent(id) + "/drawings");
+  const fillDrawings = (cell, d) => {
+    const id = cell.dataset.revisionDrawings;
+    const revision = revs.find(r => r.id === id);
+    const makePdfs = async () => {
+      const prev = cell.innerHTML;
+      cell.innerHTML = "<span class='dim'>Making PDFs…</span>";
+      try { await api("POST", "/releases/" + encodeURIComponent(id) + "/drawings"); }
+      catch(e){
+        // 409: a job of this release is already queued or running, so follow that job.
+        if (e.status !== 409){ cell.innerHTML = prev; toast("PDFs not made: " + e.message, "err"); return; }
+      }
+      followDrawings(cell, id);
+    };
+    cell.innerHTML = revisionDrawingsCell(d, isAdmin, id);
+    cell.onclick = event => {
+      const pdf = event.target.closest("[data-release-pdf]");
+      if (pdf){
+        const name = [DETAIL.data.item.part_number || "release", revision ? revision.label : "", pdf.dataset.releasePdfName]
+          .map(clean).filter(Boolean).join("-") + ".pdf";
+        return downloadDesign(pdf.dataset.releasePdf, name);
+      }
+      if (event.target.closest("[data-release-make-pdfs]")) return makePdfs();
+    };
+    if (d && d.state === "pending") followDrawings(cell, id);
+  };
+  // Reads the state again while the cell is shown: every 2 seconds for the first 2 minutes, then
+  // every 10 seconds, until the job ends. One cell runs one loop.
+  const followDrawings = async (cell, id) => {
+    if (cell.dataset.following) return;
+    cell.dataset.following = "1";
+    try {
+      for (let i = 0; ; i++){
+        await new Promise(res => setTimeout(res, i < 60 ? 2000 : 10000));
+        if (!cell.isConnected) return;
+        const now = await readDrawings(id).catch(() => null);
+        if (now && now.state !== "pending"){ fillDrawings(cell, now); return; }
+      }
+    } finally { delete cell.dataset.following; }
+  };
+  box.querySelectorAll("[data-revision-drawings]").forEach(cell => {
+    readDrawings(cell.dataset.revisionDrawings)
+      .then(d => fillDrawings(cell, d))
+      // A failed read shows a dash, and an admin still gets "Make PDFs", which never replaces a PDF.
+      .catch(() => fillDrawings(cell, { state: "none", drawings: [] }));
+  });
   box.querySelectorAll("[data-revision-download]").forEach(button => button.addEventListener("click", () => {
     const revision = revs.find(r => r.id === button.dataset.revisionDownload);
     if (!revision) return;
@@ -13041,6 +13237,331 @@ function tabRevisions(box){
     const revision = revs.find(r => r.id === button.dataset.revisionPromote);
     if (revision) return promoteRevision(revision);
   }));
+  box.querySelectorAll("[data-revision-bom]").forEach(button => button.addEventListener("click", () => {
+    return showRevisionBom(box, button.dataset.revisionBom);
+  }));
+  box.querySelectorAll("[data-bom-compare]").forEach(button => button.addEventListener("click", () => compareReleaseBoms(box)));
+}
+
+// ── BOM of a release (issue #220) ──
+// The BOM that a release wrote: the lines of each reference, frozen at the release. The lower
+// levels are not stored. The server computes them from the pinned references of each child.
+
+// One warning as one line of plain text. Only the part number or the name, then what is wrong.
+function bomWarningText(w){
+  const texts = {
+    unresolved_reference: "is not in the PDM",
+    child_obsolete: "is obsolete",
+    child_unreleased: "has no release",
+    child_preliminary: "has only a preliminary release"
+  };
+  const what = w.code === "unresolved_reference" ? (w.name || "A name") : (w.part_number || "A part");
+  return esc(what) + " " + esc(texts[w.code] || "has a warning");
+}
+
+// The BOM box of a release: the heading, the view buttons, the counts, the warnings, then the
+// parts, the drawings and the names that the PDM does not hold. `d` is the answer of
+// GET /releases/{id}/bom. `view` is `flat` for the flat list, else the level view.
+function bomBoxHTML(d, view){
+  const h = d.release || {};
+  const c = d.counts || {};
+  const warnings = d.warnings || [];
+  const lines = d.lines || [];
+  const flat = view === "flat";
+  const resolved = lines.filter(l => l.child_item_id);
+  const parts = resolved.filter(l => l.kind === "model" || l.kind === "assembly");
+  const drawings = resolved.filter(l => l.kind === "drawing");
+  const names = lines.filter(l => !l.child_item_id);
+  const bom = d.bom || null;
+  const count = (n, one, many) => esc(n) + " " + (n === 1 ? one : many);
+  let html = "<div style='font-weight:600;margin:16px 0 4px'>BOM of " + esc(h.part_number) +
+    " revision " + esc(h.label || "") + "</div>" +
+    "<div class='dim'>" + count(c.parts, "part", "parts") + ", " + count(c.drawings, "drawing", "drawings") + ", " +
+    esc(c.unresolved) + " not in the PDM, " + count(c.warnings, "warning", "warnings") + ".</div>" +
+    (bom ? "<div class='dim'>Recorded at " + esc(fmtDate(bom.recorded_at)) + "</div>" : "") +
+    bomToolbarHTML(flat ? "flat" : "level", true);
+  if (warnings.length){
+    html += "<ul>" + warnings.map(w => "<li>" + bomWarningText(w) + "</li>").join("") + "</ul>";
+  }
+  if (flat){
+    html += bomFlatTable(lines);
+  } else {
+    html += "<table><thead><tr><th>Part number</th><th>Description</th><th>Version</th><th>Quantity</th><th>Release</th><th>Note</th><th></th></tr></thead><tbody>" +
+      bomBranchRows(parts, 0) +
+      "</tbody></table>";
+    if (drawings.length){
+      html += "<div style='font-weight:600;margin:12px 0 4px'>Drawn sources</div>" +
+        "<table><thead><tr><th>Part number</th><th>Version</th><th>Drawings</th></tr></thead><tbody>" +
+        drawings.map(l => "<tr><td><a href='#/items/" + esc(l.child_item_id) + "'><span class='mono'>" + esc(l.part_number) + "</span></a></td>" +
+          "<td>v" + esc(l.version) + "</td><td>" + esc(l.occurrences) + "</td></tr>").join("") +
+        "</tbody></table>";
+    }
+    if (names.length){
+      html += "<div style='font-weight:600;margin:12px 0 4px'>Not in the PDM</div>" +
+        "<table><thead><tr><th>Name</th><th>Kind</th><th>Uses</th></tr></thead><tbody>" +
+        names.map(l => "<tr><td class='mono'>" + esc(l.name) + "</td><td>" + esc(l.kind) + "</td><td>" + esc(l.occurrences) + "</td></tr>").join("") +
+        "</tbody></table>";
+    }
+  }
+  if ((d.total || 0) > lines.length){
+    html += "<div class='dim' style='margin-top:8px'>Showing " + esc(lines.length) + " of " + esc(d.total) + " lines.</div>";
+  }
+  return html;
+}
+
+// The buttons above the BOM box. The flat list and the levels switch each other. The CSV button
+// is left out when the read failed.
+function bomToolbarHTML(view, withCsv){
+  return "<div style='margin:12px 0 8px'>" +
+    (view === "flat" ? "<button class='small' data-bom-view='level'>Show levels</button>"
+      : "<button class='small' data-bom-view='flat'>Show flat list</button>") +
+    (withCsv ? " <button class='small' data-bom-csv='1'>Download CSV</button>" : "") +
+    "</div>";
+}
+
+// One row of a part line. `depth` is 0 for a line of the release and one more for each level below.
+// A line with children gets an Open button, which shows its lines under it.
+function bomPartRow(l, depth){
+  const notes = [];
+  if (l.newer_release_label) notes.push("Newer release " + esc(l.newer_release_label));
+  if (l.has_children) notes.push("Has parts");
+  const open = l.has_children ? "<button class='small' data-bom-open='" + esc(l.child_version_id) + "'>Open</button>" : "";
+  return "<tr data-bom-depth='" + depth + "'>" +
+    "<td style='padding-left:" + (8 + depth * 20) + "px'><a href='#/items/" + esc(l.child_item_id) + "'><span class='mono'>" + esc(l.part_number) + "</span></a></td>" +
+    "<td>" + esc(l.description) + "</td>" +
+    "<td>v" + esc(l.version) + "</td>" +
+    "<td>" + esc(l.occurrences) + "</td>" +
+    "<td>" + (l.release_label ? esc(l.release_label) + " " + revisionKindCell({ kind: l.release_kind }) : "None") + "</td>" +
+    "<td class='muted'>" + notes.join("<br>") + "</td>" +
+    "<td>" + open + "</td></tr>";
+}
+
+// One row of a name that the PDM does not hold, below the release.
+function bomNameRow(l, depth){
+  return "<tr data-bom-depth='" + depth + "'>" +
+    "<td style='padding-left:" + (8 + depth * 20) + "px'><span class='mono'>" + esc(l.name) + "</span></td>" +
+    "<td></td><td></td><td>" + esc(l.occurrences) + "</td><td></td>" +
+    "<td class='muted'>Not in the PDM</td><td></td></tr>";
+}
+
+// The rows of the lines below one level. A level with no lines says so.
+function bomBranchRows(lines, depth){
+  if (!lines.length){
+    return "<tr data-bom-depth='" + depth + "'><td colspan='7' class='dim'>No parts.</td></tr>";
+  }
+  return lines.map(l => l.child_item_id ? bomPartRow(l, depth) : bomNameRow(l, depth)).join("");
+}
+
+// The flat list: one row for each part and each name under the release, with its quantity and level.
+function bomFlatTable(lines){
+  const rows = lines.map(l => {
+    const named = !l.child_item_id;
+    const part = named
+      ? "<span class='mono'>" + esc(l.name) + "</span>"
+      : "<a href='#/items/" + esc(l.child_item_id) + "'><span class='mono'>" + esc(l.part_number) + "</span></a>";
+    let release = "";
+    if (!named) release = l.release_label ? esc(l.release_label) + " " + revisionKindCell({ kind: l.release_kind }) : "None";
+    return "<tr><td>" + part + "</td><td>" + esc(l.description) + "</td>" +
+      "<td>" + (named ? "" : "v" + esc(l.version)) + "</td>" +
+      "<td>" + esc(l.quantity ?? l.occurrences) + "</td>" +
+      "<td>" + release + "</td>" +
+      "<td>" + esc(l.level) + "</td></tr>";
+  }).join("");
+  return "<table><thead><tr><th>Part number</th><th>Description</th><th>Version</th><th>Quantity</th><th>Release</th><th>Level</th></tr></thead><tbody>" +
+    (rows || "<tr><td colspan='6' class='dim'>No parts.</td></tr>") + "</tbody></table>";
+}
+
+// The file name of the CSV of a release BOM. It follows the server rule: each character that is
+// not an ASCII letter, a digit, `.`, `_` or `-` becomes `_`.
+function bomFileName(release, flat){
+  const name = (release.part_number || "") + "-" + (release.label || "") + (flat ? "-flat-bom.csv" : "-bom.csv");
+  return Array.from(name, ch => /[A-Za-z0-9._-]/.test(ch) ? ch : "_").join("");
+}
+
+// Loads one view of a release BOM into `out` and shows it. A failed read keeps the view buttons
+// and shows the message of the server.
+async function renderReleaseBom(out, revisionId, view){
+  const flat = view === "flat";
+  out.dataset.release = revisionId;
+  out.dataset.view = flat ? "flat" : "level";
+  out.onclick = e => bomBoxClick(out, e);
+  out.innerHTML = "<div class='dim' style='margin-top:12px'>Loading the BOM…</div>";
+  try {
+    const d = await api("GET", "/releases/" + encodeURIComponent(revisionId) + "/bom?limit=500" + (flat ? "&view=flat" : ""));
+    out.dataset.csvName = bomFileName(d.release || {}, flat);
+    out.innerHTML = bomBoxHTML(d, out.dataset.view);
+  } catch(e){
+    out.innerHTML = bomToolbarHTML(out.dataset.view, false) +
+      "<div class='empty'>Could not load the BOM: " + esc(e.message) + "</div>";
+  }
+}
+
+// The clicks in the BOM box: the view buttons, the CSV button and the Open buttons.
+function bomBoxClick(out, e){
+  const b = e.target && e.target.closest ? e.target.closest("button") : null;
+  if (!b || !out.contains(b)) return;
+  if (b.dataset.bomView) return renderReleaseBom(out, out.dataset.release, b.dataset.bomView);
+  if (b.dataset.bomCsv) return downloadBomCsv(out);
+  if (b.dataset.bomOpen) return toggleBomBranch(out, b);
+}
+
+// The CSV of the view that shows.
+function downloadBomCsv(out){
+  const flat = out.dataset.view === "flat";
+  downloadDesign("/releases/" + encodeURIComponent(out.dataset.release) + "/bom?format=csv" + (flat ? "&view=flat" : ""),
+    out.dataset.csvName || "bom.csv");
+}
+
+// Shows the lines below a part, or closes them. The rows below a part go with it when it closes.
+async function toggleBomBranch(out, button){
+  const row = button.closest("tr");
+  const depth = Number(row.dataset.bomDepth || 0);
+  if (button.dataset.bomOpened === "1"){
+    let next = row.nextElementSibling;
+    while (next && next.dataset.bomDepth !== undefined && Number(next.dataset.bomDepth) > depth){
+      const after = next.nextElementSibling;
+      next.remove();
+      next = after;
+    }
+    button.dataset.bomOpened = "";
+    button.textContent = "Open";
+    return;
+  }
+  button.disabled = true;
+  try {
+    const d = await api("GET", "/releases/" + encodeURIComponent(out.dataset.release) +
+      "/bom?parent=" + encodeURIComponent(button.dataset.bomOpen) + "&limit=500");
+    const holder = document.createElement("tbody");
+    holder.innerHTML = bomBranchRows(d.lines || [], depth + 1);
+    let anchor = row;
+    Array.from(holder.children).forEach(tr => { anchor.after(tr); anchor = tr; });
+    button.dataset.bomOpened = "1";
+    button.textContent = "Close";
+  } catch(e){
+    toast("Could not open the parts: " + e.message, "err");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+// Loads the BOM of a release and shows it below the revisions table. A failed read says so in the box.
+async function showRevisionBom(box, revisionId){
+  let out = box.querySelector("#revbom");
+  if (!out){
+    out = document.createElement("div");
+    out.id = "revbom";
+    box.appendChild(out);
+  }
+  return renderReleaseBom(out, revisionId, "level");
+}
+
+// The controls that compare the BOMs of two releases. They show under the table when two or more
+// releases have a BOM. The older release starts first and the newer release starts last.
+function bomCompareFormHTML(revs){
+  const withBom = revs.filter(r => r.bom_recorded_at);
+  if (withBom.length < 2) return "";
+  const options = selected => withBom.map((r, i) => "<option value='" + esc(r.id) + "'" +
+    (i === selected ? " selected" : "") + ">" + esc(r.label) + " " + esc(releaseKindOf(r)) + "</option>").join("");
+  return "<div class='bom-compare' style='margin-top:12px'>" +
+    "<div style='font-weight:600;margin-bottom:4px'>Compare BOMs</div>" +
+    "<div class='row' style='align-items:center'>" +
+    "<label for='bom-cmp-a'>Older release</label> <select id='bom-cmp-a'>" + options(0) + "</select> " +
+    "<label for='bom-cmp-b'>Newer release</label> <select id='bom-cmp-b'>" + options(withBom.length - 1) + "</select> " +
+    "<button class='small' data-bom-compare='1'>Compare</button>" +
+    "</div></div>";
+}
+
+// Compares the BOMs of the two chosen releases. The result shows in the BOM box under the table.
+async function compareReleaseBoms(box){
+  const older = box.querySelector("#bom-cmp-a"), newer = box.querySelector("#bom-cmp-b");
+  if (!older || !newer) return;
+  let out = box.querySelector("#revbom");
+  if (!out){
+    out = document.createElement("div");
+    out.id = "revbom";
+    box.appendChild(out);
+  }
+  out.onclick = null;
+  out.innerHTML = "<div class='dim' style='margin-top:12px'>Comparing the BOMs…</div>";
+  try {
+    const d = await api("GET", "/items/" + encodeURIComponent(DETAIL.id) + "/revisions/compare?a=" +
+      encodeURIComponent(older.value) + "&b=" + encodeURIComponent(newer.value));
+    out.innerHTML = bomCompareHTML(d);
+  } catch(e){
+    out.innerHTML = "<div class='empty'>Could not compare the BOMs: " + esc(e.message) + "</div>";
+  }
+}
+
+// The result of a BOM comparison: the heading and the counts, then a table of the lines that changed,
+// were added or were removed. The lines that did not change fold under a details element. A value that
+// changed is bold. `d` is the answer of GET /items/{id}/revisions/compare.
+function bomCompareHTML(d){
+  const c = d.counts || {};
+  const entries = d.entries || [];
+  const a = d.a || {}, b = d.b || {};
+  const statusText = { added: "Added", removed: "Removed", changed: "Changed", same: "Same" };
+  const mark = (text, on) => on ? "<b>" + text + "</b>" : text;
+  const versionText = list => (list || []).length
+    ? (list.length > 1 ? "Versions " : "Version ") + list.map(v => "v" + esc(v)).join(", ")
+    : "No version";
+  const sideCell = (side, changes) => {
+    if (!side) return "<span class='dim'>Not in this release</span>";
+    const release = side.release_label
+      ? "Release " + esc(side.release_label) + " " + revisionKindCell({ kind: side.release_kind })
+      : "No release";
+    return mark("Quantity " + esc(side.quantity), changes.includes("quantity")) + "<br>" +
+      mark(versionText(side.versions), changes.includes("version")) + "<br>" +
+      mark(release, changes.includes("release"));
+  };
+  const rowHTML = e => {
+    const part = e.child_item_id
+      ? "<a href='#/items/" + esc(e.child_item_id) + "'><span class='mono'>" + esc(e.part_number) + "</span></a>"
+      : "<span class='mono'>" + esc(e.name) + "</span>";
+    const changes = e.changes || [];
+    return "<tr><td>" + part + "</td><td>" + esc(statusText[e.status] || e.status) + "</td>" +
+      "<td>" + esc(changes.join(", ")) + "</td>" +
+      "<td>" + sideCell(e.a, changes) + "</td><td>" + sideCell(e.b, changes) + "</td></tr>";
+  };
+  const tableHTML = rows => "<table><thead><tr><th>Part number</th><th>Status</th><th>Change</th>" +
+    "<th>Before</th><th>After</th></tr></thead><tbody>" + rows.map(rowHTML).join("") + "</tbody></table>";
+  const changed = entries.filter(e => e.status !== "same");
+  const same = entries.filter(e => e.status === "same");
+  let html = "<div style='font-weight:600;margin:16px 0 4px'>BOM compare of " + esc(a.part_number || "") +
+    " revisions " + esc(a.label || "") + " and " + esc(b.label || "") + "</div>" +
+    "<div class='dim'>" + esc(c.changed || 0) + " changed, " + esc(c.added || 0) + " added, " +
+    esc(c.removed || 0) + " removed, " + esc(c.same || 0) + " same.</div>";
+  html += changed.length ? tableHTML(changed) : "<div class='dim' style='margin-top:8px'>No line changed.</div>";
+  if (same.length){
+    html += "<details style='margin-top:8px'><summary>Show the " + esc(same.length) +
+      " lines that did not change</summary>" + tableHTML(same) + "</details>";
+  }
+  return html;
+}
+
+// The bill of materials page. It shows the newest production release of the main assembly of the
+// project that the address names (`#/bom?project=<id>`).
+async function viewBom(v){
+  if (!PROJECTS.length) await loadCommon();
+  const pid = ROUTE.pid || "";
+  const proj = PMAP[pid] || null;
+  v.innerHTML = "<div class='row' style='align-items:center;margin-bottom:12px'>" +
+    "<label for='bom-project'>Project</label> <select id='bom-project'>" +
+    "<option value=''>Choose a project</option>" +
+    PROJECTS.map(p => "<option value='" + esc(p.id) + "'" + (p.id === pid ? " selected" : "") + ">" + esc(p.name) + "</option>").join("") +
+    "</select></div><div id='bom-body'></div>";
+  v.querySelector("#bom-project").onchange = e => {
+    const id = e.target.value;
+    location.hash = "#/bom" + (id ? "?project=" + encodeURIComponent(id) : "");
+  };
+  const body = v.querySelector("#bom-body");
+  const say = text => { body.innerHTML = "<div class='dim'>" + esc(text) + "</div>"; };
+  if (!proj) return say("Choose a project to see its bill of materials.");
+  if (!proj.main_assembly_id) return say("This project has no main assembly. Set one in the project settings to see its BOM here.");
+  const revs = (await api("GET", "/items/" + encodeURIComponent(proj.main_assembly_id) + "/revisions")).revisions || [];
+  const prods = revs.filter(r => r.kind === "production");
+  if (!prods.length) return say("The main assembly has no production release yet.");
+  const newest = prods.reduce((a, b) => (Date.parse(b.released_at) >= Date.parse(a.released_at) ? b : a));
+  await showRevisionBom(body, newest.id);
 }
 
 // ── comments / activity / permissions tabs ──

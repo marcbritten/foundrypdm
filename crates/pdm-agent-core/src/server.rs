@@ -14,7 +14,7 @@ use crate::hash::sha256_bytes;
 use crate::lock::now_secs;
 use crate::paths::ProjectPath;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -152,12 +152,15 @@ pub fn unresolved_name_fault(name: &str) -> Option<&'static str> {
 pub struct Uses {
     pub links: Vec<Link>,
     pub unresolved: Vec<Unresolved>,
+    /// The file's links were read, so the lists are the full uses of the version, also when
+    /// they are empty. False when no reader reads the file kind or the links did not read.
+    pub reported: bool,
 }
 
 impl Uses {
     /// Uses that are only versions in the PDM.
     pub fn links(links: &[Link]) -> Uses {
-        Uses { links: links.to_vec(), unresolved: Vec::new() }
+        Uses { links: links.to_vec(), unresolved: Vec::new(), reported: false }
     }
 
     /// Whether the version uses nothing.
@@ -557,11 +560,28 @@ pub struct AuditPage {
     pub more: bool,
 }
 
+/// Whether the server can take an item at a path. See [`Server::path_check`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathCheck {
+    /// The project exists and the path follows the server's rules.
+    Ok,
+    /// The project (the first part of the path) is not on the server.
+    NoProject(String),
+    /// The server refuses the path, for this reason.
+    Refused(String),
+}
+
 /// The PDM server, as the agent uses it.
 pub trait Server: Send + Sync {
     fn item(&self, id: &str) -> Result<Item>;
     /// The item at a project path, if there is one.
     fn find(&self, path: &ProjectPath) -> Result<Option<Item>>;
+    /// Whether the server can take an item at `path`: the project exists and the path follows the
+    /// server's rules. It changes nothing on the server.
+    fn path_check(&self, path: &ProjectPath) -> Result<PathCheck> {
+        let _ = path;
+        Ok(PathCheck::Ok)
+    }
     /// A kept version of `item`, by its id. A server with no route for one version finds it in
     /// the item's versions, so the caller names the item.
     fn version_of(&self, item: &str, id: &str) -> Result<Version>;
@@ -770,7 +790,7 @@ struct Inner {
     /// The account role this development server answers with (tests); none: no restriction.
     #[serde(skip)]
     role: Option<String>,
-    /// Test switch: `add` refuses any path that contains this text.
+    /// Test switch: `path_check` and `add` refuse any path that contains this text.
     #[serde(skip)]
     refused_adds: Option<String>,
     /// Test switch: property and description writes fail as if the server could not be reached.
@@ -782,6 +802,9 @@ struct Inner {
     /// Test switch: the server keeps no version links, as upstream without `version_references`.
     #[serde(skip)]
     no_links: bool,
+    /// Test switch: the project names on the server, keys in lower case. None: every project exists.
+    #[serde(skip)]
+    projects: Option<BTreeSet<String>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -800,6 +823,14 @@ impl ItemRecord {
     fn item(&self) -> Option<Item> {
         Some(Item { id: self.id.clone(), path: self.path.clone(), current: self.versions.last()?.clone(), lease: self.lease.clone() })
     }
+}
+
+/// The first part of a path (the project name), when the server has a project list and the path's
+/// project is not on it.
+fn missing_project(inner: &Inner, path: &ProjectPath) -> Option<String> {
+    let projects = inner.projects.as_ref()?;
+    let project = path.as_str().split('/').next().unwrap_or_default();
+    (!projects.contains(&project.to_lowercase())).then(|| project.to_string())
 }
 
 /// The server's rules in memory, for tests and development. With a folder, everything is saved
@@ -909,7 +940,15 @@ impl MemoryServer {
         }
     }
 
-    /// Test switch: `add` refuses any path that contains `text`, as a server might refuse one.
+    /// Test switch: only these projects exist on the server, compared without case. Without a call,
+    /// every project exists.
+    pub fn set_projects(&self, names: &[&str]) {
+        if let Ok(mut i) = self.inner.lock() {
+            i.projects = Some(names.iter().map(|n| n.to_lowercase()).collect());
+        }
+    }
+
+    /// Test switch: `path_check` and `add` refuse any path that contains `text`, as a server might refuse one.
     pub fn refuse_adds_containing(&self, text: &str) {
         if let Ok(mut i) = self.inner.lock() {
             i.refused_adds = Some(text.to_string());
@@ -1252,6 +1291,9 @@ impl Server for MemoryServer {
         // The part number is chosen under the lock, then `first` runs without it.
         let number = {
             let inner = self.lock()?;
+            if let Some(project) = missing_project(&inner, path) {
+                return Err(ServerError::Other(format!("project {project:?} isn't on the PDM server; projects are made in the portal first")));
+            }
             if inner.items.values().any(|i| i.path.key() == path.key()) {
                 return Err(ServerError::Exists(path.clone()));
             }
@@ -1394,6 +1436,17 @@ impl Server for MemoryServer {
 
     fn find(&self, path: &ProjectPath) -> Result<Option<Item>> {
         Ok(self.lock()?.items.values().find(|i| i.path.key() == path.key()).and_then(ItemRecord::item))
+    }
+
+    fn path_check(&self, path: &ProjectPath) -> Result<PathCheck> {
+        let inner = self.lock()?;
+        if let Some(project) = missing_project(&inner, path) {
+            return Ok(PathCheck::NoProject(project));
+        }
+        if inner.refused_adds.as_deref().is_some_and(|text| path.as_str().contains(text)) {
+            return Ok(PathCheck::Refused(format!("the test server refuses {path}")));
+        }
+        Ok(PathCheck::Ok)
     }
 
     fn version_of(&self, _item: &str, id: &str) -> Result<Version> {
@@ -1963,6 +2016,7 @@ mod tests {
         let uses = Uses {
             links: vec![lk(&part.id, &part.current.id, LinkKind::Model), lk(&part.id, &part.current.id, LinkKind::Model)],
             unresolved: vec![Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Drawing }, Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Drawing }],
+            reported: false,
         };
         let v2 = s.check_in_using(&item.id, &item.current.id, b"asm two", &me(), &uses, true, None).unwrap();
         assert_eq!(v2.links, vec![lk(&part.id, &part.current.id, LinkKind::Model)]);
@@ -2007,6 +2061,7 @@ mod tests {
         let uses = Uses {
             links: vec![lk(&part.id, &part.current.id, LinkKind::Drawing)],
             unresolved: vec![Unresolved { name: "x.dxf".into(), kind: LinkKind::Model }],
+            reported: false,
         };
         let item = s.add_numbered(&p("A/Asm.sc"), &me(), &uses, &ItemFields::default(), &mut |_| Ok(b"asm".to_vec())).unwrap();
         assert_eq!(item.current.links, uses.links);

@@ -11,9 +11,10 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 
 /// The message kinds an endpoint can select, in the order used everywhere.
-pub const MESSAGE_KINDS: [&str; 6] = [
+pub const MESSAGE_KINDS: [&str; 7] = [
     "release.published",
     "release.superseded",
+    "release.drawings",
     "item.obsoleted",
     "item.checked_in",
     "checkout.handoff_requested",
@@ -42,6 +43,7 @@ pub fn message_kind(outbox_kind: &str, payload: &Value) -> Option<&'static str> 
     match outbox_kind {
         "item.released" => Some("release.published"),
         "release.superseded" => Some("release.superseded"),
+        "release.drawings" => Some("release.drawings"),
         "item.lifecycle_transitioned"
             if payload.get("to").and_then(Value::as_str) == Some("obsolete") =>
         {
@@ -248,6 +250,16 @@ pub fn chat_text(kind: &str, data: &Value) -> String {
             let rev = label(data.get("release").unwrap_or(data));
             format!("♻️ Superseded: {what} {rev}").trim_end().to_string()
         }
+        "release.drawings" => {
+            let rev = label(data.get("release").unwrap_or(data));
+            match text("state").as_str() {
+                "failed" => format!("⚠️ Drawing PDFs failed: {what} {rev}").trim_end().to_string(),
+                "none" => format!("📄 Drawing PDFs ready: {what} {rev} (no drawings)")
+                    .trim_end()
+                    .to_string(),
+                _ => format!("📄 Drawing PDFs ready: {what} {rev}").trim_end().to_string(),
+            }
+        }
         "item.obsoleted" => format!("🚫 Obsolete: {what}"),
         "item.checked_in" => {
             let mut out = format!("📥 Checked in: {what}");
@@ -399,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn message_kind_maps_the_six_rows() {
+    fn message_kind_maps_the_seven_rows() {
         let empty = json!({});
         assert_eq!(
             message_kind("item.released", &empty),
@@ -417,6 +429,10 @@ mod tests {
         let released = json!({ "to": "released" });
         assert_eq!(message_kind("item.lifecycle_transitioned", &released), None);
         assert_eq!(message_kind("item.lifecycle_transitioned", &empty), None);
+        assert_eq!(
+            message_kind("release.drawings", &empty),
+            Some("release.drawings")
+        );
         assert_eq!(
             message_kind("item.checked_in", &empty),
             Some("item.checked_in")
@@ -461,6 +477,15 @@ mod tests {
         assert_eq!(chat_text("release.published", &data), "✅ Released: BRK-01 A");
         assert_eq!(chat_text("release.superseded", &data), "♻️ Superseded: BRK-01 A");
         assert_eq!(chat_text("item.obsoleted", &data), "🚫 Obsolete: BRK-01");
+        let ready = json!({ "part_number": "BRK-01", "release": { "label": "A" }, "state": "ready" });
+        assert_eq!(chat_text("release.drawings", &ready), "📄 Drawing PDFs ready: BRK-01 A");
+        let none = json!({ "part_number": "BRK-01", "release": { "label": "A" }, "state": "none" });
+        assert_eq!(
+            chat_text("release.drawings", &none),
+            "📄 Drawing PDFs ready: BRK-01 A (no drawings)"
+        );
+        let failed = json!({ "part_number": "BRK-01", "release": { "label": "A" }, "state": "failed" });
+        assert_eq!(chat_text("release.drawings", &failed), "⚠️ Drawing PDFs failed: BRK-01 A");
         assert_eq!(
             chat_text("item.checked_in", &data),
             "📥 Checked in: BRK-01 (V2 - R3) by Bo — fixed the flange"

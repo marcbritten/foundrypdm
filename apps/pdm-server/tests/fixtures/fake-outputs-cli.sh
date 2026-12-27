@@ -12,6 +12,11 @@
 #   run <in> --out <file> [--quiet]              -> STEP or OBJ bytes at --out
 #   run <script.json> --in <design>              -> sheet.export_dxf: the DXF
 #                                                   at the path the script names
+#   run <script.json> --results --json-out <f>   -> drawing.pdf (drawing_pdf.rs):
+#                                                   an export script (it holds
+#                                                   "drawing.export") writes a fake
+#                                                   PDF at its export path; any other
+#                                                   script writes the inspect results
 set -u
 
 cmd="${1:-}"
@@ -39,10 +44,14 @@ case "$cmd" in
     in=""
     out=""
     design=""
+    results=""
+    json_out=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --out) out="${2:-}"; shift 2 ;;
         --in) design="${2:-}"; shift 2 ;;
+        --results) results=1; shift ;;
+        --json-out) json_out="${2:-}"; shift 2 ;;
         --quiet) shift ;;
         *) if [ -z "$in" ]; then in="$1"; fi; shift ;;
       esac
@@ -58,6 +67,28 @@ case "$cmd" in
         *.obj|*.OBJ) printf '# fake obj\n# %s bytes\n' "$n" > "$out" ;;
         *) echo "fake-cli: unknown output $out" >&2; exit 1 ;;
       esac
+    elif [ -n "$results" ] && [ -n "$json_out" ] && [ -n "$in" ]; then
+      # `run <script.json> --results --json-out <file>`: the drawing.pdf job.
+      # An export script names its PDF path in drawing.export; the last
+      # "path" in the file is that path. Any other script is the read: the
+      # results are one array, read at the index the worker expects.
+      if grep -q '"drawing.export"' "$in"; then
+        path=$(sed -n 's/.*"path":"\([^"]*\)".*/\1/p' "$in" | tail -1)
+        if [ -z "$path" ]; then
+          echo "fake-cli: export script names no output path" >&2
+          exit 1
+        fi
+        if ! {
+          printf '%%PDF-1.4\n%% fake drawing\n'
+          cksum < "$in"
+        } > "$path"; then
+          echo "fake-cli: cannot write $path" >&2
+          exit 1
+        fi
+        printf '[]\n' > "$json_out"
+      else
+        printf '%s\n' '[{"drawing_file":{"drawing":"d1"}},{"id":"d1","sheets":[{"id":"sh1","name":"Sheet 1","title_block":{"cells":[{"name":"revision","kind":{"text":{}}},{"name":"approved_by","kind":{"text":{}}},{"name":"document_status","kind":{"text":{}}}]}}]},{"id":"d1","sheets":[{"id":"sh1","name":"Sheet 1","title_block":{"cells":[{"name":"revision","kind":{"text":{}}},{"name":"approved_by","kind":{"text":{}}},{"name":"document_status","kind":{"text":{}}}]}}]},{"links":[]}]' > "$json_out"
+      fi
     elif [ -n "$design" ] && [ -n "$in" ]; then
       # `run <script.json> --in <design>`: the sheet.flat-pattern job. Write
       # the flat-pattern DXF to the path the script's export command names.

@@ -18,9 +18,9 @@ use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-pub const COMMANDS: [&str; 21] = [
-    "add", "checkout", "checkin", "undo-checkout", "take-over", "get", "properties", "status", "items", "split", "mcp", "cam-push", "cam-jobs", "cam-refresh",
-    "cam-status", "cam-post", "cam-programs", "cam-pull", "cam-queue", "cam-queue-sheet", "cam-queued",
+pub const COMMANDS: [&str; 22] = [
+    "add", "checkout", "checkin", "undo-checkout", "take-over", "get", "properties", "status", "items", "split", "import", "mcp", "cam-push", "cam-jobs",
+    "cam-refresh", "cam-status", "cam-post", "cam-programs", "cam-pull", "cam-queue", "cam-queue-sheet", "cam-queued",
 ];
 
 /// Remove a flag from `args`; whether it was there.
@@ -67,13 +67,24 @@ pub(crate) fn solidcraft_cli(config: &AgentConfig) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("solidcraft-cli"))
 }
 
+/// The readers and writers that a workspace uses, from the configuration. The same for every
+/// command that opens the workspace, so that the commands decide the same way.
+pub(crate) fn set_up(ws: &mut Workspace<'_>, config: &AgentConfig) {
+    let reg = registry(config);
+    ws.set_lock_conventions(reg.lock_conventions());
+    ws.set_design_stamp(config.design_stamp_key.clone(), reg.design_stamps());
+    ws.set_sidecars(reg.sidecars());
+    ws.set_design_properties(if config.design_properties { reg.design_properties() } else { Vec::new() });
+    ws.set_design_links(if config.design_references { reg.design_links() } else { Vec::new() });
+}
+
 /// The server the PDM commands use, and who this agent is to it.
 /// - `--dev-server DIR`: the development server kept in a folder; the holder is this computer's
 ///   user and name.
 /// - Otherwise the configuration's `[server]`: the PDM server, signed in with the token
 ///   `pdm-agent sign-in` keeps in the Windows Credential Manager. The holder is the signed-in
 ///   user on this computer's name.
-fn server_for(config: &AgentConfig, dev_server: Option<PathBuf>) -> Result<(Box<dyn Server>, Holder), Failure> {
+pub(crate) fn server_for(config: &AgentConfig, dev_server: Option<PathBuf>) -> Result<(Box<dyn Server>, Holder), Failure> {
     if let Some(dir) = dev_server {
         let server = MemoryServer::open_dir(&dir).map_err(|e| Failure::Other(format!("development server {}: {e}", dir.display())))?;
         return Ok((Box::new(server), Holder::this_computer()));
@@ -99,6 +110,11 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
     let root = root
         .or_else(|| config.local_root.clone())
         .ok_or_else(|| Failure::Other("no local root: set local_root in the configuration, or pass --root DIR".into()))?;
+    // An import plans the files with the server, but opens the workspace itself, only when no agent
+    // runs (see `crate::import`).
+    if args.first().map(String::as_str) == Some("import") {
+        return crate::import::cli(&config, &root, dev_server, &args[1..]);
+    }
     // The configured PDM server's address, for `status` to show what was kept at sign-in. No
     // development server, no line.
     let status_url = if dev_server.is_none() { crate::signin::server_config(&config).ok().map(|sc| sc.url.clone()) } else { None };
@@ -111,13 +127,7 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
     // records that couldn't reach the server before go now (nothing to do when none wait).
     log_floor_edits_cli(&ws, std::time::Duration::from_secs(5));
     send_waiting_cam_records(&ws);
-    let reg = registry(&config);
-    ws.set_lock_conventions(reg.lock_conventions());
-    ws.set_design_stamp(config.design_stamp_key.clone(), reg.design_stamps());
-    ws.set_sidecars(reg.sidecars());
-    ws.set_design_properties(if config.design_properties { reg.design_properties() } else { Vec::new() });
-    ws.set_design_links(if config.design_references { reg.design_links() } else { Vec::new() });
-    drop(reg);
+    set_up(&mut ws, &config);
     let err = |e: pdm_agent_core::workspace::WorkspaceError| Failure::Other(e.to_string());
 
     if args.first().map(String::as_str) == Some("mcp") && args.len() == 1 {

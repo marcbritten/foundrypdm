@@ -109,7 +109,7 @@ test("the server orders revisions by release time and picks labels in one place"
 
 test("the Revisions tab downloads the file by label even after the head changes", async () => {
   const downloads = [];
-  const ctx = loadFunctions(["releaseKindOf", "revisionKindCell", "canPromote", "tabRevisions", "sourceFilename", "revisionValuesCell", "revisionDocumentsCell", "snapshotTable"], {
+  const ctx = loadFunctions(["releaseKindOf", "revisionKindCell", "canPromote", "tabRevisions", "sourceFilename", "revisionValuesCell", "revisionDocumentsCell", "snapshotTable", "bomCompareFormHTML"], {
     DETAIL: {
       id: "item",
       revs: [{ id: "rev", label: "A / 1", version_id: "v1" }],
@@ -118,7 +118,7 @@ test("the Revisions tab downloads the file by label even after the head changes"
         versions: [{ id: "v2", seq: 2, filename: "head.step" }, { id: "v1", seq: 1, filename: "released.sc" }],
       },
     },
-    esc: String, kindBadge: () => "", fmtDate: () => "", fmtTime: () => "", UMAP: {},
+    esc: String, kindBadge: () => "", fmtDate: () => "", fmtTime: () => "", UMAP: {}, isRole: () => false,
     downloadDesign: async (...args) => downloads.push(args),
   });
   let click;

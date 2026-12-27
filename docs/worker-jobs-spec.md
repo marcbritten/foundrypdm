@@ -28,10 +28,10 @@
 | mesh/STEP export of a design | `run --in <design> --out <file.obj|step|stl|3mf|urdf|json>` (`file.export`) | EXISTS | `file.export` formats: `stl\|stla\|obj\|step\|3mf\|3mf-tagged\|urdf\|json` |
 | **glTF export** | none | **MISSING** | glTF is import-only (`.glb/.gltf` open as components); no export writer |
 | **BOM/structure dump** | `assembly.bom` engine command EXISTS (rows: item, part_number, description, revision, count, children, properties; CSV/JSON via `path`) but is **not exposed as a solidcraft-cli subcommand that takes a design file**; `exec assembly.bom` runs on an empty design | **MISSING CLI surface** | need `solidcraft-cli <subcommand> <design> --out bom.json` (e.g. `bom`/`structure`) or extend `eval` |
-| PDF export | none | **MISSING** | `render` writes PNG only |
+| PDF export | `drawing.export` (format `pdf`) | EXISTS in solidcraft-cli 0.73.0 | Used by the `drawing.pdf` job. `render` still writes PNG only |
 | geometric fingerprint/hash | none | **MISSING** | `inspect.measure` bodies (volume/bbox/mass) is a coarse proxy only |
 
-**Blocker:** `bom.extract`, `preview.model` (glTF), `release.package` (PDF), and `duplicate.search` (geometric) each depend on a CLI surface that does not yet exist. Confirm early in Increment 3 (per pdm-web-plan.md cross-cutting risk (a)).
+**Blocker:** `bom.extract`, `preview.model` (glTF) and `duplicate.search` (geometric) each depend on a CLI surface that does not yet exist. Confirm early in Increment 3 (per pdm-web-plan.md cross-cutting risk (a)). `release.package` no longer waits for PDF export: `drawing.export` exists in solidcraft-cli 0.73.0.
 
 ## 2. Job specs
 
@@ -135,7 +135,7 @@ Purpose: on release, assemble a downloadable data package (BOM CSV + properties 
 - BOM CSV: `solidcraft-cli <bom|structure> <design> --out bom.csv --format csv` (same CLI surface as `bom.extract`; confirm early).
 - properties JSON: `solidcraft-cli eval <design> --json-out properties.json` → `document.inspect` (timeline, params, sketches) + `inspect.measure` (mass, bbox, volume). EXISTS.
 - STEP: `solidcraft-cli run --in <design> --out model.step` (`file.export format=step`). EXISTS for designs that export as STEP.
-- PDF: **none** → **confirm early / new export needed** (optional; omit without failing the package).
+- PDF: `drawing.export` (format `pdf`) exists in solidcraft-cli 0.73.0. The `drawing.pdf` job uses it. PDF stays optional. Omit it without failing the package.
 
 **Output blobs / DB rows:**
 - Content-addressed package blob: a zip (worker-side, in-Rust, no external CLI) containing `bom.csv`, `properties.json`, optional `model.step`, optional `model.pdf`. SHA = `package_sha256`.
@@ -199,7 +199,7 @@ Existing columns already used by current jobs (do not reuse): `file_versions.mea
 
 1. **`bom.extract` CLI surface missing.** `assembly.bom` engine command exists but no `solidcraft-cli` subcommand takes a design file and writes BOM JSON/CSV. `exec assembly.bom` runs on an empty design. → add `solidcraft-cli bom <design> --out bom.json` (or extend `eval`). **Confirm early (Increment 3).** [pdm-web-plan.md risk (a)]
 2. **`preview.model` glTF export missing.** `file.export` has no `gltf` writer (glTF import-only). OBJ fallback via `run --in --out model.obj` exists. → either add glTF export or ship OBJ-only. **Confirm early.**
-3. **`release.package` PDF export missing.** No PDF writer in solidcraft-cli. PDF is optional in the package; package can ship without it. **Confirm early if PDF is required.**
+3. **`release.package` PDF export.** `drawing.export` (format `pdf`) exists in solidcraft-cli 0.73.0, and the `drawing.pdf` job uses it. The package can take a PDF from it. PDF stays optional in the package.
 4. **`duplicate.search` geometric fingerprint.** No geometric hash command; `inspect.measure` volume/bbox/mass is a coarse proxy only. → decide property-only vs add fingerprint CLI. **Confirm early.**
 5. New migrations needed: `file_versions.model_*` columns, `file_revisions.package_*` columns (and optional `duplicate_candidates`). Schema is "far ahead of API" but these columns do not exist yet.
 6. `solvecraft-cli` binary path is the PDM `PDM_SOLVECRAFT_CLI` env var; the binary is the SolidCraft `solidcraft-cli` crate (`apps/solidcraft-cli`). Ensure the worker's `solve_cli` points at a build that includes any new subcommands.

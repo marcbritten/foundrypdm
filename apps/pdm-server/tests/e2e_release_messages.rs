@@ -46,8 +46,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-/// The three message kinds, in the contract's order.
-const ALL: [&str; 3] = ["release.published", "release.superseded", "item.obsoleted"];
+/// The release message kinds an endpoint can take, in the contract's order.
+const ALL: [&str; 4] = [
+    "release.published",
+    "release.superseded",
+    "release.drawings",
+    "item.obsoleted",
+];
+
+/// Every test of this file holds this lock for its whole run. The drawing PDF setting is
+/// organization-wide, the endpoints of the other tests take every kind, and `cargo test` runs the
+/// tests of one binary at the same time.
+static ORG_SETTINGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // ── The test receiver ──────────────────────────────────────────────────────
 
@@ -496,6 +506,7 @@ fn other_org_token() -> Option<String> {
 #[tokio::test]
 #[ignore]
 async fn e2e_messages_for_release_supersede_and_obsolete() {
+    let _settings = ORG_SETTINGS.lock().await;
     if !enabled() {
         eprintln!("PDM_E2E not set; skipping");
         return;
@@ -528,6 +539,10 @@ async fn e2e_messages_for_release_supersede_and_obsolete() {
         data(&msgs[0])["release"],
         direct,
         "the message holds the feed entry of R1"
+    );
+    assert!(
+        data(&msgs[0])["release"]["bom"].is_object(),
+        "the release entry in the message has the bom key"
     );
 
     // R2 supersedes R1: a published message of R2, and a superseded message of R1.
@@ -654,6 +669,7 @@ async fn e2e_messages_for_release_supersede_and_obsolete() {
 #[tokio::test]
 #[ignore]
 async fn e2e_messages_retry_then_fail_then_retry_route() {
+    let _settings = ORG_SETTINGS.lock().await;
     if !enabled() {
         eprintln!("PDM_E2E not set; skipping");
         return;
@@ -862,6 +878,7 @@ async fn e2e_messages_retry_then_fail_then_retry_route() {
 #[tokio::test]
 #[ignore]
 async fn e2e_messages_go_only_to_the_kinds_of_each_endpoint() {
+    let _settings = ORG_SETTINGS.lock().await;
     if !enabled() {
         eprintln!("PDM_E2E not set; skipping");
         return;
@@ -965,11 +982,138 @@ async fn e2e_messages_go_only_to_the_kinds_of_each_endpoint() {
     set_gate(&c, false).await;
 }
 
+/// A new item in `project` with one version of `bytes` under `filename`: the item id.
+async fn drawing_item(
+    c: &Client,
+    token: &str,
+    project: &str,
+    description: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> String {
+    let (s, v) = send(
+        c,
+        Method::POST,
+        &format!("/projects/{project}/items"),
+        token,
+        Some(json!({ "description": description })),
+    )
+    .await;
+    assert!(s.is_success(), "create item: {s} {v}");
+    let item = v["item"]["id"].as_str().expect("item id").to_string();
+    let (s, v) = send(
+        c,
+        Method::POST,
+        &format!("/items/{item}/checkout"),
+        token,
+        Some(json!({ "workstation": "e2e" })),
+    )
+    .await;
+    assert!(s.is_success(), "checkout: {s} {v}");
+    let (s, blob) = upload(c, token, bytes.to_vec()).await;
+    assert!(s.is_success(), "upload: {s} {blob}");
+    let (s, v) = send(
+        c,
+        Method::POST,
+        &format!("/items/{item}/checkin"),
+        token,
+        Some(json!({ "sha256": blob["blob"]["sha256"], "filename": filename })),
+    )
+    .await;
+    assert!(s.is_success(), "checkin {filename}: {s} {v}");
+    let _ = send(
+        c,
+        Method::DELETE,
+        &format!("/items/{item}/checkout"),
+        token,
+        None,
+    )
+    .await;
+    item
+}
+
+// ── 3b. A release with drawing PDFs sends release.drawings ──────────────────
+
+#[tokio::test]
+#[ignore]
+async fn e2e_messages_release_drawings_after_the_pdf_job() {
+    let _settings = ORG_SETTINGS.lock().await;
+    if !enabled() {
+        eprintln!("PDM_E2E not set; skipping");
+        return;
+    }
+    let c = client();
+    let admin = admin_token();
+    let key = Uuid::new_v4().to_string();
+    set_gate(&c, false).await;
+    let (s, v) = send(
+        &c,
+        Method::PUT,
+        "/settings/release-drawing-pdf",
+        &admin,
+        Some(json!({ "release_drawing_pdf": true })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "setting on: {v}");
+
+    let hook = start_hook().await;
+    let name = format!("drw-{key}");
+    let (ep, secret) = add_endpoint(&c, &hook, &name, &["release.drawings"]).await;
+
+    let proj = project(&c, &admin, &key).await;
+    let bytes = br#"{"format":"solidcraft-drawing/30","id":"d1","name":"MsgDwg","sources":[]}"#;
+    let item = drawing_item(&c, &admin, &proj, "Message drawing", "msg.scdwg", bytes).await;
+    let (_, ed) = user_with_role(&c, &key, "editor").await;
+    let rev = release(&c, &ed, &item, "production").await;
+
+    let msgs = hook
+        .wait_for(
+            &name,
+            |g| kind_of(g) == "release.drawings" && data(g)["release"]["id"] == json!(rev),
+            1,
+            60,
+        )
+        .await;
+    assert_eq!(msgs.len(), 1, "one release.drawings message: {msgs:?}");
+    let msg = &msgs[0];
+    check_signature(&secret, msg);
+    let d = data(msg);
+    assert_eq!(d["state"], json!("ready"), "the message state: {d}");
+    let drawings = d["drawings"].as_array().expect("the drawings list");
+    assert_eq!(drawings.len(), 1, "one drawing: {d}");
+    assert_eq!(drawings[0]["name"], json!("MsgDwg"), "the drawing name: {d}");
+    assert_eq!(d["release"]["id"], json!(rev), "the release is the revision: {d}");
+    assert_eq!(
+        d["release"]["drawings"]["state"],
+        json!("ready"),
+        "the release drawings state: {d}"
+    );
+    assert!(d["job_id"].is_string(), "the message names its job: {d}");
+    // The message's own state agrees with the server's record of the release.
+    let (s, v) = send(&c, Method::GET, &format!("/releases/{rev}/drawings"), &admin, None).await;
+    assert_eq!(s, StatusCode::OK, "read the release PDFs: {v}");
+    assert_eq!(v["state"], json!("ready"), "the release PDFs state: {v}");
+    assert_eq!(v["drawings"].as_array().map(Vec::len), Some(1), "{v}");
+
+    delete_endpoint(&c, &ep).await;
+    let (s, v) = send(
+        &c,
+        Method::PUT,
+        "/settings/release-drawing-pdf",
+        &admin,
+        Some(json!({ "release_drawing_pdf": false })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "setting off: {v}");
+    set_gate(&c, false).await;
+}
+
 // ── 4. The admin routes ────────────────────────────────────────────────────
 
 #[tokio::test]
 #[ignore]
 async fn e2e_message_routes_need_an_org_admin() {
+    let _settings = ORG_SETTINGS.lock().await;
     if !enabled() {
         eprintln!("PDM_E2E not set; skipping");
         return;

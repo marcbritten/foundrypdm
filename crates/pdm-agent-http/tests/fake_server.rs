@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use pdm_agent_core::paths::ProjectPath;
-use pdm_agent_core::server::{CamEvent, CamFileRef, CamPieceRef, CamRecord, EditLine, Holder, ItemFields, Link, LinkKind, Server, ServerError, Unresolved, Uses};
+use pdm_agent_core::server::{CamEvent, CamFileRef, CamPieceRef, CamRecord, EditLine, Holder, ItemFields, Link, LinkKind, PathCheck, Server, ServerError, Unresolved, Uses};
 use pdm_agent_core::workspace::Workspace;
 use pdm_agent_solidcraft::split::flow::{SplitCli, split_design};
 use pdm_agent_solidcraft::links::SolidCraftLinks;
@@ -238,6 +238,7 @@ fn mixed_uses() -> Uses {
             Unresolved { name: "Drawing/y.dxf".into(), kind: LinkKind::Drawing },
             Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Model },
         ],
+        reported: false,
     }
 }
 
@@ -280,6 +281,42 @@ fn unresolved_names_are_sent_only_with_their_feature() {
 }
 
 #[test]
+fn a_design_with_no_links_sends_empty_lists_when_the_server_records_reports() {
+    let (fake, bodies) = reference_fake(Some(&["version_references", "unresolved_references", "references_reported"]));
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    let uses = Uses { links: vec![], unresolved: vec![], reported: true };
+    server.check_in_using(ITEM, V2, b"new", &holder, &uses, false, None).unwrap();
+    let body = bodies.lock().unwrap()[0].clone();
+    assert_eq!(body["references"], serde_json::json!([]), "{body}");
+    assert_eq!(body["unresolved_references"], serde_json::json!([]), "{body}");
+}
+
+#[test]
+fn a_design_whose_links_did_not_read_sends_no_lists() {
+    let (fake, bodies) = reference_fake(Some(&["version_references", "unresolved_references", "references_reported"]));
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    let uses = Uses { links: vec![], unresolved: vec![], reported: false };
+    server.check_in_using(ITEM, V2, b"new", &holder, &uses, false, None).unwrap();
+    let body = bodies.lock().unwrap()[0].clone();
+    assert!(body.get("references").is_none(), "{body}");
+    assert!(body.get("unresolved_references").is_none(), "{body}");
+}
+
+#[test]
+fn a_server_without_the_feature_gets_no_empty_lists() {
+    let (fake, bodies) = reference_fake(Some(&["version_references", "unresolved_references"]));
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    let uses = Uses { links: vec![], unresolved: vec![], reported: true };
+    server.check_in_using(ITEM, V2, b"new", &holder, &uses, false, None).unwrap();
+    let body = bodies.lock().unwrap()[0].clone();
+    assert!(body.get("references").is_none(), "{body}");
+    assert!(body.get("unresolved_references").is_none(), "{body}");
+}
+
+#[test]
 fn a_422_on_a_check_in_with_references_is_refused_with_the_servers_message() {
     let refused = serde_json::json!({ "error": { "reason": "validation", "message": "version is not in this project" } });
     let (fake, _) = reference_fake_with(Some(&["version_references"]), Some((422, refused)), "model");
@@ -293,6 +330,17 @@ fn a_422_on_a_check_in_with_references_is_refused_with_the_servers_message() {
     let server = connect(&fake);
     let e = server.check_in_using(ITEM, V2, b"new", &holder, &Uses::links(&[link(PART_A, PART_A_V)]), false, None).unwrap_err();
     assert_eq!(e, ServerError::ReferencesRefused("the PDM server answered 422".into()));
+}
+
+#[test]
+fn a_422_on_a_check_in_with_empty_lists_is_not_a_refused_reference() {
+    let refused = serde_json::json!({ "error": { "reason": "validation", "message": "the file name is not allowed" } });
+    let (fake, _) = reference_fake_with(Some(&["version_references", "unresolved_references", "references_reported"]), Some((422, refused)), "model");
+    let server = connect(&fake);
+    let holder = server.holder("PC-A");
+    let uses = Uses { links: vec![], unresolved: vec![], reported: true };
+    let e = server.check_in_using(ITEM, V2, b"new", &holder, &uses, false, None).unwrap_err();
+    assert!(!matches!(e, ServerError::ReferencesRefused(_)), "{e:?}");
 }
 
 #[test]
@@ -594,6 +642,51 @@ fn refusals_are_read_by_reason() {
     no_token(&e);
     // Ids that aren't the server's are refused before anything is sent.
     assert!(matches!(server.item("../me"), Err(ServerError::NotFound(_))));
+}
+
+#[test]
+fn path_check_reads_the_items_by_path_answers() {
+    let fake = serve(Arc::new(|method, path, _| match (method, path) {
+        (_, "/me") => me(),
+        ("GET", p) if p.starts_with("/items/by-path?path=Job/here.sc") => {
+            json(200, serde_json::json!({ "item": { "id": ITEM, "owner_id": ME }, "head_version": { "id": V1 }, "path": "Job/here.sc" }))
+        }
+        ("GET", p) if p.starts_with("/items/by-path?path=Job/none.sc") => json(404, serde_json::json!({ "error": { "reason": "no_item" } })),
+        ("GET", p) if p.starts_with("/items/by-path?path=Gone/part.sc") => {
+            json(404, serde_json::json!({ "error": { "code": "not_found", "reason": "no_project", "message": "not found: project" } }))
+        }
+        ("GET", p) if p.starts_with("/items/by-path?path=Job/bad.sc") => {
+            json(400, serde_json::json!({ "error": { "code": "bad_request", "message": "a name can't end in a dot" } }))
+        }
+        _ => json(500, serde_json::json!({})),
+    }));
+    let server = connect(&fake);
+    let at = |text: &str| ProjectPath::new(text).unwrap();
+    assert_eq!(server.path_check(&at("Job/here.sc")).unwrap(), PathCheck::Ok);
+    assert_eq!(server.path_check(&at("Job/none.sc")).unwrap(), PathCheck::Ok, "no item yet, the path is fine");
+    assert_eq!(server.path_check(&at("Gone/part.sc")).unwrap(), PathCheck::NoProject("Gone".into()));
+    assert_eq!(server.path_check(&at("Job/bad.sc")).unwrap(), PathCheck::Refused("a name can't end in a dot".into()));
+}
+
+#[test]
+fn a_file_in_the_local_root_is_refused_without_a_post_by_path() {
+    use pdm_agent_core::workspace::WorkspaceError;
+    let fake = serve(Arc::new(|method, path, _| match (method, path) {
+        (_, "/me") => me(),
+        ("GET", p) if p.starts_with("/items/by-path?path=root-file.sc") => {
+            json(400, serde_json::json!({ "error": { "code": "bad_request", "message": "path \"root-file.sc\" needs a project and a file name" } }))
+        }
+        _ => json(500, serde_json::json!({})),
+    }));
+    let server = connect(&fake);
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("root-file.sc"), b"part").unwrap();
+    let mut ws = Workspace::open(root.path(), &server, server.holder("PC-A")).unwrap();
+    let e = ws.add(&ProjectPath::new("root-file.sc").unwrap()).unwrap_err();
+    assert!(matches!(&e, WorkspaceError::NoProject { project, .. } if project.is_empty()), "{e}");
+    assert!(e.to_string().contains("the local root"), "{e}");
+    let seen = fake.seen.lock().unwrap();
+    assert!(!seen.iter().any(|s| s == "POST /items/by-path"), "{seen:?}");
 }
 
 #[test]

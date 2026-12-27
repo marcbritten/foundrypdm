@@ -19,7 +19,7 @@ Base URL in the dev image: `http://<host>:8080`.
   It rises only for a change that breaks existing clients. `features` is a sorted list of the optional features
   that the server has now: `company_sign_in` (only when company sign-in is set up), `device_sign_in`,
   `events_stream`, `item_impact`, `item_paths`, `item_relink`, `laser_nests`, `lease_holders`,
-  `nc_programs`, `part_documents`, `preliminary_release`, `preview_model`, `release_messages`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list. `tools` maps each bundled tool's API name (`cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`) to `{ enabled, installed }`: the Install switch from Settings › System and whether its files are on this host.
+  `nc_programs`, `part_documents`, `preliminary_release`, `preview_model`, `references_reported`, `release_bom`, `release_bom_check`, `release_bom_compare`, `release_bom_flat`, `release_messages`, `unresolved_references` and `version_references`. A client keeps its old behavior for a feature that is not in the list. `tools` maps each bundled tool's API name (`cad-cli`, `solidcraft-web`, `dutchman`, `pdfcraft`, `cadcraft`) to `{ enabled, installed }`: the Install switch from Settings › System and whether its files are on this host.
 - `POST /auth/login` — `{ username, password, org? }` → `{ token, user, org, password_min_length }`. The token is a web
   sign-in: it ends after an idle spell or at its lifetime (`PDM_SESSION_IDLE_MINUTES`,
   `PDM_SESSION_LIFETIME_MINUTES`). The first request after that gets 401 with code
@@ -192,13 +192,24 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
     `head_version` in `GET /items/{id}`, without `measurements`.
   - `lock` is null, or the live lease: `{ user_id, display_name, email, workstation, acquired_at, lease_expires_at }`.
 - The three path routes are closed to outside accounts (`403`).
-- `GET /items/{id}/where-used` → `{ where_used: { nc_programs, nests, production_jobs, assemblies }, limit }`: the
+- `GET /items/{id}/where-used` → `{ where_used: { nc_programs, nests, production_jobs, assemblies, released_parents }, limit }`: the
   manufacturing records that pin a version of the item, newest first, at most `limit` rows in each list.
   Each row carries the pinned version (`version_seq`, `version`, `revision`). Nests come one row per nest
   and version, with the summed `quantity`. A production job uses the version of its NC program.
   `assemblies` lists the items whose newest version uses a version of this item, by part number, at most
   `limit` rows. Each row has `item_id`, `item_number`, `version_id` and `version` (the `seq` of the
   using version). An item is listed once, even when it uses two versions of this item.
+  `released_parents` lists the releases whose version pins a version of this item, at most `limit`
+  rows. Each row has `revision_id`, `item_id`, `part_number` (the release snapshot's, else the item's),
+  `label`, `kind` (`production` or `preliminary`), `released_at`, `state` (`current`, `superseded` or
+  `obsolete`, as in the release feed), `version_id` and `version` (the parent version), `uses_version_id`
+  and `uses_version` (the version of this item it pins), `kind_of_use` (`model`, `assembly` or `drawing`),
+  `occurrences`, `child_release_label` and `child_release_kind` (the release of this item in the parent's
+  BOM, else null, also for a release made before the BOM was recorded) and `newer_release`
+  (`{ label, version }`, the newest production release of this item when its version is newer than the
+  pinned one, else null). A preliminary release of this item never sets `newer_release`. Current releases
+  come first, then by part number, newest first. A release that pins two versions of this item shows the
+  newer one. The capability `where_used_releases` is listed.
 - `GET /items/{id}/impact?op=rename|move|revise` (any signed-in member) → `{ impact, limit }`: what the
   item affects, the view the portal shows before a rename, a move or a new version (issue #184).
   `impact.assemblies` lists the items whose head version uses a version of this item, one row per
@@ -268,8 +279,9 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
   `item.property_deleted` audit event with `key`, `old_value` and `value_type`. The change and its audit event
   commit together. An unknown key, or an item of another organization, answers `404`. `GET /capabilities` lists `property_delete`.
   Both audit events reach `GET /events/stream`.
-- `POST /items/{id}/release` `{ version_id?, label?, note?, assignee_ids?, kind? }` → `{ revision }`. No label (or a blank one)
-  takes the next label. `kind` is `production` (the default) or `preliminary`. Any other text gets `400`.
+- `POST /items/{id}/release` `{ version_id?, label?, note?, assignee_ids?, kind? }` → `{ revision, bom }`. No label (or a blank one)
+  takes the next label. `bom` is `{ lines, counts, warnings }` for the BOM that the release wrote (see `GET /releases/{id}/bom`). It is null when the item was deleted right after the release. `kind` is `production` (the default) or `preliminary`. Any other text gets `400`.
+  In an organization whose `release_bom_check` is `strict`, a production release is refused with `409` and `reason` `bom_unreleased` when a `model` or `assembly` line of the version refuses (see the rule under `GET /settings/release-bom`). The message lists the parts. The release is not made, and no approval request is made either.
   A preliminary release gets the next label P1, P2 and so on. The number counts over the life of the item, so the labels can run P1, P2, A, P3, B. The next production label follows production labels only.
   A typed production label of the form P and a number (P1, P01) gets `400` with reason `label_kind`. A typed preliminary label must have the form P and a number with no leading zero, and otherwise gets `400` with reason `label_kind`.
   A version gets at most one preliminary release and one production release. A production release ends it: a second release of either kind is `409`. A second pending approval request for the same version is `409`, as before.
@@ -298,6 +310,7 @@ Data from before the rules can break a rule. Such a row keeps no name key, and t
   the request saw, and approving pins exactly those. If a document was added, removed or checked in since the
   request, an approve answers `409` with reason `release_documents_changed` and changes nothing, the same way. A
   request made before part documents pins the part's documents at approval.
+- `GET /items/{id}/revisions/compare?a={revision id}&b={revision id}` → `{ a, b, entries, counts }`. Compares the level 1 BOMs (the frozen lines) of two releases of the item. The answer's `a` and `b` are the release headers, as `GET /releases/{id}/bom` gives them. Lines match by the child item, or by the name of a name line, so a version change is one changed entry. A `drawing` line and a part line of one item are two entries, because a drawing never counts as a quantity. When one release has two lines of one item, the entry sums the `occurrences`, lists the versions in order, and takes the kind and the release from the line of the higher version. Each entry has `child_item_id`, `name`, `part_number`, `description`, `status`, `changes`, `a` and `b`. `status` is `added`, `removed`, `changed` or `same`. `added` means the child is only in `b`, and `removed` means it is only in `a`. `part_number` and `description` are the values of `b` when the entry is in `b`, else the values of `a`. `changes` lists the fields that differ, in this order: `kind`, `quantity`, `version`, `release`. Each entry's `a` and `b` are `{ kind, quantity, versions, release_label, release_kind }`, or `null` when the child is not in that release. `counts` is `{ added, removed, changed, same }`. The entries come in the order changed, added, removed, then same. Each group sorts by part number, or by name for a name line. `400` with `reason` `not_this_item` for a release of another item. `404` for an unknown release and one of another organization. `409` with `reason` `no_bom` for a release with no recorded BOM, and the message names its label. The capability `release_bom_compare` is in `GET /capabilities`.
 - `require_approval_on_release` applies to both kinds. `GET /approvals` gives `release_kind` for each request. A preliminary request puts the item in review, as a production request does. For a preliminary request, approve and reject give the item the state that it had before the request. If another release request for the item is still pending, the item stays in review.
 - The `item.released` outbox row and the `item.release` audit event carry `kind`. So do the `approval.requested`
   outbox row and the `item.release_requested` audit event of a release that needs approval.
@@ -362,13 +375,37 @@ An ERP sees releases only: work in progress never leaves the PDM. The PDM owns t
   - `state` — `current` (the item's latest release of the same kind), `superseded` (a newer release of the same kind exists) or `obsolete` (the item is obsolete). A preliminary release never supersedes a production release, nor the other way round.
   - `released_at`, `note`, `released_by` (`{ id, name }`, null when the release records no user) and `approved_by` (`{ id, name }`, null when no approval made the release; when an approval made it, the approver is the one who released it).
   - `snapshot` — the part number, description and properties frozen at the release. Null for a release made before snapshots.
+  - `bom` is null when the release has no recorded BOM. Else `{ parts, drawings, unresolved, unreleased, source, recorded_at, url }`. `parts` counts the resolved `model` and `assembly` lines, and `drawings` the resolved `drawing` lines. `unresolved` counts the name lines. `unreleased` counts the resolved `model` and `assembly` lines whose child has no production release at the release. `source` is `release` or `made_later`, and `recorded_at` is the time the BOM was recorded. `url` is `/releases/{id}/bom`. The lines are read from that url with the same `releases.read` token. The lines do not go in the feed, because one version can have many references.
   - `version` — `id`, `seq`, `sha256`, `size_bytes`, `filename`, `mime_type` — and `download_url`, `/versions/{version_id}/blob`, which returns the released bytes.
+  - `drawings` has three fields: `state`, `count` and `url`. `state` is `pending`, `ready`, `failed` or `none`. `count` is the number of release PDFs. `url` is `/releases/{id}/drawings`. See "Release PDFs" below.
+  - A release message embeds the entry when the server sends it. The `drawings` state in a message is often `pending`. Read `GET /releases/{id}` for the current state.
 - `GET /releases/{id}` → one entry, in the same shape. `404` for an unknown release or one of another organization.
+- `GET /releases/{id}/bom?offset=&limit=` → `{ release, bom, counts, warnings, lines, total, offset, limit }`. The BOM that the release wrote at its release: one line for each reference of the released version, and one line for each name that the PDM does not hold. `release` is the header: `revision_id`, `item_id`, `part_number` (from the release snapshot), `label`, `kind`, `version_id`, `version`, `released_at`, `bom_recorded_at`, `bom_source` and `references_reported`. `bom` is `{ recorded_at, source }`, with `source` `release`, or `null` when no BOM was recorded. A `made_later` source means that `pdm-cli make-release-boms` wrote the BOM after the release, for a release made before the BOM table, so each child shows the release it had at the release time, and the part numbers and descriptions are today's values. The lines are frozen. A later release of a child does not change them. `counts` is `{ parts, drawings, unresolved, warnings }`: `parts` counts the resolved `model` and `assembly` lines, `drawings` the resolved `drawing` lines, `unresolved` the name lines and `warnings` the warnings. `warnings` and `counts` cover all lines, not only the page. `offset` defaults to 0. `limit` defaults to 200 and is kept between 1 and 500, else `400`. `total` counts all lines. `404` for an unknown release and one of another organization.
+  - A resolved line has `child_item_id`, `child_version_id`, `version` (the child's `seq`), `kind` (`model`, `assembly` or `drawing`), `occurrences`, `part_number` and `description` (of the child at the release), `release_id`, `release_label` and `release_kind` (the child version's release at the release: production first, then preliminary, else `null`), `newer_release_label` and `newer_release_version` (the child item's newest production release with a later `seq` than the pinned one, else `null`), `has_children`, `references_reported` (of the child version) and `obsolete` (the child item is obsolete).
+  - A name line has `name`, `kind` and `occurrences`. Its `part_number` and `description` are empty, and it has no item or version.
+  - The order is the resolved `model` and `assembly` lines, then the resolved `drawing` lines, then the name lines. Each group is sorted by part number (or name), then by `version`.
+  - A line with `has_children` `true` opens a lower level. For a release, its lines are `GET /releases/{id}/bom?view=level&parent={child_version_id}`. For a version now, they are `GET /versions/{child_version_id}/bom`. The lower levels are not stored. They come from the pinned references of each child version, which never change.
+  - Warnings are given for `model` and `assembly` lines only. A `drawing` line gives none. The codes come in this order for each line, and a line can give `child_obsolete` with one of the next two codes:
+    1. `unresolved_reference`: a name line. The name is not in the PDM.
+    2. `child_obsolete`: the child item is obsolete.
+    3. `child_unreleased`: the child has no release.
+    4. `child_preliminary`: the child's release is preliminary.
+  - Each warning has `code`, `child_item_id`, `part_number`, `version` and `name`, with `null` for the fields that the line does not have.
 
-Service accounts are the accounts outside systems sign in with, not people. An org admin creates one, issues it a token, and gives the token to the system. The token carries only the integration scopes (`releases.read`, `files.read`): it reads the feed and downloads the released files, and it cannot check out, check in, release or write anything. The token value is shown once, at creation; the server stores only its hash.
+Service accounts are the accounts outside systems sign in with, not people. An org admin creates one, issues it a token, and gives the token to the system. The token carries only the integration scopes (`releases.read`, `files.read`): it reads the feed, the BOM of each release and the released files, and it cannot check out, check in, release or write anything. The token value is shown once, at creation; the server stores only its hash.
 
-A token carries a space-separated list of scopes. `full` — what every user token carries — grants everything. A token without `full` reaches only the feed and the released-file download; every other route answers `403`, so a route added later is closed to scoped tokens until it is listed in `crates/pdm-api/src/scopes.rs`.
+A token carries a space-separated list of scopes. `full` grants everything, and every user token carries it. A token without `full` reaches only the feed, the released-file download and the release PDFs (`GET /releases/{id}/drawings` and `GET /releases/{id}/drawings/{output_id}`). Every other route answers `403`. A route added later is closed to scoped tokens until it is listed in `crates/pdm-api/src/scopes.rs`.
 
+  - `view` is `level` (the default) or `flat`. Any other value gives `400`. `format` is `json` (the default) or `csv`. Any other value gives `400`.
+  - `view=level` with `parent={version_id}` gives the lines of that version, paged as above. The answer adds `parent`. Each child release is the release as it stood at this release. It is the newest release of the child version made at or before the release time, with a production release first. The `part_number` and `description` are today's values. A `parent` that is not a version of the organization gives `404`. A `parent` that is not an id gives `400`. `parent` with `view=flat` gives `400`.
+  - `view=flat` gives the flat list. It has one line for each pair of child item and child version under the released version, at any level, and one line for each name that the PDM does not hold. Each line adds `quantity` and `level`. `level` is the smallest level where the line is found. Level 1 holds the children of the released version. The lines use the child releases as they stood at this release, as the level view does.
+  - Only `model` and `assembly` references are walked. A `drawing` reference is not walked and is not in the flat quantities.
+  - The flat `quantity` is the sum, over all paths from the released version, of the product of the `occurrences` along the path. A line whose `quantity` does not fit an `i32` has `occurrences` `0`.
+  - A flat list that is too deep, too large or too big for an `i64` gives `400`. The `reason` is `bom_too_deep` for more than 32 levels, `bom_too_large` for more than 20000 lines, and `bom_overflow` for a sum that does not fit an `i64`. The message of `bom_too_large` says to read the BOM one level at a time.
+  - `format=csv` gives all lines of the chosen view as `text/csv; charset=utf-8`. Paging does not apply. The header row is `level,parent_part_number,part_number,description,release_label,release_kind,version,kind,quantity,item_id,version_id,name`. For `view=level`, `level` is `1`, or `2` with `parent`. For `view=level`, `parent_part_number` is the part number of the release, or of the `parent` version, and `quantity` is `occurrences`. For `view=flat`, `level` is the smallest level, `parent_part_number` is empty and `quantity` is the flat quantity.
+  - In CSV, a cell that starts with `=`, `+`, `-`, `@`, a tab or a CR gets a leading `'`. A cell with a comma, a quote, a CR or a LF is quoted, and each quote in it is doubled.
+  - The file name is `<part number>-<label>-bom.csv`, or `<part number>-<label>-flat-bom.csv` for `view=flat`. Each character that is not an ASCII letter, a digit, `.`, `_` or `-` becomes `_`.
+  - The capability `release_bom_flat` is in `GET /capabilities`. A client that sees it can use `view=flat`.
 - `GET /service-accounts` → `{ service_accounts }`. Org admin. Each has `id`, `name`, `created_at` and `token_count`.
 - `POST /service-accounts` `{ name }` → `{ service_account }`. Org admin. The name is trimmed, 1 to 100 characters, and one per organization: a name in use answers `409`. Audited as `service_account.created`.
 - `DELETE /service-accounts/{id}` → `{ ok: true }`. Org admin. Deletes the account and, with it, its tokens. `404` for an unknown account. Audited as `service_account.deleted`.
@@ -378,9 +415,22 @@ A token carries a space-separated list of scopes. `full` — what every user tok
 
 A scoped token downloads released files only: `GET /versions/{version_id}/blob` answers `404` unless the version is one a release of the organization released, so ids cannot be probed.
 
+The server gives a scoped token two more routes for release PDFs:
+
+- `GET /releases/{revision_id}/drawings` (`releases.read`) → `{ release_id, state, error, job_id, drawings }`. `state` is one of four values:
+  - `pending`: the newest `drawing.pdf` job is queued or running.
+  - `failed`: the newest job failed or died. `error` holds its last error, or null when it is empty.
+  - `ready`: the release has PDFs.
+  - `none`: the release has no PDFs and no job is open.
+
+  A cancelled job counts as ended. The state then follows the PDFs, as for a done job. `job_id` is the newest job, or null. Each drawing has `output_id`, `drawing`, `name` (the drawing's name in its file), `source_version_id`, `sha256`, `size_bytes`, `created_at`, `made_later` (`false` when the job did not record it) and `url`.
+- `GET /releases/{revision_id}/drawings/{output_id}` (`files.read`) → the PDF bytes, `Content-Type: application/pdf`, with `Content-Digest` and a `Content-Disposition` file name made of the part number, the release label and the drawing name. The server checks the bytes against the recorded SHA-256. It answers `409` when they changed outside the PDM, and `404` when the file is gone.
+
+The server answers `404` for another organization's release. It also answers `404` for an output that is not a PDF of this release.
+
 ### ERP release messages (`crates/pdm-api/src/release_messages.rs`, `crates/pdm-erp`)
 
-An org admin registers endpoints. The server sends a signed `POST` to each endpoint when a release is published, when a newer release supersedes a release, when an item becomes obsolete, when a version is checked in, when a handoff is requested, and when an approval is needed. The feed stays the record. A receiver that misses a message reads `GET /releases` again. The message id is the outbox row id. It is also the idempotency key, so a receiver drops a message id that it has already seen.
+An org admin registers endpoints. The server sends a signed `POST` to each endpoint when a release is published, when a newer release supersedes a release, when the PDFs of a release are made, when an item becomes obsolete, when a version is checked in, when a handoff is requested, and when an approval is needed. The feed stays the record. A receiver that misses a message reads `GET /releases` again. The message id is the outbox row id. It is also the idempotency key, so a receiver drops a message id that it has already seen.
 
 Message kinds:
 
@@ -388,13 +438,15 @@ Message kinds:
 |---|---|---|
 | `release.published` | A release is published. | `{ release_id, release }`: the revision id and the feed entry of the release. |
 | `release.superseded` | A newer release of the same kind supersedes an older release. | `{ release_id, superseded_by, release }`: the older revision id, the newer revision id and the feed entry of the older release. |
+| `release.drawings` | The job that makes the PDFs of a release ends (see "Release PDFs" below). | `{ release_id, job_id, state, error, drawings, part_number, release }`: the revision id, the id of the job that ended (a receiver can drop a second message of the same job), `state` (`ready`, `none` or `failed`), the error text when `failed` (otherwise null), the PDFs of the release (the list of `GET /releases/{id}/drawings`), the part number and the feed entry. |
 | `item.obsoleted` | An item becomes obsolete. | `{ item_id, releases }`: the item id and all its releases, both kinds, oldest first. |
 | `item.checked_in` | A version is checked in (issue #189). | `{ item_id, part_number, version_id, seq, version, revision, filename, commit_message, user_id, user_name }`. |
 | `checkout.handoff_requested` | A handoff request is made (issue #189). | `{ request_id, item_id, part_number, requested_by, requested_by_name, holder_id, holder_name, message, created_at }`. |
 | `approval.requested` | An approval is requested, on the item's own approval route and on the release route (issue #189). | `{ request_id, item_id, part_number, requested_by, assignees }`. |
 
-- The `release` field is the feed entry of `GET /releases/{id}`. Its `state` is the state when the server dispatched the message.
+- The `release` field is the feed entry of `GET /releases/{id}`. Its `state` is the state when the server dispatched the message. The embedded entry has the same `bom` key as the feed.
 - A preliminary release supersedes only a preliminary release. A production release supersedes only a production release.
+- A `release.drawings` message is sent when the job ends: `ready` or `none` after a run that worked, and `failed` after the last try. A try before the last one sends nothing. A connector reads `GET /releases/{revision_id}/drawings` for the PDFs and their download links.
 - An item with no release gets no `item.obsoleted` message. An ERP sees releases only.
 - An endpoint gets only messages for changes made at or after the time the endpoint was added. For older releases, the endpoint reads the feed.
 - An endpoint that is off gets no new messages. Its waiting deliveries wait until the endpoint is on again.
@@ -500,7 +552,7 @@ Retry rule:
 Routes. Every route is for org admins only, and every route is scoped to the admin's organization. A route that changes data is audited. The audit action follows each route.
 
 - `GET /release-messages/endpoints` → `{ endpoints }`. Org admin. Each endpoint has `id`, `url`, `kinds`, `enabled`, `secret_state`, `preset`, `created_at` and `updated_at`. The secret is not in the answer. `secret_state` is `sealed` (the settings key opens the secret), `plain` (the secret is stored without a settings key) or `unreadable` (the secret is sealed, and no ready key opens it). `preset` is `""`, `"slack"`, `"discord"` or `"teams"`.
-- `POST /release-messages/endpoints` `{ url, kinds, enabled?, preset? }` → `{ endpoint, secret }`. Org admin. The URL must be an absolute `https://` URL with a host, at most 2048 characters. It may use `http://` only when `PDM_RELEASE_MESSAGES_ALLOW_HTTP` is on. It must not hold a user name or a password. `kinds` lists at least one of `release.published`, `release.superseded`, `item.obsoleted`, `item.checked_in`, `checkout.handoff_requested` and `approval.requested`. `enabled` defaults to `true`. `preset` follows the rules above; it defaults to `""` (the signed JSON envelope). A URL that fails a rule answers 400, and the error text gives the reason. A missing or unknown kind, or an unknown preset, answers 400. The secret is in the answer once. With `PDM_SETTINGS_KEY_REQUIRED` on and no settings key set, the request answers 409 `settings_key_not_set`. If the settings key file is broken, it answers 409 `settings_key_broken`. Audited as `release_endpoint.created`.
+- `POST /release-messages/endpoints` `{ url, kinds, enabled?, preset? }` → `{ endpoint, secret }`. Org admin. The URL must be an absolute `https://` URL with a host, at most 2048 characters. It may use `http://` only when `PDM_RELEASE_MESSAGES_ALLOW_HTTP` is on. It must not hold a user name or a password. `kinds` lists at least one of `release.published`, `release.superseded`, `release.drawings`, `item.obsoleted`, `item.checked_in`, `checkout.handoff_requested` and `approval.requested`. `enabled` defaults to `true`. `preset` follows the rules above; it defaults to `""` (the signed JSON envelope). A URL that fails a rule answers 400, and the error text gives the reason. A missing or unknown kind, or an unknown preset, answers 400. The secret is in the answer once. With `PDM_SETTINGS_KEY_REQUIRED` on and no settings key set, the request answers 409 `settings_key_not_set`. If the settings key file is broken, it answers 409 `settings_key_broken`. Audited as `release_endpoint.created`.
 - `PATCH /release-messages/endpoints/{endpoint_id}` `{ url?, kinds?, enabled?, preset? }` → `{ endpoint }`. Org admin. Each field is optional, and each value follows the rules of the POST; `preset: null` clears the preset back to the signed JSON envelope. A body with no field answers 400 "nothing to change". `404` for an unknown endpoint. Audited as `release_endpoint.updated`.
 - `DELETE /release-messages/endpoints/{endpoint_id}` → `{ ok: true }`. Org admin. Deletes the endpoint and, with it, its deliveries. `404` for an unknown endpoint. Audited as `release_endpoint.deleted`.
 - `POST /release-messages/endpoints/{endpoint_id}/secret` → `{ endpoint, secret }`. Org admin. Makes a new secret, shown once. The old secret stops working at once. `404` for an unknown endpoint. It follows the same settings key rules as the POST. Audited as `release_endpoint.secret_changed`.
@@ -578,6 +630,8 @@ The audit rows keep the endpoint URL without its query and fragment, because eve
   no live lease the answer is 409 `not_checked_out` (message "no active checkout"). A stale `base_version` gives
   409 `stale_base`. `keep_lease: true` keeps the lease, renewed, with the new version as its base, and `lock`
   is that lease. Otherwise `lock` is null and the lease ends. The audit row `item.checkin` has `kept_lease`.
+  The version records `references_reported`: `true` if the body has `references` or `unresolved_references`,
+  also as an empty list, else `false`. A client that read a design and found no links sends `references: []`.
   The new version stores `workstation`. An outside account gets the version without `workstation`.
   Verifies the blob SHA. `new_version` (default `false`)
   controls versioning: a plain save is a new **revision** of the current version (V1 - R2), while
@@ -590,6 +644,8 @@ The audit rows keep the endpoint URL without its query and fragment, because eve
   computer that checked it in. It is null for an older version and for a check-in with no `workstation`.
   Each version also has `reference_items`, the number of distinct items that it uses, and
   `unresolved_references`, the number of files that it uses and the PDM does not hold.
+  `references_reported` is `true` when the client reported the version's references, `false` when it did not,
+  and null for a version made before the server recorded it.
   A version has `measurements`, the `design.analyze` result, when the worker stored one. It is absent before
   that and for a file that the worker does not measure. `GET /items/{id}` (`head_version` and `versions`) and
   `GET /versions/{id}` give the same field.
@@ -606,6 +662,7 @@ The audit rows keep the endpoint URL without its query and fragment, because eve
 - `GET /versions/{id}` → `{ version: Version }`. The version has the same fields as a row of
   `GET /items/{id}/versions`, including `workstation`. An unknown version, and a version of another
   organization, give 404.
+- `GET /versions/{id}/bom?offset=&limit=` → `{ version, counts, warnings, lines, total, offset, limit }`. The BOM of a version now. It has the same lines, warnings, counts, order and paging as `GET /releases/{id}/bom`, and `version` is the header of the version with no release fields. The lines are computed when the route is read, from the version's references and the current release of each child, so a later release of a child changes them. They are not stored. `404` for an unknown version and one of another organization. Outside accounts cannot call this route.
 - `GET /versions/{id}/blob` — raw bytes + `Content-Digest: sha-256=…`.
 - `GET /versions/{id}/thumbnail`, `GET /items/{id}/thumbnail` — PNG preview (**auth-gated**; 401 without
   a token, 404 when none). `PUT /versions/{id}/thumbnail` — store a client-rendered preview (raw PNG body).
@@ -721,8 +778,8 @@ own row. `flat_pattern_artifacts` (migration 0021) remains the nesting resolutio
   being served as verified, and one whose stored file is gone answers **404**.
 - `POST /items/{id}/outputs/regenerate` `{ kind }` (editor) → `{ job, item_id, kind, repaired }`.
   Queues a fresh generation of `kind` for the item's head version (`flat_pattern_dxf` → the
-  `sheet.flat-pattern` job, `step` → `cad.convert`). `pdf` answers **422** (no PDF generator is
-  configured yet); any other kind **422**. The item must have a checked-in version. The existing
+  `sheet.flat-pattern` job, `step` → `cad.convert`). `pdf` answers **422**: release PDFs come
+  from the release (see "Release PDFs" below). Any other kind also answers **422**. The item must have a checked-in version. The existing
   outputs stay: a successful run appends a new recorded output. A generated output of the kind
   whose blob was tampered with is repaired first — the corrupted blob is dropped so the
   regeneration's write is not deduplicated away by the corrupted file that is already there —
@@ -734,6 +791,60 @@ own row. `flat_pattern_artifacts` (migration 0021) remains the nesting resolutio
   the router-layers setting, which design source it used and the design file's SHA-256),
   `cad.convert` a `step` output, and `POST /items/{id}/flat-pattern` (attach) a
   `flat_pattern_dxf` output with `origin: uploaded`.
+
+### Release PDFs
+
+The `drawing.pdf` job makes one PDF for each drawing of a release. It runs the SolidCraft CLI
+`drawing.export` on a copy of each drawing in memory. It never changes a stored file. The
+release data goes in the title block of the copy.
+
+- A release PDF is an `item_outputs` row of kind `pdf`. Its `revision_id` names the release, and
+  its `drawing` names the drawing inside its file. The row also has `release` (`id`, `label`,
+  `kind`) and `drawing_name`. A release PDF is never `stale`, because it belongs to its release.
+- One release has one PDF for each drawing. A repeated job makes no second row.
+- With the setting `release_drawing_pdf` on (see `GET /settings/release-drawing-pdf`), each release
+  queues the `drawing.pdf` job in the release transaction. A release that the approval gate makes
+  queues it when the decision makes the release. A refused release queues none. With the setting
+  off, no release queues the job. The admin route below stays for releases made before the setting
+  was on, or while it was off.
+- `POST /releases/{revision_id}/drawings` (admin) queues the missing PDFs of one release. It
+  answers `202` with `{job_id}`. It answers **409** while a drawing PDF job of the release is
+  queued or running, and **404** for another organization's release or an unknown release. It
+  also makes the PDFs of releases made before this change (`inputs.made_later` is true). It never
+  replaces a PDF that exists.
+- A `release.drawings` message is queued when the job ends. It is sent as `ready` or `none` after a run that worked, and as `failed` after the last try. See "ERP release messages".
+- `GET /releases/{revision_id}/drawings` lists the PDFs of a release with their `state` (scope `releases.read`). `GET /releases/{revision_id}/drawings/{output_id}` downloads one (scope `files.read`). The routes are listed with the service token routes in "ERP release feed and service accounts" above.
+- A release gets a PDF for each of these drawings:
+  1. The released version, when it is a `.scdwg`.
+  2. Each drawing in the released version, when it is a `.sc`, `.scprt` or `.scasm`.
+  3. Each drawing in a part document that the release pins.
+  4. Each drawing item whose newest version has a `drawing` reference to any version of the
+     released item, when case 3 does not already give that drawing. The PDF then draws the
+     released version of the part, and `inputs.sources[].pinned_version_id` names the version
+     that the drawing pinned.
+
+  A drawing file that the release pins, or that already has a PDF of the release, gets no second
+  PDF when it gets a newer version.
+- The title block cells of each sheet hold these values:
+
+  | Cell | Value |
+  |---|---|
+  | `identification_number` | The part number of the drawing's item |
+  | `revision` | The release label |
+  | `approved_by` | The user who approved the release, or who released it |
+  | `date_of_issue` | The release date, `YYYY-MM-DD` in UTC |
+  | `created_by` | The author of the drawing's version |
+  | `document_status` | `Released` for a production release, `Preliminary` for a preliminary release |
+
+  The revision row also holds the description: `Production release` or `Preliminary release`.
+  Only sheets with a `document_status` text cell get the status. A drawing with no title block
+  still gets its PDF. Its stamp shows the release label. `inputs.cells_set` lists the cells that
+  hold the release data.
+- A drawing that fails does not stop the others. The job then fails and names each failed drawing.
+  The PDFs made so far stay. A retry makes only the missing PDFs.
+- Each CLI run has a time limit. `PDM_DRAWING_PDF_TIMEOUT_SECS` sets it, with a default of 300 s.
+- The job needs the SolidCraft CLI (`PDM_SOLVECRAFT_CLI`). If the CLI is not set or is turned off
+  in Settings › System, the job fails with that reason. The release itself is not affected.
 
 ### Production package (issue #187)
 
@@ -863,10 +974,20 @@ children), with a `manifest.json` naming every file's part number, revision, ver
   answer (a hung mount) answers `502` and leaves the stored report and any write block
   untouched. `pdm-cli vault-check
   [FOLDER] [--json]` runs the same checks from the command line before a deployment.
+- `GET /settings/release-bom` → `{ release_bom_check }` (any member). The value is `warn` or `strict`. Default `warn`.
+  `PUT /settings/release-bom` `{ release_bom_check }` (admin) answers with the stored value. Any other value gives `422`.
+  With `warn`, every release works as before, and its answer lists the warnings.
+  With `strict`, a production release is refused with `409` and `reason` `bom_unreleased`. The refusal applies to a `model` or `assembly` line of the released version that is a name the PDM does not hold, has no release, or has only a preliminary release.
+  A `drawing` line and an obsolete child never refuse. A preliminary release is never refused.
+  The message names the parts in line order, for example `2 part(s) of this version are not released: CH-2 v1 (no release), far.sc (not in the PDM)`.
+  With `require_approval_on_release` on, the check runs when the request is made and again when it is approved. It runs in the release transaction, after the BOM lines are written.
 - `GET /settings/release-approval` → `{ require_approval_on_release }` (any member; default `false`).
   `PUT /settings/release-approval` `{ require_approval_on_release: bool }` (admin) — when `true`,
   `POST /items/{id}/release` opens an approval request and puts the item in review instead of
   releasing at once; the revision is made when the request is approved.
+- `GET /settings/release-drawing-pdf` → `{ release_drawing_pdf }` (any member, default `false`).
+  `PUT /settings/release-drawing-pdf` `{ release_drawing_pdf: bool }` (admin). When `true`, each
+  release queues one `drawing.pdf` job (see "Release PDFs"). When `false`, releases queue no job.
 - `GET /settings/mail` (admin) returns the mail settings: `mode`, `host`, `port`, `username`, `from`,
   `tls`, `login_url`, `password_set`, `jmap_session_url`, `jmap_token_set`, `configured`, and `gmail`.
   `password_state` and `jmap_token_state` are each `none`, `plain` (stored in plain text, from before the

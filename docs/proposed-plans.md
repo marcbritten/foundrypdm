@@ -41,7 +41,7 @@ Legend: ✅ have · 🟡 partial · ❌ missing.
 | Change requests / ECO sign-off | 🟡 | [#191](https://github.com/ocpistol-bec/foundrypdm/issues/191). Roles, audit, release approvals, OIDC and SCIM already exist; LDAP does not. |
 | ERP / MRP hooks | 🟡 | [#156](https://github.com/ocpistol-bec/foundrypdm/issues/156); webhooks from #189 are the base. |
 | Fully air-gapped operation | 🟡 | [#192](https://github.com/ocpistol-bec/foundrypdm/issues/192) offline mode and update bundles; [#166](https://github.com/ocpistol-bec/foundrypdm/issues/166) Install switch per tool. |
-| BOM from assemblies / controlled repository for a BOM tool | ❌ | Not planned yet. BOM page is a placeholder and the `bom_snapshots` table is unused. |
+| BOM from assemblies / controlled repository for a BOM tool | 🟡 | [#220](https://github.com/ocpistol-bec/foundrypdm/issues/220). Each release records its BOM, and the BOM page shows the newest release of a project's main assembly, with the lower levels, a flat list and a CSV. The `bom_snapshots` table is unused. |
 | PR / commit / merge for concurrent or agentic edits | ❌ | Not planned yet. Working saves vs check-ins is done ([#85](https://github.com/ocpistol-bec/foundrypdm/issues/85)). |
 | Compliance and traceability (ITAR, AS9102) | ❌ | Not planned yet. Audit log and release snapshots are the starting point. |
 | Decentralised P2P | ❌ | Out of scope for now. |

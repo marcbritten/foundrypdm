@@ -29,6 +29,12 @@ pub const SCOPED_ROUTES: &[(&str, &str, &str)] = &[
     // The feed: the record an ERP reads (issue #156 part 1).
     ("GET", "/releases", "releases.read"),
     ("GET", "/releases/{revision_id}", "releases.read"),
+    // The BOM of a release (issue #220).
+    ("GET", "/releases/{revision_id}/bom", "releases.read"),
+    // A release PDF is part of the released record, so the gate needs no released-version check
+    // here: the handler checks that the output belongs to the release.
+    ("GET", "/releases/{revision_id}/drawings", "releases.read"),
+    ("GET", "/releases/{revision_id}/drawings/{output_id}", "files.read"),
     // The released files the feed links to. The gate checks the version is a released one, so
     // the token reads released files and no others.
     ("GET", "/versions/{version_id}/blob", "files.read"),
@@ -149,10 +155,24 @@ mod tests {
     fn only_the_listed_routes_are_open_and_only_with_their_scope() {
         assert_eq!(required("GET", "/releases"), Some("releases.read"));
         assert_eq!(required("GET", "/releases/{revision_id}"), Some("releases.read"));
+        assert_eq!(required("GET", "/releases/{revision_id}/bom"), Some("releases.read"));
         assert_eq!(required("GET", "/versions/{version_id}/blob"), Some("files.read"));
         assert_eq!(required("POST", "/items/x/release"), None);
         assert_eq!(required("GET", "/items/{item_id}"), None);
         assert_eq!(required("DELETE", "/versions/{version_id}/blob"), None);
+    }
+
+    #[test]
+    fn the_release_pdf_routes_need_their_read_scopes() {
+        assert_eq!(
+            required("GET", "/releases/{revision_id}/drawings"),
+            Some("releases.read")
+        );
+        assert_eq!(
+            required("GET", "/releases/{revision_id}/drawings/{output_id}"),
+            Some("files.read")
+        );
+        assert_eq!(required("POST", "/releases/{revision_id}/drawings"), None);
     }
 
     #[test]

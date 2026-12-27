@@ -57,6 +57,8 @@ const MAX_NOTICES: usize = 20;
 const MAX_ACTIONS: usize = 32;
 /// How long a connection waits for the worker's answer to an action.
 const ACTION_WAIT: Duration = Duration::from_secs(600);
+/// How long a connection waits for the worker's answer to one import step (one file's check).
+pub const IMPORT_WAIT: Duration = Duration::from_secs(30 * 60);
 /// How long the local root's files must be quiet before a save is read.
 const QUIET: Duration = Duration::from_millis(750);
 /// How often the worker wakes while export files wait for their automatic check-in.
@@ -216,6 +218,9 @@ enum Job {
     /// [`crate::actions`]). `notice`: the worker posts a tray notice when the action works. The
     /// panel watch sets it false and shows the result itself.
     Action { name: String, path: Option<String>, reply: Sender<Value>, notice: bool },
+    /// One step of an import (`pdm-agent import`), for one file. `reply` gets the step's answer
+    /// (see [`crate::import::serve`]).
+    Import { step: String, path: String, design_writes: bool, reply: Sender<Value> },
     /// What the folder watcher saw in the local root.
     Folder(Vec<FolderEvent>),
     Stop,
@@ -615,6 +620,24 @@ fn run_action(ask: &Value, jobs: &Sender<Job>, log: &Log, actions: &AtomicUsize)
     }
 }
 
+/// Runs one import step on the worker, and waits for its answer (see [`crate::import`]). Nothing
+/// is noticed in the tray.
+fn run_import(ask: &Value, jobs: &Sender<Job>, log: &Log) -> Value {
+    let step = ask["step"].as_str().unwrap_or_default().to_string();
+    let path = ask["path"].as_str().unwrap_or_default().to_string();
+    let design_writes = ask["design_writes"].as_bool().unwrap_or(false);
+    log.line(&format!("import {step} asked"));
+    let (reply, answer) = mpsc::channel();
+    if jobs.send(Job::Import { step, path, design_writes, reply }).is_err() {
+        return json!({ "ok": false, "stop": true, "text": "The PDM agent stopped before it checked this file." });
+    }
+    match answer.recv_timeout(IMPORT_WAIT) {
+        Ok(v) => v,
+        Err(RecvTimeoutError::Timeout) => json!({ "ok": false, "busy": true, "stop": false, "text": "The PDM agent is still busy with this file." }),
+        Err(RecvTimeoutError::Disconnected) => json!({ "ok": false, "stop": true, "text": "The PDM agent stopped before it checked this file." }),
+    }
+}
+
 /// The answer to an action that the agent stopped before it did.
 fn stopped_answer() -> Value {
     json!({
@@ -660,6 +683,7 @@ fn connection(mut s: PipeStream, token: &str, jobs: &Sender<Job>, status: &Share
                     json!({ "stopping": true })
                 }
                 Some("action") => run_action(&ask, jobs, log, actions),
+                Some("import") => run_import(&ask, jobs, log),
                 _ => json!({ "error": "unknown control request" }),
             };
             let _ = s.write_json(&answer);
@@ -807,6 +831,13 @@ fn not_ready(opts: &Options, inbox: &Receiver<Job>, pending: &mut Option<Job>, a
                     return true;
                 }
                 let _ = reply.send(json!({"ok": false, "title": "The PDM agent cannot work now", "text": handler.why.clone()}));
+            }
+            Ok(Job::Import { step, path, design_writes, reply }) => {
+                if current_fingerprint(opts) != seen {
+                    *pending = Some(Job::Import { step, path, design_writes, reply });
+                    return true;
+                }
+                let _ = reply.send(json!({"ok": false, "stop": true, "text": handler.why.clone()}));
             }
             Ok(Job::Folder(events)) => activity.defer(events),
             Err(RecvTimeoutError::Timeout) => return true,
@@ -1028,6 +1059,11 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
                     pending = Some(Job::Action { name, path, reply, notice });
                     break;
                 }
+                Ok(Job::Import { step, path, design_writes, reply }) if changed => {
+                    log.line("the kept sign-in changed; opening again");
+                    pending = Some(Job::Import { step, path, design_writes, reply });
+                    break;
+                }
                 Err(RecvTimeoutError::Timeout) if changed => {
                     log.line("the kept sign-in changed; opening again");
                     break;
@@ -1073,6 +1109,25 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
                         // Nobody is waiting for the answer any more: the tray must say why.
                         notify(status, Note { warning: true, title: outcome.title.clone(), text: outcome.text.clone() });
                     }
+                    publish(&mut activity, tools.workspace.state(), Vec::new(), status, log);
+                }
+                Ok(Job::Import { step, path, design_writes, reply }) => {
+                    if let Some(r) = tools.workspace.renew_leases_if_due(opts.renew_every) {
+                        log_renewals(&r, status, log);
+                    }
+                    let file = path.rsplit('/').next().unwrap_or_default().to_string();
+                    let doing = if step == "add" { format!("importing {file}") } else { format!("checking {file} for the import") };
+                    with(status, |s| {
+                        s.busy = true;
+                        s.requests += 1;
+                        s.doing = Some(doing);
+                    });
+                    let answer = crate::import::serve(tools.workspace, &step, &path, design_writes);
+                    with(status, |s| {
+                        s.busy = false;
+                        s.doing = None;
+                    });
+                    let _ = reply.send(answer);
                     publish(&mut activity, tools.workspace.state(), Vec::new(), status, log);
                 }
                 Ok(Job::Folder(events)) => {
@@ -1123,6 +1178,23 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
             }
         }
     }
+}
+
+/// Ask the running agent to plan one import step for one file (`check` in this PR). It waits up
+/// to [`IMPORT_WAIT`] for the answer, as [`action`] does.
+pub fn import_step(ep: &Endpoint, step: &str, path: &str, design_writes: bool) -> Result<Value, ActionError> {
+    let mut s = match pipe::connect(ep, Duration::from_secs(5)) {
+        Ok(s) => s,
+        Err(ConnectError::NotRunning) => return Err(ActionError::NotRunning),
+        Err(ConnectError::Io(e)) => return Err(ActionError::Failed(format!("the PDM agent's pipe: {e}"))),
+    };
+    let token = ep.read_token().map_err(|e| ActionError::Failed(format!("the PDM agent's token file: {e}")))?;
+    pipe::client_handshake(&mut s, &token, Mode::Control).map_err(ActionError::Failed)?;
+    let ask = json!({ "control": "import", "step": step, "path": path, "design_writes": design_writes });
+    s.write_json(&ask).map_err(|e| ActionError::Failed(e.to_string()))?;
+    let deadline = Instant::now() + IMPORT_WAIT + Duration::from_secs(30);
+    let line = s.read_line_by(deadline, pipe::MAX_LINE as usize).map_err(|e| ActionError::Failed(e.to_string()))?;
+    serde_json::from_str(&line).map_err(|e| ActionError::Failed(e.to_string()))
 }
 
 /// Ask the running agent one control request (`status`, `stop`).
@@ -2664,6 +2736,38 @@ mod tests {
         let out = action(&ep, "get", Some("A/B.sc"), WAIT).unwrap();
         assert_eq!(out["ok"], false, "{out}");
         assert!(out["text"].as_str().unwrap().contains("not signed in"), "{out}");
+        stop_and_wait(&ep, h);
+    }
+
+    /// An import step is answered with the file's plan or its add, and raises no tray notice.
+    #[cfg(any(windows, unix))] // The agent's pipe on Windows, its socket on Unix
+    #[test]
+    fn an_import_check_answers_the_plan_and_raises_no_notice() {
+        let (_data, root, server_dir, ep) = dev_bed();
+        std::fs::create_dir_all(root.path().join("Asm")).unwrap();
+        std::fs::write(root.path().join("Asm").join("Hinge.sc"), b"hinge").unwrap();
+        std::fs::write(root.path().join("Asm").join("Bolt.sc"), b"bolt").unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let h = start(&ep, options(root.path(), Source::Dev(server_dir.path().to_path_buf()), Arc::new(MemoryTokenStore::default()), &asked));
+        state_becomes(&ep, |s| s == "ready");
+        let notices_before = control(&ep, "status").unwrap()["notices"].as_array().unwrap().len();
+
+        let same = import_step(&ep, "check", "Asm/Hinge.sc", false).unwrap();
+        assert_eq!(same["ok"], true, "{same}");
+        assert_eq!(same["plan"], "skip", "{same}");
+        assert_eq!(same["reason"], "in the PDM as version 1", "{same}");
+        let new = import_step(&ep, "check", "Asm/Bolt.sc", false).unwrap();
+        assert_eq!(new["ok"], true, "{new}");
+        assert_eq!(new["plan"], "add", "{new}");
+        let added = import_step(&ep, "add", "Asm/Bolt.sc", false).unwrap();
+        assert_eq!(added["ok"], true, "{added}");
+        assert_eq!(added["result"], "added", "{added}");
+        assert_eq!(added["version"], 1, "{added}");
+        let unknown = import_step(&ep, "bogus", "Asm/Bolt.sc", false).unwrap();
+        assert_eq!(unknown["stop"], true, "{unknown}");
+
+        let notices_after = control(&ep, "status").unwrap()["notices"].as_array().unwrap().len();
+        assert_eq!(notices_after, notices_before, "an import step raises no tray notice");
         stop_and_wait(&ep, h);
     }
 

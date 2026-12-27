@@ -20,8 +20,8 @@ use pdm_agent_core::config::is_loopback_url;
 use pdm_agent_core::hash::sha256_bytes;
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::server::{
-    AgentJob, AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, ItemFields, Lease, Link, LinkKind, MAX_OCCURRENCES, NestInfo, NestMount, Result,
-    Server, ServerError, Unresolved, Uses, Version, collapse_links, collapse_unresolved,
+    AgentJob, AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, ItemFields, Lease, Link, LinkKind, MAX_OCCURRENCES, NestInfo, NestMount, PathCheck,
+    Result, Server, ServerError, Unresolved, Uses, Version, collapse_links, collapse_unresolved,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -37,6 +37,9 @@ const PAGE: usize = 500;
 pub const VERSION_REFERENCES: &str = "version_references";
 /// The capability word for unresolved references: the files a version uses that are not in the PDM.
 pub const UNRESOLVED_REFERENCES: &str = "unresolved_references";
+/// The capability word for reported references: the server records whether a check-in named its
+/// references, also as empty lists (`references_reported`).
+pub const REFERENCES_REPORTED: &str = "references_reported";
 /// The longest page of `GET /versions/{id}/references` that upstream gives.
 const REFERENCE_PAGE: usize = 1000;
 /// The longest the always-running agent's periodic check may wait, so a dead server doesn't hold
@@ -164,6 +167,11 @@ impl HttpServer {
     /// Whether the server keeps the unresolved references (`unresolved_references`).
     fn has_unresolved(&self) -> bool {
         self.features.iter().any(|f| f == UNRESOLVED_REFERENCES)
+    }
+
+    /// Whether the server records that a check-in reported its references (`references_reported`).
+    fn reports_references(&self) -> bool {
+        self.features.iter().any(|f| f == REFERENCES_REPORTED)
     }
 
     /// The workstation to send for `holder`, after checking it is the signed-in user.
@@ -370,13 +378,18 @@ impl HttpServer {
         }
         // Upstream takes the links as `references` only with `version_references`, and the files
         // that are not in the PDM only with `unresolved_references`. Without them the body names none.
-        if self.has_references() && !uses.links.is_empty() {
+        // With `references_reported`, a design whose links read sends both lists, also when they are
+        // empty, so that the server records that the uses were reported.
+        let reported = uses.reported && self.reports_references();
+        if self.has_references() && (!uses.links.is_empty() || reported) {
             body["references"] = references_json(&collapse_links(&uses.links));
         }
-        if self.has_unresolved() && !uses.unresolved.is_empty() {
+        if self.has_unresolved() && (!uses.unresolved.is_empty() || reported) {
             body["unresolved_references"] = unresolved_json(&collapse_unresolved(&uses.unresolved));
         }
-        let names_references = body.get("references").is_some() || body.get("unresolved_references").is_some();
+        // Only a list with entries can be the reason of a 422. Empty lists refuse nothing.
+        let names = |key: &str| body.get(key).and_then(Value::as_array).is_some_and(|list| !list.is_empty());
+        let names_references = names("references") || names("unresolved_references");
         let reply = self.send("POST", &format!("/items/{}/checkin", seg(item)?), Body::Json(body))?;
         if reply.ok() {
             let answer = reply.json();
@@ -487,6 +500,23 @@ impl Server for HttpServer {
         }
         let stored = v["path"].as_str().unwrap_or(path.as_str());
         Ok(Some(self.item_at(&text(&v["item"], "id")?, stored, &v)?))
+    }
+
+    fn path_check(&self, path: &ProjectPath) -> Result<PathCheck> {
+        let reply = self.send("GET", &format!("/items/by-path?path={}", query(path.as_str())), Body::Empty)?;
+        if reply.ok() {
+            return Ok(PathCheck::Ok);
+        }
+        match (reply.status, reply.reason().as_deref()) {
+            (404, Some("no_item")) => Ok(PathCheck::Ok),
+            (404, Some("no_project")) => Ok(PathCheck::NoProject(path.as_str().split('/').next().unwrap_or_default().to_string())),
+            (400, _) => {
+                // The message is read as `refusal` reads it.
+                let message = reply.json()["error"]["message"].as_str().unwrap_or_default().to_string();
+                Ok(PathCheck::Refused(if message.is_empty() { "the PDM server refused the path".into() } else { message }))
+            }
+            _ => Err(refusal(&reply)),
+        }
     }
 
     fn version_of(&self, item: &str, id: &str) -> Result<Version> {

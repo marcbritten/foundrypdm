@@ -18,13 +18,13 @@
 use crate::connector::{OpenDocument, Operation};
 use crate::export::{SidecarRead, SidecarSpec, property_key, property_text, property_value};
 use crate::fsutil::{replace_file, replace_file_keeping_old, set_read_only};
-use crate::links::DesignLinks;
+use crate::links::{DesignLinks, RealPath, real_path, shown_path};
 use crate::hash::{sha256_bytes, sha256_file};
 use crate::lock::{LockConvention, LockState, now_secs};
 use crate::paths::{ProjectPath, same_file};
 use crate::props::{Conflict, DESCRIPTION, DesignProperties, PART_NUMBER, Side};
 use crate::registry::Registry;
-use crate::server::{Holder, Item, ItemFields, Link, Server, ServerError, Uses, Version};
+use crate::server::{Holder, Item, ItemFields, Link, PathCheck, Server, ServerError, Uses, Version};
 use crate::stamp::{DesignStamp, StampRead};
 use crate::store::{DesignRecord, LocalFile, State};
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,7 +34,9 @@ use std::sync::Arc;
 
 mod design_links;
 mod design_props;
+mod import;
 pub use design_links::{LinkPlan, ReferenceNote};
+pub use import::{FileCheck, Imported, Plan, Skip, stops_run};
 pub use design_props::{KeyView, PropertiesView, PropertyNote};
 
 /// The folder under `.pdm-agent/` that keeps the changed files a discard moved aside.
@@ -54,6 +56,12 @@ pub enum WorkspaceError {
     ChangedWithoutCheckOut(ProjectPath),
     /// A file the agent has no record of is at the item's place, with other content.
     Untracked(ProjectPath),
+    /// The project of the path is not on the PDM server. Nothing was changed on this computer.
+    NoProject { path: ProjectPath, project: String },
+    /// The PDM server refuses the path, for `why`. Nothing was changed on this computer.
+    PathRefused { path: ProjectPath, why: String },
+    /// The file has no bytes, so it can't be added. Nothing was changed.
+    Empty(ProjectPath),
     /// A file links files that are not ready: changed here or on the server, or open in a program.
     /// Nothing was added or checked in.
     LinkedNotReady { path: ProjectPath, changed: Vec<ProjectPath>, open: Vec<ProjectPath> },
@@ -81,6 +89,9 @@ pub enum WorkspaceError {
     /// can't change it. Nothing was added.
     PartNumberTaken { path: ProjectPath, number: String },
     Missing(ProjectPath),
+    /// The path is a link (a symlink, a junction or a path through a folder link) to another
+    /// file. Nothing was added.
+    Linked { path: ProjectPath, real: String },
     /// A lease change that the file's state or the lease doesn't allow. Nothing was changed on the
     /// server, with one exception: a take-over released the lease on the other computer, and the
     /// check-out here then failed. `why` says so, and nobody holds the lease.
@@ -118,6 +129,18 @@ impl fmt::Display for WorkspaceError {
                 f,
                 "a file the agent has no record of is already at {p}, with other content; move it elsewhere, then try again"
             ),
+            NoProject { path, project } => {
+                if path.as_str().contains('/') {
+                    write!(f, "project {project:?} is not on the PDM server, so {path} was not added. Projects are made in the portal first")
+                } else {
+                    write!(
+                        f,
+                        "{path} is in the local root, not in a project folder. Put it in the folder of a project. Projects are made in the portal first"
+                    )
+                }
+            }
+            PathRefused { path, why } => write!(f, "the PDM server does not take the path {path}: {why}"),
+            Empty(p) => write!(f, "{p} is empty (0 bytes), so it was not added"),
             LinkedNotReady { path, changed, open } => {
                 let list = |paths: &[ProjectPath]| paths.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
                 let mut text = format!("{path} links files that are not ready.");
@@ -163,6 +186,10 @@ impl fmt::Display for WorkspaceError {
             }
             NotConfirmedSaved { path, why } => write!(f, "can't tell whether {path} is saved ({why}); save it and confirm"),
             Missing(p) => write!(f, "{p} isn't on this computer"),
+            Linked { path, real } => write!(
+                f,
+                "{path} is a link (a symlink, a junction, or a path through a folder link) to {real}, so it was not added. Add the real file instead"
+            ),
             LeaseRefused { path, why } => write!(f, "{path} {why}"),
             Server(e) => write!(f, "{e}"),
             Io(e) => write!(f, "{e}"),
@@ -218,6 +245,21 @@ pub struct CheckedIn {
     pub properties: PropertyNote,
     /// The references of the new version (the default when no new version was made).
     pub references: ReferenceNote,
+}
+
+/// How an add treats the design it adds.
+///
+/// With `design_writes` false, the add reads the design's values and sends them, and writes nothing
+/// into the design (no stamp, no part number).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AddMode {
+    pub design_writes: bool,
+}
+
+impl Default for AddMode {
+    fn default() -> Self {
+        Self { design_writes: true }
+    }
 }
 
 /// What [`Workspace::add_noting`] did.
@@ -745,6 +787,141 @@ impl<'s> Workspace<'s> {
         }
     }
 
+    /// The first check-out of a design with no part number writes the item's part number into it,
+    /// with the rule of the add. Never fails: each problem goes into `note`.
+    fn number_at_check_out(&mut self, path: &ProjectPath, note: &mut PropertyNote) {
+        let Some(p) = self.props_for(path) else { return };
+        let Some(lf) = self.state.get(path).cloned() else { return };
+        if !lf.checked_out {
+            return;
+        }
+        // The user's edit is never written over. The agent's own pull is not an edit.
+        match self.local_sha(path) {
+            Ok(Some(sha)) if !Self::user_edit(&lf, &sha) => {}
+            _ => return,
+        }
+        let local = self.local_path(path);
+        let Ok(bytes) = std::fs::read(&local) else { return };
+        let Ok(design) = p.read(&bytes) else { return };
+        if !design.get(PART_NUMBER).is_empty() || design.part_number_expression {
+            return;
+        }
+        let Ok(fields) = self.server.item_fields(&lf.item) else { return };
+        let Some(number) = fields.part_number.filter(|n| !n.is_empty()) else { return };
+        if let Some(by) = self.open_by(path) {
+            note.notes.push(format!(
+                "The design is open ({by}), so the agent did not write the item's part number {number} into it. The agent writes it at the next check-out."
+            ));
+            return;
+        }
+        let values = BTreeMap::from([(PART_NUMBER.to_string(), number.clone())]);
+        let written = p.write(&local, &values, None).and_then(|()| {
+            let bytes = std::fs::read(&local).map_err(|e| e.to_string())?;
+            if p.read(&bytes)?.get(PART_NUMBER) == number.as_str() {
+                Ok(())
+            } else {
+                Err("the part number did not read back after the write".to_string())
+            }
+        });
+        let result = written.and_then(|()| std::fs::read(&local).map(|b| sha256_bytes(&b)).map_err(|e| e.to_string()));
+        match result {
+            Ok(new_sha) => {
+                if let Some(mut lf) = self.state.get(path).cloned() {
+                    lf.properties.pulled_sha = Some(new_sha);
+                    self.state.put(lf);
+                }
+                note.notes.push(format!("The design had no part number. The agent wrote the item's part number {number} into it at this check-out."));
+            }
+            Err(why) => {
+                let changed = !matches!(self.local_sha(path), Ok(Some(sha)) if !Self::user_edit(&lf, &sha));
+                if changed {
+                    let restored = match self.server.version_of(&lf.item, &lf.version) {
+                        Ok(version) => self.download_to(path, &version, false),
+                        Err(e) => Err(e.into()),
+                    };
+                    match restored {
+                        Ok(()) => self.placed_again(path),
+                        Err(r) => note.notes.push(format!("The agent could not put the version back: {r}.")),
+                    }
+                }
+                note.notes.push(format!("The agent could not write the item's part number {number} into the design: {why}. The check-out is done without it."));
+            }
+        }
+    }
+
+    /// The first check-out of an item with no PDM stamp writes one into the local file, so that a
+    /// check-in of another design over it is refused. Never fails: each problem goes into `note`.
+    fn stamp_at_check_out(&mut self, path: &ProjectPath, note: &mut PropertyNote) {
+        let Some((key, stamp)) = self.stamper(path) else { return };
+        if self.sidecar_for(path).is_some_and(|s| s.design_field.is_some()) {
+            return;
+        }
+        let Some(lf) = self.state.get(path).cloned() else { return };
+        if !lf.checked_out || lf.design != DesignRecord::Unstamped {
+            return;
+        }
+        // The user's edit is never stamped over. The agent's own pull is not an edit.
+        match self.local_sha(path) {
+            Ok(Some(sha)) if !Self::user_edit(&lf, &sha) => {}
+            _ => return,
+        }
+        if let Some(by) = self.open_by(path) {
+            note.notes.push(format!(
+                "The design is open ({by}), so the agent did not write its PDM stamp. The agent writes it at the next check-out."
+            ));
+            return;
+        }
+        let id = crate::stamp::new_design_id();
+        let written = match self.stamp_local(path, &key, &stamp, &id) {
+            Ok(()) => std::fs::read(self.local_path(path)).map(|b| sha256_bytes(&b)).map_err(WorkspaceError::from),
+            Err(e) => Err(e),
+        };
+        match written {
+            Ok(new_sha) => {
+                let mut lf = lf;
+                lf.design = DesignRecord::Stamped(id);
+                lf.properties.pulled_sha = Some(new_sha);
+                self.state.put(lf);
+                note.notes.push(
+                    "The design had no PDM stamp. The agent wrote one at this check-out, so a check-in of another design over this file is refused.".into(),
+                );
+            }
+            Err(e) => {
+                // The user's edits were left alone before the writes, so any other bytes are this
+                // check-out's own writes, such as the part number, and they go back with the version.
+                let changed = !matches!(self.local_sha(path), Ok(Some(sha)) if sha == lf.sha256);
+                if changed {
+                    let restored = match self.server.version_of(&lf.item, &lf.version) {
+                        Ok(version) => self.download_to(path, &version, false),
+                        Err(e) => Err(e.into()),
+                    };
+                    match restored {
+                        Ok(()) => {
+                            self.placed_again(path);
+                            note.notes.push(
+                                "The agent put the checked-out version back, so the design has neither the stamp nor the part number of this check-out.".into(),
+                            );
+                        }
+                        Err(r) => note.notes.push(format!("The agent could not put the version back: {r}.")),
+                    }
+                }
+                note.notes.push(format!("The agent could not write the PDM stamp: {e}. The check-out is done without it."));
+            }
+        }
+    }
+
+    /// After the agent put a version's bytes back, the record's design is the design of the local copy.
+    fn design_after_undo(&mut self, path: &ProjectPath) {
+        if self.stamper(path).is_none() || self.sidecar_for(path).is_some_and(|s| s.design_field.is_some()) {
+            return;
+        }
+        let design = self.design_of_local(path);
+        if let Some(mut lf) = self.state.get(path).cloned() {
+            lf.design = design;
+            self.state.put(lf);
+        }
+    }
+
     /// Refuse a check-in of a file that isn't the design its base version is: stamped as another
     /// design, or with no stamp when the base had one, or with a stamp that doesn't read.
     fn check_design(&self, path: &ProjectPath, lf: &LocalFile, bytes: &[u8]) -> Result<()> {
@@ -984,28 +1161,50 @@ impl<'s> Workspace<'s> {
     /// [`Workspace::add`], with what the design property and reference steps did. The files the
     /// design links are added first, and the new version links them.
     pub fn add_noting(&mut self, path: &ProjectPath) -> Result<Added> {
-        self.add_inner(path, &mut BTreeSet::new())
+        self.add_inner(path, &mut BTreeSet::new(), AddMode::default())
+    }
+
+    /// [`Workspace::add_noting`] with `mode`. With `design_writes` false, nothing is written into
+    /// the design.
+    pub fn add_with(&mut self, path: &ProjectPath, mode: AddMode) -> Result<Added> {
+        self.add_inner(path, &mut BTreeSet::new(), mode)
+    }
+
+    /// Refuses a path that is a link. A link would make a second item for the real file.
+    fn refuse_link(&self, path: &ProjectPath) -> Result<()> {
+        let real = match real_path(&self.root, path) {
+            RealPath::Same => return Ok(()),
+            RealPath::Under(p) => p.as_str().to_string(),
+            RealPath::Outside(real) => shown_path(&real),
+            RealPath::Unknown(why) => format!("a file that the agent cannot find ({why})"),
+        };
+        Err(WorkspaceError::Linked { path: path.clone(), real })
     }
 
     /// The add of [`Workspace::add_noting`]. `adding` holds the files that the add of a file
     /// further up is adding (a link cycle is cut there). Nothing of this file stays in `adding`.
-    pub(super) fn add_inner(&mut self, path: &ProjectPath, adding: &mut BTreeSet<String>) -> Result<Added> {
-        if self.state.get(path).is_some() || self.server.find(path)?.is_some() {
+    pub(super) fn add_inner(&mut self, path: &ProjectPath, adding: &mut BTreeSet<String>, mode: AddMode) -> Result<Added> {
+        if self.state.get(path).is_some() {
+            return Err(WorkspaceError::AlreadyInPdm(path.clone()));
+        }
+        if let Some(refused) = path_refusal(path, self.server.path_check(path)?) {
+            return Err(refused);
+        }
+        if self.server.find(path)?.is_some() {
             return Err(WorkspaceError::AlreadyInPdm(path.clone()));
         }
         let local = self.local_path(path);
         if !local.is_file() {
             return Err(WorkspaceError::Missing(path.clone()));
         }
+        self.refuse_link(path)?;
         let bytes = std::fs::read(&local)?;
+        self.refuse_before_change(path, &bytes)?;
         let link_plan = self.plan_ready(path, &bytes, adding)?;
-        if self.stamper(path).is_some() || self.props_for(path).is_some() {
-            self.ensure_not_open(path)?;
-        }
         adding.insert(path.key());
         let mut references = ReferenceNote::default();
-        let uses = self.add_linked(link_plan, adding, &mut references);
-        let outcome = self.add_upload(path, &uses);
+        let uses = self.add_linked(link_plan, adding, &mut references, mode);
+        let outcome = self.add_upload(path, &uses, mode);
         adding.remove(&path.key());
         match outcome {
             Ok((item, properties)) => {
@@ -1016,21 +1215,30 @@ impl<'s> Workspace<'s> {
         }
     }
 
+    /// The checks that refuse an add before anything on this computer changes: empty bytes and a
+    /// file open in its program. They write nothing.
+    fn refuse_before_change(&self, path: &ProjectPath, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Err(WorkspaceError::Empty(path.clone()));
+        }
+        self.ensure_not_open(path)
+    }
+
     /// The upload of an add, after its linked files are in the PDM: the design property path, or
     /// the plain one. A design is stamped first, so version 1 carries the stamp.
-    fn add_upload(&mut self, path: &ProjectPath, uses: &Uses) -> Result<(Item, PropertyNote)> {
+    fn add_upload(&mut self, path: &ProjectPath, uses: &Uses, mode: AddMode) -> Result<(Item, PropertyNote)> {
         let mut note = PropertyNote::default();
         if let Some(p) = self.props_for(path) {
             // A design whose properties don't read is added as before, without them.
             let bytes = std::fs::read(self.local_path(path))?;
             match p.read(&bytes) {
-                Ok(_) => return self.add_copying(path, p, uses),
+                Ok(_) => return self.add_copying(path, p, uses, mode),
                 Err(why) => note.notes.push(format!("The design properties don't read ({why}). The design was added without them.")),
             }
         }
         // A new item is a new design: a new stamp, replacing any a Save As copied in. Written
         // before the upload, so version 1 carries it.
-        if let Some((key, stamp)) = self.stamper(path) {
+        if let Some((key, stamp)) = self.stamper(path).filter(|_| mode.design_writes) {
             self.stamp_local(path, &key, &stamp, &crate::stamp::new_design_id())?;
         }
         let local = self.local_path(path);
@@ -1191,6 +1399,7 @@ impl<'s> Workspace<'s> {
             && self.download_to(path, &version, !lf.checked_out).is_ok()
         {
             self.placed_again(path);
+            self.design_after_undo(path);
         }
         let existing = self.state.get(path).cloned();
         let local_sha = self.local_sha(path)?;
@@ -1233,7 +1442,9 @@ impl<'s> Workspace<'s> {
                 self.record(path, &item.current, true);
             }
         }
-        let properties = self.after_check_out(path, existing.as_ref().is_some_and(|lf| lf.checked_out));
+        let mut properties = self.after_check_out(path, existing.as_ref().is_some_and(|lf| lf.checked_out));
+        self.number_at_check_out(path, &mut properties);
+        self.stamp_at_check_out(path, &mut properties);
         self.save_state()?;
         self.fetch_links(&item.current, &mut BTreeSet::new())?;
         self.save_state()?;
@@ -1317,7 +1528,7 @@ impl<'s> Workspace<'s> {
         };
         let mut references = ReferenceNote::default();
         let mut adding = BTreeSet::from([path.key()]);
-        let uses = self.add_linked(link_plan, &mut adding, &mut references);
+        let uses = self.add_linked(link_plan, &mut adding, &mut references, AddMode::default());
         match self.upload_check_in(path, &lf, &bytes, &uses, keep, plan, &mut references) {
             Ok((version, properties)) => Ok(CheckedIn { result: CheckIn::NewVersion(version), properties, references }),
             Err(e) => Err(after_adding(path, &references, e)),
@@ -1368,6 +1579,7 @@ impl<'s> Workspace<'s> {
                 let version = self.server.version_of(&lf.item, &lf.version)?;
                 self.download_to(path, &version, true)?;
                 self.placed_again(path);
+                self.design_after_undo(path);
                 None
             }
             Some(_) if !discard => return Err(WorkspaceError::LocalChanges(path.clone())),
@@ -1385,12 +1597,14 @@ impl<'s> Workspace<'s> {
                     return Err(e.into());
                 }
                 self.placed_again(path);
+                self.design_after_undo(path);
                 Some(keep_to)
             }
             None => {
                 let version = self.server.version_of(&lf.item, &lf.version)?;
                 self.download_to(path, &version, true)?;
                 self.placed_again(path);
+                self.design_after_undo(path);
                 None
             }
         };
@@ -1511,10 +1725,39 @@ fn recovered_path(root: &Path, stamp: &str, path: &ProjectPath) -> PathBuf {
     }
 }
 
+/// The refusal for what `Server::path_check` answered about `path`, or `None` when the server can take it.
+/// A file in the local root itself is in no project. The server refuses its path, and the agent says why in its own words.
+pub(super) fn path_refusal(path: &ProjectPath, check: PathCheck) -> Option<WorkspaceError> {
+    match check {
+        PathCheck::Ok => None,
+        PathCheck::NoProject(project) => Some(WorkspaceError::NoProject { path: path.clone(), project }),
+        PathCheck::Refused(_) if !path.as_str().contains('/') => Some(WorkspaceError::NoProject { path: path.clone(), project: String::new() }),
+        PathCheck::Refused(why) => Some(WorkspaceError::PathRefused { path: path.clone(), why }),
+    }
+}
+
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_refusal_says_why_the_path_is_refused() {
+        let loose = ProjectPath::new("Loose.dsg").unwrap();
+        let nested = ProjectPath::new("A/x.dsg").unwrap();
+        assert!(path_refusal(&nested, PathCheck::Ok).is_none());
+        match path_refusal(&nested, PathCheck::NoProject("A".into())) {
+            Some(WorkspaceError::NoProject { project, .. }) => assert_eq!(project, "A"),
+            other => panic!("{other:?}"),
+        }
+        let root = path_refusal(&loose, PathCheck::Refused("bad".into())).unwrap();
+        assert!(matches!(&root, WorkspaceError::NoProject { project, .. } if project.is_empty()), "{root}");
+        assert!(root.to_string().contains("the local root"), "{root}");
+        match path_refusal(&nested, PathCheck::Refused("bad".into())) {
+            Some(WorkspaceError::PathRefused { why, .. }) => assert_eq!(why, "bad"),
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     fn an_existing_kept_file_gets_a_suffixed_folder() {

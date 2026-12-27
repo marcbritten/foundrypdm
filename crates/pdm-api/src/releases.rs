@@ -21,6 +21,8 @@ use crate::error::AppError;
 use crate::routes::{require_admin, require_org};
 use crate::state::AppState;
 use axum::extract::{Extension, Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -112,6 +114,357 @@ pub async fn get_release(
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound(format!("release {revision_id}"))))?;
     Ok(Json(pdm_db::feed_entry_json(&row)))
+}
+
+// ── The BOM of a release (issue #220) ──────────────────────────────────────
+
+/// The default and the cap of a BOM page.
+const BOM_DEFAULT_LIMIT: i64 = 200;
+const BOM_MAX_LIMIT: i64 = 500;
+
+/// The `offset` and `limit` of a BOM read.
+#[derive(Deserialize)]
+pub struct BomPageQuery {
+    pub offset: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+/// The `offset` and `limit` of a BOM page, checked. `limit` defaults to 200 and is at most 500.
+pub fn bom_paging(query: &BomPageQuery) -> Result<(i64, i64), AppError> {
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(BOM_DEFAULT_LIMIT);
+    if offset < 0 {
+        return Err(AppError(PdmError::BadRequest("offset must be 0 or more".into())));
+    }
+    if !(1..=BOM_MAX_LIMIT).contains(&limit) {
+        return Err(AppError(PdmError::BadRequest("limit must be from 1 to 500".into())));
+    }
+    Ok((offset, limit))
+}
+
+/// A BOM read cut to its page. The counts and warnings cover every line, not only the page.
+pub struct BomPage {
+    pub counts: pdm_core::BomCounts,
+    pub warnings: Vec<pdm_core::BomWarning>,
+    pub lines: Vec<pdm_core::BomLine>,
+    pub total: usize,
+}
+
+/// Cuts the lines of a BOM to one page.
+pub fn bom_page(lines: Vec<pdm_core::BomLine>, offset: i64, limit: i64) -> BomPage {
+    let counts = pdm_core::bom_counts(&lines);
+    let warnings = pdm_core::bom_warnings(&lines);
+    let total = lines.len();
+    let lines = lines
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .collect();
+    BomPage { counts, warnings, lines, total }
+}
+
+/// The query of a release BOM read. `view` is `level` (the default) or `flat`. `parent` is a
+/// version id, for `view=level` only. `format` is `json` (the default) or `csv`.
+#[derive(Deserialize)]
+pub struct ReleaseBomQuery {
+    pub offset: Option<i64>,
+    pub limit: Option<i64>,
+    pub view: Option<String>,
+    pub parent: Option<Uuid>,
+    pub format: Option<String>,
+}
+
+/// The header row of the CSV of a release BOM.
+const BOM_CSV_HEADER: [&str; 12] = [
+    "level",
+    "parent_part_number",
+    "part_number",
+    "description",
+    "release_label",
+    "release_kind",
+    "version",
+    "kind",
+    "quantity",
+    "item_id",
+    "version_id",
+    "name",
+];
+
+/// The file name of the CSV of a release BOM, as `<part number>-<label>-bom.csv`. The flat view
+/// puts `flat-` before `bom`. Each character that is not an ASCII letter, a digit, `.`, `_` or `-`
+/// becomes `_`.
+fn bom_csv_name(part_number: &str, label: &str, flat: bool) -> String {
+    let kind = if flat { "flat-bom" } else { "bom" };
+    format!("{part_number}-{label}-{kind}.csv")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// The CSV of the lines of a release BOM: the header row, then one row for each line. In the level
+/// view, `level` and `parent_part_number` are the same on every row, and the quantity is the
+/// occurrences. In the flat view each row has its own level and the quantity of the flat list, and
+/// the parent column is empty. Every cell goes through `csv_cell`.
+fn bom_csv(
+    lines: &[pdm_core::BomLine],
+    parent_part_number: &str,
+    level: &str,
+    flat: bool,
+) -> String {
+    let header: Vec<String> = BOM_CSV_HEADER.iter().map(|h| h.to_string()).collect();
+    let mut out = pdm_core::csv_row(&header);
+    for line in lines {
+        let (level_cell, parent_cell, quantity) = if flat {
+            (
+                line.level.map(|l| l.to_string()).unwrap_or_default(),
+                String::new(),
+                line.quantity.map(|q| q.to_string()).unwrap_or_default(),
+            )
+        } else {
+            (
+                level.to_string(),
+                parent_part_number.to_string(),
+                line.occurrences.to_string(),
+            )
+        };
+        let cells = [
+            level_cell,
+            parent_cell,
+            line.part_number.clone(),
+            line.description.clone(),
+            line.release_label.clone().unwrap_or_default(),
+            line.release_kind.clone().unwrap_or_default(),
+            line.version.map(|v| v.to_string()).unwrap_or_default(),
+            line.kind.clone(),
+            quantity,
+            line.child_item_id.map(|id| id.to_string()).unwrap_or_default(),
+            line.child_version_id.map(|id| id.to_string()).unwrap_or_default(),
+            line.name.clone().unwrap_or_default(),
+        ];
+        let escaped: Vec<String> = cells.iter().map(|c| pdm_core::csv_cell(c)).collect();
+        out.push_str(&pdm_core::csv_row(&escaped));
+    }
+    out
+}
+
+/// GET /releases/{revision_id}/bom: the BOM that the release wrote, with one line for each
+/// reference of its version, and each name that the PDM does not hold. `view=level` (the default)
+/// gives those lines, and `parent=<version id>` gives the lines under that version, with the child
+/// releases as they stood at the release. `view=flat` gives the flat list with a quantity and a
+/// level for each line. `format=csv` gives all lines of the view as CSV, without paging. `bom` is
+/// null for a release with no BOM recorded. 400 for a bad query or a flat list that is refused, and
+/// 404 for an unknown release, an unknown parent and those of another organization.
+pub async fn get_release_bom(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(revision_id): Path<Uuid>,
+    Query(query): Query<ReleaseBomQuery>,
+) -> Result<Response, AppError> {
+    let org = require_org(&authed);
+    let (offset, limit) = bom_paging(&BomPageQuery {
+        offset: query.offset,
+        limit: query.limit,
+    })?;
+    let flat = match query.view.as_deref() {
+        None | Some("level") => false,
+        Some("flat") => true,
+        Some(_) => {
+            return Err(AppError(PdmError::BadRequest(
+                "view must be level or flat".into(),
+            )));
+        }
+    };
+    let csv = match query.format.as_deref() {
+        None | Some("json") => false,
+        Some("csv") => true,
+        Some(_) => {
+            return Err(AppError(PdmError::BadRequest(
+                "format must be json or csv".into(),
+            )));
+        }
+    };
+    if flat && query.parent.is_some() {
+        return Err(AppError(PdmError::BadRequest(
+            "parent works with view=level only".into(),
+        )));
+    }
+    let (header, lines) = if flat {
+        let (header, result) = pdm_db::release_bom_flat(&state.pool, org, revision_id)
+            .await?
+            .ok_or_else(|| AppError(PdmError::NotFound(format!("release {revision_id}"))))?;
+        match result {
+            Ok(lines) => (header, lines),
+            Err(error) => {
+                return Err(AppError(PdmError::BadRequestBecause {
+                    reason: error.reason(),
+                    message: error.message(),
+                }));
+            }
+        }
+    } else if let Some(parent) = query.parent {
+        pdm_db::release_bom_below(&state.pool, org, revision_id, parent)
+            .await?
+            .ok_or_else(|| {
+                AppError(PdmError::NotFound(format!(
+                    "release {revision_id} or version {parent}"
+                )))
+            })?
+    } else {
+        pdm_db::release_bom(&state.pool, org, revision_id)
+            .await?
+            .ok_or_else(|| AppError(PdmError::NotFound(format!("release {revision_id}"))))?
+    };
+    if csv {
+        let parent_part_number = match query.parent {
+            Some(parent) if !flat => pdm_db::version_part_number(&state.pool, org, parent)
+                .await?
+                .unwrap_or_default(),
+            _ => header.part_number.clone(),
+        };
+        let level = if query.parent.is_some() && !flat { "2" } else { "1" };
+        let body = bom_csv(&lines, &parent_part_number, level, flat);
+        let label = header.label.clone().unwrap_or_default();
+        let name = bom_csv_name(&header.part_number, &label, flat);
+        let response = axum::http::Response::builder()
+            .status(200)
+            .header("content-type", "text/csv; charset=utf-8")
+            .header("content-disposition", format!("attachment; filename=\"{name}\""))
+            .body(axum::body::Body::from(body))
+            .map_err(|e| AppError(PdmError::Internal(e.to_string())))?;
+        return Ok(response);
+    }
+    let bom = header
+        .bom_recorded_at
+        .map(|at| json!({ "recorded_at": at, "source": header.bom_source }));
+    let page = bom_page(lines, offset, limit);
+    let mut answer = json!({
+        "release": header,
+        "bom": bom,
+        "counts": page.counts,
+        "warnings": page.warnings,
+        "lines": page.lines,
+        "total": page.total,
+        "offset": offset,
+        "limit": limit,
+    });
+    if let (Some(parent), false) = (query.parent, flat) {
+        answer["parent"] = json!(parent);
+    }
+    Ok(Json(answer).into_response())
+}
+
+/// POST /releases/{revision_id}/drawings — an admin makes the missing drawing PDFs of one
+/// release (issue #86, release PDFs). Releases made before the PDFs existed get them this way,
+/// and a failed job is retried this way. It never replaces a PDF that exists. 404 for another
+/// organization's release, 409 while a drawing PDF job of this release is queued or running.
+pub async fn make_release_drawings(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(revision_id): Path<Uuid>,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let admin = require_admin(&authed)?;
+    let org = require_org(&authed);
+    if pdm_db::get_release_feed(&state.pool, org, revision_id)
+        .await?
+        .is_none()
+    {
+        return Err(AppError(PdmError::NotFound(format!("release {revision_id}"))));
+    }
+    if let Some(job_id) = pdm_db::active_release_drawings_job(&state.pool, org, revision_id).await? {
+        return Err(AppError(PdmError::Conflict(format!(
+            "a drawing PDF job of this release is already queued or running (job {job_id})"
+        ))));
+    }
+    let job_id = {
+        let mut conn = state.pool.acquire().await.map_err(PdmError::Db)?;
+        pdm_db::enqueue_release_drawings(&mut conn, org, revision_id, true).await?
+    };
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(admin.id),
+        "",
+        "release.drawings_requested",
+        "revision",
+        Some(revision_id),
+        None,
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job_id": job_id }))))
+}
+
+/// GET /releases/{revision_id}/drawings — the state of a release's PDFs and the PDFs it has.
+/// `state` is `pending` while the job runs, `failed` after a failed job (with its error),
+/// `ready` when the release has PDFs and `none` when it has none. 404 for another
+/// organization's release.
+pub async fn list_release_drawings(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(revision_id): Path<Uuid>,
+) -> Result<Json<Value>, AppError> {
+    let org = require_org(&authed);
+    if pdm_db::get_release_feed(&state.pool, org, revision_id)
+        .await?
+        .is_none()
+    {
+        return Err(AppError(PdmError::NotFound(format!("release {revision_id}"))));
+    }
+    let drawings = pdm_db::release_drawings_json(&state.pool, org, revision_id).await?;
+    let job = pdm_db::latest_release_drawings_job(&state.pool, org, revision_id).await?;
+    let job_status = job.as_ref().map(|(_, status, _)| status.as_str());
+    let drawings_state = pdm_core::release_drawings_state(job_status, drawings.len() as i64);
+    let error = match (&job, drawings_state) {
+        (Some((_, _, last_error)), "failed") if !last_error.is_empty() => Some(last_error.clone()),
+        _ => None,
+    };
+    Ok(Json(json!({
+        "release_id": revision_id,
+        "state": drawings_state,
+        "error": error,
+        "job_id": job.as_ref().map(|(id, _, _)| *id),
+        "drawings": drawings,
+    })))
+}
+
+/// GET /releases/{revision_id}/drawings/{output_id} — one release PDF. The bytes are verified
+/// against the recorded SHA-256 (409 when they changed, 404 when the file is gone). 404 for
+/// another organization's release, and for an output that is not a PDF of this release.
+pub async fn download_release_drawing(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path((revision_id, output_id)): Path<(Uuid, Uuid)>,
+) -> Result<Response, AppError> {
+    let org = require_org(&authed);
+    let release = pdm_db::get_release_feed(&state.pool, org, revision_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("release {revision_id}"))))?;
+    let out = pdm_db::get_item_output(&state.pool, org, output_id)
+        .await?
+        .filter(|o| o.revision_id == Some(revision_id))
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("drawing {output_id}"))))?;
+    let data = crate::routes::read_verified_output(&state, &out).await?;
+    let file_name = pdm_core::ItemOutput::release_download_name(
+        &release.part_number,
+        &release.label,
+        pdm_db::release_drawing_name(&out),
+    );
+    axum::http::Response::builder()
+        .status(200)
+        .header("content-type", "application/pdf")
+        .header("content-length", data.len().to_string())
+        .header("content-digest", format!("sha-256={}", out.sha256))
+        .header(
+            "content-disposition",
+            format!("attachment; filename=\"{file_name}\""),
+        )
+        .body(axum::body::Body::from(data))
+        .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))
 }
 
 // ── Service accounts ───────────────────────────────────────────────────────

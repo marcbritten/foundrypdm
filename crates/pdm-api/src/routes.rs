@@ -514,12 +514,19 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "preliminary_release",
         "preview_model",
         "property_delete",
+        "references_reported",
+        "release_bom",
+        "release_bom_check",
+        "release_bom_compare",
+        "release_bom_flat",
+        "release_drawing_pdf",
         "release_messages",
         "restore_as_of_date",
         "unresolved_references",
         "version_compare",
         "version_references",
         "version_retention",
+        "where_used_releases",
     ];
     if company_sign_in {
         features.push("company_sign_in");
@@ -4315,6 +4322,8 @@ pub async fn checkin(
     {
         pdm_core::check_name("File", name)?;
     }
+    // The client reported its references when it sent either list, also as an empty list.
+    let references_reported = body.references.is_some() || body.unresolved_references.is_some();
     // The references are checked before anything is written. Each one must be an existing version
     // of this organization. A new version cannot be one of them, because it does not exist yet.
     let references: Vec<pdm_core::VersionReference> = body
@@ -4413,6 +4422,7 @@ pub async fn checkin(
         &lease,
         &references,
         &unresolved,
+        references_reported,
     )
     .await?
     {
@@ -5529,6 +5539,76 @@ pub async fn list_revisions(
     Ok(serde_json::json!({ "revisions": out }).into())
 }
 
+/// Query of `GET /items/{item_id}/revisions/compare`.
+#[derive(Deserialize)]
+pub struct CompareRevisionsQuery {
+    /// The release to compare from.
+    pub a: Uuid,
+    /// The release to compare to.
+    pub b: Uuid,
+}
+
+/// The header and the lines of one release for a BOM comparison. 404 for an unknown release, 400
+/// with reason `not_this_item` for a release of another item, and 409 with reason `no_bom` for a
+/// release with no BOM recorded.
+async fn compare_release(
+    state: &AppState,
+    org: Uuid,
+    item_id: Uuid,
+    revision_id: Uuid,
+) -> Result<(pdm_db::BomHeader, Vec<pdm_core::BomLine>), AppError> {
+    let (header, lines) = pdm_db::release_bom(&state.pool, org, revision_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("release {revision_id}"))))?;
+    if header.item_id != item_id {
+        return Err(AppError(PdmError::BadRequestBecause {
+            reason: "not_this_item",
+            message: format!(
+                "Release {revision_id} is not a release of this item. Choose two releases of this item."
+            ),
+        }));
+    }
+    if header.bom_recorded_at.is_none() {
+        let label = header.label.clone().unwrap_or_default();
+        return Err(AppError(PdmError::ConflictBecause {
+            reason: "no_bom",
+            message: format!(
+                "Release {label} has no recorded BOM. Compare two releases that recorded a BOM."
+            ),
+        }));
+    }
+    Ok((header, lines))
+}
+
+/// GET /items/{item_id}/revisions/compare?a={id}&b={id}: the level 1 BOMs of two releases of one
+/// item, as each release froze them. The answer has the header of each release, the entries of
+/// `pdm_core::bom_compare` and the count of each status. 404, 400 and 409 as `compare_release`.
+pub async fn compare_revisions(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+    Query(q): Query<CompareRevisionsQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    owned_item(&state, org, item_id).await?;
+    let (header_a, lines_a) = compare_release(&state, org, item_id, q.a).await?;
+    let (header_b, lines_b) = compare_release(&state, org, item_id, q.b).await?;
+    let entries = pdm_core::bom_compare(&lines_a, &lines_b);
+    let count = |status: &str| entries.iter().filter(|e| e.status == status).count();
+    Ok(serde_json::json!({
+        "a": header_a,
+        "b": header_b,
+        "entries": entries,
+        "counts": {
+            "added": count("added"),
+            "removed": count("removed"),
+            "changed": count("changed"),
+            "same": count("same"),
+        },
+    })
+    .into())
+}
+
 /// GET /items/{item_id}/revisions/{label}/blob — original design bytes pinned by the release.
 pub async fn download_revision_blob(
     State(state): State<AppState>,
@@ -5781,6 +5861,33 @@ pub async fn get_version(
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound(format!("version {version_id}"))))?;
     Ok(serde_json::json!({ "version": version }).into())
+}
+
+/// GET /versions/{version_id}/bom?offset=&limit=: the BOM of a version now. Its lines are its
+/// references, each with the child's release at this moment. The lines are not stored, so a later
+/// release of a child changes them. 404 for an unknown version and for another organization's.
+pub async fn get_version_bom(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(version_id): Path<Uuid>,
+    Query(query): Query<releases::BomPageQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let org = require_org(&authed);
+    let (offset, limit) = releases::bom_paging(&query)?;
+    let (header, lines) = pdm_db::version_bom(&state.pool, org, version_id)
+        .await?
+        .ok_or_else(|| AppError(PdmError::NotFound(format!("version {version_id}"))))?;
+    let page = releases::bom_page(lines, offset, limit);
+    Ok(serde_json::json!({
+        "version": header,
+        "counts": page.counts,
+        "warnings": page.warnings,
+        "lines": page.lines,
+        "total": page.total,
+        "offset": offset,
+        "limit": limit,
+    })
+    .into())
 }
 
 // ── History: restore as of a date, compare versions, retention ──────────
@@ -6575,6 +6682,18 @@ pub async fn release(
     // the revision + WIP -> Released flip happen on `POST /approvals/{id}/decide` approve.
     let gated = pdm_db::org_setting_bool(&state.pool, org, crate::release_approval::KEY).await?;
     if gated {
+        // A strict organization refuses a production release now, while the request is made.
+        // The approval checks it again.
+        if kind == pdm_core::revision::ReleaseKind::Production
+            && pdm_db::org_setting_text(&state.pool, org, pdm_db::RELEASE_BOM_CHECK_KEY)
+                .await?
+                .as_deref()
+                == Some("strict")
+            && let Some((_, lines)) = pdm_db::version_bom(&state.pool, org, target_id).await?
+            && let Some(message) = pdm_db::bom_release_refusal(&lines)
+        {
+            return Err(AppError(PdmError::conflict_because("bom_unreleased", message)));
+        }
         let assignees = body.assignee_ids.clone().unwrap_or_default();
         let assignees = if assignees.is_empty() {
             pdm_db::list_users(&state.pool, org)
@@ -6682,7 +6801,18 @@ pub async fn release(
     )
     .await?;
 
-    Ok(serde_json::json!({ "revision": revision }).into())
+    // The BOM that the release wrote (issue #220): its counts and warnings over all its lines.
+    // The release is stored, so a delete of the item before this read gives null, not a 404.
+    let bom = pdm_db::release_bom(&state.pool, org, revision.id)
+        .await?
+        .map(|(_, lines)| {
+            serde_json::json!({
+                "lines": lines.len(),
+                "counts": pdm_core::bom_counts(&lines),
+                "warnings": pdm_core::bom_warnings(&lines),
+            })
+        });
+    Ok(serde_json::json!({ "revision": revision, "bom": bom }).into())
 }
 
 // ── Auth (login / logout) ───────────────────────────────────────────────
@@ -10584,8 +10714,11 @@ pub async fn list_item_outputs(
     // The source versions' labels and the releases that pin them.
     let mut versions = std::collections::HashMap::new();
     let mut releases = std::collections::HashMap::new();
+    // The release of each row with a release PDF: its label and kind.
+    let mut revisions = std::collections::HashMap::new();
     for rev in pdm_db::list_revisions(&state.pool, item_id).await? {
-        releases.insert(rev.version_id, rev.label);
+        releases.insert(rev.version_id, rev.label.clone());
+        revisions.insert(rev.id, (rev.label, rev.kind));
     }
     let mut rows = Vec::with_capacity(outputs.len());
     for o in &outputs {
@@ -10599,11 +10732,16 @@ pub async fn list_item_outputs(
         let (state, reason) = match state.store.verify_by_sha(&o.sha256).await {
             Ok(()) => {
                 let mut reasons = Vec::new();
+                // A release PDF belongs to its release, so a newer head never makes it stale.
                 match (head.as_ref(), source) {
-                    (Some(h), Some(s)) if h.id != o.source_version_id => reasons.push(format!(
-                        "generated from v{}; v{} is the head version",
-                        s.seq, h.seq
-                    )),
+                    (Some(h), Some(s))
+                        if h.id != o.source_version_id && o.revision_id.is_none() =>
+                    {
+                        reasons.push(format!(
+                            "generated from v{}; v{} is the head version",
+                            s.seq, h.seq
+                        ))
+                    }
                     _ => {}
                 }
                 if o.kind == pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF {
@@ -10653,6 +10791,16 @@ pub async fn list_item_outputs(
                 Some(format!("the stored file could not be read: {e}")),
             ),
         };
+        // The release of a release PDF, and the drawing it shows.
+        let release = o.revision_id.map(|rid| {
+            let (label, kind) = revisions.get(&rid).cloned().unwrap_or_default();
+            serde_json::json!({ "id": rid, "label": label, "kind": kind })
+        });
+        let drawing_name = o
+            .inputs
+            .get("drawing")
+            .and_then(|d| d.get("name"))
+            .and_then(|n| n.as_str());
         rows.push(serde_json::json!({
             "id": o.id,
             "kind": o.kind,
@@ -10666,6 +10814,9 @@ pub async fn list_item_outputs(
             "inputs": o.inputs,
             "state": state,
             "state_reason": reason,
+            "release": release,
+            "drawing": o.drawing,
+            "drawing_name": drawing_name,
             "in_use": o.kind == pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF
                 && current_flat.as_deref() == Some(o.sha256.as_str()),
             "pinned_release": releases.get(&o.source_version_id),
@@ -10680,12 +10831,47 @@ pub async fn list_item_outputs(
     }).into())
 }
 
+/// The verified bytes of one recorded output. The bytes are checked against the recorded
+/// SHA-256: an output whose blob changed outside the PDM is refused (409) instead of being
+/// served as if it were the verified generated file, and one whose blob is gone answers 404.
+/// The bytes are read once: the same read verifies them against the record and returns them.
+pub(crate) async fn read_verified_output(
+    state: &AppState,
+    out: &pdm_core::ItemOutput,
+) -> Result<Vec<u8>, AppError> {
+    // A recorded output whose blob is gone is not found: say so instead of
+    // failing with a storage error.
+    if !state.store.exists(&out.sha256).await {
+        return Err(AppError(PdmError::NotFound(format!(
+            "output {} is recorded, but its stored file is missing",
+            out.id
+        ))));
+    }
+    state
+        .store
+        .get_verified_by_sha(&out.sha256)
+        .await
+        .map_err(|e| match e {
+            // A release PDF is never made again, so the fix is the file from a backup.
+            pdm_storage::StorageError::IntegrityMismatch { .. } if out.revision_id.is_some() => {
+                AppError(PdmError::Conflict(
+                    "this release PDF was changed outside the PDM (it no longer matches its \
+                     recorded SHA-256). Restore the stored file from a backup."
+                        .into(),
+                ))
+            }
+            pdm_storage::StorageError::IntegrityMismatch { .. } => AppError(PdmError::Conflict(
+                "this output was modified outside the PDM (it no longer matches its recorded \
+                 SHA-256); regenerate it"
+                    .into(),
+            )),
+            other => AppError(PdmError::Storage(other.to_string())),
+        })
+}
+
 /// GET /items/{item_id}/outputs/{output_id} — download one recorded output.
-/// The stored bytes are checked against the recorded SHA-256 first: an output
-/// whose blob changed outside the PDM is refused (409) instead of being served
-/// as if it were the verified generated file, and one whose blob is gone
-/// answers 404. The bytes are read once: the same read verifies them against
-/// the record and serves them.
+/// The stored bytes are checked against the recorded SHA-256 first (see
+/// [`read_verified_output`]).
 pub async fn download_item_output(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -10701,25 +10887,26 @@ pub async fn download_item_output(
             "output {output_id} is not on item {item_id}"
         ))));
     }
-    // A recorded output whose blob is gone is not found: say so instead of
-    // failing with a storage error.
-    if !state.store.exists(&out.sha256).await {
-        return Err(AppError(PdmError::NotFound(format!(
-            "output {output_id} is recorded, but its stored file is missing"
-        ))));
-    }
-    let data = state
-        .store
-        .get_verified_by_sha(&out.sha256)
-        .await
-        .map_err(|e| match e {
-            pdm_storage::StorageError::IntegrityMismatch { .. } => AppError(PdmError::Conflict(
-                "this output was modified outside the PDM (it no longer matches its recorded \
-                 SHA-256); regenerate it"
-                    .into(),
-            )),
-            other => AppError(PdmError::Storage(other.to_string())),
-        })?;
+    let data = read_verified_output(&state, &out).await?;
+    // A release PDF is named for its release and drawing, the others for the part.
+    let file_name = match out.revision_id {
+        Some(rid) => {
+            let label = pdm_db::list_revisions(&state.pool, item_id)
+                .await?
+                .into_iter()
+                .find(|rev| rev.id == rid)
+                .map(|rev| rev.label)
+                .unwrap_or_default();
+            let drawing_name = out
+                .inputs
+                .get("drawing")
+                .and_then(|d| d.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or("");
+            pdm_core::ItemOutput::release_download_name(&item.part_number, &label, drawing_name)
+        }
+        None => pdm_core::ItemOutput::download_name(&item.part_number, &out.kind),
+    };
     let content_type = match out.kind.as_str() {
         pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF => "application/dxf",
         pdm_core::ItemOutput::KIND_STEP => "model/step",
@@ -10733,10 +10920,7 @@ pub async fn download_item_output(
         .header("content-digest", format!("sha-256={}", out.sha256))
         .header(
             "content-disposition",
-            format!(
-                "attachment; filename=\"{}\"",
-                pdm_core::ItemOutput::download_name(&item.part_number, &out.kind)
-            ),
+            format!("attachment; filename=\"{file_name}\""),
         )
         .body(axum::body::Body::from(data))
         .map_err(|e| AppError(PdmError::Internal(format!("response build: {e}"))))
@@ -11546,11 +11730,14 @@ async fn package_resolve_format(
         }
         "pdf" => {
             // A recorded PDF drawing of this exact version, if there is one.
+            // Release PDFs belong to their release, and the package does not take them yet.
             // No generator exists yet, so anything else is reported missing.
             let outputs = pdm_db::list_item_outputs(&state.pool, org, entry.item_id).await?;
             let mut tampered = false;
             for o in outputs.iter().filter(|o| {
-                o.kind == pdm_core::ItemOutput::KIND_PDF && o.source_version_id == version.id
+                o.kind == pdm_core::ItemOutput::KIND_PDF
+                    && o.source_version_id == version.id
+                    && o.revision_id.is_none()
             }) {
                 match read_package_blob(state, bytes, &o.sha256).await {
                     Ok(_) => {
@@ -14148,6 +14335,16 @@ pub fn api_router() -> Router<AppState> {
                 .put(crate::release_approval::put_release_approval),
         )
         .route(
+            "/settings/release-bom",
+            get(crate::release_bom_check::get_release_bom_check)
+                .put(crate::release_bom_check::put_release_bom_check),
+        )
+        .route(
+            "/settings/release-drawing-pdf",
+            get(crate::release_drawing_pdf::get_release_drawing_pdf)
+                .put(crate::release_drawing_pdf::put_release_drawing_pdf),
+        )
+        .route(
             "/settings/revision-scheme",
             get(crate::revision_scheme::get_revision_scheme)
                 .put(crate::revision_scheme::put_revision_scheme),
@@ -14239,6 +14436,15 @@ pub fn api_router() -> Router<AppState> {
         // The ERP feed (issue #156): the organization's releases, oldest first, and one entry.
         .route("/releases", get(releases::list_releases))
         .route("/releases/{revision_id}", get(releases::get_release))
+        .route("/releases/{revision_id}/bom", get(releases::get_release_bom))
+        .route(
+            "/releases/{revision_id}/drawings",
+            get(releases::list_release_drawings).post(releases::make_release_drawings),
+        )
+        .route(
+            "/releases/{revision_id}/drawings/{output_id}",
+            get(releases::download_release_drawing),
+        )
         .route(
             "/projects/{project_id}/jobs",
             get(list_project_jobs_handler),
@@ -14309,6 +14515,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/items/{item_id}/release", post(release))
         .route("/items/{item_id}/revisions", get(list_revisions))
         .route("/items/{item_id}/revisions/next", get(next_revision))
+        .route("/items/{item_id}/revisions/compare", get(compare_revisions))
         .route(
             "/items/{item_id}/revisions/{label}/blob",
             get(download_revision_blob),
@@ -14335,6 +14542,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/blobs", put(upload_blob))
         .route("/versions/{version_id}", get(get_version))
+        .route("/versions/{version_id}/bom", get(get_version_bom))
         .route("/versions/{version_id}/references", get(get_version_references))
         .route("/versions/{version_id}/used-by", get(get_version_used_by))
         .route("/versions/{version_id}/unresolved-references", get(get_version_unresolved_references))
@@ -14711,6 +14919,48 @@ mod tests {
     }
 
     #[test]
+    fn capability_features_lists_release_bom() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"release_bom"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_release_bom_check() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"release_bom_check"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_release_bom_flat() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"release_bom_flat"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_release_bom_compare() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"release_bom_compare"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_references_reported() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"references_reported"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_release_drawing_pdf() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"release_drawing_pdf"));
+        }
+    }
+
+    #[test]
     fn capability_features_lists_release_messages() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"release_messages"));
@@ -14766,6 +15016,13 @@ mod tests {
     fn capability_features_lists_property_delete() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"property_delete"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_where_used_releases() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"where_used_releases"));
         }
     }
 
