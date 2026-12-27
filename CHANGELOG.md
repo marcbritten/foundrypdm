@@ -5,6 +5,11 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Fixed
+- **`PUT /blobs` no longer holds the whole upload in memory.** The route read the upload into
+  memory and the store copied it once more, so a 2.1 GB upload took the server to about 4 GiB.
+  The server now writes the upload to the store as it arrives, in parts of 8 MiB, and the same
+  upload takes about 40 MiB. The answers do not change. An upload that stops part way stores
+  nothing. The vault check reports a temporary file that a stopped server left in the store.
 - **The Dutchman repository can be changed again in images built from `docker/Dockerfile.dev`.**
   The dev image baked `PDM_DUTCHMAN_REPO=ocpistol-bec/dutchman` (an old fork stuck at v0.4.0)
   into its environment, and a set `PDM_DUTCHMAN_REPO` locks Settings › System › Dutchman
