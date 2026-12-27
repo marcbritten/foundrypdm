@@ -23,11 +23,15 @@
 //!      409. A child that is only a `drawing` reference does not refuse.
 //!   5. In `strict`, a preliminary release of the assembly works.
 //!   6. In `strict`, after the child gets a production release, the production release works.
-//!   7. Approval: with release approval on and `strict`, a production request with an unreleased
+//!   7. In `strict`, an obsolete child with no release gives 409, as a child with no release does.
+//!      An obsolete child with a production release releases, with a `child_obsolete` warning. In
+//!      `warn`, the assembly with the obsolete child without a release releases, and its answer
+//!      lists `child_obsolete` and `child_unreleased`.
+//!   8. Approval: with release approval on and `strict`, a production request with an unreleased
 //!      child gives 409. With `warn`, the request is made. Then `strict` refuses its approval with
 //!      409 and makes no revision. After the child is released, the approval works.
-//!   8. The settings go back to their defaults (`warn`, approval off), also when a check fails.
-//!   9. `GET /capabilities` lists `release_bom_check`.
+//!   9. The settings go back to their defaults (`warn`, approval off), also when a check fails.
+//!   10. `GET /capabilities` lists `release_bom_check`.
 
 mod common;
 
@@ -172,6 +176,19 @@ async fn part_number(c: &Client, token: &str, item: &str) -> String {
     v["item"]["part_number"].as_str().expect("part number").to_string()
 }
 
+/// Moves `item` to `state` through the lifecycle route. Expects 200.
+async fn set_state(c: &Client, token: &str, item: &str, state: &str) {
+    let (s, v) = send(
+        c,
+        Method::PATCH,
+        &format!("/items/{item}/lifecycle"),
+        token,
+        Some(json!({ "state": state })),
+    )
+    .await;
+    assert!(s.is_success(), "move {item} to {state}: {s} {v}");
+}
+
 /// The message of a refused release, checked for its reason.
 fn refusal_message(s: StatusCode, v: &Value, reason: &str) -> String {
     assert_eq!(s, StatusCode::CONFLICT, "expected a refusal: {v}");
@@ -292,7 +309,65 @@ async fn bom_check_checks(c: Client, proj: String, editor: String, viewer: Strin
     release_ok(&c, &admin, &child_c, json!({})).await;
     release_ok(&c, &admin, &asm, json!({})).await;
 
-    // 7. Approval. With approval on and strict, a new production request with an unreleased child
+    // 7. An obsolete child follows its release, as any child does. O has no release, then is obsolete.
+    let (child_o, ver_o) = item_with_version(&c, &admin, &proj, "BOM check child O").await;
+    for state in ["in_review", "released", "obsolete"] {
+        set_state(&c, &admin, &child_o, state).await;
+    }
+    let pn_o = part_number(&c, &admin, &child_o).await;
+    let asm_o = new_item(&c, &admin, &proj, "BOM check assembly O").await;
+    checkin_with(
+        &c,
+        &asm_o,
+        json!([{ "version_id": ver_o, "occurrences": 1, "kind": "model" }]),
+        Value::Null,
+    )
+    .await;
+    let before = revision_count(&c, &admin, &asm_o).await;
+    let (s, v) = release_as(&c, &admin, &asm_o, json!({})).await;
+    let message = refusal_message(s, &v, "bom_unreleased");
+    assert!(
+        message.contains(&format!("{pn_o} v1 (no release)")),
+        "the message names the obsolete child: {message}"
+    );
+    assert_eq!(revision_count(&c, &admin, &asm_o).await, before, "no revision is made");
+
+    // An obsolete child with a production release does not refuse. It gives only child_obsolete.
+    let (child_q, ver_q) = item_with_version(&c, &admin, &proj, "BOM check child Q").await;
+    release_ok(&c, &admin, &child_q, json!({})).await;
+    set_state(&c, &admin, &child_q, "obsolete").await;
+    let asm_q = new_item(&c, &admin, &proj, "BOM check assembly Q").await;
+    checkin_with(
+        &c,
+        &asm_q,
+        json!([{ "version_id": ver_q, "occurrences": 1, "kind": "model" }]),
+        Value::Null,
+    )
+    .await;
+    let answer = release_ok(&c, &admin, &asm_q, json!({})).await;
+    let warnings = answer["bom"]["warnings"].as_array().expect("warnings array");
+    assert_eq!(warnings.len(), 1, "{answer}");
+    assert_eq!(warnings[0]["code"], "child_obsolete", "{answer}");
+    assert_eq!(warnings[0]["child_item_id"], child_q.as_str(), "{answer}");
+
+    // In warn, the assembly with the obsolete child O releases, and lists both codes for O.
+    let (s, v) = set_check(&c, &admin, "warn").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let answer = release_ok(&c, &admin, &asm_o, json!({})).await;
+    let warnings = answer["bom"]["warnings"].as_array().expect("warnings array");
+    for code in ["child_obsolete", "child_unreleased"] {
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w["code"] == code && w["child_item_id"] == child_o.as_str()),
+            "{code} for {child_o}: {answer}"
+        );
+    }
+    let (s, v) = set_check(&c, &admin, "strict").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["release_bom_check"], "strict", "{v}");
+
+    // 8. Approval. With approval on and strict, a new production request with an unreleased child
     // is refused at once.
     let (child_x, ver_x) = item_with_version(&c, &admin, &proj, "BOM check child X").await;
     let asm_x = new_item(&c, &admin, &proj, "BOM check assembly X").await;
@@ -355,7 +430,7 @@ async fn bom_check_checks(c: Client, proj: String, editor: String, viewer: Strin
     assert!(s.is_success(), "approve after the release: {s} {v}");
     assert!(v["revision"].is_object(), "{v}");
 
-    // 9. The capability is listed.
+    // 10. The capability is listed.
     let (s, v) = send(&c, Method::GET, "/capabilities", &admin, None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(

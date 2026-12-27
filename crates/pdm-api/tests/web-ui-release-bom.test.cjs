@@ -19,6 +19,12 @@ function loadFunctions(names, globals){
   }
   return context;
 }
+// Top-level `const NAME = [...]` arrays from app.js, so tests use the real lists.
+function constArray(name){
+  const m = app.match(new RegExp("const " + name + " = (\\[[\\s\\S]*?\\]);"));
+  assert(m, "missing const " + name);
+  return vm.runInNewContext(m[1]);
+}
 
 const bomNames = ["esc", "fmtDate", "releaseKindOf", "revisionKindCell", "bomWarningText", "bomBoxHTML",
   "bomToolbarHTML", "bomPartRow", "bomNameRow", "bomBranchRows", "bomFlatTable", "bomFileName"];
@@ -318,6 +324,55 @@ test("the BOM page reads the newest production release of the main assembly, or 
   ctx.ROUTE.pid = "";
   await ctx.viewBom(v);
   assert.match(body.innerHTML, /Choose a project to see its bill of materials\./);
+});
+
+test("the project settings link to the BOM page of the project when it has a main assembly", async () => {
+  const pid = "6f1c2a9e-3b7d-4c8e-9a10-5d2e7b4f8c61";
+  const linkRe = /<a id='ma-bom' href='#\/bom\?project=([^']+)'>Open the bill of materials<\/a>/;
+  const settingsHTML = async (project, items) => {
+    const box = { innerHTML: "" };
+    const ctx = loadFunctions(["esc", "projectSettingsTab"], {
+      $: () => ({ isConnected: false, value: "", checked: true }),
+      api: async () => ({ enabled: false }),
+      toolOn: () => false,
+      isRole: () => false,
+      attachThumbs: () => {},
+      fmtDate: () => "",
+      toast: () => {},
+      ROUTE: { pid, _items: items, _folders: [], _ptab: "settings" },
+      PMAP: { [pid]: project },
+    });
+    await ctx.projectSettingsTab(box);
+    return box.innerHTML;
+  };
+  const frame = { id: "asm-1", part_number: "PN-1", description: "Frame" };
+
+  // The item is in the loaded list.
+  const listed = await settingsHTML({ id: pid, name: "Shop", main_assembly_id: "asm-1" }, [frame]);
+  let m = listed.match(linkRe);
+  assert.ok(m, "the link is shown");
+  assert.equal(m[1], encodeURIComponent(pid));
+
+  // The item is not in the loaded list. The link still shows.
+  const unlisted = await settingsHTML({ id: pid, name: "Shop", main_assembly_id: "asm-1" }, []);
+  m = unlisted.match(linkRe);
+  assert.ok(m, "the link is shown when the item is not loaded");
+  assert.equal(m[1], encodeURIComponent(pid));
+
+  // No main assembly: no link.
+  const none = await settingsHTML({ id: pid, name: "Shop", main_assembly_id: null }, []);
+  assert.ok(!none.includes("#/bom"), "no BOM link without a main assembly");
+  assert.ok(!none.includes("ma-bom"));
+
+  // The href opens the BOM page of this project in the real router.
+  const href = listed.match(/id='ma-bom' href='([^']+)'/)[1];
+  const routerCtx = loadFunctions(["routeFromHash"], {
+    NAV_NAMES: constArray("NAV_NAMES"), ITEMS_SORTS: constArray("ITEMS_SORTS"),
+    EXPLORER_SORTS: constArray("EXPLORER_SORTS"), location: { hash: "" },
+  });
+  const route = routerCtx.routeFromHash(href);
+  assert.equal(route.name, "bom");
+  assert.equal(route.pid, pid);
 });
 
 test("the Open button shows the lines below and the flat view shows its own message on a 400", async () => {

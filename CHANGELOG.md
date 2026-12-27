@@ -5,6 +5,7 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Fixed
+- **The first-run setup page closes when the setup is done.** After **Finish setup**, the portal opened below the setup form, so the form stayed on the screen with its button off until a reload. The page now hides the form when it opens the portal.
 - **A hard delete keeps the release PDFs of other items.** `DELETE /items/{id}` and `DELETE /projects/{id}`
   answer 409 with reason `release_pdf_in_use` when another item's release has a PDF made from a drawing
   that the delete would remove. Before, the delete removed that PDF with the drawing. The message names
@@ -27,10 +28,12 @@ Foundry PDM server. Dates are UTC.
   `file_versions.references_reported`, and migration 0073 adds `release_bom_lines`.
   The release feed and the release messages carry a `bom` summary and the link to its lines.
   A new **Release checks** setting (Settings) refuses a production release with a part that has no
-  production release or is not in the PDM. The default is to warn. New routes:
+  production release or is not in the PDM. This includes an obsolete part with no production
+  release. The default is to warn. New routes:
   `GET/PUT /settings/release-bom` (admin to change).
   The BOM box opens the lower levels, shows a flat list with the total counts, and downloads a
   CSV. The page `#/bom` shows the BOM of the main assembly of a project.
+  The project settings link to it.
   **Compare BOMs** on the Revisions tab shows what changed between two releases of an item. New
   route: `GET /items/{id}/revisions/compare`.
   The Where used tab lists the released parents of an item, with the newer release of the item.
