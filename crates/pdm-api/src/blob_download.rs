@@ -246,7 +246,11 @@ mod tests {
         let addr = serve(store.clone(), sha.clone()).await?;
 
         for _ in 0..5 {
-            let mut stream = TcpStream::connect(addr).await?;
+            // A small receive buffer keeps the server from sending the whole object into the
+            // socket buffers before the client stops.
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            socket.set_recv_buffer_size(64 * 1024)?;
+            let mut stream = socket.connect(addr).await?;
             stream.write_all(request_bytes("GET").as_bytes()).await?;
             read_at_least(&mut stream, MIB).await?;
             assert!(open_fds_to(&path) >= 1, "the download holds the file while it runs");
