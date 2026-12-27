@@ -1261,6 +1261,7 @@ async function setupSubmit(){
     TOKEN = d.token;
     localStorage.setItem("pdm_token", TOKEN);
     ME = { org_id: d.org && d.org.id, user: d.user, scopes: "full", password_min_length: d.password_min_length };
+    $("setup-view").classList.add("hidden");
     enterWorkspace();
   } catch(e){
     btn.disabled = false;
