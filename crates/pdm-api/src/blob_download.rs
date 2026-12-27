@@ -249,6 +249,7 @@ mod tests {
             let mut stream = TcpStream::connect(addr).await?;
             stream.write_all(request_bytes("GET").as_bytes()).await?;
             read_at_least(&mut stream, MIB).await?;
+            assert!(open_fds_to(&path) >= 1, "the download holds the file while it runs");
             drop(stream);
             assert_eq!(fds_settle_to_zero(&path).await, 0, "a dropped download keeps the file open");
         }
