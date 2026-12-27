@@ -22236,6 +22236,7 @@ mod release_bom_db_tests {
 }
 
 
+#[cfg(test)]
 mod release_drawing_db_tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
