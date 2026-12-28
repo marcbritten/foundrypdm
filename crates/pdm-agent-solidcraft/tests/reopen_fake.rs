@@ -146,7 +146,7 @@ fn a_refused_close_stops_the_step() {
 }
 
 #[test]
-fn a_failed_open_after_the_close_is_closed() {
+fn a_failed_open_after_the_close_says_that_the_design_is_closed() {
     let result = run(
         |r, w| {
             expect(r, w, "doc.info", json!({}), json!({"path": FILE, "read_only": true, "unsaved": false, "document_id": "d-1"}));

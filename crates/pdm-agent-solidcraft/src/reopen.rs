@@ -39,8 +39,10 @@ pub fn reopen_writable(
         if info["read_only"] != true {
             return Ok(Reopen::Nothing);
         }
-        if info["unsaved"] == true {
-            return Ok(Reopen::Unsaved);
+        match info["unsaved"].as_bool() {
+            Some(true) => return Ok(Reopen::Unsaved),
+            Some(false) => {}
+            None => return Ok(Reopen::CannotTell("this SolidCraft does not say whether the design has unsaved changes".into())),
         }
         let Some(document_id) = info["document_id"].as_str() else {
             return Ok(Reopen::CannotTell("this SolidCraft gives no document_id, so the agent does not close the design".into()));

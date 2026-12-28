@@ -125,9 +125,6 @@ fn not_done(name: &str, why: String) -> Outcome {
     Outcome::failed(format!("{}: not done", label(name)), text)
 }
 
-/// `text`, then each line that the design property step reported (`properties` in a tool's
-/// result), so the user sees a pull that waits or a part number that the agent wrote. Then each
-/// line of the reference step (`references`): the files a design links, and the ones added first.
 /// The first sentences of a check-out: the file, its version, and what the user can do now. A
 /// design that SolidCraft had open read-only gets the note the agent made about it.
 fn checkout_text(v: &Value) -> String {
@@ -138,6 +135,9 @@ fn checkout_text(v: &Value) -> String {
     }
 }
 
+/// `text`, then each line that the design property step reported (`properties` in a tool's
+/// result), so the user sees a pull that waits or a part number that the agent wrote. Then each
+/// line of the reference step (`references`): the files a design links, and the ones added first.
 fn with_properties(mut text: String, v: &Value) -> String {
     for line in v["properties"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         text.push(' ');

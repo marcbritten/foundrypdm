@@ -201,7 +201,6 @@ pub(crate) fn plain_folder_name(name: &str, fallback: &str) -> String {
     if plain.is_empty() { fallback.to_string() } else { plain.to_string() }
 }
 
-/// `out` with the problems that did not stop the change, under `warnings`, when there are any.
 /// After a check-out: the note about the design that its program has open, if any. The connector
 /// makes a read-only open copy writable when it can. Never fails.
 pub fn open_design_note(registry: &mut Registry, file: &Path) -> Option<String> {
@@ -210,6 +209,7 @@ pub fn open_design_note(registry: &mut Registry, file: &Path) -> Option<String> 
     connector.reopen_writable(file).note(&program)
 }
 
+/// `out` with the problems that did not stop the change, under `warnings`, when there are any.
 fn with_warnings(mut out: Value, warnings: Vec<String>) -> Value {
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
