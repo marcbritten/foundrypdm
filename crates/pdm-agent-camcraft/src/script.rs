@@ -179,20 +179,38 @@ const machine = j.machine ? {{path: j.machine.path, has_definition: j.machine.de
 /// posts only when verify is clean. It never saves the job.
 ///
 /// With `cps`, CamCraft posts with that post file for this run only, and the job is not changed.
+/// From CamCraft 0.34.0, verify loads the post file that each setup names. So before it generates,
+/// the script gives `cps` to each declared setup that posts with a post file (`posts_with` ends in
+/// `.cps`), with `set_setup_post`, in the loaded job only. A setup with a built-in post and the
+/// implicit setup of a job with no declared setup keep their post.
 pub fn post_script(job: &Path, out: &Path, cps: Option<&Path>) -> String {
-    let post = match cps {
-        Some(c) => format!("cam.post({{to: {}, cps: {}}})", path_js(out), path_js(c)),
-        None => format!("cam.post({{to: {}}})", path_js(out)),
+    let (stand_in, post) = match cps {
+        Some(c) => (
+            format!(
+                r#"// This computer's copy of the post file stands in for the one each setup names, in the loaded job only.
+const setups = cam.call("get_job", {{summary: false}}).setups || [];
+setups.forEach(function (s) {{
+  if (typeof s.name === "string" && typeof s.posts_with === "string" && s.posts_with.toLowerCase().endsWith(".cps")) {{
+    cam.call("set_setup_post", {{setup: s.name, post: {cps}}});
+  }}
+}});
+"#,
+                cps = path_js(c)
+            ),
+            format!("cam.post({{to: {}, cps: {}}})", path_js(out), path_js(c)),
+        ),
+        None => (String::new(), format!("cam.post({{to: {}}})", path_js(out))),
     };
     format!(
         r#"// Built by the PDM agent: generate, verify, then post only when verify is clean. Nothing is saved.
 cam.load({job});
-cam.generate();
+{stand_in}cam.generate();
 const verify = cam.verify();
 const post = verify.ok === true ? {post} : null;
 ({{ ok: verify.ok === true && post !== null, verify: verify, post: post }})
 "#,
         job = path_js(job),
+        stand_in = stand_in,
         post = post
     )
 }
@@ -607,13 +625,41 @@ mod tests {
         assert!(!s.contains("cps"), "no post is named when none is given: {s}");
         assert!(!s.contains("cam.save"), "{s}");
         assert!(!s.contains("?.") && !s.contains("??"), "{s}");
+        assert_eq!(
+            s,
+            "// Built by the PDM agent: generate, verify, then post only when verify is clean. Nothing is saved.\ncam.load(\"C:/Jobs/a.camproj\");\ncam.generate();\nconst verify = cam.verify();\nconst post = verify.ok === true ? cam.post({to: \"C:/Out/a \\\"quoted\\\".sbp\"}) : null;\n({ ok: verify.ok === true && post !== null, verify: verify, post: post })\n",
+            "without cps the script is the same as before"
+        );
     }
 
     #[test]
     fn post_script_can_post_with_this_computers_post_for_one_run() {
         let s = post_script(Path::new("C:/Jobs/a.camproj"), Path::new("C:/Out/a.sbp"), Some(Path::new(r#"C:\PDM\Shop\a "b".cps"#)));
         assert!(s.contains(r#"cam.post({to: "C:/Out/a.sbp", cps: "C:/PDM/Shop/a \"b\".cps"})"#), "{s}");
-        assert!(!s.contains("cam.save") && !s.contains("set_setup_post"), "the job file is not changed: {s}");
+        assert!(!s.contains("cam.save"), "the job file is not changed: {s}");
+        assert!(s.contains(r#"cam.call("set_setup_post", {setup: s.name, post: "C:/PDM/Shop/a \"b\".cps"});"#), "{s}");
+        assert!(!s.contains("?.") && !s.contains("??"), "boa needs plain ES2015: {s}");
+    }
+
+    #[test]
+    fn post_script_with_a_post_file_sets_the_setups_before_it_generates() {
+        let s = post_script(Path::new("C:/Jobs/a.camproj"), Path::new("C:/Out/a.sbp"), Some(Path::new("C:/PDM/Shop/a.cps")));
+        let order = [
+            "cam.load(",
+            r#"cam.call("get_job""#,
+            r#"cam.call("set_setup_post""#,
+            "cam.generate();",
+            "cam.verify()",
+            "cam.post(",
+        ];
+        let mut last = 0;
+        for marker in order {
+            let at = s.find(marker).unwrap();
+            assert!(at >= last, "{marker} is out of order: {s}");
+            last = at;
+        }
+        assert!(s.contains(r#"typeof s.name === "string""#), "the implicit setup is skipped: {s}");
+        assert!(s.contains(r#".toLowerCase().endsWith(".cps")"#), "a built-in post is kept: {s}");
     }
 
     #[test]
