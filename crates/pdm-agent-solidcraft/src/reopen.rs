@@ -12,6 +12,19 @@ use pdm_agent_core::connector::Reopen;
 use serde_json::json;
 use std::path::Path;
 
+/// Whether SolidCraft's path `shown` names `file`. The text decides first. Else both paths are
+/// resolved on disk, because SolidCraft keeps the path that a design was opened by, also through a
+/// symbolic link or a junction.
+fn same_file(shown: &str, file: &Path, ignore_case: bool) -> bool {
+    if same_path(shown, &file.to_string_lossy(), ignore_case) {
+        return true;
+    }
+    match (std::fs::canonicalize(shown), std::fs::canonicalize(file)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Make the open copy of `file` writable, if SolidCraft has it open read-only. `ignore_case` is for
 /// a file system that ignores case. `lock_open` tells whether a design has a lock file, which SolidCraft
 /// keeps only for a writable tab. A channel error goes back as `Err`.
@@ -21,9 +34,8 @@ pub fn reopen_writable(
     ignore_case: bool,
     lock_open: &dyn Fn(&Path) -> bool,
 ) -> channel::Result<Reopen> {
-    let wanted = file.to_string_lossy().to_string();
     let info = conn.execute("doc.info", json!({}))?;
-    if info["path"].as_str().is_some_and(|p| same_path(p, &wanted, ignore_case)) {
+    if info["path"].as_str().is_some_and(|p| same_file(p, file, ignore_case)) {
         if info["read_only"] != true {
             return Ok(Reopen::Nothing);
         }
@@ -45,7 +57,7 @@ pub fn reopen_writable(
         }
         return match conn.execute("doc.info", json!({})) {
             Ok(after) => {
-                let same = after["path"].as_str().is_some_and(|p| same_path(p, &wanted, ignore_case));
+                let same = after["path"].as_str().is_some_and(|p| same_file(p, file, ignore_case));
                 if !same {
                     Ok(Reopen::CannotTell("SolidCraft has another design active after the open".into()))
                 } else if after["read_only"] == true {
@@ -63,7 +75,7 @@ pub fn reopen_writable(
         .as_array()
         .into_iter()
         .flatten()
-        .any(|d| d["path"].as_str().is_some_and(|p| same_path(p, &wanted, ignore_case)));
+        .any(|d| d["path"].as_str().is_some_and(|p| same_file(p, file, ignore_case)));
     if !found {
         return Ok(Reopen::NotOpen);
     }
@@ -72,4 +84,25 @@ pub fn reopen_writable(
         return Ok(Reopen::Nothing);
     }
     Ok(Reopen::Background)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::same_file;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_through_a_symbolic_link_names_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("PDM");
+        std::fs::create_dir_all(real.join("Job")).unwrap();
+        std::fs::write(real.join("Job/box.sc"), b"x").unwrap();
+        std::fs::write(real.join("Job/other.sc"), b"x").unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+        let shown = dir.path().join("link/Job/box.sc");
+        assert!(same_file(&shown.to_string_lossy(), &real.join("Job/box.sc"), false));
+        assert!(!same_file(&shown.to_string_lossy(), &real.join("Job/other.sc"), false));
+        assert!(!same_file("/no/such/box.sc", &real.join("Job/box.sc"), false));
+    }
 }
