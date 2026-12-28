@@ -20,14 +20,14 @@ use crate::channel::{self, ChannelError, Connection, Endpoint};
 use crate::lockfile::SolidCraftLocks;
 use crate::split::flow::{InstalledCli, SplitCli};
 use pdm_agent_core::config::ConnectorConfig;
-use pdm_agent_core::connector::{Connector, ConnectorError, ConnectorInfo, ConnectorStatus, OpenDocument, Operation, Result};
+use pdm_agent_core::connector::{Connector, ConnectorError, ConnectorInfo, ConnectorStatus, OpenDocument, Operation, Reopen, Result};
 use pdm_agent_core::lock::LockConvention;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long a read waits for its reply. The channel answers a slow request on its own after 60 s.
 const READ_WAIT: Duration = Duration::from_secs(10);
@@ -239,6 +239,26 @@ impl Connector for SolidCraftConnector {
         self.conn = None;
         self.subscribed = false;
         self.port = None;
+    }
+
+    fn reopen_writable(&mut self, path: &Path) -> Reopen {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let lock_open = |p: &Path| {
+            let locks = SolidCraftLocks;
+            locks.read(&locks.lock_for(p)).is_open(now)
+        };
+        match self.with_channel(|c| crate::reopen::reopen_writable(c, path, cfg!(windows), &lock_open)) {
+            // Not in the window that the channel reaches: another window may have it open read-only.
+            Ok(Reopen::NotOpen) if self.other_windows().is_some_and(|pids| !pids.is_empty()) => {
+                Reopen::CannotTell("another SolidCraft window may have the design open".into())
+            }
+            Ok(step) => step,
+            Err(e) if is_off(&e) => match self.other_windows() {
+                Some(pids) if pids.is_empty() => Reopen::Nothing,
+                _ => Reopen::CannotTell(e.to_string()),
+            },
+            Err(e) => Reopen::CannotTell(e.to_string()),
+        }
     }
 
     fn design_stamp(&self) -> Option<Arc<dyn pdm_agent_core::stamp::DesignStamp>> {

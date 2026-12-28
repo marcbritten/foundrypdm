@@ -178,6 +178,53 @@ impl std::error::Error for ConnectorError {}
 
 pub type Result<T> = std::result::Result<T, ConnectorError>;
 
+/// What a connector did about a design that its program has open, after a check-out made the file writable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reopen {
+    /// Nothing to do or say: the design is writable already, or the connector has no such step.
+    Nothing,
+    /// The program window that the connector reaches does not have the design open.
+    NotOpen,
+    /// The design was open read-only with no unsaved changes. The connector closed it and opened it again, writable.
+    Reopened,
+    /// The design is open read-only with unsaved changes. The connector left it as it is.
+    Unsaved,
+    /// The design is open read-only in a tab that is not the active one. The connector left it as it is.
+    Background,
+    /// The connector closed the design, but the open again failed. The text says why.
+    Closed(String),
+    /// The connector could not tell or could not act safely. The text says why (for the log).
+    CannotTell(String),
+}
+
+impl Reopen {
+    /// The line to show the user about this step, for `program`. `None` when there is nothing to say.
+    pub fn note(&self, program: &str) -> Option<String> {
+        match self {
+            Reopen::Nothing | Reopen::NotOpen => None,
+            Reopen::Reopened => Some(format!(
+                "{program} had the design open read-only. The PDM agent closed it and opened it again, so you can change and save it now."
+            )),
+            Reopen::Unsaved => Some(format!(
+                "{program} has the design open read-only, with unsaved changes, so the PDM agent did not close it. {program} cannot save these changes to this file. To keep them, save them to another file with Save As. Then close the design and open it again."
+            )),
+            Reopen::Background => Some(format!(
+                "{program} has the design open read-only in another tab. To save to this file, close it there and open it again."
+            )),
+            Reopen::Closed(why) => Some(format!("{program} closed the design, but did not open it again ({why}). Open it again in {program}.")),
+            Reopen::CannotTell(_) => Some(format!("If the design is open in {program}, close it and open it again there, so that you can save it.")),
+        }
+    }
+
+    /// True when the user must act on the note, so it also goes to the tray.
+    pub fn needs_user(&self) -> bool {
+        match self {
+            Reopen::Unsaved | Reopen::Background | Reopen::Closed(_) | Reopen::CannotTell(_) => true,
+            Reopen::Nothing | Reopen::NotOpen | Reopen::Reopened => false,
+        }
+    }
+}
+
 /// One program the agent works with. Every operation has a default that answers
 /// [`ConnectorError::Unsupported`]; a connector overrides what it can do and lists it in
 /// [`Connector::operations`].
@@ -255,6 +302,12 @@ pub trait Connector: Send {
     /// Close any connection to the program. The next call opens one again.
     fn disconnect(&mut self) {}
 
+    /// After a check-out made `path` writable: make the program's open copy writable too, if the
+    /// program has it open read-only. The default does nothing.
+    fn reopen_writable(&mut self, _path: &Path) -> Reopen {
+        Reopen::Nothing
+    }
+
     fn open(&mut self, path: &Path, read_only: bool) -> Result<()> {
         let _ = path;
         Err(unsupported(if read_only { Operation::OpenReadOnly } else { Operation::Open }))
@@ -328,6 +381,43 @@ mod tests {
         assert!(matches!(e, ConnectorError::Unsupported(Operation::OpenReadOnly, _)), "{e}");
         assert!(c.lock_convention().is_none());
         assert_eq!(extension_of(Path::new("C:/w/A.SC")), Some("sc".into()));
+    }
+
+    #[test]
+    fn reopen_notes_have_their_texts() {
+        assert_eq!(Reopen::Nothing.note("SolidCraft"), None);
+        assert_eq!(Reopen::NotOpen.note("SolidCraft"), None);
+        assert_eq!(
+            Reopen::Reopened.note("SolidCraft").as_deref(),
+            Some("SolidCraft had the design open read-only. The PDM agent closed it and opened it again, so you can change and save it now.")
+        );
+        assert_eq!(
+            Reopen::Unsaved.note("SolidCraft").as_deref(),
+            Some("SolidCraft has the design open read-only, with unsaved changes, so the PDM agent did not close it. SolidCraft cannot save these changes to this file. To keep them, save them to another file with Save As. Then close the design and open it again.")
+        );
+        assert_eq!(
+            Reopen::Background.note("SolidCraft").as_deref(),
+            Some("SolidCraft has the design open read-only in another tab. To save to this file, close it there and open it again.")
+        );
+        assert_eq!(
+            Reopen::Closed("the file is locked".into()).note("SolidCraft").as_deref(),
+            Some("SolidCraft closed the design, but did not open it again (the file is locked). Open it again in SolidCraft.")
+        );
+        assert_eq!(
+            Reopen::CannotTell("no channel".into()).note("SolidCraft").as_deref(),
+            Some("If the design is open in SolidCraft, close it and open it again there, so that you can save it.")
+        );
+    }
+
+    #[test]
+    fn only_the_notes_that_ask_for_an_action_need_the_user() {
+        assert!(Reopen::Unsaved.needs_user());
+        assert!(Reopen::Background.needs_user());
+        assert!(Reopen::Closed("x".into()).needs_user());
+        assert!(Reopen::CannotTell("x".into()).needs_user());
+        assert!(!Reopen::Nothing.needs_user());
+        assert!(!Reopen::NotOpen.needs_user());
+        assert!(!Reopen::Reopened.needs_user());
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub mod links;
 pub mod lockfile;
 pub mod measure;
 pub mod panel;
+pub mod reopen;
 pub mod split;
 pub mod props;
 pub mod stamp;
