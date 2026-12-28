@@ -128,6 +128,16 @@ fn not_done(name: &str, why: String) -> Outcome {
 /// `text`, then each line that the design property step reported (`properties` in a tool's
 /// result), so the user sees a pull that waits or a part number that the agent wrote. Then each
 /// line of the reference step (`references`): the files a design links, and the ones added first.
+/// The first sentences of a check-out: the file, its version, and what the user can do now. A
+/// design that SolidCraft had open read-only gets the note the agent made about it.
+fn checkout_text(v: &Value) -> String {
+    let head = format!("{} is checked out to you at version {}.", show(v, "checked_out"), show(v, "version"));
+    match v["open_design"].as_str() {
+        Some(note) => format!("{head} {note}"),
+        None => format!("{head} You can change it now."),
+    }
+}
+
 fn with_properties(mut text: String, v: &Value) -> String {
     for line in v["properties"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         text.push(' ');
@@ -180,7 +190,7 @@ pub fn run(tools: &mut PdmTools<'_, '_>, settings: &Settings, name: &str, path: 
         },
         "checkout" => match call(tools, "pdm_check_out", json!({"path": path})) {
             Ok(v) => {
-                let mut text = format!("{} is checked out to you at version {}. You can change it now.", show(&v, "checked_out"), show(&v, "version"));
+                let mut text = checkout_text(&v);
                 if let Some(k) = v["kept_changes_from_version"].as_u64() {
                     text.push_str(&format!(" Your changes from version {k} are kept. Check-in is refused until you merge version {}.", show(&v, "version")));
                 }
@@ -532,6 +542,14 @@ mod tests {
         assert!(!needs_path("pull-programs"));
         assert!(!needs_path("checkin-all"));
         assert!(!needs_path("format-disk"));
+    }
+
+    #[test]
+    fn a_checkout_nobody_reopens_says_it_can_be_changed() {
+        let plain = json!({"checked_out": "Asm/Hinge.sc", "version": 3, "open_design": null});
+        assert_eq!(checkout_text(&plain), "Asm/Hinge.sc is checked out to you at version 3. You can change it now.");
+        let reopened = json!({"checked_out": "Asm/Hinge.sc", "version": 3, "open_design": "SolidCraft had the design open read-only."});
+        assert_eq!(checkout_text(&reopened), "Asm/Hinge.sc is checked out to you at version 3. SolidCraft had the design open read-only.");
     }
 
     #[test]

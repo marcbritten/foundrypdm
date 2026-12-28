@@ -163,6 +163,9 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                 );
             }
             print_lines(&out.properties.lines());
+            if let Some(n) = crate::mcp_server::open_design_note(&mut crate::registry(&config), &out.path) {
+                println!("note: {n}");
+            }
         }
         Some("checkin") => {
             let path = target(&ws, &args)?;
@@ -227,8 +230,11 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
             if !ask_on_terminal(&question) {
                 return Err(Failure::Other(format!("take-over of {path} canceled: nothing changed")));
             }
-            ws.take_over(&path).map_err(err)?;
+            let out = ws.take_over(&path).map_err(err)?;
             println!("checked out {path} here");
+            if let Some(n) = crate::mcp_server::open_design_note(&mut crate::registry(&config), &out.path) {
+                println!("note: {n}");
+            }
         }
         Some("get") => {
             let path = target(&ws, &args)?;
