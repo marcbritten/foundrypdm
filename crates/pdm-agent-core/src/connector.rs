@@ -206,13 +206,21 @@ impl Reopen {
                 "{program} had the design open read-only. The PDM agent closed it and opened it again, so you can change and save it now."
             )),
             Reopen::Unsaved => Some(format!(
-                "{program} has the design open read-only, with unsaved changes. The PDM agent did not close it. To save to this file, close the design in {program} and open it again."
+                "{program} has the design open read-only, with unsaved changes, so the PDM agent did not close it. {program} cannot save these changes to this file. To keep them, save them to another file with Save As. Then close the design and open it again."
             )),
             Reopen::Background => Some(format!(
                 "{program} has the design open read-only in another tab. To save to this file, close it there and open it again."
             )),
             Reopen::Closed(why) => Some(format!("{program} closed the design, but did not open it again ({why}). Open it again in {program}.")),
             Reopen::CannotTell(_) => Some(format!("If the design is open in {program}, close it and open it again there, so that you can save it.")),
+        }
+    }
+
+    /// True when the user must act on the note, so it also goes to the tray.
+    pub fn needs_user(&self) -> bool {
+        match self {
+            Reopen::Unsaved | Reopen::Background | Reopen::Closed(_) | Reopen::CannotTell(_) => true,
+            Reopen::Nothing | Reopen::NotOpen | Reopen::Reopened => false,
         }
     }
 }
@@ -385,7 +393,7 @@ mod tests {
         );
         assert_eq!(
             Reopen::Unsaved.note("SolidCraft").as_deref(),
-            Some("SolidCraft has the design open read-only, with unsaved changes. The PDM agent did not close it. To save to this file, close the design in SolidCraft and open it again.")
+            Some("SolidCraft has the design open read-only, with unsaved changes, so the PDM agent did not close it. SolidCraft cannot save these changes to this file. To keep them, save them to another file with Save As. Then close the design and open it again.")
         );
         assert_eq!(
             Reopen::Background.note("SolidCraft").as_deref(),
@@ -399,6 +407,17 @@ mod tests {
             Reopen::CannotTell("no channel".into()).note("SolidCraft").as_deref(),
             Some("If the design is open in SolidCraft, close it and open it again there, so that you can save it.")
         );
+    }
+
+    #[test]
+    fn only_the_notes_that_ask_for_an_action_need_the_user() {
+        assert!(Reopen::Unsaved.needs_user());
+        assert!(Reopen::Background.needs_user());
+        assert!(Reopen::Closed("x".into()).needs_user());
+        assert!(Reopen::CannotTell("x".into()).needs_user());
+        assert!(!Reopen::Nothing.needs_user());
+        assert!(!Reopen::NotOpen.needs_user());
+        assert!(!Reopen::Reopened.needs_user());
     }
 
     #[test]

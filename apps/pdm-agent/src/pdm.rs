@@ -163,7 +163,7 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                 );
             }
             print_lines(&out.properties.lines());
-            if let Some(n) = crate::mcp_server::open_design_note(&mut crate::registry(&config), &out.path) {
+            if let (Some(n), _) = crate::mcp_server::open_design_note(&mut crate::registry(&config), &out.path) {
                 println!("note: {n}");
             }
         }
@@ -232,7 +232,7 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
             }
             let out = ws.take_over(&path).map_err(err)?;
             println!("checked out {path} here");
-            if let Some(n) = crate::mcp_server::open_design_note(&mut crate::registry(&config), &out.path) {
+            if let (Some(n), _) = crate::mcp_server::open_design_note(&mut crate::registry(&config), &out.path) {
                 println!("note: {n}");
             }
         }

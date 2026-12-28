@@ -118,6 +118,18 @@ fn a_read_only_design_with_unsaved_changes_is_left_alone() {
 }
 
 #[test]
+fn a_design_with_no_unsaved_flag_is_not_closed() {
+    let result = run(
+        |r, w| {
+            expect(r, w, "doc.info", json!({}), json!({"path": FILE, "read_only": true, "document_id": "d-1"}));
+            no_more(r);
+        },
+        &no_lock,
+    );
+    assert!(matches!(result.unwrap(), Reopen::CannotTell(_)));
+}
+
+#[test]
 fn without_a_document_id_nothing_is_closed() {
     let result = run(
         |r, w| {

@@ -25,20 +25,22 @@ pub struct Outcome {
     pub ok: bool,
     pub title: String,
     pub text: String,
+    /// Show the result in the tray too, also when the SolidCraft panel shows it: the user must act on it.
+    pub tray: bool,
 }
 
 impl Outcome {
     /// The answer as the agent sends it to the tray or the Explorer menu.
     pub fn json(&self) -> Value {
-        json!({"ok": self.ok, "title": self.title, "text": self.text})
+        json!({"ok": self.ok, "title": self.title, "text": self.text, "tray": self.tray})
     }
 
     fn done(title: impl Into<String>, text: impl Into<String>) -> Outcome {
-        Outcome { ok: true, title: title.into(), text: text.into() }
+        Outcome { ok: true, title: title.into(), text: text.into(), tray: false }
     }
 
     fn failed(title: impl Into<String>, text: impl Into<String>) -> Outcome {
-        Outcome { ok: false, title: title.into(), text: text.into() }
+        Outcome { ok: false, title: title.into(), text: text.into(), tray: false }
     }
 }
 
@@ -135,6 +137,16 @@ fn checkout_text(v: &Value) -> String {
     }
 }
 
+/// The answer to a check-out. The tray also gets it when the user must act on the design that
+/// SolidCraft had open.
+fn checkout_outcome(v: &Value) -> Outcome {
+    let mut text = checkout_text(v);
+    if let Some(k) = v["kept_changes_from_version"].as_u64() {
+        text.push_str(&format!(" Your changes from version {k} are kept. Check-in is refused until you merge version {}.", show(v, "version")));
+    }
+    Outcome { tray: v["open_design_action"] == true, ..Outcome::done("Checked out", with_properties(text, v)) }
+}
+
 /// `text`, then each line that the design property step reported (`properties` in a tool's
 /// result), so the user sees a pull that waits or a part number that the agent wrote. Then each
 /// line of the reference step (`references`): the files a design links, and the ones added first.
@@ -189,13 +201,7 @@ pub fn run(tools: &mut PdmTools<'_, '_>, settings: &Settings, name: &str, path: 
             Err(why) => not_done(name, why),
         },
         "checkout" => match call(tools, "pdm_check_out", json!({"path": path})) {
-            Ok(v) => {
-                let mut text = checkout_text(&v);
-                if let Some(k) = v["kept_changes_from_version"].as_u64() {
-                    text.push_str(&format!(" Your changes from version {k} are kept. Check-in is refused until you merge version {}.", show(&v, "version")));
-                }
-                Outcome::done("Checked out", with_properties(text, &v))
-            }
+            Ok(v) => checkout_outcome(&v),
             Err(why) => not_done(name, why),
         },
         "checkin" | "checkin-keep" => {
@@ -388,7 +394,7 @@ fn checkin_all(tools: &mut PdmTools<'_, '_>) -> Outcome {
     }
     let total = changed.len();
     let ok = done == n && unsaved.is_empty();
-    Outcome { ok, title: format!("Checked in {done} of {total} files"), text: lines.join("\n") }
+    Outcome { ok, title: format!("Checked in {done} of {total} files"), text: lines.join("\n"), tray: false }
 }
 
 /// Gets the latest version of every file that is behind the server and not checked out.
@@ -418,7 +424,7 @@ fn get_all(tools: &mut PdmTools<'_, '_>) -> Outcome {
             Err(why) => lines.push(format!("{p}: {why}")),
         }
     }
-    Outcome { ok: got == n, title: format!("Got {got} of {n} files"), text: lines.join("\n") }
+    Outcome { ok: got == n, title: format!("Got {got} of {n} files"), text: lines.join("\n"), tray: false }
 }
 
 /// Pulls each released program that is not in the floor folder yet, the latest release of each job.
@@ -463,7 +469,7 @@ fn pull_programs(tools: &mut PdmTools<'_, '_>) -> Outcome {
             Err(why) => lines.push(format!("{}: {why}", p.file_name())),
         }
     }
-    Outcome { ok: pulled_count == n, title: format!("Pulled {pulled_count} of {n} programs"), text: lines.join("\n") }
+    Outcome { ok: pulled_count == n, title: format!("Pulled {pulled_count} of {n} programs"), text: lines.join("\n"), tray: false }
 }
 
 /// The lines for one answer of `pdm_cam_pull`. The programs of one router job share a setup
@@ -553,6 +559,16 @@ mod tests {
     }
 
     #[test]
+    fn a_checkout_that_the_user_must_act_on_also_goes_to_the_tray() {
+        let act = json!({"checked_out": "Asm/Hinge.sc", "version": 3, "open_design": "SolidCraft has the design open.", "open_design_action": true});
+        let out = checkout_outcome(&act);
+        assert!(out.ok && out.tray);
+        assert_eq!(out.json()["tray"], true);
+        let plain = json!({"checked_out": "Asm/Hinge.sc", "version": 3, "open_design": null, "open_design_action": false});
+        assert!(!checkout_outcome(&plain).tray);
+    }
+
+    #[test]
     fn the_busy_text_names_the_file_only() {
         assert_eq!(doing("checkout", Some("Asm/Hinge.sc")), "checking out Hinge.sc");
         assert_eq!(doing("get", Some(r"C:\PDM\Asm\Hinge.sc")), "getting Hinge.sc");
@@ -561,7 +577,7 @@ mod tests {
 
     #[test]
     fn an_outcome_is_sent_as_json() {
-        assert_eq!(Outcome::done("T", "x").json(), json!({"ok": true, "title": "T", "text": "x"}));
+        assert_eq!(Outcome::done("T", "x").json(), json!({"ok": true, "title": "T", "text": "x", "tray": false}));
         assert_eq!(Outcome::failed("F", "y").json()["ok"], false);
     }
 
