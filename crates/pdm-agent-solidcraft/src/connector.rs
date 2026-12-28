@@ -8,7 +8,9 @@
 //! - **Always:** SolidCraft's lock-file convention for the folder watcher, and the PDM's design
 //!   stamp in `.sc` files (read here, written with `solidcraft-cli`; see [`crate::stamp`]).
 //! - **Always:** the connector exports a design to one flat STEP file. It lists the bodies
-//!   with `inspect.measure`, then writes every body with `file.export` and that bodies list.
+//!   with `inspect.measure`, then writes every body with `file.export_step`, that bodies list and
+//!   SolidCraft's face names. From SolidCraft 0.74.0, `file.export` with a bodies list writes a
+//!   design with components as a STEP assembly, which a CAM program may not import.
 //!
 //! `ui.documents` gives each tab's name and unsaved flag but not its file, so a listed document has
 //! no path. The agent follows the channel's events (`control.subscribe`, SolidCraft 0.57.0) and reads
@@ -308,8 +310,9 @@ impl Connector for SolidCraftConnector {
 
     /// Export the design as one flat STEP file. Without a bodies list, `solidcraft-cli` writes an
     /// assembly STEP file for a design with components, and a CAM program can place such a part at
-    /// its component's origin. With the list, each body is where the design puts it. An empty list
-    /// would write the assembly file, so the export never sends one.
+    /// its component's origin. With the list, `file.export_step` puts each body where the design puts
+    /// it. `file.export` with the list did the same before SolidCraft 0.74.0, and writes an assembly
+    /// from 0.74.0. An empty list would write the assembly file, so the export never sends one.
     fn export(&mut self, source: &Path, target: &Path, format: &str) -> Result<()> {
         if !matches!(format.to_ascii_lowercase().as_str(), "step" | "stp") {
             return Err(ConnectorError::Unsupported(Operation::Export, format!("solidcraft-cli here writes STEP only, not {format}")));
@@ -377,9 +380,11 @@ pub fn export_bodies(results: &[Value]) -> std::result::Result<Vec<String>, Stri
     Ok(names)
 }
 
-/// The `file.export` command that writes the named bodies to `target` as one flat STEP file.
+/// The `file.export_step` command that writes the named bodies to `target` as one flat STEP file,
+/// with SolidCraft's face names. `file.export` with a bodies list writes an assembly from SolidCraft
+/// 0.74.0. `file.export_step` with the list writes a flat file in 0.58.0 to 0.76.0.
 pub fn export_command(target: &Path, bodies: &[String]) -> Value {
-    json!({"command": "file.export", "params": {"path": target.display().to_string(), "bodies": bodies}})
+    json!({"command": "file.export_step", "params": {"path": target.display().to_string(), "bodies": bodies, "persistent_face_names": true}})
 }
 
 /// The process id a `<port>.pid` or `current.pid` file holds: its first word. A start time may follow it.
@@ -529,7 +534,7 @@ mod tests {
         let names = vec!["Plate".to_string(), "Plate (part:2)".to_string()];
         assert_eq!(
             export_command(&target, &names),
-            json!({"command": "file.export", "params": {"path": target.display().to_string(), "bodies": ["Plate", "Plate (part:2)"]}})
+            json!({"command": "file.export_step", "params": {"path": target.display().to_string(), "bodies": ["Plate", "Plate (part:2)"], "persistent_face_names": true}})
         );
     }
 
