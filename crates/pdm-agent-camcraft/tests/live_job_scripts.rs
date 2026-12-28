@@ -161,7 +161,9 @@ build_steps = [
     ))
     .unwrap();
     let mut c = CamCraftConnector::from_config(&config.connectors[0]);
-    // The RPM is above the machine's 30000, so CamCraft's gate refuses the job.
+    // The RPM is above the machine's 30000. CamCraft 0.32.0 refuses it as a limit problem.
+    // CamCraft 0.33.0 and later hold it to 30000, and then block the post, because the tool
+    // changer of the template's machine takes a lower speed.
     let job = dir.path().join("cube.camproj");
     c.call(Operation::CamBuildJob, &json!({"model": toml(&model), "job": toml(&job)})).unwrap();
 
@@ -173,7 +175,8 @@ build_steps = [
         other => panic!("{other:?}"),
     };
     eprintln!("refused: {why}");
-    assert!(why.contains("the post was refused") && why.contains("limit problem"), "{why}");
+    // CamCraft 0.32.0 names a limit problem. CamCraft 0.33.0 and later say "post blocked".
+    assert!(why.contains("the post was refused") && (why.contains("limit problem") || why.contains("post blocked")), "{why}");
     assert!(!out.exists(), "no program at out");
     let kept = dir.path().join("cube.nc.not-verified");
     assert_eq!(std::fs::read(&kept).unwrap(), b"an older program", "{why}");
