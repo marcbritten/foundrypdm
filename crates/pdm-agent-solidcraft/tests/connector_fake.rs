@@ -120,3 +120,12 @@ fn the_default_configuration_handles_solidcraft_files() {
     assert_eq!(c.info().extensions, vec!["sc", "solidcraft"]);
     assert_eq!(c.info().kind, "solidcraft");
 }
+
+#[cfg(not(windows))]
+#[test]
+fn reopen_without_a_channel_says_it_cannot_tell() {
+    use pdm_agent_core::connector::Reopen;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = connector(dir.path(), "C:/no/such/solidcraft.exe");
+    assert!(matches!(c.reopen_writable(Path::new("/w/a/box.sc")), Reopen::CannotTell(_)));
+}

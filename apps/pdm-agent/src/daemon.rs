@@ -485,8 +485,8 @@ fn panel_watch(panel: PanelWatch, state: PathBuf, root: PathBuf, jobs: Sender<Jo
             }
             log.line(&format!("panel request {}: {} {}", req.id, req.op, req.path.as_deref().unwrap_or("(not saved)")));
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            let (ok, title, text) = match panel::check(&req, &root, now) {
-                Verdict::Refuse { title, text } => (false, title, text),
+            let (ok, tray, title, text) = match panel::check(&req, &root, now) {
+                Verdict::Refuse { title, text } => (false, false, title, text),
                 Verdict::Run { action, path } => {
                     let (reply, answer) = mpsc::channel();
                     let job = Job::Action { name: action.into(), path: Some(path.display().to_string()), reply, notice: false };
@@ -496,10 +496,12 @@ fn panel_watch(panel: PanelWatch, state: PathBuf, root: PathBuf, jobs: Sender<Jo
                     match answer.recv_timeout(ACTION_WAIT) {
                         Ok(v) => (
                             v["ok"] == true,
+                            v["tray"] == true,
                             v["title"].as_str().unwrap_or_default().to_string(),
                             v["text"].as_str().unwrap_or_default().to_string(),
                         ),
                         Err(RecvTimeoutError::Timeout) => (
+                            false,
                             false,
                             "The PDM agent is still busy".to_string(),
                             "The PDM agent is still busy with this request. Its result comes as a notice from the tray.".to_string(),
@@ -509,7 +511,10 @@ fn panel_watch(panel: PanelWatch, state: PathBuf, root: PathBuf, jobs: Sender<Jo
                 }
             };
             let shown = (panel.show)(&req, &panel::panel_text(&title, &text));
-            if shown {
+            if shown && tray {
+                notify(&status, Note { warning: !ok, title: title.clone(), text: text.clone() });
+                log.line(&format!("panel request {}: shown in the SolidCraft panel and the tray", req.id));
+            } else if shown {
                 log.line(&format!("panel request {}: shown in the SolidCraft panel", req.id));
             } else {
                 notify(&status, Note { warning: !ok, title: title.clone(), text: text.clone() });

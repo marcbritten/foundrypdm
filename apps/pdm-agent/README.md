@@ -71,6 +71,7 @@ pdm-agent [--config FILE] [--root DIR] [--dev-server DIR] add <file> | checkout 
                                                       | mcp --in-process   # the MCP tools in this process (development)
                                                       | cam-push <piece> | cam-jobs | cam-refresh <piece> | cam-status <job> | cam-post <job> --out FILE
 # undo-checkout --discard moves the changed file to .pdm-agent/recovered/<UTC time>/ before it puts the checked-out version back.
+# After a check-out, the agent closes and opens again a SolidCraft design that is open read-only with no unsaved changes, so that it can be saved. Otherwise the check-out message says what to do.
 # With design_stamp_key set, add writes a design id into each SolidCraft design, and checkin refuses
 # a file that is another design (checkin --other-design takes it on purpose).
 # design_properties (on by default) copies the design properties between each design and its item

@@ -201,6 +201,17 @@ pub(crate) fn plain_folder_name(name: &str, fallback: &str) -> String {
     if plain.is_empty() { fallback.to_string() } else { plain.to_string() }
 }
 
+/// After a check-out: the note about the design that its program has open, if any, and whether
+/// the user must act on it. The connector makes a read-only open copy writable when it can. Never fails.
+pub fn open_design_note(registry: &mut Registry, file: &Path) -> (Option<String>, bool) {
+    let Some(connector) = registry.for_path(file) else {
+        return (None, false);
+    };
+    let program = if connector.info().kind == "solidcraft" { "SolidCraft".to_string() } else { connector.info().id.clone() };
+    let reopen = connector.reopen_writable(file);
+    (reopen.note(&program), reopen.needs_user())
+}
+
 /// `out` with the problems that did not stop the change, under `warnings`, when there are any.
 fn with_warnings(mut out: Value, warnings: Vec<String>) -> Value {
     if !warnings.is_empty() {
@@ -500,7 +511,8 @@ impl PdmTools<'_, '_> {
             "pdm_check_out" => self.path(args).and_then(|p| {
                 self.ask(format!("Check out {p} (it becomes writable, and nobody else can check it in)?"), by)?;
                 let out = self.workspace.check_out(&p).map_err(|e| e.to_string())?;
-                Ok(json!({"checked_out": p.as_str(), "version": out.number, "file": out.path.display().to_string(), "kept_changes_from_version": out.kept_changes_from, "properties": out.properties.lines()}))
+                let (open_design, action) = open_design_note(self.registry, &out.path);
+                Ok(json!({"checked_out": p.as_str(), "version": out.number, "file": out.path.display().to_string(), "kept_changes_from_version": out.kept_changes_from, "properties": out.properties.lines(), "open_design": open_design, "open_design_action": action}))
             }),
             "pdm_take_over" => self.path(args).and_then(|p| {
                 let from = match self.workspace.lease_seen(&p) {
@@ -510,7 +522,8 @@ impl PdmTools<'_, '_> {
                 let question = crate::daemon::take_over_question(self.workspace.server(), &p, from.as_ref());
                 self.ask(question, by)?;
                 let out = self.workspace.take_over(&p).map_err(|e| e.to_string())?;
-                Ok(json!({"checked_out": p.as_str(), "version": out.number, "file": out.path.display().to_string(), "kept_changes_from_version": out.kept_changes_from}))
+                let (open_design, action) = open_design_note(self.registry, &out.path);
+                Ok(json!({"checked_out": p.as_str(), "version": out.number, "file": out.path.display().to_string(), "kept_changes_from_version": out.kept_changes_from, "open_design": open_design, "open_design_action": action}))
             }),
             "pdm_check_in" => self.path(args).and_then(|p| {
                 let keep = flag("keep_checked_out");
