@@ -4777,15 +4777,25 @@ pub async fn delete_item(pool: &PgPool, org_id: Uuid, id: Uuid) -> Result<Item, 
         .ok_or_else(|| PdmError::NotFound(format!("item {id}")))?;
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
     // The item's row is locked before its files and versions, as a release of the item does.
-    let gone: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM items WHERE org_id = $1 AND (id = $2 OR document_of = $2)
-          ORDER BY id <> $2, id FOR UPDATE",
+    // Its documents are read in a second statement: a document that is being stored holds a key
+    // lock on the item, and a statement that waits for that lock does not see the document it
+    // waited for. Once the item is locked, no document can be added to it.
+    let mut gone: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM items WHERE org_id = $1 AND id = $2 FOR UPDATE")
+            .bind(org_id)
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+    let documents: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM items WHERE org_id = $1 AND document_of = $2 ORDER BY id FOR UPDATE",
     )
     .bind(org_id)
     .bind(id)
     .fetch_all(&mut *tx)
     .await
     .map_err(PdmError::Db)?;
+    gone.extend(documents);
     let what = if gone.len() > 1 {
         HardDelete::ItemWithDocuments(&item.part_number)
     } else {
@@ -23015,6 +23025,45 @@ mod release_drawing_db_tests {
         assert!(message.contains("RP-P release A"), "{message}");
         assert!(item_exists(&pool, drawing).await?);
         assert_eq!(outputs_from(&pool, drawing_version).await?, 1);
+        Ok(())
+    }
+
+    /// A document that another transaction adds to the item at the same moment is part of the check.
+    /// The delete waits for that transaction, and then sees the document and its release PDF.
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn delete_item_sees_a_document_added_while_it_waited()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = test_pool().await?;
+        let stamp = Uuid::new_v4();
+        let (org, user) = test_org(&pool, stamp).await?;
+        let project = test_project(&pool, org.id, "P").await?;
+        let (part, part_version) = test_item(&pool, org.id, project, user, "RP-P").await?;
+        let release = test_revision(&pool, part, part_version, "A").await?;
+        let (owner, _) = test_item(&pool, org.id, project, user, "RP-X").await?;
+        let (document, document_version) =
+            test_item(&pool, org.id, project, user, "RP-D").await?;
+        test_release_pdf(&pool, org.id, part, document_version, release, "d1").await?;
+
+        let mut tx = pool.begin().await?;
+        sqlx::query("UPDATE items SET document_of = $1 WHERE id = $2")
+            .bind(owner)
+            .bind(document)
+            .execute(&mut *tx)
+            .await?;
+        let task_pool = pool.clone();
+        let org_id = org.id;
+        let task = tokio::spawn(async move { delete_item(&task_pool, org_id, owner).await });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!task.is_finished(), "the delete did not wait for the new document");
+        tx.commit().await?;
+
+        let message = refusal_message(task.await?, "release_pdf_in_use")?;
+        assert!(message.contains("RP-X or its documents"), "{message}");
+        assert!(message.contains("RP-P release A"), "{message}");
+        assert!(item_exists(&pool, owner).await?);
+        assert!(item_exists(&pool, document).await?);
+        assert_eq!(outputs_from(&pool, document_version).await?, 1);
         Ok(())
     }
 
