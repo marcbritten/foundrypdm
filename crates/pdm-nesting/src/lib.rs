@@ -123,6 +123,10 @@ pub struct NestConfig {
     /// Maximum solver attempts per sheet during greedy packing.
     #[serde(default = "default_attempts")]
     pub max_attempts_per_sheet: u32,
+    /// How many more times a set of parts is solved when its layout is refused as bad
+    /// (`SheetError::is_bad_layout`), before a part moves to the next sheet.
+    #[serde(default = "default_extra_tries")]
+    pub extra_tries: u32,
 }
 
 fn default_chord() -> f64 {
@@ -149,6 +153,9 @@ fn default_rotations() -> Vec<f64> {
 fn default_attempts() -> u32 {
     60
 }
+fn default_extra_tries() -> u32 {
+    2
+}
 
 impl Default for NestConfig {
     fn default() -> Self {
@@ -171,6 +178,7 @@ impl Default for NestConfig {
             max_copies: default_max_copies(),
             allowed_rotations: default_rotations(),
             max_attempts_per_sheet: default_attempts(),
+            extra_tries: default_extra_tries(),
         }
     }
 }
