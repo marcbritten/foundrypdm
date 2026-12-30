@@ -75,7 +75,7 @@ Set these on **pdm** and **pdm-worker**. Compose already sets them for the bundl
 
 | Variable | Example | Meaning |
 |----------|---------|---------|
-| `PDM_DATABASE_URL` | `postgresql://pdm:pdm@postgres:5432/pdm` | Postgres connection string |
+| `PDM_DATABASE_URL` | `postgresql://pdm:pdm@postgres:5432/pdm` | Postgres connection string. Encode the special characters of the password, for example `%2F` for `/`. The log shows the host and port (or the socket folder) and the database name, not the user or the password |
 | `PDM_SETUP_CODE` | unset | The first-run setup page (the browser makes the org and first admin while the server has no accounts) asks for a one-time code printed in the log. `off` opens the page without a code. |
 | `PDM_S3_ENDPOINT` | `http://minio:9000` | S3-compatible API |
 | `PDM_S3_BUCKET` | `pdm` | Bucket name (create it first) |
