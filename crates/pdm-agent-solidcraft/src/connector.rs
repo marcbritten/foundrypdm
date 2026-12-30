@@ -8,7 +8,9 @@
 //! - **Always:** SolidCraft's lock-file convention for the folder watcher, and the PDM's design
 //!   stamp in `.sc` files (read here, written with `solidcraft-cli`; see [`crate::stamp`]).
 //! - **Always:** the connector exports a design to one flat STEP file. It lists the bodies
-//!   with `inspect.measure`, then writes every body with `file.export` and that bodies list.
+//!   with `inspect.measure`, then writes every body with `file.export_step`, that bodies list and
+//!   SolidCraft's face names. From SolidCraft 0.74.0, `file.export` with a bodies list writes a
+//!   design with components as a STEP assembly, which a CAM program may not import.
 //!
 //! `ui.documents` gives each tab's name and unsaved flag but not its file, so a listed document has
 //! no path. The agent follows the channel's events (`control.subscribe`, SolidCraft 0.57.0) and reads
@@ -20,14 +22,14 @@ use crate::channel::{self, ChannelError, Connection, Endpoint};
 use crate::lockfile::SolidCraftLocks;
 use crate::split::flow::{InstalledCli, SplitCli};
 use pdm_agent_core::config::ConnectorConfig;
-use pdm_agent_core::connector::{Connector, ConnectorError, ConnectorInfo, ConnectorStatus, OpenDocument, Operation, Result};
+use pdm_agent_core::connector::{Connector, ConnectorError, ConnectorInfo, ConnectorStatus, OpenDocument, Operation, Reopen, Result};
 use pdm_agent_core::lock::LockConvention;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long a read waits for its reply. The channel answers a slow request on its own after 60 s.
 const READ_WAIT: Duration = Duration::from_secs(10);
@@ -241,6 +243,26 @@ impl Connector for SolidCraftConnector {
         self.port = None;
     }
 
+    fn reopen_writable(&mut self, path: &Path) -> Reopen {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let lock_open = |p: &Path| {
+            let locks = SolidCraftLocks;
+            locks.read(&locks.lock_for(p)).is_open(now)
+        };
+        match self.with_channel(|c| crate::reopen::reopen_writable(c, path, cfg!(windows), &lock_open)) {
+            // Not in the window that the channel reaches: another window may have it open read-only.
+            Ok(Reopen::NotOpen) if self.other_windows().is_some_and(|pids| !pids.is_empty()) => {
+                Reopen::CannotTell("another SolidCraft window may have the design open".into())
+            }
+            Ok(step) => step,
+            Err(e) if is_off(&e) => match self.other_windows() {
+                Some(pids) if pids.is_empty() => Reopen::Nothing,
+                _ => Reopen::CannotTell(e.to_string()),
+            },
+            Err(e) => Reopen::CannotTell(e.to_string()),
+        }
+    }
+
     fn design_stamp(&self) -> Option<Arc<dyn pdm_agent_core::stamp::DesignStamp>> {
         Some(Arc::new(crate::stamp::SolidCraftStamp::new(self.cli.clone(), self.info.extensions.clone())))
     }
@@ -288,8 +310,9 @@ impl Connector for SolidCraftConnector {
 
     /// Export the design as one flat STEP file. Without a bodies list, `solidcraft-cli` writes an
     /// assembly STEP file for a design with components, and a CAM program can place such a part at
-    /// its component's origin. With the list, each body is where the design puts it. An empty list
-    /// would write the assembly file, so the export never sends one.
+    /// its component's origin. With the list, `file.export_step` puts each body where the design puts
+    /// it. `file.export` with the list did the same before SolidCraft 0.74.0, and writes an assembly
+    /// from 0.74.0. An empty list would write the assembly file, so the export never sends one.
     fn export(&mut self, source: &Path, target: &Path, format: &str) -> Result<()> {
         if !matches!(format.to_ascii_lowercase().as_str(), "step" | "stp") {
             return Err(ConnectorError::Unsupported(Operation::Export, format!("solidcraft-cli here writes STEP only, not {format}")));
@@ -357,9 +380,11 @@ pub fn export_bodies(results: &[Value]) -> std::result::Result<Vec<String>, Stri
     Ok(names)
 }
 
-/// The `file.export` command that writes the named bodies to `target` as one flat STEP file.
+/// The `file.export_step` command that writes the named bodies to `target` as one flat STEP file,
+/// with SolidCraft's face names. `file.export` with a bodies list writes an assembly from SolidCraft
+/// 0.74.0. `file.export_step` with the list writes a flat file in 0.58.0 to 0.76.0.
 pub fn export_command(target: &Path, bodies: &[String]) -> Value {
-    json!({"command": "file.export", "params": {"path": target.display().to_string(), "bodies": bodies}})
+    json!({"command": "file.export_step", "params": {"path": target.display().to_string(), "bodies": bodies, "persistent_face_names": true}})
 }
 
 /// The process id a `<port>.pid` or `current.pid` file holds: its first word. A start time may follow it.
@@ -509,7 +534,7 @@ mod tests {
         let names = vec!["Plate".to_string(), "Plate (part:2)".to_string()];
         assert_eq!(
             export_command(&target, &names),
-            json!({"command": "file.export", "params": {"path": target.display().to_string(), "bodies": ["Plate", "Plate (part:2)"]}})
+            json!({"command": "file.export_step", "params": {"path": target.display().to_string(), "bodies": ["Plate", "Plate (part:2)"], "persistent_face_names": true}})
         );
     }
 

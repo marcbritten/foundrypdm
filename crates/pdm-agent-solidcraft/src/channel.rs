@@ -245,6 +245,11 @@ impl Connection {
         self.reply_wait = wait;
     }
 
+    /// How long a call waits for its reply now.
+    pub fn reply_wait(&self) -> Duration {
+        self.reply_wait
+    }
+
     /// Send `method` with `params` and wait for its reply's `result`.
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;

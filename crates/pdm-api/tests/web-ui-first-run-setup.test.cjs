@@ -105,6 +105,7 @@ test("a filled form posts the setup and signs the new admin in", async () => {
   }));
   assert.equal(calls.token, "pdm_abc", "the new session is kept");
   assert.equal(calls.workspace, 1, "the workspace opens");
+  assert(els["setup-view"].classList.contains("hidden"), "the setup page closes");
 });
 
 test("an empty optional project is not sent, and an open page sends no code", async () => {
@@ -157,6 +158,7 @@ test("a refused setup shows the server's words and keeps the button usable", asy
   await c.setupSubmit();
   assert.equal(els["setup-msg"].textContent, "that setup code is not right");
   assert.equal(els["setup-go"].disabled, false, "they can try the code again");
+  assert(!els["setup-view"].classList.contains("hidden"), "the setup form stays for a new try");
 });
 
 test("the status check answers null when the server cannot be reached, so sign-in stays", async () => {
