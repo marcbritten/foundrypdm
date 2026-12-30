@@ -19,6 +19,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 mod auth;
+mod blob_download;
 mod blob_upload;
 mod branding;
 mod design_link;

@@ -26,6 +26,13 @@ Foundry PDM server. Dates are UTC.
   The server now writes the upload to the store as it arrives, in parts of 8 MiB, and the same
   upload takes about 40 MiB. The answers do not change. An upload that stops part way stores
   nothing, and so does one whose vault folder is blocked while it arrives. The vault check reports a temporary file that a stopped server left in the store.
+- **A blob download no longer holds the whole file in memory.** The download routes read the
+  whole file into memory before they sent it, so a 2.1 GB download took the server to about
+  2 GiB, also for a `HEAD` request and for a client that stopped after the first bytes. The
+  server now sends the file as the store reads it, and the same download takes about 21 MiB.
+  The headers and the bytes do not change, and a file that is missing in the store still gets
+  `502`. If the store fails after the first bytes, the server ends the connection before the
+  last byte.
 
 ### Added
 - **Releases: a BOM at each release** (issue #220). Each release records the lines of its version:
