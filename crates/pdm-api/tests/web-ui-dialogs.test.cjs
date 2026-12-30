@@ -397,6 +397,71 @@ test("delete names the item, asks for its part number and deletes only on a matc
   assert.deepEqual(calls, ["DELETE /items/i1"]);
 });
 
+test("a delete refused for a release PDF keeps the dialog open and shows the server's text", async () => {
+  const sent = [];
+  const message = "conflict: other items have release PDFs made from BE-1: BE-7 release A. Archive BE-1 instead to hide it and keep the PDFs.";
+  const h = modalHarness({ esc: String, go(){}, ALLITEMS: [], CUR_RELOAD: null,
+    ROUTE: { name:"items" }, DETAIL: {}, menuItem: async () => assert.fail("the caller passed the item"),
+    TOKEN:"t1", ME:{ user:{ id:"u1" } }, AUTH_BUSY:false, isNaN, Number,
+    fetch: async (url, init) => { sent.push([url, init.headers.Authorization]);
+      return response(409, { error:{ code:"conflict", reason:"release_pdf_in_use", message } }); },
+    reauth: async () => false, location:{ reload(){ throw new Error("reloaded"); } },
+  });
+  // The same context also holds the delete dialog, the request and the error text.
+  loadFunctions(["doDeleteItem", "api", "apiErrorText", "bytes"], h.ctx);
+  const { dialog, button, input, document, ctx } = h;
+  const pending = ctx.doDeleteItem("i1", item({ part_number:"BE-1", description:"Bracket", latest_revision:"A" }));
+  await tick();
+  assert(dialog(), "the delete dialog opens");
+  input("confirm").value = "BE-1";
+  button("Delete item").onclick();
+  for (let i = 0; i < 10; i++) await tick();
+  assert.equal(sent.length, 1, "one DELETE was sent");
+  assert.match(sent[0][0], /\/items\/i1$/);
+  assert(dialog(), "the dialog stays open after the refusal");
+  const err = dialog().all().find(e => e.className === "modal-err");
+  assert.equal(err.hidden, false, "the error line is shown");
+  // openModal capitalizes the first letter of the message. The server's prefix is gone.
+  assert.equal(err.textContent, "Other items have release PDFs made from BE-1: BE-7 release A. Archive BE-1 instead to hide it and keep the PDFs.");
+  assert.equal(input("confirm").value, "BE-1", "what was typed is kept");
+  assert.equal(button("Delete item").disabled, false, "the button can be pressed again");
+  document.key("Escape");
+  assert.equal(await pending, undefined, "closing without a delete resolves with no result");
+});
+
+test("a project delete refused for a version in use keeps the dialog open and shows the server's text", async () => {
+  const sent = [];
+  const message = "conflict: items outside Jigs use its items in a version or a release: BE-7 uses BE-1. Archive Jigs instead to hide it, or delete the outside items first.";
+  const h = modalHarness({ esc: String, go(){}, ALLITEMS: [], CUR_RELOAD: null, ROUTE: { name:"projects" },
+    PMAP: { p1: { id:"p1", name:"Jigs" } }, loadCommon: async () => {},
+    TOKEN:"t1", AUTH_BUSY:false, isNaN, Number,
+    fetch: async (url, init) => { sent.push([init.method, url, init.headers.Authorization]);
+      if (init.method === "GET") return response(200, { total: 2 });
+      return response(409, { error:{ code:"conflict", reason:"project_version_in_use", message } }); },
+    reauth: async () => false, location:{ reload(){ throw new Error("reloaded"); } },
+  });
+  loadFunctions(["doDeleteProject", "api", "apiErrorText", "bytes"], h.ctx);
+  const { dialog, button, input, document, ctx } = h;
+  const pending = ctx.doDeleteProject("p1");
+  for (let i = 0; i < 10; i++) await tick();
+  assert(dialog(), "the delete dialog opens");
+  input("confirm").value = "Jigs";
+  button("Delete project").onclick();
+  for (let i = 0; i < 10; i++) await tick();
+  const deletes = sent.filter(s => s[0] === "DELETE");
+  assert.equal(deletes.length, 1, "one DELETE was sent");
+  assert.match(deletes[0][1], /\/projects\/p1$/);
+  assert(dialog(), "the dialog stays open after the refusal");
+  const err = dialog().all().find(e => e.className === "modal-err");
+  assert.equal(err.hidden, false, "the error line is shown");
+  // openModal capitalizes the first letter of the message. The server's prefix is gone.
+  assert.equal(err.textContent, "Items outside Jigs use its items in a version or a release: BE-7 uses BE-1. Archive Jigs instead to hide it, or delete the outside items first.");
+  assert.equal(input("confirm").value, "Jigs", "what was typed is kept");
+  assert.equal(button("Delete project").disabled, false, "the button can be pressed again");
+  document.key("Escape");
+  assert.equal(await pending, undefined, "closing without a delete resolves with no result");
+});
+
 test("marking obsolete asks first and explains a missing lifecycle setup", async () => {
   const ctx = loadFunctions(["doLifecycle"], {
     lifecycleLabel: s => ({ released:"Released", obsolete:"Obsolete" })[s],

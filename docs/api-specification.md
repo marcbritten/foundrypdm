@@ -338,8 +338,8 @@ A `POST /projects` with `external_ids` is safe to retry. When the IDs already na
 
 - `GET /projects/lookup?system=<system>&external_id=<id>` → `{ project }`. Any member. Archived projects are found too. `400` when `system` or `external_id` is missing or blank. `404` when no project has that pair.
 - `PUT /projects/{id}/external-ids/{system}` `{ external_id }` → `{ project }`. Needs the editor role. Sets the ID value for a system name, and replaces the value when the project already has one. `404` for an unknown project or one of another organization. `422` when the project already has 20 external IDs and the system name is new. `409` when another project of the organization has the same pair.
-- `DELETE /projects/{id}`: hard-deletes the project and its items. Needs the role that `PDM_HARD_DELETE_ROLE` names: editor by default, or admin. A lower role gets 403.
-- `DELETE /items/{id}`: hard-deletes the item and its versions. Needs the role that `PDM_HARD_DELETE_ROLE` names: editor by default, or admin. A lower role gets 403.
+- `DELETE /projects/{id}`: hard-deletes the project and its items. Needs the role that `PDM_HARD_DELETE_ROLE` names: editor by default, or admin. A lower role gets 403. It answers 409 with reason `release_pdf_in_use` when a release of an item outside the project has a PDF made from a drawing in the project, or from a document of an item in the project. The message names the project and the releases, and the project can be archived instead. The releases of its own items and their PDFs go with it. It answers 409 with reason `project_version_in_use` when an item outside the project uses a version of an item in the project, through a version reference, a BOM line or a release document. The message names the project, the first two outside items with one part that each of them uses, and the number of the others. The project can be archived instead, or the outside items go first. When both reasons apply, the answer is `release_pdf_in_use`.
+- `DELETE /items/{id}`: hard-deletes the item and its versions. Needs the role that `PDM_HARD_DELETE_ROLE` names: editor by default, or admin. A lower role gets 403. It answers 409 with reason `release_pdf_in_use` when a release of another item has a PDF made from a drawing version of this item, or of a document it owns. The message names this item and the releases, and the item can be archived instead. The item's own releases and their PDFs go with it.
 - `DELETE /projects/{id}/external-ids/{system}` → `{ project }`. Needs the editor role. Removes the ID value for the system name. `404` when the project is not in the organization or has no ID value for that system name.
 - `GET /projects/{id}/releases?include_archived=` → `{ releases }`. Any member. The reply has one row for each item that has a release, with the item's latest production release. Items without a release are left out. Preliminary releases are left out. Archived items are left out unless `include_archived=true`. `404` for another organization's project. Each row has these objects:
   - `item`: `id`, `part_number`, `description`, `lifecycle_state`, `archived_at`.
@@ -581,7 +581,9 @@ The audit rows keep the endpoint URL without its query and fragment, because eve
   "item is locked by another user or workstation". An ended lease goes to the next caller, with the current
   head as its base.
 - Deleting an item whose version another version uses gives `409` with reason `version_in_use`. The item that uses it
-  goes first. A project delete removes its assemblies and parts together, and it works.
+  goes first. A drawing with a release PDF of the item cannot go first (409 `release_pdf_in_use`), so archive both
+  instead. A project delete removes its assemblies and parts together, and it works. When an item outside the
+  project uses a version of an item in it, the project delete gives `409` with reason `project_version_in_use`.
 - `DELETE /items/{id}/checkout?workstation=&session=&force=&reason=` undoes a checkout. The holder releases its lease, and a
   request with no `workstation` releases a lease of the same user. `force=true` lets the same user release a
   lease from another workstation or session, and lets an admin release any lease. Another holder without
@@ -725,7 +727,9 @@ the part (owned and shared) in the same transaction as the revision.
   part owns. Only the part that owns the document can delete it, archived documents included (they are
   hidden from the file list but still stored under the part). A live checkout of the document refuses
   the delete, as it does for any item, and a document whose version a release pinned gives 409
-  `version_in_use` ("pinned by a release"). The audit row `item.document_deleted` names the part.
+  `version_in_use` ("pinned by a release"). When a release PDF of another item, the part included, is
+  made from the document, the answer is 409 `release_pdf_in_use` (see `DELETE /items/{id}`). The audit
+  row `item.document_deleted` names the part.
 - Moving a part (`PUT /items/{id}` with `folder_id`) takes the documents it owns with it, so they stay
   stored under the part in its new folder. Deleting a part refuses (409) while one of its documents
   holds a live checkout, as deleting the document alone does.
@@ -738,7 +742,8 @@ the part (owned and shared) in the same transaction as the revision.
   `document_id`, `part_number`, `role`, `shared`, `filename`, `version_id`, `seq` and `sha256` for
   every document of the part at its head version at release time. Releases made before part documents
   keep an empty list. A document whose version a release pinned cannot be hard-deleted alone (409
-  `version_in_use`); deleting the released part takes its releases, pins and owned documents with it.
+  `version_in_use`, or `release_pdf_in_use` when the release has a PDF made from it); deleting the
+  released part takes its releases, pins and owned documents with it.
 - The capability `part_documents` is listed by `GET /capabilities`.
 
 ### Generated outputs (issue #86)
@@ -802,6 +807,7 @@ release data goes in the title block of the copy.
   its `drawing` names the drawing inside its file. The row also has `release` (`id`, `label`,
   `kind`) and `drawing_name`. A release PDF is never `stale`, because it belongs to its release.
 - One release has one PDF for each drawing. A repeated job makes no second row.
+- A hard delete never takes a release PDF from an item that stays. A delete that would do so answers 409 (see `DELETE /items/{id}`).
 - With the setting `release_drawing_pdf` on (see `GET /settings/release-drawing-pdf`), each release
   queues the `drawing.pdf` job in the release transaction. A release that the approval gate makes
   queues it when the decision makes the release. A refused release queues none. With the setting

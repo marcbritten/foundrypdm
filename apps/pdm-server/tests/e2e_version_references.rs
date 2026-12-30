@@ -266,3 +266,93 @@ async fn e2e_version_references_record_read_and_delete() {
         .expect("DELETE project");
     assert!(r.status().is_success(), "delete the project: {}", r.status());
 }
+
+/// A project delete that an item outside the project blocks names the pair, and answers 409.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_project_delete_names_the_items_outside_it() {
+    if std::env::var("PDM_E2E").ok().as_deref() != Some("1") {
+        eprintln!("PDM_E2E not set; skipping");
+        return;
+    }
+    let client = Client::builder().timeout(Duration::from_secs(30)).build().expect("client");
+    let admin = admin_token();
+    let u = uuid::Uuid::new_v4().simple().to_string();
+    let token = create_editor(&client, &format!("delout-{u}@test.dev")).await;
+
+    let mut project_ids = Vec::new();
+    for name in ["DelOutside1", "DelOutside2"] {
+        let r = client
+            .post(format!("{}/projects", base()))
+            .bearer_auth(&admin)
+            .json(&json!({ "name": format!("{name}-{u}") }))
+            .send()
+            .await
+            .expect("POST /projects");
+        assert!(r.status().is_success(), "create project {name}: {}", r.status());
+        let id = r.json::<Value>().await.expect("project JSON")["project"]["id"]
+            .as_str()
+            .expect("project id")
+            .to_string();
+        project_ids.push(id);
+    }
+    let (project1, project2) = (project_ids[0].clone(), project_ids[1].clone());
+
+    // A part in project 1 with one version, and an assembly in project 2 that uses it.
+    let part = new_item(&client, &token, &project1, "E2E delete part").await;
+    checkout(&client, &token, &part).await;
+    let (s, v) = checkin(&client, &token, &part, &upload(&client, &token, b"delete part").await, Value::Null).await;
+    assert!(s.is_success(), "check in the part: {s} {v}");
+    let ver_part = v["version"]["id"].as_str().expect("part version").to_string();
+    let assembly = new_item(&client, &token, &project2, "E2E delete assembly").await;
+    checkout(&client, &token, &assembly).await;
+    let refs = json!([{ "version_id": ver_part, "occurrences": 1 }]);
+    let (s, v) = checkin(&client, &token, &assembly, &upload(&client, &token, b"delete assembly").await, refs).await;
+    assert!(s.is_success(), "check in the assembly: {s} {v}");
+    let ver_asm = v["version"]["id"].as_str().expect("assembly version").to_string();
+
+    let (s, part_body) = get_json(&client, &token, &format!("/items/{part}")).await;
+    assert_eq!(s, StatusCode::OK, "{part_body}");
+    let part_number = part_body["item"]["part_number"].as_str().expect("part number").to_string();
+    let (s, asm_body) = get_json(&client, &token, &format!("/items/{assembly}")).await;
+    assert_eq!(s, StatusCode::OK, "{asm_body}");
+    let asm_number = asm_body["item"]["part_number"].as_str().expect("assembly number").to_string();
+
+    // 1. The delete of project 1 is refused and names the pair.
+    let r = client
+        .delete(format!("{}/projects/{project1}", base()))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .expect("DELETE project 1");
+    let status = r.status();
+    let body: Value = r.json().await.unwrap_or(Value::Null);
+    let text = format!("status {status}, body {body}");
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert_eq!(body["error"]["code"], "conflict", "{text}");
+    assert_eq!(reason(&body), "project_version_in_use", "{text}");
+    let message = body["error"]["message"].as_str().unwrap_or("");
+    assert!(message.chars().count() <= 300, "the message is too long: {text}");
+    assert!(message.contains(&format!("{asm_number} uses {part_number}")), "{text}");
+
+    // 2. The part still exists, and its version still lists the assembly.
+    let (s, v) = get_json(&client, &token, &format!("/items/{part}")).await;
+    assert_eq!(s, StatusCode::OK, "the part still exists: {v}");
+    let (s, v) = get_json(&client, &token, &format!("/versions/{ver_part}/used-by")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        v["used_by"].as_array().is_some_and(|rows| rows.iter().any(|r| r["version_id"] == ver_asm.as_str())),
+        "{v}"
+    );
+
+    // 3. Both projects go, the one that uses the other first.
+    for id in [&project2, &project1] {
+        let r = client
+            .delete(format!("{}/projects/{id}", base()))
+            .bearer_auth(&admin)
+            .send()
+            .await
+            .expect("DELETE project");
+        assert!(r.status().is_success(), "delete project {id}: {}", r.status());
+    }
+}
