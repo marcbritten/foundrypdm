@@ -25,6 +25,7 @@ mod branding;
 mod design_link;
 mod error;
 mod events;
+mod erp_writeback;
 mod handoff;
 mod mail;
 mod mail_oauth;

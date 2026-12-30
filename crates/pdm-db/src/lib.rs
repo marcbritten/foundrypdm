@@ -3156,6 +3156,294 @@ pub async fn remove_project_external_id(
     .map_err(PdmError::Db)
 }
 
+// ── Item external IDs (issue #156 part 3) ──────────────────────────────────
+//
+// The same mapping records as the project external IDs, for items: the ERP finds its item by
+// its own ID, and mapping records never use names. The functions mirror the project ones.
+
+/// The constraint that keeps one external ID on one item of an organization.
+const ITEM_EXTERNAL_ID_PAIR_KEY: &str = "item_external_ids_org_system_id_key";
+
+/// The item that holds `system` `external_id` in the organization, as (id, part number).
+async fn item_external_id_holder<'e, E>(
+    executor: E,
+    org_id: Uuid,
+    system: &str,
+    external_id: &str,
+) -> Result<Option<(Uuid, String)>, PdmError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT i.id, i.part_number
+           FROM item_external_ids e
+           JOIN items i ON i.id = e.item_id
+          WHERE e.org_id = $1 AND e.system = $2 AND e.external_id = $3",
+    )
+    .bind(org_id)
+    .bind(system)
+    .bind(external_id)
+    .fetch_optional(executor)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The conflict for an external ID that another item of the organization already holds.
+fn item_external_id_taken(system: &str, external_id: &str, part_number: &str) -> PdmError {
+    PdmError::Conflict(format!(
+        "the {system} ID {external_id} is already on the item {part_number}"
+    ))
+}
+
+/// The external IDs of one item, ordered by system.
+pub async fn list_item_external_ids(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+) -> Result<Vec<ItemExternalId>, PdmError> {
+    sqlx::query_as::<_, ItemExternalId>(
+        "SELECT item_id, system, external_id
+           FROM item_external_ids
+          WHERE org_id = $1 AND item_id = $2
+          ORDER BY system",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Add or replace the item's external ID for `system`. Returns the previous value, or `None`
+/// when the item had no ID for that system.
+///
+/// Errors: `NotFound` when the item is not the organization's, `Conflict` when another item of
+/// the organization already holds the same system and ID, and `Validation` when the item already
+/// has the most IDs allowed. It takes the same organization lock as the project external IDs, so
+/// the two kinds of record race the same way.
+pub async fn set_item_external_id(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+    system: &str,
+    external_id: &str,
+    user_id: Option<Uuid>,
+) -> Result<Option<String>, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('pdm-external-ids:' || $1::text, 0))",
+    )
+    .bind(org_id.to_string())
+    .execute(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    // The row lock makes two changes to one item run one after the other.
+    let locked = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM items WHERE id = $1 AND org_id = $2 FOR UPDATE",
+    )
+    .bind(item_id)
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if locked.is_none() {
+        return Err(PdmError::NotFound(format!("item {item_id}")));
+    }
+    let holder = item_external_id_holder(&mut *tx, org_id, system, external_id).await?;
+    if let Some((holder, part_number)) = holder {
+        if holder != item_id {
+            return Err(item_external_id_taken(system, external_id, &part_number));
+        }
+    }
+    let previous = sqlx::query_scalar::<_, String>(
+        "SELECT external_id FROM item_external_ids WHERE item_id = $1 AND system = $2",
+    )
+    .bind(item_id)
+    .bind(system)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if previous.is_none() {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM item_external_ids WHERE item_id = $1")
+                .bind(item_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(PdmError::Db)?;
+        let limit = i64::try_from(MAX_EXTERNAL_IDS_PER_ITEM).unwrap_or(i64::MAX);
+        if count >= limit {
+            return Err(PdmError::Validation(
+                "an item can have at most 20 external IDs".into(),
+            ));
+        }
+    }
+    let written = sqlx::query(
+        "INSERT INTO item_external_ids (org_id, item_id, system, external_id, created_by)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (item_id, system) DO UPDATE SET external_id = EXCLUDED.external_id",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .bind(system)
+    .bind(external_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await;
+    if let Err(e) = written {
+        if is_unique_violation_of(&e, ITEM_EXTERNAL_ID_PAIR_KEY) {
+            // Another request took the pair after the check above. Roll back, then name the
+            // holder the same way the check does.
+            drop(tx);
+            return Err(
+                match item_external_id_holder(pool, org_id, system, external_id).await? {
+                    Some((_, part_number)) => {
+                        item_external_id_taken(system, external_id, &part_number)
+                    }
+                    None => PdmError::Conflict(format!(
+                        "the {system} ID {external_id} is already on another item"
+                    )),
+                },
+            );
+        }
+        return Err(PdmError::Db(e));
+    }
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(previous)
+}
+
+/// Remove the item's external ID for `system`. Returns the removed value, or `None` when the item
+/// had no ID for that system.
+pub async fn remove_item_external_id(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+    system: &str,
+) -> Result<Option<String>, PdmError> {
+    sqlx::query_scalar::<_, String>(
+        "DELETE FROM item_external_ids
+          WHERE org_id = $1 AND item_id = $2 AND system = $3
+         RETURNING external_id",
+    )
+    .bind(org_id)
+    .bind(item_id)
+    .bind(system)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+// ── Release sync status (issue #156 part 3) ────────────────────────────────
+//
+// The sync status of one release in one outside system. The ERP writes it; the portal shows it
+// on the release. One row per release and system.
+
+/// The sync statuses a release has, ordered by system. Empty when none was recorded.
+pub async fn list_release_sync_statuses(
+    pool: &PgPool,
+    org_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Vec<ReleaseSyncStatus>, PdmError> {
+    sqlx::query_as::<_, ReleaseSyncStatus>(
+        "SELECT revision_id, system, status, erp_reference, reason, updated_by, updated_at
+           FROM release_sync_status
+          WHERE org_id = $1 AND revision_id = $2
+          ORDER BY system",
+    )
+    .bind(org_id)
+    .bind(revision_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// Set the sync status of one release in one system. The revision must be the organization's
+/// (`NotFound` otherwise). `synced` carries the ERP reference, `failed` the reason, `pending`
+/// carries neither; the stored row keeps only what the status holds. Records
+/// `release.sync_status_set` in the same transaction, with the previous status when there was
+/// one. `actor_id` is the writing user, or `None` for an integration token.
+#[allow(clippy::too_many_arguments)]
+pub async fn set_release_sync_status(
+    pool: &PgPool,
+    org_id: Uuid,
+    revision_id: Uuid,
+    system: &str,
+    status: &str,
+    erp_reference: Option<&str>,
+    reason: Option<&str>,
+    actor_id: Option<Uuid>,
+) -> Result<ReleaseSyncStatus, PdmError> {
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let owned: Option<Uuid> = sqlx::query_scalar(
+        "SELECT r.id FROM file_revisions r
+           JOIN items i ON i.id = r.item_id
+          WHERE r.id = $1 AND i.org_id = $2",
+    )
+    .bind(revision_id)
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    if owned.is_none() {
+        return Err(PdmError::NotFound(format!("release {revision_id}")));
+    }
+    let previous: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM release_sync_status WHERE revision_id = $1 AND system = $2",
+    )
+    .bind(revision_id)
+    .bind(system)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    // Each status keeps only what it carries: a synced row has the reference and no reason, a
+    // failed row has the reason and no reference, pending has neither.
+    let (reference, reason_stored): (Option<String>, Option<String>) = match status {
+        "synced" => (erp_reference.map(str::to_string), None),
+        "failed" => (None, reason.map(str::to_string)),
+        _ => (None, None),
+    };
+    let row = sqlx::query_as::<_, ReleaseSyncStatus>(
+        "INSERT INTO release_sync_status
+             (org_id, revision_id, system, status, erp_reference, reason, updated_by, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+         ON CONFLICT (revision_id, system) DO UPDATE
+            SET status = EXCLUDED.status,
+                erp_reference = EXCLUDED.erp_reference,
+                reason = EXCLUDED.reason,
+                updated_by = EXCLUDED.updated_by,
+                updated_at = now()
+         RETURNING revision_id, system, status, erp_reference, reason, updated_by, updated_at",
+    )
+    .bind(org_id)
+    .bind(revision_id)
+    .bind(system)
+    .bind(status)
+    .bind(reference)
+    .bind(reason_stored)
+    .bind(actor_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(PdmError::Db)?;
+    record_audit_in(
+        &mut tx,
+        org_id,
+        actor_id,
+        "",
+        "release.sync_status_set",
+        "revision",
+        Some(revision_id),
+        Some(serde_json::json!({
+            "system": system,
+            "status": status,
+            "erp_reference": row.erp_reference,
+            "reason": row.reason,
+            "previous_status": previous,
+        })),
+    )
+    .await?;
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(row)
+}
+
 /// Create a project that carries external IDs, in one transaction.
 ///
 /// When one or more of the IDs already name one project of the organization, nothing is created
@@ -9066,6 +9354,9 @@ pub struct FeedRelease {
     pub drawings_count: i64,
     /// The status of the newest `drawing.pdf` job of the release, `None` when none was queued.
     pub drawings_job_status: Option<String>,
+    /// The item's external IDs as `{system: external_id}` (issue #156 part 3), `{}` when none.
+    #[sqlx(default)]
+    pub external_ids: serde_json::Value,
 }
 
 /// The feed query: the organization's releases in release order, each with its item, version,
@@ -9099,7 +9390,10 @@ fn feed_sql() -> String {
             (SELECT count(*) FROM item_outputs o WHERE o.revision_id = r.id) AS drawings_count,
             (SELECT j.status FROM jobs j
               WHERE j.kind = 'drawing.pdf' AND j.payload->>'revision_id' = r.id::text
-              ORDER BY j.created_at DESC LIMIT 1) AS drawings_job_status
+              ORDER BY j.created_at DESC LIMIT 1) AS drawings_job_status,
+            COALESCE((SELECT jsonb_object_agg(e.system, e.external_id)
+                        FROM item_external_ids e WHERE e.item_id = r.item_id),
+                     '{}'::jsonb) AS external_ids
        FROM file_revisions r
        JOIN items i ON i.id = r.item_id
        JOIN file_versions v ON v.id = r.version_id
@@ -9219,6 +9513,7 @@ pub fn feed_entry_json(r: &FeedRelease) -> serde_json::Value {
             "mime_type": r.mime_type,
         },
         "download_url": format!("/versions/{}/blob", r.version_id),
+        "external_ids": r.external_ids,
         "drawings": {
             "state": release_drawings_state(r.drawings_job_status.as_deref(), r.drawings_count),
             "count": r.drawings_count,
@@ -17909,6 +18204,7 @@ mod tests {
             bom_unreleased: 1,
             drawings_count: 0,
             drawings_job_status: None,
+            external_ids: serde_json::json!({}),
         }
     }
 

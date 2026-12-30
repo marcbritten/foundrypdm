@@ -7,9 +7,11 @@
 //! listed here. The gate fails closed, like the role and outside gates.
 //!
 //! A service account's token (issue #156 part 4) is issued with [`SERVICE_SCOPES`] and has no
-//! user behind it. It reads the release feed and the released files, and it cannot check out,
+//! user behind it. It reads the release feed and the released files, and it writes the fields an
+//! ERP owns (issue #156 part 3) with the `erp.write` scope: `erp.*` item properties and no
+//! others, the items' external IDs and the sync status of each release. It cannot check out,
 //! check in or release: those routes need an editor user, which the token has no, and the scope
-//! gate refuses them anyway. Part 3 of the issue adds `erp.write` for the fields an ERP owns.
+//! gate refuses them anyway.
 use crate::auth::Authed;
 use crate::error::AppError;
 use crate::state::AppState;
@@ -20,8 +22,9 @@ use pdm_core::PdmError;
 use uuid::Uuid;
 
 /// The scopes a service-account token carries: read the release feed, download the released
-/// files. Part 3 of issue #156 adds `erp.write` for the fields an ERP owns.
-pub const SERVICE_SCOPES: &str = "releases.read files.read";
+/// files, and write the fields an ERP owns (issue #156 parts 1, 3 and 4). Tokens issued before
+/// `erp.write` existed carry the old list; an admin issues a new token for write-back.
+pub const SERVICE_SCOPES: &str = "releases.read files.read erp.write";
 
 /// The routes a scoped token may reach, by method and route pattern exactly as
 /// `routes::api_router` registers it, and the scope the route needs.
@@ -38,6 +41,16 @@ pub const SCOPED_ROUTES: &[(&str, &str, &str)] = &[
     // The released files the feed links to. The gate checks the version is a released one, so
     // the token reads released files and no others.
     ("GET", "/versions/{version_id}/blob", "files.read"),
+    // The sync status of a release (issue #156 part 3): release data, so a read scope.
+    ("GET", "/releases/{revision_id}/sync", "releases.read"),
+    // The write-back fields (issue #156 part 3). The handlers check what an integration token
+    // may write: `erp.*` properties and no others, and the item or release must be the
+    // organization's.
+    ("PUT", "/items/{item_id}/properties/{key}", "erp.write"),
+    ("DELETE", "/items/{item_id}/properties/{key}", "erp.write"),
+    ("PUT", "/items/{item_id}/external-ids/{system}", "erp.write"),
+    ("DELETE", "/items/{item_id}/external-ids/{system}", "erp.write"),
+    ("PUT", "/releases/{revision_id}/sync/{system}", "erp.write"),
 ];
 
 /// Whether the token carries `scope`. A `full` token carries everything.
@@ -156,7 +169,22 @@ mod tests {
         assert_eq!(required("GET", "/releases"), Some("releases.read"));
         assert_eq!(required("GET", "/releases/{revision_id}"), Some("releases.read"));
         assert_eq!(required("GET", "/releases/{revision_id}/bom"), Some("releases.read"));
+        assert_eq!(required("GET", "/releases/{revision_id}/sync"), Some("releases.read"));
         assert_eq!(required("GET", "/versions/{version_id}/blob"), Some("files.read"));
+        assert_eq!(required("PUT", "/items/{item_id}/properties/{key}"), Some("erp.write"));
+        assert_eq!(required("DELETE", "/items/{item_id}/properties/{key}"), Some("erp.write"));
+        assert_eq!(
+            required("PUT", "/items/{item_id}/external-ids/{system}"),
+            Some("erp.write")
+        );
+        assert_eq!(
+            required("DELETE", "/items/{item_id}/external-ids/{system}"),
+            Some("erp.write")
+        );
+        assert_eq!(
+            required("PUT", "/releases/{revision_id}/sync/{system}"),
+            Some("erp.write")
+        );
         assert_eq!(required("POST", "/items/x/release"), None);
         assert_eq!(required("GET", "/items/{item_id}"), None);
         assert_eq!(required("DELETE", "/versions/{version_id}/blob"), None);
@@ -183,6 +211,10 @@ mod tests {
                 "{scope} is issued but no route needs it"
             );
         }
+        assert!(
+            SERVICE_SCOPES.split_whitespace().any(|s| s == "erp.write"),
+            "a service token writes the fields an ERP owns"
+        );
     }
 
     #[test]

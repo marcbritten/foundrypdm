@@ -2,7 +2,9 @@
 //!
 //! The feed is the record an ERP reads: every release of the organization in release order,
 //! with a cursor so a consumer loses no release. A service account's token reads the feed and
-//! the released files, and nothing else: it cannot check out, check in, release or write.
+//! the released files, and writes the fields an ERP owns (`erp.*` properties, the items'
+//! external IDs and the sync status of each release, issue #156 part 3). It cannot check out,
+//! check in or release: those routes need an editor user.
 //!
 //! Requires:
 //!   PDM_E2E=1
@@ -219,7 +221,7 @@ async fn e2e_service_account_reads_the_feed_and_nothing_else() {
     assert!(s.is_success(), "list tokens: {s} {v}");
     let tokens = v["tokens"].as_array().cloned().unwrap_or_default();
     assert_eq!(tokens.len(), 1, "{tokens:?}");
-    assert_eq!(tokens[0]["scopes"], json!("releases.read files.read"));
+    assert_eq!(tokens[0]["scopes"], json!("releases.read files.read erp.write"));
     assert!(tokens[0].get("token_hash").is_none(), "no hash: {tokens:?}");
 
     // The feed, with the service token: the release, in full. The list waits for the release:
@@ -376,7 +378,11 @@ async fn e2e_service_account_reads_the_feed_and_nothing_else() {
         );
         let msg = common::error_message(&v);
         assert!(
-            msg.contains("tokens without the full scope") || msg.contains("role or above"),
+            msg.contains("tokens without the full scope")
+                || msg.contains("role or above")
+                // The token carries `erp.write`, so it passes the scope gate; the handler then
+                // refuses the key it does not own (issue #156 part 3).
+                || msg.contains("erp.* properties"),
             "{m} {path} refusal: {v}"
         );
     }

@@ -2538,6 +2538,8 @@ function feedIcon(action){
     "item.created":"ic-plus", "item.updated":"ic-plus", "item.archived":"ic-warning",
     "item.unarchived":"ic-warning", "item.deleted":"ic-warning",
     "item.property_set":"ic-plus", "item.property_deleted":"ic-warning",
+    "item.external_id_set":"ic-items", "item.external_id_deleted":"ic-items",
+    "release.sync_status_set":"ic-revision",
     "item.document_added":"ic-plus", "item.document_linked":"ic-plus",
     "item.document_deleted":"ic-warning", "item.document_unlinked":"ic-warning",
   };
@@ -2562,6 +2564,9 @@ const EVENT_LABELS = {
   "item.comment":"commented on {t}",
   "item.archived":"archived {t}", "item.unarchived":"unarchived {t}", "item.deleted":"deleted {t}",
   "item.property_set":"changed a property of {t}", "item.property_deleted":"deleted a property of {t}",
+  "item.external_id_set":"set an external ID on item {t}",
+  "item.external_id_deleted":"removed an external ID from item {t}",
+  "release.sync_status_set":"set the ERP sync status of {t}",
   "item.document_added":"added a document to {t}", "item.document_deleted":"deleted a document of {t}",
   "item.document_linked":"linked a document to {t}", "item.document_unlinked":"unlinked a document from {t}",
   "item.sheet_metal":"changed the sheet-metal settings of {t}",
@@ -13088,6 +13093,20 @@ function revisionDrawingsCell(d, isAdmin, revId){
   return [pdfs.join(" "), text, make].filter(Boolean).join(" ");
 }
 
+// The ERP sync cell of a release (issue #156 part 3, pure so the UI tests can call it): the sync
+// status of the release in each system, or a dash when none was recorded. `d` is the answer of
+// GET /releases/{id}/sync.
+function revisionSyncCell(d){
+  const rows = (d && d.sync) || [];
+  if (!rows.length) return "<span class='dim'>—</span>";
+  return rows.map(r => {
+    const cls = r.status === "synced" ? "released" : r.status === "failed" ? "failed" : "draft";
+    const title = r.status === "synced" ? (r.erp_reference || "") : r.status === "failed" ? (r.reason || "") : "";
+    return "<span class='state " + cls + "'" + (title ? " title='" + esc(title) + "'" : "") + ">" +
+      esc(r.system) + ": " + esc(r.status) + "</span>";
+  }).join(" ");
+}
+
 // The Release kind cell: Production, or Preliminary for a release that was sent out for approval.
 function revisionKindCell(r){
   return releaseKindOf(r) === "preliminary" ? "<span class='state draft'>Preliminary</span>" : "Production";
@@ -13145,7 +13164,7 @@ function tabRevisions(box){
   const revs = DETAIL.revs, vs = DETAIL.data.versions || [];
   const byId = {}; vs.forEach(v => byId[v.id] = v);
   box.innerHTML = revs.length ?
-    "<table><thead><tr><th>Revision</th><th>Release kind</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>Values</th><th>Documents</th><th>BOM</th><th>Drawings</th><th>File</th></tr></thead><tbody>" +
+    "<table><thead><tr><th>Revision</th><th>Release kind</th><th>Scheme</th><th>Version</th><th>Type</th><th>Released by</th><th>When</th><th>Release note</th><th>Values</th><th>Documents</th><th>BOM</th><th>Drawings</th><th>ERP sync</th><th>File</th></tr></thead><tbody>" +
     revs.map(r => {
       const vv = byId[r.version_id];
       return "<tr>" +
@@ -13161,6 +13180,7 @@ function tabRevisions(box){
       "<td>" + revisionDocumentsCell(r) + "</td>" +
       "<td>" + (r.bom_recorded_at ? "<button class='small' data-revision-bom='" + esc(r.id) + "'>View BOM</button>" : "—") + "</td>" +
       "<td><span data-revision-drawings='" + esc(r.id) + "' class='muted'>…</span></td>" +
+      "<td><span data-revision-sync='" + esc(r.id) + "' class='muted'>…</span></td>" +
       "<td>" + (canPromote(r, revs) ? "<button class='small' data-revision-promote='" + esc(r.id) + "'>Release as production</button> " : "") +
       (vv ? "<button class='small' data-revision-download='" + esc(r.id) + "'>Download</button>" : "") + "</td></tr>";
     }).join("") +
@@ -13223,6 +13243,13 @@ function tabRevisions(box){
       .then(d => fillDrawings(cell, d))
       // A failed read shows a dash, and an admin still gets "Make PDFs", which never replaces a PDF.
       .catch(() => fillDrawings(cell, { state: "none", drawings: [] }));
+  });
+  // The ERP sync cell of each release (issue #156 part 3): one GET per release, and only that
+  // cell changes. An older server answers 404 for the route, so the cell then shows a dash.
+  box.querySelectorAll("[data-revision-sync]").forEach(cell => {
+    api("GET", "/releases/" + encodeURIComponent(cell.dataset.revisionSync) + "/sync")
+      .then(d => { cell.innerHTML = revisionSyncCell(d); })
+      .catch(() => { cell.innerHTML = revisionSyncCell(null); });
   });
   box.querySelectorAll("[data-revision-download]").forEach(button => button.addEventListener("click", () => {
     const revision = revs.find(r => r.id === button.dataset.revisionDownload);

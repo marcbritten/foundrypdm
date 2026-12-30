@@ -28,6 +28,9 @@ fn unique_conflict_message(constraint: &str) -> Option<&'static str> {
         "project_external_ids_org_system_id_key" => {
             Some("conflict: this external ID is already on another project")
         }
+        "item_external_ids_org_system_id_key" => {
+            Some("conflict: this external ID is already on another item")
+        }
         "projects_name_key_unique" => Some(
             "A project with this name already exists. Names that differ only by case count as the same name.",
         ),
