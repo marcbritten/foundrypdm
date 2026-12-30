@@ -20,11 +20,12 @@ use pdm_agent_core::config::is_loopback_url;
 use pdm_agent_core::hash::sha256_bytes;
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::server::{
-    AgentJob, AuditPage, AuditRow, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, ItemFields, Lease, Link, LinkKind, MAX_OCCURRENCES, NestInfo, NestMount, PathCheck,
-    Result, Server, ServerError, Unresolved, Uses, Version, collapse_links, collapse_unresolved,
+    AgentJob, AuditPage, AuditRow, BomType, CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, Holder, Item, ItemFields, Lease, Link, LinkKind, MAX_OCCURRENCES, NestInfo,
+    NestMount, PathCheck, Result, Server, ServerError, TypedLink, TypedUnresolved, Uses, Version, collapse_links, collapse_links_typed, collapse_unresolved,
+    collapse_unresolved_typed,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -37,6 +38,9 @@ const PAGE: usize = 500;
 pub const VERSION_REFERENCES: &str = "version_references";
 /// The capability word for unresolved references: the files a version uses that are not in the PDM.
 pub const UNRESOLVED_REFERENCES: &str = "unresolved_references";
+/// The capability word for BOM types: each reference and unresolved name may carry its count of
+/// each BOM type (`bom_types`), and the design says whether it has bodies of its own (`own_bodies`).
+pub const BOM_TYPES: &str = "bom_types";
 /// The capability word for reported references: the server records whether a check-in named its
 /// references, also as empty lists (`references_reported`).
 pub const REFERENCES_REPORTED: &str = "references_reported";
@@ -167,6 +171,12 @@ impl HttpServer {
     /// Whether the server keeps the unresolved references (`unresolved_references`).
     fn has_unresolved(&self) -> bool {
         self.features.iter().any(|f| f == UNRESOLVED_REFERENCES)
+    }
+
+    /// Whether the server keeps BOM types (`bom_types`). They go inside the references, so it needs
+    /// `version_references` too.
+    fn has_bom_types(&self) -> bool {
+        self.features.iter().any(|f| f == BOM_TYPES)
     }
 
     /// Whether the server records that a check-in reported its references (`references_reported`).
@@ -382,10 +392,14 @@ impl HttpServer {
         // empty, so that the server records that the uses were reported.
         let reported = uses.reported && self.reports_references();
         if self.has_references() && (!uses.links.is_empty() || reported) {
-            body["references"] = references_json(&collapse_links(&uses.links));
+            body["references"] = references_json(&collapse_links_typed(&uses.links), self.has_bom_types());
         }
         if self.has_unresolved() && (!uses.unresolved.is_empty() || reported) {
-            body["unresolved_references"] = unresolved_json(&collapse_unresolved(&uses.unresolved));
+            body["unresolved_references"] = unresolved_json(&collapse_unresolved_typed(&uses.unresolved), self.has_bom_types());
+        }
+        // The design's own bodies go with the BOM types, and are sent only when the server keeps them.
+        if let Some(own) = uses.own_bodies.filter(|_| self.has_bom_types()) {
+            body["own_bodies"] = json!(own);
         }
         // Only a list with entries can be the reason of a 422. Empty lists refuse nothing.
         let names = |key: &str| body.get(key).and_then(Value::as_array).is_some_and(|list| !list.is_empty());
@@ -437,7 +451,7 @@ impl HttpServer {
             let rows = v["references"].as_array().cloned().unwrap_or_default();
             for row in &rows {
                 let kind = LinkKind::from_text(row["kind"].as_str().unwrap_or("model"));
-                links.push(Link { item: text(row, "item_id")?, version: text(row, "version_id")?, kind });
+                links.push(Link { item: text(row, "item_id")?, version: text(row, "version_id")?, kind, bom_type: BomType::Normal });
             }
             offset += rows.len();
             let total = usize::try_from(v["total"].as_u64().unwrap_or(0)).unwrap_or(usize::MAX);
@@ -826,6 +840,11 @@ impl Server for HttpServer {
     /// Yes when the server lists `unresolved_references`.
     fn keeps_unresolved(&self) -> bool {
         self.has_unresolved()
+    }
+
+    /// Yes when the server lists `bom_types` and `version_references`.
+    fn keeps_bom_types(&self) -> bool {
+        self.has_references() && self.has_bom_types()
     }
 
     fn cam_programs(&self, job: Option<&str>) -> Result<Vec<CamProgram>> {
@@ -1488,13 +1507,54 @@ fn host_of_address(base: &str) -> Option<String> {
 }
 
 /// Version references as the server takes them: each version once, with its occurrences and kind.
-fn references_json(links: &[(Link, u32)]) -> Value {
-    Value::Array(links.iter().map(|(l, n)| json!({ "version_id": l.version, "occurrences": (*n).min(MAX_OCCURRENCES), "kind": l.kind.as_str() })).collect())
+/// With `with_types`, a version with a count of a BOM type other than `normal` has `bom_types`.
+fn references_json(links: &[TypedLink], with_types: bool) -> Value {
+    Value::Array(
+        links
+            .iter()
+            .map(|t| {
+                let occurrences = t.count.min(MAX_OCCURRENCES);
+                let mut row = json!({ "version_id": t.link.version, "occurrences": occurrences, "kind": t.link.kind.as_str() });
+                if let Some(types) = bom_types_json(&t.types, occurrences).filter(|_| with_types) {
+                    row["bom_types"] = types;
+                }
+                row
+            })
+            .collect(),
+    )
 }
 
 /// Unresolved references as the server takes them: each name once, with its occurrences and kind.
-fn unresolved_json(list: &[(Unresolved, u32)]) -> Value {
-    Value::Array(list.iter().map(|(e, n)| json!({ "name": e.name, "occurrences": (*n).min(MAX_OCCURRENCES), "kind": e.kind.as_str() })).collect())
+/// `bom_types` as for [`references_json`].
+fn unresolved_json(list: &[TypedUnresolved], with_types: bool) -> Value {
+    Value::Array(
+        list.iter()
+            .map(|t| {
+                let occurrences = t.count.min(MAX_OCCURRENCES);
+                let mut row = json!({ "name": t.entry.name, "occurrences": occurrences, "kind": t.entry.kind.as_str() });
+                if let Some(types) = bom_types_json(&t.types, occurrences).filter(|_| with_types) {
+                    row["bom_types"] = types;
+                }
+                row
+            })
+            .collect(),
+    )
+}
+
+/// The counts of the BOM types other than `normal`, as the server takes them, or `None` when there is
+/// none. The counts go in type order and stop at `occurrences`, so their sum is never above it. The
+/// `normal` uses are the rest.
+fn bom_types_json(types: &BTreeMap<BomType, u32>, occurrences: u32) -> Option<Value> {
+    let mut left = occurrences;
+    let mut out = serde_json::Map::new();
+    for (bom_type, count) in types.iter().filter(|(t, _)| !t.is_normal()) {
+        let take = (*count).min(left);
+        if take > 0 {
+            out.insert(bom_type.as_str().to_string(), json!(take));
+            left -= take;
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
 }
 
 /// Upstream's limits for CAM records (FoundryPDM `pdm-db`): characters, not bytes.
@@ -1684,7 +1744,7 @@ fn unix_seconds(time: &str) -> Result<u64> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use pdm_agent_core::server::NestMountHole;
+    use pdm_agent_core::server::{NestMountHole, Unresolved};
 
     #[test]
     fn capabilities_read_the_full_answer() {
@@ -1821,20 +1881,34 @@ mod tests {
 
     #[test]
     fn repeated_links_become_occurrences() {
-        let l = |v: &str| Link { item: "i".into(), version: v.into(), kind: LinkKind::Model };
+        let l = |v: &str| Link { item: "i".into(), version: v.into(), kind: LinkKind::Model, bom_type: BomType::Normal };
         assert_eq!(
-            references_json(&collapse_links(&[l("a"), l("b"), l("a")])),
+            references_json(&collapse_links_typed(&[l("a"), l("b"), l("a")]), false),
             json!([{ "version_id": "a", "occurrences": 2, "kind": "model" }, { "version_id": "b", "occurrences": 1, "kind": "model" }])
         );
     }
 
     #[test]
     fn occurrences_stop_at_the_servers_limit() {
-        let l = Link { item: "i".into(), version: "a".into(), kind: LinkKind::Model };
-        let u = Unresolved { name: "x.dxf".into(), kind: LinkKind::Model };
-        assert_eq!(references_json(&[(l.clone(), 1_000_000)])[0]["occurrences"], json!(1_000_000));
-        assert_eq!(references_json(&[(l, 1_000_001)])[0]["occurrences"], json!(1_000_000));
-        assert_eq!(unresolved_json(&[(u, u32::MAX)])[0]["occurrences"], json!(1_000_000));
+        let l = Link { item: "i".into(), version: "a".into(), kind: LinkKind::Model, bom_type: BomType::Normal };
+        let u = Unresolved { name: "x.dxf".into(), kind: LinkKind::Model, bom_type: BomType::Normal };
+        let typed = |link: Link, count: u32| TypedLink { link, count, types: BTreeMap::new() };
+        assert_eq!(references_json(&[typed(l.clone(), 1_000_000)], false)[0]["occurrences"], json!(1_000_000));
+        assert_eq!(references_json(&[typed(l, 1_000_001)], false)[0]["occurrences"], json!(1_000_000));
+        let typed_u = TypedUnresolved { entry: u, count: u32::MAX, types: BTreeMap::new() };
+        assert_eq!(unresolved_json(&[typed_u], false)[0]["occurrences"], json!(1_000_000));
+    }
+
+    #[test]
+    fn bom_type_counts_stop_at_the_occurrences_in_type_order() {
+        let types = BTreeMap::from([(BomType::Normal, 1), (BomType::Phantom, 5), (BomType::Reference, 4), (BomType::Purchased, 3)]);
+        // Six uses: phantom 5 and reference 1. Normal is never sent, and purchased does not fit.
+        assert_eq!(bom_types_json(&types, 6), Some(json!({ "phantom": 5, "reference": 1 })));
+        assert_eq!(bom_types_json(&BTreeMap::from([(BomType::Normal, 4)]), 4), None);
+        assert_eq!(bom_types_json(&BTreeMap::new(), 4), None);
+        // A count cut to the limit of occurrences keeps the sum at or below it.
+        let big = BTreeMap::from([(BomType::Phantom, 1_000_000), (BomType::Purchased, 5)]);
+        assert_eq!(bom_types_json(&big, 1_000_000), Some(json!({ "phantom": 1_000_000 })));
     }
 
     #[test]

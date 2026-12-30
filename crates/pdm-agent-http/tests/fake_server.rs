@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use pdm_agent_core::paths::ProjectPath;
+use pdm_agent_core::server::BomType;
 use pdm_agent_core::server::{CamEvent, CamFileRef, CamPieceRef, CamRecord, EditLine, Holder, ItemFields, Link, LinkKind, PathCheck, Server, ServerError, Unresolved, Uses};
 use pdm_agent_core::workspace::Workspace;
 use pdm_agent_solidcraft::split::flow::{SplitCli, split_design};
@@ -155,7 +156,7 @@ fn reference_fake_with(
 
 /// A link to `version` of `item`.
 fn link(item: &str, version: &str) -> Link {
-    Link { item: item.into(), version: version.into(), kind: LinkKind::Model }
+    Link { item: item.into(), version: version.into(), kind: LinkKind::Model, bom_type: BomType::Normal }
 }
 
 #[test]
@@ -229,17 +230,99 @@ fn an_added_item_sends_its_links_as_references() {
 fn mixed_uses() -> Uses {
     Uses {
         links: vec![
-            Link { item: PART_A.into(), version: PART_A_V.into(), kind: LinkKind::Drawing },
-            Link { item: PART_B.into(), version: PART_B_V.into(), kind: LinkKind::Drawing },
-            Link { item: PART_A.into(), version: PART_A_V.into(), kind: LinkKind::Model },
+            Link { item: PART_A.into(), version: PART_A_V.into(), kind: LinkKind::Drawing, bom_type: BomType::Normal },
+            Link { item: PART_B.into(), version: PART_B_V.into(), kind: LinkKind::Drawing, bom_type: BomType::Normal },
+            Link { item: PART_A.into(), version: PART_A_V.into(), kind: LinkKind::Model, bom_type: BomType::Normal },
         ],
         unresolved: vec![
-            Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Model },
-            Unresolved { name: "Drawing/y.dxf".into(), kind: LinkKind::Drawing },
-            Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Model },
+            Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Model, bom_type: BomType::Normal },
+            Unresolved { name: "Drawing/y.dxf".into(), kind: LinkKind::Drawing, bom_type: BomType::Normal },
+            Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Model, bom_type: BomType::Normal },
         ],
         reported: false,
+        own_bodies: None,
     }
+}
+
+/// Uses with BOM types: PART_A is a phantom, a reference and a normal use, PART_B is drawn, and
+/// the missing name `Drawing/x.dxf` is one purchased use. The design has bodies of its own.
+fn typed_uses() -> Uses {
+    Uses {
+        links: vec![
+            Link { item: PART_A.into(), version: PART_A_V.into(), kind: LinkKind::Model, bom_type: BomType::Phantom },
+            Link { item: PART_A.into(), version: PART_A_V.into(), kind: LinkKind::Model, bom_type: BomType::Reference },
+            Link { item: PART_A.into(), version: PART_A_V.into(), kind: LinkKind::Model, bom_type: BomType::Normal },
+            Link { item: PART_B.into(), version: PART_B_V.into(), kind: LinkKind::Drawing, bom_type: BomType::Normal },
+        ],
+        unresolved: vec![Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Model, bom_type: BomType::Purchased }],
+        reported: false,
+        own_bodies: Some(true),
+    }
+}
+
+#[test]
+fn a_check_in_with_bom_types_sends_the_counts_and_own_bodies() {
+    let features: &[&str] = &["version_references", "unresolved_references", "bom_types"];
+    let (fake, bodies) = reference_fake(Some(features));
+    let server = connect(&fake);
+    assert!(server.keeps_bom_types());
+    let holder = server.holder("PC-A");
+    server.check_in_using(ITEM, V2, b"new", &holder, &typed_uses(), false, None).unwrap();
+    let body = bodies.lock().unwrap()[0].clone();
+    assert_eq!(
+        body["references"],
+        serde_json::json!([
+            { "version_id": PART_A_V, "occurrences": 3, "kind": "model", "bom_types": { "phantom": 1, "reference": 1 } },
+            { "version_id": PART_B_V, "occurrences": 1, "kind": "drawing" }
+        ]),
+        "{body}"
+    );
+    assert_eq!(
+        body["unresolved_references"],
+        serde_json::json!([{ "name": "Drawing/x.dxf", "occurrences": 1, "kind": "model", "bom_types": { "purchased": 1 } }]),
+        "{body}"
+    );
+    assert_eq!(body["own_bodies"], serde_json::json!(true), "{body}");
+}
+
+#[test]
+fn a_check_in_without_bom_types_sends_no_types_and_no_own_bodies() {
+    let (fake, bodies) = reference_fake(Some(&["version_references", "unresolved_references"]));
+    let server = connect(&fake);
+    assert!(!server.keeps_bom_types());
+    let holder = server.holder("PC-A");
+    server.check_in_using(ITEM, V2, b"new", &holder, &typed_uses(), false, None).unwrap();
+    let body = bodies.lock().unwrap()[0].clone();
+    assert_eq!(
+        body["references"],
+        serde_json::json!([{ "version_id": PART_A_V, "occurrences": 3, "kind": "model" }, { "version_id": PART_B_V, "occurrences": 1, "kind": "drawing" }]),
+        "{body}"
+    );
+    assert_eq!(body["unresolved_references"], serde_json::json!([{ "name": "Drawing/x.dxf", "occurrences": 1, "kind": "model" }]), "{body}");
+    assert!(body.get("own_bodies").is_none(), "{body}");
+}
+
+#[test]
+fn a_design_with_no_types_sends_the_same_body_with_or_without_the_capability() {
+    let plain: &[&str] = &["version_references", "unresolved_references"];
+    let with: &[&str] = &["version_references", "unresolved_references", "bom_types"];
+    let mut sent = Vec::new();
+    for features in [plain, with] {
+        let (fake, bodies) = reference_fake(Some(features));
+        let server = connect(&fake);
+        let holder = server.holder("PC-A");
+        server.check_in_using(ITEM, V2, b"new", &holder, &mixed_uses(), false, None).unwrap();
+        sent.push(bodies.lock().unwrap()[0].clone());
+    }
+    assert_eq!(sent[0], sent[1], "a design with no types sends the same body");
+    assert!(sent[1].get("own_bodies").is_none());
+}
+
+#[test]
+fn a_check_in_sends_bom_types_only_with_version_references() {
+    let (fake, _bodies) = reference_fake(Some(&["unresolved_references", "bom_types"]));
+    let server = connect(&fake);
+    assert!(!server.keeps_bom_types());
 }
 
 #[test]
@@ -285,7 +368,7 @@ fn a_design_with_no_links_sends_empty_lists_when_the_server_records_reports() {
     let (fake, bodies) = reference_fake(Some(&["version_references", "unresolved_references", "references_reported"]));
     let server = connect(&fake);
     let holder = server.holder("PC-A");
-    let uses = Uses { links: vec![], unresolved: vec![], reported: true };
+    let uses = Uses { links: vec![], unresolved: vec![], reported: true, own_bodies: None };
     server.check_in_using(ITEM, V2, b"new", &holder, &uses, false, None).unwrap();
     let body = bodies.lock().unwrap()[0].clone();
     assert_eq!(body["references"], serde_json::json!([]), "{body}");
@@ -297,7 +380,7 @@ fn a_design_whose_links_did_not_read_sends_no_lists() {
     let (fake, bodies) = reference_fake(Some(&["version_references", "unresolved_references", "references_reported"]));
     let server = connect(&fake);
     let holder = server.holder("PC-A");
-    let uses = Uses { links: vec![], unresolved: vec![], reported: false };
+    let uses = Uses { links: vec![], unresolved: vec![], reported: false, own_bodies: None };
     server.check_in_using(ITEM, V2, b"new", &holder, &uses, false, None).unwrap();
     let body = bodies.lock().unwrap()[0].clone();
     assert!(body.get("references").is_none(), "{body}");
@@ -309,7 +392,7 @@ fn a_server_without_the_feature_gets_no_empty_lists() {
     let (fake, bodies) = reference_fake(Some(&["version_references", "unresolved_references"]));
     let server = connect(&fake);
     let holder = server.holder("PC-A");
-    let uses = Uses { links: vec![], unresolved: vec![], reported: true };
+    let uses = Uses { links: vec![], unresolved: vec![], reported: true, own_bodies: None };
     server.check_in_using(ITEM, V2, b"new", &holder, &uses, false, None).unwrap();
     let body = bodies.lock().unwrap()[0].clone();
     assert!(body.get("references").is_none(), "{body}");
@@ -338,7 +421,7 @@ fn a_422_on_a_check_in_with_empty_lists_is_not_a_refused_reference() {
     let (fake, _) = reference_fake_with(Some(&["version_references", "unresolved_references", "references_reported"]), Some((422, refused)), "model");
     let server = connect(&fake);
     let holder = server.holder("PC-A");
-    let uses = Uses { links: vec![], unresolved: vec![], reported: true };
+    let uses = Uses { links: vec![], unresolved: vec![], reported: true, own_bodies: None };
     let e = server.check_in_using(ITEM, V2, b"new", &holder, &uses, false, None).unwrap_err();
     assert!(!matches!(e, ServerError::ReferencesRefused(_)), "{e:?}");
 }
@@ -349,7 +432,7 @@ fn a_read_reference_takes_its_kind_and_an_unknown_kind_is_a_model() {
         let (fake, _) = reference_fake_with(Some(&["version_references"]), None, text);
         let server = connect(&fake);
         let v2 = server.version_of(ITEM, V2).unwrap();
-        assert_eq!(v2.links[1], Link { item: PART_B.into(), version: PART_B_V.into(), kind: want }, "kind {text}");
+        assert_eq!(v2.links[1], Link { item: PART_B.into(), version: PART_B_V.into(), kind: want, bom_type: BomType::Normal }, "kind {text}");
     }
 }
 

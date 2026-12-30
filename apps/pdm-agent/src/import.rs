@@ -1091,6 +1091,7 @@ pub fn cli(config: &AgentConfig, root: &Path, dev_server: Option<PathBuf>, rest:
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use pdm_agent_core::server::BomType;
     use super::*;
     use pdm_agent_core::server::MemoryServer;
     use std::sync::Arc;
@@ -1832,7 +1833,7 @@ mod tests {
             let v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
             Ok(v["links"]
                 .as_array()
-                .map(|a| a.iter().filter_map(|x| x.as_str()).map(|p| pdm_agent_core::links::FileLink { path: p.into(), from_drawing: false, count: 1 }).collect())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).map(|p| pdm_agent_core::links::FileLink { path: p.into(), from_drawing: false, count: 1, bom_type: BomType::Normal, unknown_bom_type: None }).collect())
                 .unwrap_or_default())
         }
     }

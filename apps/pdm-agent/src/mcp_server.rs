@@ -1203,6 +1203,7 @@ fn cam_send_note(ws: &Workspace) -> Value {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
+    use pdm_agent_core::server::BomType;
     use super::*;
     use pdm_agent_core::config::AgentConfig;
     use pdm_agent_core::files::FilesConnector;
@@ -1242,7 +1243,7 @@ mod tests {
         let server = MemoryServer::new();
         let part = server.add(&ProjectPath::new("Parts/Pin.sc").unwrap(), b"pin", &me(), &[]).unwrap();
         server
-            .add(&ProjectPath::new("Asm/Hinge.sc").unwrap(), b"hinge", &me(), &[Link { item: part.id.clone(), version: part.current.id.clone(), kind: LinkKind::Model }])
+            .add(&ProjectPath::new("Asm/Hinge.sc").unwrap(), b"hinge", &me(), &[Link { item: part.id.clone(), version: part.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal }])
             .unwrap();
         let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
         let mut reg = registry();
@@ -1309,7 +1310,7 @@ mod tests {
         fn read(&self, bytes: &[u8]) -> Result<Vec<FileLink>, String> {
             let v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
             let links = v["links"].as_array().into_iter().flatten().filter_map(Value::as_str);
-            Ok(links.map(|path| FileLink { path: path.to_string(), from_drawing: false, count: 1 }).collect())
+            Ok(links.map(|path| FileLink { path: path.to_string(), from_drawing: false, count: 1, bom_type: BomType::Normal, unknown_bom_type: None }).collect())
         }
     }
 

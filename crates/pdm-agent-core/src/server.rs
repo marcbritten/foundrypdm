@@ -103,22 +103,70 @@ impl LinkKind {
     }
 }
 
+/// The BOM type of one use of a design, as SolidCraft names it. A use with no type is `normal`.
+/// The order is the order of SolidCraft's table: normal, phantom, reference, purchased, inseparable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BomType {
+    #[default]
+    Normal,
+    Phantom,
+    Reference,
+    Purchased,
+    Inseparable,
+}
+
+impl BomType {
+    /// The text the server and SolidCraft use for this type.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BomType::Normal => "normal",
+            BomType::Phantom => "phantom",
+            BomType::Reference => "reference",
+            BomType::Purchased => "purchased",
+            BomType::Inseparable => "inseparable",
+        }
+    }
+
+    /// The type that a text names, or `None` for a word that is not one of the five.
+    pub fn parse(text: &str) -> Option<BomType> {
+        match text {
+            "normal" => Some(BomType::Normal),
+            "phantom" => Some(BomType::Phantom),
+            "reference" => Some(BomType::Reference),
+            "purchased" => Some(BomType::Purchased),
+            "inseparable" => Some(BomType::Inseparable),
+            _ => None,
+        }
+    }
+
+    /// Whether this is `normal`. Serde leaves `normal` out, so a design with no types keeps its old form.
+    pub fn is_normal(&self) -> bool {
+        *self == BomType::Normal
+    }
+}
+
 /// A version of an item that another version uses (an assembly's part, or a design that a drawing draws).
+/// `bom_type` is the type of this one use. A collapsed link (see [`collapse_links`]) is `normal`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Link {
     pub item: String,
     pub version: String,
     #[serde(default)]
     pub kind: LinkKind,
+    #[serde(default, skip_serializing_if = "BomType::is_normal")]
+    pub bom_type: BomType,
 }
 
 /// A file a version uses that the agent could not match to a version in the PDM: the path as the
-/// file holds it.
+/// file holds it. `bom_type` is the type of this one use, as for [`Link`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unresolved {
     pub name: String,
     #[serde(default)]
     pub kind: LinkKind,
+    #[serde(default, skip_serializing_if = "BomType::is_normal")]
+    pub bom_type: BomType,
 }
 
 /// The most distinct versions and unresolved names that one version takes, together. The same
@@ -155,12 +203,15 @@ pub struct Uses {
     /// The file's links were read, so the lists are the full uses of the version, also when
     /// they are empty. False when no reader reads the file kind or the links did not read.
     pub reported: bool,
+    /// Whether the design has bodies of its own, besides the versions it links. `None` when the
+    /// agent could not tell (no reader, or a file that did not read).
+    pub own_bodies: Option<bool>,
 }
 
 impl Uses {
     /// Uses that are only versions in the PDM.
     pub fn links(links: &[Link]) -> Uses {
-        Uses { links: links.to_vec(), unresolved: Vec::new(), reported: false }
+        Uses { links: links.to_vec(), unresolved: Vec::new(), reported: false, own_bodies: None }
     }
 
     /// Whether the version uses nothing.
@@ -174,21 +225,44 @@ impl Uses {
     }
 }
 
+/// One linked version with its uses: the link (its `bom_type` is `normal`), its count as
+/// [`collapse_links`] gives it, and the placements of each BOM type. Drawing uses are not in
+/// `types`, and `types` is empty when the version is only drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedLink {
+    pub link: Link,
+    pub count: u32,
+    pub types: BTreeMap<BomType, u32>,
+}
+
+/// One unresolved file with its uses, as [`TypedLink`] is for a link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedUnresolved {
+    pub entry: Unresolved,
+    pub count: u32,
+    pub types: BTreeMap<BomType, u32>,
+}
+
 /// Each linked version once, in first-seen order, with its count. Its kind is the first kind that
 /// is not `Drawing`, else `Drawing`: a design that links a part and also draws it uses it as a part.
 /// The count of a part is the number of its links that are not `Drawing` (its placements), so a
 /// drawing of a placed part adds nothing. A version that is only drawn counts its drawing links.
 pub fn collapse_links(links: &[Link]) -> Vec<(Link, u32)> {
+    collapse_links_typed(links).into_iter().map(|t| (t.link, t.count)).collect()
+}
+
+/// [`collapse_links`], with the placements of each BOM type as well.
+pub fn collapse_links_typed(links: &[Link]) -> Vec<TypedLink> {
     // Version id -> index in `seen`, so a long list takes linear time.
     let mut at: HashMap<&str, usize> = HashMap::new();
-    // Each version: its kind and first link, then its placements and its drawings.
-    let mut seen: Vec<(Link, u32, u32)> = Vec::new();
+    // Each version: its kind and first link, then its placements, its drawings and its types.
+    let mut seen: Vec<(Link, u32, u32, BTreeMap<BomType, u32>)> = Vec::new();
     for link in links {
         let i = *at.entry(link.version.as_str()).or_insert_with(|| {
-            seen.push((link.clone(), 0, 0));
+            seen.push((link.clone(), 0, 0, BTreeMap::new()));
             seen.len() - 1
         });
-        let (first, placements, drawings) = &mut seen[i];
+        let (first, placements, drawings, types) = &mut seen[i];
         if first.kind == LinkKind::Drawing {
             first.kind = link.kind;
         }
@@ -196,26 +270,37 @@ pub fn collapse_links(links: &[Link]) -> Vec<(Link, u32)> {
             *drawings = drawings.saturating_add(1);
         } else {
             *placements = placements.saturating_add(1);
+            let n = types.entry(link.bom_type).or_insert(0);
+            *n = n.saturating_add(1);
         }
     }
     seen.into_iter()
-        .map(|(link, placed, drawn)| (link, if placed > 0 { placed } else { drawn }))
+        .map(|(mut link, placed, drawn, types)| {
+            link.bom_type = BomType::Normal;
+            let count = if placed > 0 { placed } else { drawn };
+            TypedLink { link, count, types: if placed > 0 { types } else { BTreeMap::new() } }
+        })
         .collect()
 }
 
 /// Each unresolved file once, in first-seen order, with its count, by name. Its kind and its count
 /// follow the rules of [`collapse_links`].
 pub fn collapse_unresolved(list: &[Unresolved]) -> Vec<(Unresolved, u32)> {
+    collapse_unresolved_typed(list).into_iter().map(|t| (t.entry, t.count)).collect()
+}
+
+/// [`collapse_unresolved`], with the uses of each BOM type as well.
+pub fn collapse_unresolved_typed(list: &[Unresolved]) -> Vec<TypedUnresolved> {
     // Name -> index in `seen`, so a long list takes linear time.
     let mut at: HashMap<&str, usize> = HashMap::new();
-    // Each name: its kind and first entry, then its placements and its drawings.
-    let mut seen: Vec<(Unresolved, u32, u32)> = Vec::new();
+    // Each name: its kind and first entry, then its placements, its drawings and its types.
+    let mut seen: Vec<(Unresolved, u32, u32, BTreeMap<BomType, u32>)> = Vec::new();
     for entry in list {
         let i = *at.entry(entry.name.as_str()).or_insert_with(|| {
-            seen.push((entry.clone(), 0, 0));
+            seen.push((entry.clone(), 0, 0, BTreeMap::new()));
             seen.len() - 1
         });
-        let (first, placements, drawings) = &mut seen[i];
+        let (first, placements, drawings, types) = &mut seen[i];
         if first.kind == LinkKind::Drawing {
             first.kind = entry.kind;
         }
@@ -223,10 +308,16 @@ pub fn collapse_unresolved(list: &[Unresolved]) -> Vec<(Unresolved, u32)> {
             *drawings = drawings.saturating_add(1);
         } else {
             *placements = placements.saturating_add(1);
+            let n = types.entry(entry.bom_type).or_insert(0);
+            *n = n.saturating_add(1);
         }
     }
     seen.into_iter()
-        .map(|(entry, placed, drawn)| (entry, if placed > 0 { placed } else { drawn }))
+        .map(|(mut entry, placed, drawn, types)| {
+            entry.bom_type = BomType::Normal;
+            let count = if placed > 0 { placed } else { drawn };
+            TypedUnresolved { entry, count, types: if placed > 0 { types } else { BTreeMap::new() } }
+        })
         .collect()
 }
 
@@ -623,6 +714,11 @@ pub trait Server: Send + Sync {
     }
     /// Whether the server keeps the files a version uses that are not in the PDM (`unresolved_references`).
     fn keeps_unresolved(&self) -> bool {
+        false
+    }
+    /// Whether the server keeps the BOM type of each use and the design's own bodies (`bom_types`).
+    /// A server without them counts every use as `normal`.
+    fn keeps_bom_types(&self) -> bool {
         false
     }
     /// A quick check that the server answers and still takes the sign-in, for an agent that runs
@@ -1961,7 +2057,7 @@ mod tests {
     }
 
     fn lk(item: &str, version: &str, kind: LinkKind) -> Link {
-        Link { item: item.into(), version: version.into(), kind }
+        Link { item: item.into(), version: version.into(), kind, bom_type: BomType::Normal }
     }
 
     #[test]
@@ -1983,7 +2079,7 @@ mod tests {
 
     #[test]
     fn unresolved_names_collapse_by_name_with_the_same_kind_rule() {
-        let u = |name: &str, kind| Unresolved { name: name.into(), kind };
+        let u = |name: &str, kind| Unresolved { name: name.into(), kind, bom_type: BomType::Normal };
         let got = collapse_unresolved(&[u("x.dxf", LinkKind::Drawing), u("y.dxf", LinkKind::Model), u("x.dxf", LinkKind::Model)]);
         assert_eq!(got, vec![(u("x.dxf", LinkKind::Model), 1), (u("y.dxf", LinkKind::Model), 1)]);
     }
@@ -1993,7 +2089,7 @@ mod tests {
         // Two placements and a drawing: 2. The drawing first: still a model, still 2.
         assert_eq!(collapse_links(&[lk("i", "a", LinkKind::Model), lk("i", "a", LinkKind::Model), lk("i", "a", LinkKind::Drawing)]), vec![(lk("i", "a", LinkKind::Model), 2)]);
         assert_eq!(collapse_links(&[lk("i", "a", LinkKind::Drawing), lk("i", "a", LinkKind::Model), lk("i", "a", LinkKind::Model)]), vec![(lk("i", "a", LinkKind::Model), 2)]);
-        let u = |name: &str, kind| Unresolved { name: name.into(), kind };
+        let u = |name: &str, kind| Unresolved { name: name.into(), kind, bom_type: BomType::Normal };
         assert_eq!(collapse_unresolved(&[u("n.sc", LinkKind::Model), u("n.sc", LinkKind::Drawing), u("n.sc", LinkKind::Model)]), vec![(u("n.sc", LinkKind::Model), 2)]);
     }
 
@@ -2008,6 +2104,36 @@ mod tests {
     }
 
     #[test]
+    fn bom_types_round_trip_and_normal_stays_out_of_the_json() {
+        for t in [BomType::Normal, BomType::Phantom, BomType::Reference, BomType::Purchased, BomType::Inseparable] {
+            assert_eq!(BomType::parse(t.as_str()), Some(t));
+        }
+        assert_eq!(BomType::parse("Phantom"), None);
+        assert_eq!(BomType::parse(""), None);
+        let plain = serde_json::to_value(lk("i", "a", LinkKind::Model)).unwrap();
+        assert!(plain.get("bom_type").is_none(), "{plain}");
+        let typed = Link { bom_type: BomType::Purchased, ..lk("i", "a", LinkKind::Model) };
+        assert_eq!(serde_json::to_value(&typed).unwrap()["bom_type"], "purchased");
+        let back: Link = serde_json::from_value(serde_json::json!({ "item": "i", "version": "a" })).unwrap();
+        assert_eq!(back.bom_type, BomType::Normal);
+    }
+
+    #[test]
+    fn typed_collapse_counts_each_type_and_leaves_drawings_out() {
+        let typed = |t: BomType| Link { bom_type: t, ..lk("i", "a", LinkKind::Model) };
+        let got = collapse_links_typed(&[typed(BomType::Phantom), typed(BomType::Normal), typed(BomType::Phantom), lk("i", "a", LinkKind::Drawing)]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].count, 3);
+        assert_eq!(got[0].types, BTreeMap::from([(BomType::Normal, 1), (BomType::Phantom, 2)]));
+        assert_eq!(got[0].link.bom_type, BomType::Normal, "the collapsed link is normal");
+        // Only a drawing: the count is the drawings and no type is counted.
+        let drawn = collapse_links_typed(&[lk("i", "b", LinkKind::Drawing)]);
+        assert_eq!((drawn[0].count, drawn[0].types.is_empty()), (1, true));
+        // The plain collapse is the same count as before.
+        assert_eq!(collapse_links(&[typed(BomType::Reference), typed(BomType::Purchased)]), vec![(lk("i", "a", LinkKind::Model), 2)]);
+    }
+
+    #[test]
     fn a_check_in_keeps_its_collapsed_links_and_unresolved_names() {
         let s = MemoryServer::new();
         let part = s.add(&p("A/Part.sc"), b"part", &me(), &[]).unwrap();
@@ -2015,12 +2141,13 @@ mod tests {
         s.check_out(&item.id, &me()).unwrap();
         let uses = Uses {
             links: vec![lk(&part.id, &part.current.id, LinkKind::Model), lk(&part.id, &part.current.id, LinkKind::Model)],
-            unresolved: vec![Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Drawing }, Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Drawing }],
+            unresolved: vec![Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Drawing, bom_type: BomType::Normal }, Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Drawing, bom_type: BomType::Normal }],
             reported: false,
+            own_bodies: None,
         };
         let v2 = s.check_in_using(&item.id, &item.current.id, b"asm two", &me(), &uses, true, None).unwrap();
         assert_eq!(v2.links, vec![lk(&part.id, &part.current.id, LinkKind::Model)]);
-        assert_eq!(v2.unresolved, vec![Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Drawing }]);
+        assert_eq!(v2.unresolved, vec![Unresolved { name: "Drawing/x.dxf".into(), kind: LinkKind::Drawing, bom_type: BomType::Normal }]);
         let kept = s.versions(&item.id).unwrap();
         assert_eq!(kept[1].unresolved, v2.unresolved);
         assert!(kept[0].unresolved.is_empty());
@@ -2060,8 +2187,9 @@ mod tests {
         let part = s.add(&p("A/Part.sc"), b"part", &me(), &[]).unwrap();
         let uses = Uses {
             links: vec![lk(&part.id, &part.current.id, LinkKind::Drawing)],
-            unresolved: vec![Unresolved { name: "x.dxf".into(), kind: LinkKind::Model }],
+            unresolved: vec![Unresolved { name: "x.dxf".into(), kind: LinkKind::Model, bom_type: BomType::Normal }],
             reported: false,
+            own_bodies: None,
         };
         let item = s.add_numbered(&p("A/Asm.sc"), &me(), &uses, &ItemFields::default(), &mut |_| Ok(b"asm".to_vec())).unwrap();
         assert_eq!(item.current.links, uses.links);

@@ -11,6 +11,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use pdm_agent_core::config::AgentConfig;
+use pdm_agent_core::server::BomType;
 use pdm_agent_core::connector::{Connector, ConnectorInfo, ConnectorStatus, OpenDocument, Operation};
 use pdm_agent_core::files::FilesConnector;
 use pdm_agent_core::fsutil::{is_read_only, set_read_only};
@@ -438,7 +439,7 @@ fn checking_out_an_assembly_fetches_its_parts(bed: &Bed) {
     let part = bed.b().add(&bed.p("Parts/Pin.sc"), b"pin v1", &bed.engineer, &[]).unwrap();
     let asm = bed
         .b()
-        .add(&bed.p("Assemblies/Hinge.sc"), b"hinge", &bed.engineer, &[Link { item: part.id.clone(), version: part.current.id.clone(), kind: LinkKind::Model }])
+        .add(&bed.p("Assemblies/Hinge.sc"), b"hinge", &bed.engineer, &[Link { item: part.id.clone(), version: part.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal }])
         .unwrap();
     let root = tempfile::tempdir().unwrap();
     let mut ws = Workspace::open(root.path(), bed.a(), bed.designer.clone()).unwrap();
@@ -692,7 +693,7 @@ fn a_local_root_with_records_keeps_its_account() {
 fn pin_and_root() -> (Bed, tempfile::TempDir, Vec<Link>) {
     let bed = Bed::memory();
     let pin = bed.b().add(&bed.p("Parts/Pin.sc"), b"pin", &engineer(), &[]).unwrap();
-    let links = vec![Link { item: pin.id, version: pin.current.id, kind: LinkKind::Model }];
+    let links = vec![Link { item: pin.id, version: pin.current.id, kind: LinkKind::Model, bom_type: BomType::Normal }];
     (bed, tempfile::tempdir().unwrap(), links)
 }
 

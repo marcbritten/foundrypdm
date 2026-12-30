@@ -1,6 +1,7 @@
 //! The files a design file links: read by a connector from the file's bytes, and resolved to project paths.
 
 use crate::paths::ProjectPath;
+use crate::server::BomType;
 use std::path::{Component, Path, PathBuf};
 
 /// One link a file holds: the path as the file keeps it, whether a drawing names it (a
@@ -12,6 +13,10 @@ pub struct FileLink {
     pub from_drawing: bool,
     /// How many times the file uses the link (a component's placements). 0 counts as 1.
     pub count: u32,
+    /// The BOM type of these uses. A drawing's source is always `normal`.
+    pub bom_type: BomType,
+    /// The type word the file holds when the reader does not know it. Such a use counts as `normal`.
+    pub unknown_bom_type: Option<String>,
 }
 
 /// A connector that reads the links of its design files.
@@ -20,6 +25,12 @@ pub trait DesignLinks: Send + Sync {
     fn extensions(&self) -> Vec<String>;
     /// The links in a file's bytes, components first. A file with no links gives an empty list.
     fn read(&self, bytes: &[u8]) -> Result<Vec<FileLink>, String>;
+    /// Whether the design in `bytes` has bodies of its own, besides the designs it links. `None`
+    /// when the reader can not tell, or for a file that is not a design.
+    fn own_bodies(&self, bytes: &[u8]) -> Option<bool> {
+        let _ = bytes;
+        None
+    }
 }
 
 /// Where a link's path points.

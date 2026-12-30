@@ -6,6 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use pdm_agent_core::links::{DesignLinks, FileLink};
+use pdm_agent_core::server::BomType;
 use pdm_agent_core::lock::{LockConvention, LockInfo, LockState, now_secs};
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::server::{Holder, MemoryServer, PathCheck, Server};
@@ -105,6 +106,8 @@ impl DesignLinks for LkLinks {
                 path: path.to_string(),
                 from_drawing: false,
                 count: 1,
+                bom_type: BomType::Normal,
+                unknown_bom_type: None,
             })
             .collect())
     }
