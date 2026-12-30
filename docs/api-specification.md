@@ -571,7 +571,7 @@ The audit rows keep the endpoint URL without its query and fragment, because eve
   The server writes the body to the store as it arrives, so its memory does not grow with the
   upload. A body over `PDM_MAX_UPLOAD_BYTES` (default 2 GiB) gets **413**, at once when
   `Content-Length` is over the limit. An empty body gets `422`. An upload that stops part way
-  stores nothing.
+  stores nothing, and so does one that is still arriving when the vault folder fails its check.
 - A lease is held by one holder: the user, the `workstation` and an optional `session` (trimmed text, at most
   200 characters, no control characters). A missing `workstation` or `session` is the empty string. The
   same user on another workstation or session is another holder.

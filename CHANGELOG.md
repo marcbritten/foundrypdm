@@ -17,7 +17,7 @@ Foundry PDM server. Dates are UTC.
   memory and the store copied it once more, so a 2.1 GB upload took the server to about 4 GiB.
   The server now writes the upload to the store as it arrives, in parts of 8 MiB, and the same
   upload takes about 40 MiB. The answers do not change. An upload that stops part way stores
-  nothing. The vault check reports a temporary file that a stopped server left in the store.
+  nothing, and so does one whose vault folder is blocked while it arrives. The vault check reports a temporary file that a stopped server left in the store.
 
 ### Added
 - **Releases: a BOM at each release** (issue #220). Each release records the lines of its version:
