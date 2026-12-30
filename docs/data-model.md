@@ -147,6 +147,14 @@ BOM and how (`release`). NULL means no BOM was recorded. Warnings, the newer rel
 and `obsolete` are computed when a route reads them, not stored. `GET /versions/{id}/bom` computes the
 same lines from `version_references` and `version_unresolved_references` for a version now.
 
+**BOM types (migration 0077).** `version_references` and `version_unresolved_references` hold four counts,
+`phantom_count`, `reference_count`, `purchased_count` and `inseparable_count`. The uses of `normal` are the
+occurrences that the four leave. A table check keeps each count at 0 or more, and their sum at most
+`occurrences`. `file_versions.own_bodies` is true, false, or NULL when the client did not say.
+`release_bom_lines` has `bom_type` (default `normal`) and `counted` (default true). A line with `counted`
+false is a reference, or a phantom with no row. Old rows count as `normal`, so no old release changes.
+A release writes the lines of its walk, so the contents of a phantom are frozen at the release.
+
 ## Target-model tables (present, not yet wired)
 - **BOM:** `bom_snapshots` (+ `file_references`).
 - **Change management:** `change_requests`, `change_orders`, `change_notices`, `change_affected_items`.

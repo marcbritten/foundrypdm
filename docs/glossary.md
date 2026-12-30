@@ -32,7 +32,7 @@ Not: none found.
 
 ### Bill of materials
 
-The list of the items that an assembly uses, with their quantities. The portal has a placeholder page for it. The server does not store the parent and child links yet.
+The list of the items that an assembly uses, with their quantities. The server stores the links of each version, and the BOM of each release. Each use has a BOM type: normal, phantom, reference, purchased or inseparable. A reference is not counted. A phantom with no row counts as if its parts were placed in the parent.
 
 Not: Bills of Material, Bill of material.
 

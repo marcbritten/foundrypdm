@@ -318,7 +318,7 @@ async fn e2e_release_bom_flat_levels_and_csv() {
     assert_eq!(rows.len(), 4, "a header and three lines: {body}");
     assert_eq!(
         rows[0],
-        "level,parent_part_number,part_number,description,release_label,release_kind,version,kind,quantity,item_id,version_id,name"
+        "level,parent_part_number,part_number,description,release_label,release_kind,version,kind,quantity,item_id,version_id,name,bom_type"
     );
     assert!(body.contains(",'=1+1,"), "a formula is guarded: {body}");
     assert!(
