@@ -21,6 +21,11 @@ Foundry PDM server. Dates are UTC.
   (empty = upstream `dutchman-cad/dutchman`, which publishes ARM64 Linux builds), and the
   System setting decides at runtime. To lock a deployment to a fork, set the variable in the
   compose environment.
+- **`PUT /blobs` no longer holds the whole upload in memory.** The route read the upload into
+  memory and the store copied it once more, so a 2.1 GB upload took the server to about 4 GiB.
+  The server now writes the upload to the store as it arrives, in parts of 8 MiB, and the same
+  upload takes about 40 MiB. The answers do not change. An upload that stops part way stores
+  nothing, and so does one whose vault folder is blocked while it arrives. The vault check reports a temporary file that a stopped server left in the store.
 
 ### Added
 - **Releases: a BOM at each release** (issue #220). Each release records the lines of its version:

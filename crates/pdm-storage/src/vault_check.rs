@@ -512,6 +512,7 @@ fn check_sync_compat(path: &Path) -> CheckResult {
             let is_leftover = name.starts_with(".~")
                 || name.starts_with("~$")
                 || is_staged_upload(&name)
+                || crate::is_upload_temp_name(&name)
                 || matches!(
                     Path::new(&name).extension().and_then(|e| e.to_str()),
                     Some("tmp") | Some("part") | Some("partial")
@@ -802,6 +803,20 @@ mod tests {
         // A complete blob and a name that is not a staging file are not leftovers.
         std::fs::write(dir.join(format!("{}", "b".repeat(64))), b"blob").expect("write");
         std::fs::write(dir.join("notes#1.txt"), b"x").expect("write");
+        let report = validate_vault_dir(&dir);
+        remove_dir(&dir);
+        let sync = find_check(&report, "sync_compat");
+        assert_eq!(sync.status, CheckStatus::Warn, "{}", sync.detail);
+        assert!(sync.detail.contains("2 interrupted-write leftovers"), "{}", sync.detail);
+    }
+
+    #[test]
+    fn streamed_upload_files_count_as_interrupted_write_leftovers() {
+        let dir = temp_dir("streamed");
+        // A streamed upload writes "upload-<32 hex>" and its staged parts "upload-<32 hex>#<n>".
+        let id = "c".repeat(32);
+        std::fs::write(dir.join(format!("upload-{id}#1")), b"part one").expect("write");
+        std::fs::write(dir.join(format!("upload-{id}")), b"part two").expect("write");
         let report = validate_vault_dir(&dir);
         remove_dir(&dir);
         let sync = find_check(&report, "sync_compat");
