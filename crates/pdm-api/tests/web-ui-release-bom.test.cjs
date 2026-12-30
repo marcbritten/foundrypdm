@@ -27,7 +27,8 @@ function constArray(name){
 }
 
 const bomNames = ["esc", "fmtDate", "releaseKindOf", "revisionKindCell", "bomWarningText", "bomBoxHTML",
-  "bomToolbarHTML", "bomPartRow", "bomNameRow", "bomBranchRows", "bomFlatTable", "bomFileName"];
+  "bomToolbarHTML", "bomPartRow", "bomNameRow", "bomBranchRows", "bomFlatTable", "bomFileName",
+  "bomTypeText", "bomNotCountedHTML"];
 
 const release = {
   revision_id: "rev-1",
@@ -90,7 +91,7 @@ test("bomBoxHTML shows the heading, the counts, the warnings and the recorded ti
 test("bomBoxHTML shows the parts table with its links, release and notes", () => {
   const c = loadFunctions(bomNames, {});
   const html = c.bomBoxHTML(bomPage);
-  assert.match(html, /<th>Part number<\/th><th>Description<\/th><th>Version<\/th><th>Quantity<\/th><th>Release<\/th><th>Note<\/th>/);
+  assert.match(html, /<th>Part number<\/th><th>Description<\/th><th>Version<\/th><th>Quantity<\/th><th>BOM type<\/th><th>Release<\/th><th>Note<\/th>/);
   assert.match(html, /<a href='#\/items\/item-a'><span class='mono'>CH-1<\/span><\/a>/);
   assert.match(html, /<td>Panel<\/td><td>v2<\/td><td>2<\/td>/);
   assert.match(html, /<td>A Production<\/td>|A Production<\/td>/, "the release shows its label and kind");
@@ -211,7 +212,7 @@ test("bomBranchRows indents the lower rows and gives a name row no Open button",
   assert.match(rows, /<tr data-bom-depth='1'><td style='padding-left:28px'><a href='#\/items\/item-a'>/);
   assert.match(rows, /<tr data-bom-depth='1'><td style='padding-left:28px'><span class='mono'>far\.sc<\/span>/);
   assert.doesNotMatch(rows.split("far.sc")[1], /data-bom-open/);
-  assert.match(c.bomBranchRows([], 2), /<tr data-bom-depth='2'><td colspan='7' class='dim'>No parts\.<\/td><\/tr>/);
+  assert.match(c.bomBranchRows([], 2), /<tr data-bom-depth='2'><td colspan='8' class='dim'>No parts\.<\/td><\/tr>/);
 });
 
 test("bomBoxHTML flat view shows one table with quantity and level, and the other button", () => {
@@ -226,9 +227,9 @@ test("bomBoxHTML flat view shows one table with quantity and level, and the othe
     warnings: [],
   };
   const html = c.bomBoxHTML(flat, "flat");
-  assert.match(html, /<th>Part number<\/th><th>Description<\/th><th>Version<\/th><th>Quantity<\/th><th>Release<\/th><th>Level<\/th>/);
+  assert.match(html, /<th>Part number<\/th><th>Description<\/th><th>Version<\/th><th>Quantity<\/th><th>BOM type<\/th><th>Release<\/th><th>Level<\/th>/);
   assert.match(html, /<td>7<\/td><td>.*<\/td><td>1<\/td><\/tr>/, "the flat quantity and the level of a part show");
-  assert.match(html, /<td><\/td><td><\/td><td>2<\/td><td><\/td><td>2<\/td><\/tr>/, "the quantity and the level of a name show");
+  assert.match(html, /<td><\/td><td><\/td><td>2<\/td><td>Normal<\/td><td><\/td><td>2<\/td><\/tr>/, "the quantity and the level of a name show");
   assert.match(html, /<span class='mono'>far\.sc<\/span>/, "a name row shows its name");
   assert.match(html, /data-bom-view='level'>Show levels</);
   assert.match(html, /data-bom-csv='1'>Download CSV</);
@@ -280,7 +281,7 @@ test("the BOM page reads the newest production release of the main assembly, or 
   const calls = [];
   const state = { reply: null };
   const ctx = loadFunctions(["esc", "viewBom", "showRevisionBom", "renderReleaseBom", "bomBoxHTML", "bomToolbarHTML", "bomPartRow",
-    "bomNameRow", "bomBranchRows", "bomFlatTable", "bomFileName", "bomWarningText", "revisionKindCell", "releaseKindOf", "fmtDate"], {
+    "bomNameRow", "bomBranchRows", "bomFlatTable", "bomFileName", "bomWarningText", "bomTypeText", "bomNotCountedHTML", "revisionKindCell", "releaseKindOf", "fmtDate"], {
     PROJECTS: [{ id: "p1", name: "Shop" }, { id: "p2", name: "Empty" }],
     PMAP: { p1: { id: "p1", name: "Shop", main_assembly_id: "asm-1" }, p2: { id: "p2", name: "Empty", main_assembly_id: null } },
     ROUTE: { name: "bom", pid: "p1" },
@@ -378,7 +379,7 @@ test("the project settings link to the BOM page of the project when it has a mai
 test("the Open button shows the lines below and the flat view shows its own message on a 400", async () => {
   const calls = [];
   const ctx = loadFunctions(["esc", "renderReleaseBom", "bomBoxHTML", "bomToolbarHTML", "bomPartRow", "bomNameRow",
-    "bomBranchRows", "bomFlatTable", "bomFileName", "bomWarningText", "revisionKindCell", "releaseKindOf", "fmtDate"], {
+    "bomBranchRows", "bomFlatTable", "bomFileName", "bomWarningText", "bomTypeText", "bomNotCountedHTML", "revisionKindCell", "releaseKindOf", "fmtDate"], {
     api: async (method, path) => {
       calls.push(path);
       if (path.includes("view=flat")) {
@@ -403,7 +404,7 @@ test("the Open button shows the lines below and the flat view shows its own mess
 });
 
 // The BOM compare of two releases (issue #220, release BOM compare).
-const compareNames = ["esc", "releaseKindOf", "revisionKindCell", "bomCompareHTML"];
+const compareNames = ["esc", "releaseKindOf", "revisionKindCell", "bomTypesHTML", "bomCompareHTML"];
 
 const side = (over) => ({ kind: "model", quantity: 1, versions: [1], release_label: null, release_kind: null, ...over });
 
@@ -525,4 +526,131 @@ test("the portal puts the compare controls under the revisions table and wires t
   const compare = app.slice(app.indexOf("async function compareReleaseBoms("), app.indexOf("function bomCompareHTML("));
   assert.match(compare, /\/revisions\/compare\?a=/);
   assert.match(compare, /id = "revbom"/);
+});
+
+// The BOM types of SolidCraft in the release BOM (BOM types, portal part).
+test("the BOM type column shows the type of each line, and Normal when a line has no type", () => {
+  const c = loadFunctions(bomNames, {});
+  const html = c.bomBoxHTML({ ...bomPage, lines: [
+    { ...bomPage.lines[0], bom_type: "phantom" },
+    { ...bomPage.lines[1], bom_type: "purchased" },
+    { ...bomPage.lines[2], bom_type: "inseparable" },
+  ], total: 3, warnings: [] });
+  assert.match(html, /<th>Quantity<\/th><th>BOM type<\/th><th>Release<\/th>/);
+  assert.match(html, /<td>2<\/td><td>Phantom<\/td>/);
+  assert.match(html, /<td>1<\/td><td>Purchased<\/td>/);
+  assert.match(html, /<td>1<\/td><td>Inseparable<\/td>/);
+  const old = c.bomBoxHTML({ ...bomPage, warnings: [] });
+  assert.match(old, /<td>2<\/td><td>Normal<\/td>/, "a line with no type is Normal");
+  assert.match(old, /<td>1<\/td><td>Normal<\/td>/);
+});
+
+test("the BOM type column is escaped, and an unknown word shows as it is", () => {
+  const c = loadFunctions(bomNames, {});
+  const html = c.bomBoxHTML({ ...bomPage, lines: [{ ...bomPage.lines[0], bom_type: "<b>odd</b>" }], total: 1, warnings: [] });
+  assert.doesNotMatch(html, /<b>odd<\/b>/);
+  assert.match(html, /<td>2<\/td><td>&lt;b&gt;odd&lt;\/b&gt;<\/td>/);
+  assert.equal(c.bomTypeText({ bom_type: "reference" }), "Reference");
+  assert.equal(c.bomTypeText({}), "Normal");
+  assert.equal(c.bomTypeText({ bom_type: "constructor" }), "constructor", "an unknown word is not read from the object prototype");
+});
+
+test("the lower levels and the flat list show the BOM type too", () => {
+  const c = loadFunctions(bomNames, {});
+  const rows = c.bomBranchRows([{ ...bomPage.lines[0], bom_type: "phantom" }], 1);
+  assert.match(rows, /<td>2<\/td><td>Phantom<\/td>/);
+  const flat = c.bomFlatTable([{ ...bomPage.lines[0], occurrences: 3, quantity: 7, level: 1, bom_type: "purchased" },
+    { ...bomPage.lines[2], occurrences: 1, quantity: 2, level: 2 }]);
+  assert.match(flat, /<th>Quantity<\/th><th>BOM type<\/th><th>Release<\/th><th>Level<\/th>/);
+  assert.match(flat, /<td>7<\/td><td>Purchased<\/td>/);
+  assert.match(flat, /<td>2<\/td><td>Normal<\/td>/, "a name line with no type is Normal");
+  assert.match(c.bomFlatTable([]), /<td colspan='7' class='dim'>No parts\.<\/td>/, "the flat empty row spans seven columns");
+});
+
+test("the BOM box lists the lines that are not counted, with a note for each type", () => {
+  const c = loadFunctions(bomNames, {});
+  const html = c.bomBoxHTML({
+    ...bomPage,
+    counts: { ...bomPage.counts, not_counted: 2 },
+    not_counted: [
+      { child_item_id: "item-ph", child_version_id: "ver-ph", version: 1, name: null, kind: "model", occurrences: 2,
+        part_number: "PH-<1>", description: "", bom_type: "phantom", release_label: null, release_kind: null },
+      { child_item_id: null, child_version_id: null, version: null, name: "ref<b>.sc", kind: "model", occurrences: 1,
+        part_number: "", description: "", bom_type: "reference", release_label: null, release_kind: null },
+    ],
+    warnings: [],
+  });
+  assert.match(html, /<div style='font-weight:600;margin:12px 0 4px'>Not counted<\/div>/);
+  assert.match(html, /<th>Part number<\/th><th>BOM type<\/th><th>Uses<\/th><th>Note<\/th>/);
+  assert.match(html, /<a href='#\/items\/item-ph'><span class='mono'>PH-&lt;1&gt;<\/span><\/a><\/td><td>Phantom<\/td><td>2<\/td><td class='muted'>Its parts count in this BOM<\/td>/);
+  assert.match(html, /<span class='mono'>ref&lt;b&gt;\.sc<\/span><\/td><td>Reference<\/td><td>1<\/td><td class='muted'>For reference only<\/td>/);
+  assert.doesNotMatch(html, /ref<b>/, "a name is escaped");
+  assert.match(html, /2 parts, 1 drawing, 1 not in the PDM, 3 warnings, 2 not counted\./);
+  assert.ok(html.indexOf("Not counted") > html.indexOf("Not in the PDM"), "the section is below the parts");
+});
+
+test("the BOM box has no Not counted section and no count when nothing is left out", () => {
+  const c = loadFunctions(bomNames, {});
+  const none = c.bomBoxHTML({ ...bomPage, counts: { ...bomPage.counts, not_counted: 0 }, not_counted: [], warnings: [] });
+  assert.doesNotMatch(none, /Not counted/);
+  assert.doesNotMatch(none, /not counted/);
+  assert.match(none, /3 warnings\./, "the count line ends as before");
+  const old = c.bomBoxHTML({ ...bomPage, warnings: [] });
+  assert.doesNotMatch(old, /Not counted|not counted/, "an answer from an older server shows no section");
+  assert.match(old, /2 parts, 1 drawing, 1 not in the PDM, 3 warnings\./);
+});
+
+test("the Not in the PDM table has a BOM type column after Uses", () => {
+  const c = loadFunctions(bomNames, {});
+  const html = c.bomBoxHTML({ ...bomPage, lines: [{ ...bomPage.lines[2], bom_type: "normal" },
+    { ...bomPage.lines[2], name: "bolt.sc", bom_type: "purchased" }], total: 2, warnings: [] });
+  assert.match(html, /<th>Name<\/th><th>Kind<\/th><th>Uses<\/th><th>BOM type<\/th>/);
+  assert.match(html, /<td class='mono'>far\.sc<\/td><td>model<\/td><td>1<\/td><td>Normal<\/td>/);
+  assert.match(html, /<td class='mono'>bolt\.sc<\/td><td>model<\/td><td>1<\/td><td>Purchased<\/td>/, "the column reads the type of the line");
+});
+
+test("a warning of a phantom with unknown bodies has its own text, in the BOM box and in the release dialog", async () => {
+  const c = loadFunctions(bomNames, {});
+  const w = { code: "phantom_bodies_unknown", child_item_id: "item-p", part_number: "PH-1", version: 1, name: null };
+  assert.equal(c.bomWarningText(w), "PH-1 is a phantom, and the PDM cannot tell if it has bodies of its own");
+  const html = c.bomBoxHTML({ ...bomPage, warnings: [w], total: 0, lines: [] });
+  assert.match(html, /<li>PH-1 is a phantom, and the PDM cannot tell if it has bodies of its own<\/li>/);
+
+  const h = dialogHarness({ ...bomPage, warnings: [w] });
+  await h.ctx.releaseItem();
+  const note = h.modals[0].extra;
+  assert.match(note, /PH-1 is a phantom, and the PDM cannot tell if it has bodies of its own/);
+  assert.doesNotMatch(note, /refuses a production release/, "this warning does not turn on the strict note");
+});
+
+test("bomCompareHTML shows the BOM types of a side with a type other than normal, bold when the type changed", () => {
+  const c = loadFunctions(compareNames, {});
+  const base = comparePage.entries[0];
+  const changed = c.bomCompareHTML({ ...comparePage, entries: [{ ...base, changes: ["bom_type"],
+    a: side({ bom_types: { normal: 3 } }), b: side({ bom_types: { normal: 3, purchased: 1 } }) }] });
+  assert.match(changed, /<b>BOM type: 3 normal, 1 purchased<\/b>/);
+  assert.equal((changed.match(/BOM type:/g) || []).length, 1, "a side with only normal uses shows no line");
+  assert.match(changed, /<td>BOM type<\/td>/, "the Change column uses plain words");
+  assert.doesNotMatch(changed, /bom_type/);
+
+  const same = c.bomCompareHTML({ ...comparePage, entries: [{ ...base, changes: ["quantity"],
+    a: side({ bom_types: { normal: 3, purchased: 1 } }), b: side({ bom_types: { normal: 3, purchased: 1 } }) }] });
+  assert.match(same, /BOM type: 3 normal, 1 purchased/);
+  assert.doesNotMatch(same, /<b>BOM type/, "the line is not bold when the type did not change");
+
+  const old = c.bomCompareHTML(comparePage);
+  assert.doesNotMatch(old, /BOM type:/, "an answer from an older server shows no BOM type line");
+});
+
+test("bomTypesHTML gives no line for normal only, and lists the types in a fixed order", () => {
+  const c = loadFunctions(compareNames, {});
+  assert.equal(c.bomTypesHTML({ normal: 2, purchased: 0 }), "");
+  assert.equal(c.bomTypesHTML(undefined), "");
+  assert.equal(c.bomTypesHTML({ normal: 1, reference: 2, phantom: 0 }), "BOM type: 1 normal, 2 reference");
+  assert.equal(c.bomTypesHTML({ normal: 3, kit: 1 }), "BOM type: 3 normal, 1 kit", "an unknown word follows the known ones");
+  assert.equal(c.bomTypesHTML({ normal: 3, "<b>x": 2, purchased: 1 }), "BOM type: 3 normal, 1 purchased, 2 &lt;b&gt;x");
+  const odd = c.bomCompareHTML({ ...comparePage, entries: [{ ...comparePage.entries[0], changes: ["bom_type"],
+    a: side({ bom_types: { normal: 3 } }), b: side({ bom_types: { normal: 3, "<i>k": 1 } }) }] });
+  assert.match(odd, /<b>BOM type: 3 normal, 1 &lt;i&gt;k<\/b>/, "an unknown word in a compare is escaped and shown");
+  assert.doesNotMatch(odd, /<i>k/);
 });
