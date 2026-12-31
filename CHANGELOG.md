@@ -9,6 +9,12 @@ Foundry PDM server. Dates are UTC.
   distance between the outlines of two parts. A small part in the middle of a large one is far from
   its outline, so the check accepted such a layout from the solver. The check now refuses it, as it
   refuses parts that are too close. Nest in cut-outs still puts parts in cut-outs.
+- **A nest no longer takes an extra sheet because of one bad layout from the solver.** The solver
+  sometimes returns a layout in which parts are too close or overlap, and the server refuses it. The
+  server then solved the same parts once more and moved a part to the next sheet. It now solves them
+  up to two more times, with another seed and with the solver's early stop. `PDM_NEST_EXTRA_TRIES`
+  sets the number of extra tries (0 to 10). The log names each refused layout and its reason, and the
+  nest's `manifest.json` gives `solver_tries` for each sheet.
 - **The first-run setup page closes when the setup is done.** After **Finish setup**, the portal opened below the setup form, so the form stayed on the screen with its button off until a reload. The page now hides the form when it opens the portal.
 - **A hard delete keeps the release PDFs of other items.** `DELETE /items/{id}` and `DELETE /projects/{id}`
   answer 409 with reason `release_pdf_in_use` when another item's release has a PDF made from a drawing

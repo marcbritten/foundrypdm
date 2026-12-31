@@ -330,12 +330,20 @@ by splitting demand into per-sheet batches under one wall-clock budget; a run
 that cannot place all demand reports the unplaced copies rather than silently
 dropping them.
 
+The solver sometimes returns a layout in which parts are too close or overlap.
+The validation refuses it. The same parts are then solved again, with another
+seed and with the solver's early stop (`-x`). After the last try the server goes
+on with fewer parts on the sheet. The extra tries of a sheet size have time of
+their own: no new one starts after a quarter of `time_budget_sec`. The log names
+each refused layout, and the manifest gives `solver_tries` for each sheet.
+
 ## Configuration
 
 | Env var | Default | Meaning |
 | --- | --- | --- |
 | `PDM_SPARROW_CLI` | `/usr/local/bin/sparrow` | Path to the pinned `sparrow` binary. If absent, `laser.nest` jobs fail explicitly (no fake layouts). |
 | `PDM_ROUTER_LAYERS` | off | `1` (or `true`): router layers, see below. |
+| `PDM_NEST_EXTRA_TRIES` | `2` | How many more times the same parts are solved when a layout is refused because parts are too close or overlap. At most 10. `0` turns the extra tries off. |
 
 Per-run limits come from the nest record: `time_budget_sec` (whole batch),
 `attempt_limit_sec` (one solver attempt), `max_sheets`, `chord_tol_mm`,

@@ -217,6 +217,18 @@ pub enum SheetError {
     StripTooWide(f64),
 }
 
+impl SheetError {
+    /// True when parts are too close, overlap, or lie inside each other. The solver should not
+    /// return such a layout, and another solve of the same parts can give a good one. A layout
+    /// out of bounds or too wide is different: the parts do not fit the sheet.
+    pub fn is_bad_layout(&self) -> bool {
+        matches!(
+            self,
+            SheetError::TooClose { .. } | SheetError::PartInside { .. }
+        )
+    }
+}
+
 /// The cut-out a placement was nested into: which placement hosts it and which
 /// hole of the host part's geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1330,5 +1342,22 @@ mod tests {
             .iter()
             .any(|p| matches!(p, dxf::Primitive::Text { layer, content, .. } if layer == "LABELS" && content == "BRK"));
         assert!(has_label, "expected a LABELS text primitive");
+    }
+
+    #[test]
+    fn only_a_layout_that_breaks_its_rules_is_bad() {
+        let too_close = SheetError::TooClose {
+            a: 0,
+            b: 1,
+            distance: 0.0,
+            required: 5.0,
+        };
+        assert!(too_close.is_bad_layout());
+        assert!(SheetError::PartInside { inner: 0, outer: 1 }.is_bad_layout());
+        assert!(!SheetError::OutOfBounds { part: 0, copy: 0 }.is_bad_layout());
+        assert!(!SheetError::StripTooWide(120.0).is_bad_layout());
+        assert!(!SheetError::QuantityMismatch(0, 1, 2).is_bad_layout());
+        assert!(!SheetError::UnknownItem(7).is_bad_layout());
+        assert!(!SheetError::Mapping("bad".into()).is_bad_layout());
     }
 }
