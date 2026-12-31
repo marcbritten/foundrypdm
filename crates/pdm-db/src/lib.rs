@@ -16550,9 +16550,10 @@ pub async fn list_laser_nest_parts(
 }
 
 /// The texts SolidCraft wrote when it rebuilt the design of each flat pattern, keyed by
-/// (item, source version, DXF sha). A key matches only the newest flat-pattern output with the
-/// same item, source version and sha, so a later flat pattern of the same bytes is read on its
-/// own. Only keys whose output has SolidCraft's texts are in the map.
+/// (item, source version, DXF sha). A key matches only the newest generated flat-pattern output
+/// with the same item, source version and sha, so a later flat pattern of the same bytes is read
+/// on its own. A hand-attached DXF has no texts of SolidCraft, so it is not read. Only keys whose
+/// output has SolidCraft's texts are in the map.
 pub async fn flat_pattern_rebuilt_texts(
     pool: &PgPool,
     org_id: Uuid,
@@ -16572,8 +16573,8 @@ pub async fn flat_pattern_rebuilt_texts(
          FROM unnest($2::uuid[], $3::uuid[], $4::text[]) AS k(item_id, version_id, sha)
          CROSS JOIN LATERAL (
              SELECT inputs FROM item_outputs o
-             WHERE o.org_id = $1 AND o.kind = 'flat_pattern_dxf' AND o.item_id = k.item_id
-               AND o.source_version_id = k.version_id AND o.sha256 = k.sha
+             WHERE o.org_id = $1 AND o.kind = 'flat_pattern_dxf' AND o.origin = 'generated'
+               AND o.item_id = k.item_id AND o.source_version_id = k.version_id AND o.sha256 = k.sha
              ORDER BY o.created_at DESC, o.id DESC LIMIT 1) o",
     )
     .bind(org_id)
@@ -16598,8 +16599,8 @@ pub async fn flat_pattern_rebuilt_texts(
 }
 
 /// The nest parts whose flat pattern SolidCraft rebuilt with another body shape, by nest id.
-/// A part counts only when the newest flat-pattern output of its item, source version and DXF
-/// sha has a changed body. One entry per (item, version) in a nest, in part order.
+/// A part counts only when the newest generated flat-pattern output of its item, source version
+/// and DXF sha has a changed body. One entry per (item, version) in a nest, in part order.
 pub async fn laser_nest_rebuilt_parts(
     pool: &PgPool,
     org_id: Uuid,
@@ -16616,8 +16617,9 @@ pub async fn laser_nest_rebuilt_parts(
          FROM laser_nest_parts p
          CROSS JOIN LATERAL (
              SELECT inputs FROM item_outputs o
-             WHERE o.org_id = p.org_id AND o.kind = 'flat_pattern_dxf' AND o.item_id = p.item_id
-               AND o.source_version_id = p.file_version_id AND o.sha256 = p.dxf_sha
+             WHERE o.org_id = p.org_id AND o.kind = 'flat_pattern_dxf' AND o.origin = 'generated'
+               AND o.item_id = p.item_id AND o.source_version_id = p.file_version_id
+               AND o.sha256 = p.dxf_sha
              ORDER BY o.created_at DESC, o.id DESC LIMIT 1) o
          WHERE p.org_id = $1 AND p.nest_id = ANY($2)
            AND jsonb_typeof(o.inputs->'rebuilt_bodies') = 'array'

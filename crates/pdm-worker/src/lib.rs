@@ -1195,12 +1195,14 @@ fn export_run(
     run
 }
 
-/// True when an older solidcraft-cli refused one of the report options.
+/// True when an older solidcraft-cli refused one of the report options. solidcraft-cli 0.77.0
+/// says `error: run doesn't take --<option> (...)`. The words of an older CLI are not known, so a
+/// failed run whose error names one of the three options counts too.
 fn refuses_report_options(stderr: &[u8]) -> bool {
     let text = String::from_utf8_lossy(stderr);
-    ["doesn't take --results", "doesn't take --timings", "doesn't take --json-out"]
+    ["--results", "--timings", "--json-out"]
         .iter()
-        .any(|refusal| text.contains(refusal))
+        .any(|option| text.contains(option))
 }
 
 /// The rebuilt texts of one export run. A report that cannot be read counts as
@@ -1218,6 +1220,13 @@ fn rebuilt_of_report(
         )
     };
     match report {
+        Ok(value)
+            if value
+                .get(pdm_solidcraft_rebuilt::REBUILT_KEY)
+                .is_some_and(|list| !list.is_array()) =>
+        {
+            unread("its rebuilt_differently value is not a list")
+        }
         Ok(value) if value.is_object() => {
             pdm_solidcraft_rebuilt::Rebuilt::sort(pdm_solidcraft_rebuilt::listed(&value), sketches)
         }
@@ -1226,11 +1235,12 @@ fn rebuilt_of_report(
     }
 }
 
-/// The sketch names of a `.sc` design: the features of its `document.json`.
-/// Empty when the bytes are not a ZIP archive or have no `document.json`.
+/// The sketch names of a `.sc` design: the features of its `document.json`. A design that is
+/// not a ZIP archive is read as the JSON of `document.json` itself, as the agent reads it. Empty
+/// when neither reads.
 fn design_sketch_names(design: &[u8]) -> std::collections::BTreeSet<String> {
     let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(design)) else {
-        return std::collections::BTreeSet::new();
+        return pdm_solidcraft_rebuilt::sketch_names(design);
     };
     let Ok(mut entry) = archive.by_name("document.json") else {
         return std::collections::BTreeSet::new();
@@ -5116,6 +5126,18 @@ exit 0
         assert!(array.lines[0].contains("not a JSON object"), "{:?}", array.lines);
         assert!(array.changes_bodies(), "the unread line counts as a body line");
 
+        let not_a_list = rebuilt_of_report(
+            Ok(serde_json::json!({ "rebuilt_differently": "Panel moved" })),
+            &sketches,
+        );
+        assert_eq!(not_a_list.lines.len(), 1, "a key that is not a list gives one line");
+        assert!(not_a_list.lines[0].contains("not a list"), "{:?}", not_a_list.lines);
+        assert!(not_a_list.changes_bodies(), "it counts as a body line");
+
+        assert!(refuses_report_options(b"error: run doesn't take --timings (it takes --in)"));
+        assert!(refuses_report_options(b"error: unexpected argument '--json-out' found"));
+        assert!(!refuses_report_options(b"error: there is no sheet metal body"));
+
         let missing = rebuilt_of_report(Err("no file".to_string()), &sketches);
         assert_eq!(missing.lines.len(), 1);
         assert!(missing.lines[0].contains("(no file)"), "{:?}", missing.lines);
@@ -5135,6 +5157,11 @@ exit 0
             ["Loose".to_string()].into_iter().collect();
         assert_eq!(design_sketch_names(&design), expected);
         assert!(design_sketch_names(b"not a zip").is_empty(), "bytes that are not a ZIP");
+        assert_eq!(
+            design_sketch_names(doc.to_string().as_bytes()),
+            expected,
+            "a design that is plain JSON"
+        );
     }
 
     /// The test pool with the schema, or `None` when PDM_TEST_DATABASE_URL is unset or unreachable.

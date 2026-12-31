@@ -326,7 +326,8 @@ One `rebuilt_parts` entry has this shape:
 ```
 
 The PDM matches the texts to a part with three values: the item, the source version and the DXF
-sha. It reads the newest flat-pattern output that matches all three. After the user saves the
+sha. It reads the newest generated flat-pattern output that matches all three. A hand-attached
+DXF has no texts, so it does not hide them. After the user saves the
 design in the current version of SolidCraft, checks it in and makes the flat pattern again, the
 new version has no warning, also when its DXF has the same bytes. A nest that pinned the old
 version keeps its warning. A text about a sketch only is not in `rebuilt_bodies`, so it does not
