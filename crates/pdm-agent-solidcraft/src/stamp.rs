@@ -9,8 +9,13 @@
 //!   cmd/metadata.rs:23-129; component_link.rs:875-904].
 //! - **Reading** is done here, from the bytes: the ZIP's central directory, then `document.json`
 //!   inflated (at most [`MAX_DOCUMENT`] bytes) and parsed. No SolidCraft needed.
-//! - **Writing** runs `solidcraft-cli run <script> --in <file> --save <file> --quiet
-//!   --allow-errors` with `document.metadata.set` [run: 0.48.1, 2026-11-24]:
+//! - **Writing** runs `solidcraft-cli run` with `document.metadata.set` [run: 0.48.1, 2026-11-24]:
+//!   - first a check run, with an empty script and no save, which reads what SolidCraft rebuilt
+//!     differently ([`crate::rebuilt`]). The check also reads SolidCraft's stderr lines when the report
+//!     has no list (a design with no saved model). A save keeps the rebuilt bodies (measured with
+//!     0.77.0), so a design that SolidCraft rebuilt is not written. This costs one more load of the design.
+//!   - then the write, `--save` in place, with its report. If the report lists a change, the design
+//!     goes back from the CLI's `.bak`.
 //!   - only `metadata` changes in `document.json`; features that fail stay as they were
 //!     (`--allow-errors` writes anyway; without it a design with a failing feature isn't written);
 //!   - in place, because a save under another name renames the design inside;
@@ -20,6 +25,7 @@
 //!     (lock file), never here;
 //!   - within [`WRITE_LIMIT`], the design being re-evaluated.
 
+use crate::rebuilt::{self, Rebuilt};
 use pdm_agent_core::stamp::{DesignStamp, StampRead};
 use serde_json::Value;
 use std::io::Read;
@@ -172,8 +178,18 @@ pub fn read_stamp(bytes: &[u8], key: &str) -> StampRead {
     }
 }
 
+/// The last three lines of `text`, joined with " | ".
+fn tail3(text: &str) -> String {
+    text.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ")
+}
+
 /// Run `cmd` for at most `limit`, its output kept apart; `(exit code, end of stderr, timed out)`.
-pub(crate) fn run_limited(mut cmd: Command, limit: Duration) -> std::io::Result<(Option<i32>, String, bool)> {
+pub(crate) fn run_limited(cmd: Command, limit: Duration) -> std::io::Result<(Option<i32>, String, bool)> {
+    run_limited_text(cmd, limit).map(|(code, text, timed_out)| (code, tail3(&text), timed_out))
+}
+
+/// Run `cmd` for at most `limit`, its output kept apart; `(exit code, whole stderr, timed out)`.
+pub(crate) fn run_limited_text(mut cmd: Command, limit: Duration) -> std::io::Result<(Option<i32>, String, bool)> {
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -204,8 +220,7 @@ pub(crate) fn run_limited(mut cmd: Command, limit: Duration) -> std::io::Result<
         std::thread::sleep(Duration::from_millis(50));
     };
     let text = reader.join().unwrap_or_default();
-    let tail: String = text.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
-    Ok((code, tail, timed_out))
+    Ok((code, text, timed_out))
 }
 
 impl DesignStamp for SolidCraftStamp {
@@ -218,18 +233,76 @@ impl DesignStamp for SolidCraftStamp {
     }
 
     fn write(&self, file: &Path, key: &str, id: &str) -> Result<(), String> {
-        run_metadata_set(&self.cli, file, serde_json::json!({"key": key, "value": {"design": id}}))
+        run_metadata_set(&self.cli, file, serde_json::json!({"key": key, "value": {"design": id}}), "its design id")
     }
 }
 
+/// The outcome of a `solidcraft-cli` run: an error text for a spawn failure, a time out, or an exit
+/// code other than 0.
+fn cli_outcome(cli: &Path, ran: std::io::Result<(Option<i32>, String, bool)>) -> Result<(), String> {
+    match ran {
+        Err(e) => Err(format!("couldn't run {}: {e}", cli.display())),
+        Ok((_, _, true)) => Err(format!("{} was stopped after {} s", cli.display(), WRITE_LIMIT.as_secs())),
+        Ok((Some(0), _, false)) => Ok(()),
+        Ok((code, tail, false)) => Err(format!("{} failed (exit {code:?}): {tail}", cli.display())),
+    }
+}
+
+/// The texts of the `rebuilt_differently` list in the report at `report`. An error when the report
+/// does not read as JSON.
+fn listed_in(cli: &Path, report: &Path) -> Result<Vec<String>, String> {
+    let value = std::fs::read(report).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    value.map(|v| rebuilt::listed(&v)).ok_or_else(|| format!("{} wrote no report of the design", cli.display()))
+}
+
+/// The error for a design that SolidCraft rebuilt differently. `file` must hold the design as it was.
+fn stopped(file: &Path, list: Vec<String>, what: &str) -> String {
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.display().to_string());
+    let sketches = rebuilt::sketch_names(&std::fs::read(file).unwrap_or_default());
+    Rebuilt::sort(list, &sketches).note(&name, &format!("So the agent did not write {what} into it, and left the design as it was."))
+}
+
 /// Run `solidcraft-cli run` with one `document.metadata.set` call whose params are `params`, on
-/// `file` in place, as the module documentation says: the `.bak` rule, the time limit, and the
-/// error texts.
-pub(crate) fn run_metadata_set(cli: &Path, file: &Path, params: Value) -> Result<(), String> {
+/// `file` in place, as the module documentation says: a check run first, the `.bak` rule, the time
+/// limit, and the error texts. `what` names what is written, for the note.
+///
+/// The check run saves nothing. Its report names what SolidCraft rebuilt differently, and when the
+/// report has no list, its stderr lines do (a design with no saved model). If it names anything,
+/// nothing is written. The write's own report is checked too, and a design that it
+/// changed goes back from the CLI's `.bak`.
+pub(crate) fn run_metadata_set(cli: &Path, file: &Path, params: Value, what: &str) -> Result<(), String> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let script = std::env::temp_dir().join(format!("pdm-agent-metadata-{}-{nanos}.json", std::process::id()));
-    let body = serde_json::json!({"commands": [{"command": "document.metadata.set", "params": params}]});
-    std::fs::write(&script, body.to_string()).map_err(|e| format!("{}: {e}", script.display()))?;
+    let work = std::env::temp_dir().join(format!("pdm-agent-metadata-{}-{nanos}", std::process::id()));
+    std::fs::create_dir(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    let result = set_in(&work, cli, file, params, what, nanos);
+    let _ = std::fs::remove_dir_all(&work);
+    result
+}
+
+/// The steps of [`run_metadata_set`], with their files in `work`.
+fn set_in(work: &Path, cli: &Path, file: &Path, params: Value, what: &str, nanos: u128) -> Result<(), String> {
+    let put = |path: &Path, body: Value| std::fs::write(path, body.to_string()).map_err(|e| format!("{}: {e}", path.display()));
+    let empty = work.join("empty.json");
+    let script = work.join("set.json");
+    let check = work.join("check.json");
+    let written = work.join("write.json");
+    put(&empty, serde_json::json!({"commands": []}))?;
+    put(&script, serde_json::json!({"commands": [{"command": "document.metadata.set", "params": params}]}))?;
+
+    let mut check_cmd = Command::new(cli);
+    check_cmd.arg("run").arg(&empty).arg("--in").arg(file).arg("--results").arg("--timings").arg("--json-out").arg(&check).arg("--quiet").arg("--allow-errors");
+    let checked = run_limited_text(check_cmd, WRITE_LIMIT);
+    let stderr_text = checked.as_ref().map(|(_, text, _)| text.clone()).unwrap_or_default();
+    cli_outcome(cli, checked.map(|(code, text, timed_out)| (code, tail3(&text), timed_out)))?;
+    let mut list = listed_in(cli, &check)?;
+    if list.is_empty() {
+        // A design with no saved model has no list in the report. Its warnings are on stderr only.
+        list = rebuilt::warned(&stderr_text);
+    }
+    if !list.is_empty() {
+        return Err(stopped(file, list, what));
+    }
+
     // The CLI writes `<file>.bak` over whatever is there: a user's own goes aside first.
     let bak = PathBuf::from(format!("{}.bak", file.display()));
     let kept = if bak.exists() {
@@ -240,21 +313,31 @@ pub(crate) fn run_metadata_set(cli: &Path, file: &Path, params: Value) -> Result
         None
     };
     let mut cmd = Command::new(cli);
-    cmd.arg("run").arg(&script).arg("--in").arg(file).arg("--save").arg(file).arg("--quiet").arg("--allow-errors");
+    cmd.arg("run").arg(&script).arg("--in").arg(file).arg("--save").arg(file).arg("--results").arg("--timings").arg("--json-out").arg(&written).arg("--quiet").arg("--allow-errors");
     let ran = run_limited(cmd, WRITE_LIMIT);
-    let _ = std::fs::remove_file(&script);
-    // The CLI's backup of the unstamped design goes; the user's comes back.
+    // After a save the CLI's `.bak` holds the design as it was. The save is undone when its report
+    // is unreadable or names a change.
+    let report = match &ran {
+        Ok((Some(0), _, false)) => Some(listed_in(cli, &written)),
+        _ => None,
+    };
+    let undo = matches!(&report, Some(Err(_))) || matches!(&report, Some(Ok(list)) if !list.is_empty());
+    if undo && let Err(e) = std::fs::rename(&bak, file) {
+        // The CLI's `.bak` is then the only copy of the design as it was, so the user's own stays aside.
+        let aside = kept.map(|a| format!(" The user's own {} is at {}.", bak.display(), a.display())).unwrap_or_default();
+        return Err(format!("couldn't put {} back from {}: {e}.{aside}", file.display(), bak.display()));
+    }
+    // The CLI's backup of the unstamped design goes. The user's comes back.
     let _ = std::fs::remove_file(&bak);
     if let Some(aside) = kept
         && let Err(e) = std::fs::rename(&aside, &bak)
     {
         return Err(format!("couldn't put {} back from {}: {e}", bak.display(), aside.display()));
     }
-    match ran {
-        Err(e) => Err(format!("couldn't run {}: {e}", cli.display())),
-        Ok((_, _, true)) => Err(format!("{} was stopped after {} s", cli.display(), WRITE_LIMIT.as_secs())),
-        Ok((Some(0), _, false)) => Ok(()),
-        Ok((code, tail, false)) => Err(format!("{} failed (exit {code:?}): {tail}", cli.display())),
+    match report {
+        Some(Err(e)) => Err(e),
+        Some(Ok(list)) if !list.is_empty() => Err(stopped(file, list, what)),
+        _ => cli_outcome(cli, ran),
     }
 }
 
@@ -262,6 +345,7 @@ pub(crate) fn run_metadata_set(cli: &Path, file: &Path, params: Value) -> Result
 #[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     /// A ZIP with these entries, Deflate or stored, as SolidCraft writes them.
     pub(crate) fn zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
@@ -411,6 +495,82 @@ pub(crate) mod tests {
         before.as_object_mut().unwrap().remove("metadata");
         now.as_object_mut().unwrap().remove("metadata");
         assert_eq!(before, now, "only the metadata changed, against a plain save by the same solidcraft-cli");
+        let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(names.len(), 2, "no leftovers: {names:?}");
+    }
+
+    /// A design that the installed SolidCraft rebuilds differently (`PDM_TEST_SC_REBUILT_DESIGN`) is
+    /// not written: neither the stamp nor a property. The design stays as it was, and the user's
+    /// `.bak` is kept. Only with `PDM_LIVE_SOLIDCRAFT=1`.
+    #[test]
+    fn live_a_design_that_solidcraft_rebuilt_differently_is_left_as_it_was() {
+        if std::env::var("PDM_LIVE_SOLIDCRAFT").as_deref() != Ok("1") {
+            eprintln!("skipped: set PDM_LIVE_SOLIDCRAFT=1 to run the installed solidcraft-cli");
+            return;
+        }
+        let Some(sample) = std::env::var_os("PDM_TEST_SC_REBUILT_DESIGN").map(PathBuf::from).filter(|p| p.is_file()) else {
+            eprintln!("skipped: set PDM_TEST_SC_REBUILT_DESIGN to a design that the installed solidcraft-cli rebuilds differently");
+            return;
+        };
+        let cli = std::env::var_os("PDM_SOLIDCRAFT_CLI").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("solidcraft-cli"));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("rebuilt.sc");
+        std::fs::copy(&sample, &file).unwrap();
+        std::fs::write(dir.path().join("rebuilt.sc.bak"), b"the user's own backup").unwrap();
+        let before = std::fs::read(&file).unwrap();
+
+        let stamp = SolidCraftStamp::new(cli.clone(), vec!["sc".into()]);
+        let err = stamp.write(&file, KEY, "0123456789abcdef0123456789abcdef").unwrap_err();
+        assert!(err.contains("rebuilt"), "{err}");
+        assert!(err.contains("did not write its design id"), "{err}");
+        assert!(err.contains("SolidCraft said:"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "the design is as it was");
+        assert_eq!(std::fs::read(dir.path().join("rebuilt.sc.bak")).unwrap(), b"the user's own backup");
+        let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(names.len(), 2, "no leftovers: {names:?}");
+
+        use crate::props::SolidCraftProperties;
+        use pdm_agent_core::props::DesignProperties;
+        let props = SolidCraftProperties::new(cli, vec!["sc".into()]);
+        let values: BTreeMap<String, String> = [("material".to_string(), "Oak".to_string())].into_iter().collect();
+        let err = props.write(&file, &values, None).unwrap_err();
+        assert!(err.contains("rebuilt"), "{err}");
+        assert!(err.contains("did not write the design properties"), "{err}");
+        assert!(err.contains("SolidCraft said:"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "the design is as it was");
+        assert_eq!(std::fs::read(dir.path().join("rebuilt.sc.bak")).unwrap(), b"the user's own backup");
+        let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(names.len(), 2, "no leftovers: {names:?}");
+    }
+
+    /// A design with a sketch and no body (`PDM_TEST_SC_REBUILT_SKETCH_DESIGN`) that the installed
+    /// SolidCraft rebuilds differently. Its report has no list, so the warning on stderr alone must
+    /// stop the stamp write. The design stays as it was, and the user's `.bak` is kept. Only with
+    /// `PDM_LIVE_SOLIDCRAFT=1`.
+    #[test]
+    fn live_a_sketch_that_solidcraft_moved_in_a_design_with_no_body_is_left_as_it_was() {
+        if std::env::var("PDM_LIVE_SOLIDCRAFT").as_deref() != Ok("1") {
+            eprintln!("skipped: set PDM_LIVE_SOLIDCRAFT=1 to run the installed solidcraft-cli");
+            return;
+        }
+        let Some(sample) = std::env::var_os("PDM_TEST_SC_REBUILT_SKETCH_DESIGN").map(PathBuf::from).filter(|p| p.is_file()) else {
+            eprintln!("skipped: set PDM_TEST_SC_REBUILT_SKETCH_DESIGN to a design with a sketch and no body that the installed solidcraft-cli rebuilds differently");
+            return;
+        };
+        let cli = std::env::var_os("PDM_SOLIDCRAFT_CLI").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("solidcraft-cli"));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sketch.sc");
+        std::fs::copy(&sample, &file).unwrap();
+        std::fs::write(dir.path().join("sketch.sc.bak"), b"the user's own backup").unwrap();
+        let before = std::fs::read(&file).unwrap();
+
+        let stamp = SolidCraftStamp::new(cli, vec!["sc".into()]);
+        let err = stamp.write(&file, KEY, "0123456789abcdef0123456789abcdef").unwrap_err();
+        assert!(err.contains("rebuilt"), "{err}");
+        assert!(err.contains("did not write its design id"), "{err}");
+        assert!(err.contains("SolidCraft said:"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "the design is as it was");
+        assert_eq!(std::fs::read(dir.path().join("sketch.sc.bak")).unwrap(), b"the user's own backup");
         let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         assert_eq!(names.len(), 2, "no leftovers: {names:?}");
     }

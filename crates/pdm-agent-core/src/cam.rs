@@ -36,7 +36,7 @@ use crate::fsutil::{replace_file, set_read_only, write_atomic};
 use crate::hash::{sha256_bytes, sha256_file};
 use crate::lock::now_secs;
 use crate::paths::ProjectPath;
-use crate::place::{Expect, expect_for};
+use crate::place::{Expect, Planned, plan_for};
 use crate::registry::Registry;
 use crate::server::{CamEvent, CamFileRef, CamPieceRef, CamProgram, CamRecord, EditLine, ServerError};
 use crate::store::STATE_DIR;
@@ -282,6 +282,8 @@ pub enum CamError {
     Connector(String),
     /// The CAM program refused the design, and the STEP copy failed too: both reasons.
     StepFallback { refused: String, failed: String },
+    /// The design program rebuilt a body of the design differently and the setting refuses it: the note.
+    Rebuilt(String),
     /// The job's pinned model isn't the checked-in version it pins any more.
     ModelReplaced { model: ProjectPath, number: u32 },
     /// The job's own copy of its model (inside the CAM program's file) isn't the pinned version.
@@ -308,6 +310,7 @@ impl fmt::Display for CamError {
             CamError::Server(e) => write!(f, "{e}"),
             CamError::Connector(e) => write!(f, "{e}"),
             CamError::StepFallback { refused, failed } => write!(f, "{refused}. The agent then tried a STEP copy of the design, and that failed too: {failed}"),
+            CamError::Rebuilt(note) => write!(f, "{note}"),
             CamError::ModelReplaced { model, number } => write!(
                 f,
                 "{model} isn't the checked-in version {number} it was pinned to (replaced, edited or gone), so CAM would use the wrong geometry; re-pin it with `pdm-agent cam-refresh <piece>`"
@@ -744,6 +747,8 @@ pub struct CamPush {
     pub step_copy: Option<StepCopy>,
     /// When the agent could not measure the design's bodies: the note that the placement check did not run.
     pub place_note: Option<String>,
+    /// When the design program rebuilt the design with another shape than the bodies saved in it: the note.
+    pub rebuilt: Option<String>,
 }
 
 /// A STEP job's answer: the pinned copy, the CAM program's words, and the note.
@@ -805,6 +810,7 @@ fn connector_by_id<'r>(registry: &'r mut Registry, id: &str) -> Result<&'r mut B
 /// with the connector that exports `.sc` files and builds again with it. The job then links the STEP
 /// copy, and keeps the pinned `.sc` beside it. The build checks that the model is where the design puts
 /// it ([`crate::place`]): a refusal at "check model place" saves nothing and never starts the STEP copy.
+/// A design with a rebuilt body that the `rebuilt_bodies` setting refuses gets no job, and its pinned copy is removed.
 pub fn push_to_cam(
     ws: &Workspace,
     registry: &mut Registry,
@@ -851,10 +857,17 @@ pub fn push_to_cam(
     }
     // The placement check of the pinned copy ([`crate::place`]). The STEP try gets the same argument.
     let mut place_note = None;
-    match expect_for(registry, &model_file, piece.as_str()) {
+    let Planned { expect, rebuilt } = plan_for(registry, &model_file, piece.as_str());
+    match expect {
         Expect::Check(v) => args["expect_bounds"] = v,
         Expect::NotRun(note) => place_note = Some(note),
         Expect::Skip => {}
+        Expect::Refuse(note) => {
+            // No job is built from this version: take the pinned copy away again.
+            let _ = set_read_only(&model_file, false);
+            let _ = std::fs::remove_file(&model_file);
+            return Err(CamError::Rebuilt(note));
+        }
     }
     // The first try links the pinned copy. Only a `.sc` refused at "import model" gets a STEP copy.
     let first = connector_by_id(registry, &id)?.call(Operation::CamBuildJob, &args);
@@ -960,6 +973,9 @@ pub fn push_to_cam(
     if let Some(note) = &place_note {
         shop_warnings.push(note.clone());
     }
+    if let Some(note) = &rebuilt {
+        shop_warnings.push(note.clone());
+    }
     let record = CamRecord {
         id: CamRecord::new_id(),
         event: CamEvent::Built { template: template.as_ref().map(file_ref) },
@@ -976,7 +992,7 @@ pub fn push_to_cam(
     };
     records.queue(ws.root(), record, None)?;
     records.save(ws.root())?;
-    Ok(CamPush { job: job_file, model: linked_file, number: item.current.number, connector: id, result, step_copy: copy_info, place_note })
+    Ok(CamPush { job: job_file, model: linked_file, number: item.current.number, connector: id, result, step_copy: copy_info, place_note, rebuilt })
 }
 
 /// Router job suffixes in run order.
@@ -1350,6 +1366,8 @@ pub struct JobRefresh {
     pub step_copy: Option<String>,
     /// When the agent could not measure the design's bodies: the note that the placement check did not run.
     pub place_note: Option<String>,
+    /// When the design program rebuilt this version with another shape than the bodies saved in it: the note.
+    pub rebuilt: Option<String>,
 }
 
 /// What the CAM program answered when asked to import a job's pinned copy again.
@@ -1365,7 +1383,8 @@ enum Asked {
 /// post refuses it until it is updated. A `.sc` job whose new version the CAM program refuses at
 /// "import model" becomes a STEP job ([`relink_to_step`]). A failure stays a note on that job, so the
 /// other jobs of the piece still run. The model must be where the design puts it: a refusal at
-/// "check model place" keeps the job's old copy ([`crate::place`]).
+/// "check model place" keeps the job's old copy ([`crate::place`]). A version with a rebuilt body that the
+/// setting refuses is not imported at all, and the job keeps its old copy.
 pub fn refresh_jobs(ws: &Workspace, registry: &mut Registry, piece: &ProjectPath) -> Result<Vec<JobRefresh>, CamError> {
     let changed = refresh_pinned(ws, registry, piece)?;
     let records = CamRecords::load(ws.root())?;
@@ -1373,29 +1392,37 @@ pub fn refresh_jobs(ws: &Workspace, registry: &mut Registry, piece: &ProjectPath
     jobs.sort_by_key(|j| j.job.key());
     let mut done = Vec::new();
     // The placement check of each version, measured once.
-    let mut expects: BTreeMap<String, Expect> = BTreeMap::new();
+    let mut expects: BTreeMap<String, Planned> = BTreeMap::new();
     for j in jobs {
         let pinned = changed.iter().any(|c| c.key() == j.job.key());
         let job_file = j.job.to_local(ws.root());
         let mut place_note = None;
+        let mut rebuilt = None;
         let (reimported, note, step_copy) = if !job_file.exists() {
             (false, Some(format!("{} isn't there", j.job)), None)
         } else {
-            let expect = match expects.get(j.version_digest()) {
-                Some(e) => e.clone(),
+            let plan = match expects.get(j.version_digest()) {
+                Some(p) => p.clone(),
                 None => {
-                    let e = expect_for(registry, &j.pinned_copy().to_local(ws.root()), piece.as_str());
-                    expects.insert(j.version_digest().to_string(), e.clone());
-                    e
+                    let p = plan_for(registry, &j.pinned_copy().to_local(ws.root()), piece.as_str());
+                    expects.insert(j.version_digest().to_string(), p.clone());
+                    p
                 }
             };
-            let check = match &expect {
+            let expect = &plan.expect;
+            if let Expect::Refuse(note) = expect {
+                // The setting refuses a rebuilt body: no CAM program is asked, and the job keeps its copy.
+                done.push(JobRefresh { job: j.job.clone(), pinned, reimported: false, note: Some(note.clone()), step_copy: None, place_note: None, rebuilt: None });
+                continue;
+            }
+            rebuilt = plan.rebuilt.clone();
+            let check = match expect {
                 Expect::Check(v) => Some(v.clone()),
                 Expect::NotRun(note) => {
                     place_note = Some(note.clone());
                     None
                 }
-                Expect::Skip => None,
+                Expect::Skip | Expect::Refuse(_) => None,
             };
             let mut args = json!({
                 "job": job_file.display().to_string(),
@@ -1441,7 +1468,7 @@ pub fn refresh_jobs(ws: &Workspace, registry: &mut Registry, piece: &ProjectPath
         };
         // The note matters only when the CAM program took the new version with no check.
         let place_note = place_note.filter(|_| reimported);
-        done.push(JobRefresh { job: j.job.clone(), pinned, reimported, note, step_copy, place_note });
+        done.push(JobRefresh { job: j.job.clone(), pinned, reimported, note, step_copy, place_note, rebuilt });
     }
     Ok(done)
 }

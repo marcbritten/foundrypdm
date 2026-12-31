@@ -88,6 +88,13 @@ kind = "solidcraft"
 # extensions = ["sc", "solidcraft"]       # the default
 # program = "C:/Program Files/SolidCraft/solidcraft.exe"
 # control_dir = "..."                      # only when SOLIDCRAFT_CONTROL_DIR is used
+# From SolidCraft 0.77.0, solidcraft-cli can rebuild a saved design with another shape than the
+# bodies saved in it, and say which bodies changed. The agent never writes into such a design.
+# The split, the flat STEP copy, cam-push and cam-refresh name each changed body. With "warn" they go
+# on with the rebuilt bodies. With "refuse" they stop before a part, a STEP copy or a CAM job is made.
+# A changed sketch with no changed body never stops them. Default: "warn", so that a new SolidCraft
+# release does not stop all work.
+# rebuilt_bodies = "warn"
 
 # Built in: CamCraft job scripts and camcraft-cli with no window, and windows started with
 # --mcp-port so the agent can read them. Finds the per-user install by itself.
