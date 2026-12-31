@@ -47,6 +47,10 @@ pub struct SolverInstance {
     pub min_item_separation: f64,
     pub strip_height: f64,
     pub items: Vec<SolverItem>,
+    /// 0 for the first solve of a set of parts, 1 and up for each solve after a refused layout.
+    /// The caller of the solver uses it to choose another seed and a shorter solve. It is not
+    /// part of `to_json`.
+    pub extra_try: u32,
 }
 
 impl SolverInstance {
@@ -187,6 +191,7 @@ mod tests {
             name: "n".into(),
             min_item_separation: 5.0,
             strip_height: 100.0,
+            extra_try: 0,
             items: vec![SolverItem {
                 id: 7,
                 part_index: 0,
@@ -223,6 +228,7 @@ mod tests {
             name: "n".into(),
             min_item_separation: 0.0,
             strip_height: 100.0,
+            extra_try: 0,
             items: vec![SolverItem {
                 id: 7,
                 part_index: 0,

@@ -315,7 +315,10 @@ for x/y spacing). The solver (a strip-packing engine) is constrained to a
 fixed-height strip and minimizes its width; the PDM independently validates that
 the solved width and every nominal part lie within `[M, W-M] × [M, H-M]` and
 that directional spacing is respected (with a hard ring-distance check for parts
-nested inside each other's concavities). The least distance that check proves
+nested inside each other's concavities). It refuses a layout from the solver with
+one part inside the outer outline of another, also when that part lies in a cut-out.
+*Nest in cut-outs* seats parts in cut-outs after this validation, with its own
+check. The least distance that the spacing check proves
 between any two parts leads each sheet DXF as a comment (group 999, which DXF
 readers skip): `999` / `FoundryPDM nest: part_gap_mm=6.249 (...)`. It is the
 spacing less 0.001 mm and twice the curve tolerance (a curve may bulge up to
@@ -327,12 +330,20 @@ by splitting demand into per-sheet batches under one wall-clock budget; a run
 that cannot place all demand reports the unplaced copies rather than silently
 dropping them.
 
+The solver sometimes returns a layout in which parts are too close or overlap.
+The validation refuses it. The same parts are then solved again, with another
+seed and with the solver's early stop (`-x`). After the last try the server goes
+on with fewer parts on the sheet. The extra tries of a sheet size have time of
+their own: no new one starts after a quarter of `time_budget_sec`. The log names
+each refused layout, and the manifest gives `solver_tries` for each sheet.
+
 ## Configuration
 
 | Env var | Default | Meaning |
 | --- | --- | --- |
 | `PDM_SPARROW_CLI` | `/usr/local/bin/sparrow` | Path to the pinned `sparrow` binary. If absent, `laser.nest` jobs fail explicitly (no fake layouts). |
 | `PDM_ROUTER_LAYERS` | off | `1` (or `true`): router layers, see below. |
+| `PDM_NEST_EXTRA_TRIES` | `2` | How many more times the same parts are solved when a layout is refused because parts are too close or overlap. At most 10. `0` turns the extra tries off. |
 
 Per-run limits come from the nest record: `time_budget_sec` (whole batch),
 `attempt_limit_sec` (one solver attempt), `max_sheets`, `chord_tol_mm`,

@@ -472,6 +472,7 @@ mod tests {
                 checked_gap_mm: None,
             },
             strip_width: 100.0,
+            tries: 1,
         }
     }
 

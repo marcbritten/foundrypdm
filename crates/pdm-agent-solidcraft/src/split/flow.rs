@@ -12,10 +12,11 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use pdm_agent_core::config::RebuiltBodies;
 use pdm_agent_core::fsutil;
 use pdm_agent_core::hash;
 use pdm_agent_core::paths::ProjectPath;
-use pdm_agent_core::server::{Item, Link, LinkKind, Server, ServerError};
+use pdm_agent_core::server::{BomType, Item, Link, LinkKind, Server, ServerError};
 use pdm_agent_core::workspace::{Generated, Workspace};
 use serde_json::{Value, json};
 
@@ -26,6 +27,7 @@ use super::layers;
 use super::naming;
 use super::part_key::{self, PART_TOLERANCE_MM, PartShape};
 use super::straighten;
+use crate::rebuilt::{self, Rebuilt};
 use crate::stamp;
 
 /// One `solidcraft-cli run` of a list of commands on a design file.
@@ -34,6 +36,17 @@ pub trait SplitCli {
     /// an empty folder for this run only: the script, the results and any exported file go there.
     /// Ok: the results, one for each command. Err: why the run failed, in one line.
     fn run(&self, design: &Path, commands: &[Value], work: &Path) -> Result<Vec<Value>, String>;
+
+    /// [`SplitCli::run`], with the `rebuilt_differently` list of the run (SolidCraft 0.77.0 and later).
+    /// The default gives no list.
+    fn run_rebuilt(&self, design: &Path, commands: &[Value], work: &Path) -> Result<(Vec<Value>, Vec<String>), String> {
+        self.run(design, commands, work).map(|results| (results, Vec::new()))
+    }
+
+    /// What the split does with a design that `solidcraft-cli` rebuilt differently. The default warns.
+    fn rebuilt_bodies(&self) -> RebuiltBodies {
+        RebuiltBodies::Warn
+    }
 }
 
 /// The installed `solidcraft-cli`.
@@ -41,20 +54,33 @@ pub struct InstalledCli {
     pub program: PathBuf,
     /// The longest one run may take.
     pub limit: Duration,
+    /// What the split does with a design that the CLI rebuilt differently (the connector setting).
+    pub rebuilt_bodies: RebuiltBodies,
 }
 
 impl InstalledCli {
-    /// `program` with a limit of 600 s for each run.
+    /// `program` with a limit of 600 s for each run and the `warn` setting.
     pub fn new(program: PathBuf) -> Self {
         Self {
             program,
             limit: Duration::from_secs(600),
+            rebuilt_bodies: RebuiltBodies::Warn,
         }
+    }
+
+    /// The same CLI with the connector's `rebuilt_bodies` setting.
+    pub fn with_rebuilt_bodies(mut self, rebuilt_bodies: RebuiltBodies) -> Self {
+        self.rebuilt_bodies = rebuilt_bodies;
+        self
     }
 }
 
 impl SplitCli for InstalledCli {
     fn run(&self, design: &Path, commands: &[Value], work: &Path) -> Result<Vec<Value>, String> {
+        self.run_rebuilt(design, commands, work).map(|(results, _)| results)
+    }
+
+    fn run_rebuilt(&self, design: &Path, commands: &[Value], work: &Path) -> Result<(Vec<Value>, Vec<String>), String> {
         let script = work.join("script.json");
         std::fs::write(&script, json!({ "commands": commands }).to_string())
             .map_err(|e| format!("couldn't write {}: {e}", script.display()))?;
@@ -65,6 +91,7 @@ impl SplitCli for InstalledCli {
             .arg("--in")
             .arg(design)
             .arg("--results")
+            .arg("--timings")
             .arg("--json-out")
             .arg(&results_path)
             .arg("--quiet");
@@ -85,12 +112,18 @@ impl SplitCli for InstalledCli {
         if let Some(error) = results.get("error") {
             return Err(error_text(error));
         }
-        results
+        let rebuilt = rebuilt::listed(&results);
+        let list = results
             .get("results")
             .and_then(Value::as_array)
             .or_else(|| results.as_array())
             .cloned()
-            .ok_or_else(|| "solidcraft-cli gave no results".to_string())
+            .ok_or_else(|| "solidcraft-cli gave no results".to_string())?;
+        Ok((list, rebuilt))
+    }
+
+    fn rebuilt_bodies(&self) -> RebuiltBodies {
+        self.rebuilt_bodies
     }
 }
 
@@ -123,6 +156,12 @@ pub struct SplitReport {
     /// Project paths of part items under this design's parts folder that this split did not make.
     /// They stay in the PDM.
     pub gone: Vec<String>,
+    /// What solidcraft-cli said it rebuilt with another shape than the bodies saved in the design: its texts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rebuilt_differently: Vec<String>,
+    /// The note of what the split did with that design, and what to do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rebuilt_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -174,6 +213,8 @@ pub enum SplitError {
     Cli(String),
     /// The downloaded version does not match its SHA-256.
     BadDownload(String),
+    /// The design has a changed body and the connector setting is `refuse`. The whole note.
+    Rebuilt(String),
 }
 
 impl fmt::Display for SplitError {
@@ -184,6 +225,7 @@ impl fmt::Display for SplitError {
             SplitError::Io(e) => write!(f, "{e}"),
             SplitError::Cli(e) => write!(f, "solidcraft-cli could not list the bodies: {e}"),
             SplitError::BadDownload(p) => write!(f, "the PDM copy of {p} does not match its SHA-256. Nothing was split."),
+            SplitError::Rebuilt(note) => write!(f, "{note}"),
         }
     }
 }
@@ -227,9 +269,14 @@ struct Run<'a> {
 impl Run<'_> {
     /// Run `commands` in a new folder named `folder` under the work folder.
     fn exec(&self, folder: &str, commands: &[Value]) -> Result<Vec<Value>, String> {
+        self.exec_rebuilt(folder, commands).map(|(results, _)| results)
+    }
+
+    /// [`Run::exec`], with the list of what the CLI rebuilt differently in this run.
+    fn exec_rebuilt(&self, folder: &str, commands: &[Value]) -> Result<(Vec<Value>, Vec<String>), String> {
         let dir = self.work.join(folder);
         std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't make {}: {e}", dir.display()))?;
-        self.cli.run(self.design, commands, &dir)
+        self.cli.run_rebuilt(self.design, commands, &dir)
     }
 }
 
@@ -281,8 +328,8 @@ fn split_with_work(
     run: &Run<'_>,
     working_copy: &str,
 ) -> Result<SplitReport, SplitError> {
-    let listed = run
-        .exec(
+    let (listed, rebuilt_lines) = run
+        .exec_rebuilt(
             "list",
             &[json!({"command": "inspect.measure", "params": {"names_only": true}})],
         )
@@ -293,6 +340,26 @@ fn split_with_work(
         .and_then(Value::as_array)
         .ok_or_else(|| SplitError::Cli("it gave no body list".to_string()))?;
     let names: Vec<String> = bodies_list.iter().filter_map(body_name).collect();
+
+    let sketches = std::fs::read(run.design).map(|b| rebuilt::sketch_names(&b)).unwrap_or_default();
+    let rebuilt = Rebuilt::sort(rebuilt_lines, &sketches);
+    let name = format!("{} version {}", design.as_str(), item.current.number);
+    if rebuilt.changes_bodies() && run.cli.rebuilt_bodies() == RebuiltBodies::Refuse {
+        return Err(SplitError::Rebuilt(rebuilt.note(
+            &name,
+            "The connector setting rebuilt_bodies is \"refuse\", so the split made no parts.",
+        )));
+    }
+    let (rebuilt_differently, rebuilt_note) = if rebuilt.is_empty() {
+        (Vec::new(), None)
+    } else {
+        let did = if rebuilt.changes_bodies() {
+            "The split used the rebuilt bodies."
+        } else {
+            "No body changed, so the split went on."
+        };
+        (rebuilt.lines.clone(), Some(rebuilt.note(&name, did)))
+    };
 
     let mut bodies: Vec<Body> = Vec::new();
     for (index, name) in names.iter().enumerate() {
@@ -395,6 +462,7 @@ fn split_with_work(
             item: item.id.clone(),
             version: item.current.id.clone(),
             kind: LinkKind::Model,
+            bom_type: BomType::Normal,
         }];
         match ws.put_generated(&path, &bytes, &links) {
             Err(e) => report.reason = Some(e.to_string()),
@@ -468,6 +536,8 @@ fn split_with_work(
         bodies: body_reports,
         parts,
         gone,
+        rebuilt_differently,
+        rebuilt_note,
     })
 }
 

@@ -152,6 +152,9 @@ pub struct WorkerConfig {
     /// it should take (the heavy ones, e.g.); the local worker lists the rest,
     /// which is how a tool's work is offloaded away from the server box.
     pub kinds: Option<Vec<String>>,
+    /// How many more times a nest solves the same parts when the solver's layout is refused
+    /// (`PDM_NEST_EXTRA_TRIES`, default 2, at most 10). See `pdm_nesting::NestConfig::extra_tries`.
+    pub nest_extra_tries: u32,
 }
 
 impl WorkerConfig {
@@ -196,6 +199,7 @@ impl WorkerConfig {
                         .collect::<Vec<String>>()
                 })
                 .filter(|k| !k.is_empty()),
+            nest_extra_tries: parse("PDM_NEST_EXTRA_TRIES", 2).min(10) as u32,
         }
     }
 }
@@ -1666,6 +1670,7 @@ async fn run_laser_nest(
         max_sheets: nest.max_sheets.max(0) as u32,
         allowed_rotations: nest.allowed_rotations.0.clone(),
         nest_in_cutouts: nest.nest_in_cutouts,
+        extra_tries: cfg.nest_extra_tries,
         ..Default::default()
     };
 
@@ -1709,6 +1714,8 @@ async fn run_laser_nest(
     // kill its sparrow process mid-solve.
     let solve_cancel = cancel.flag.clone();
     let solve = tokio::task::spawn_blocking(move || {
+        // Every log line of the solve names the nest.
+        let _nest_span = tracing::info_span!("laser.nest", nest = %nest_id).entered();
         let mut remaining: Vec<u64> = solve_lines0.iter().map(|l| l.quantity.max(1)).collect();
         // (sheet, its stock width/length) — sheets may come from different
         // definitions.
@@ -1921,6 +1928,43 @@ async fn put_bytes(
     Ok((sha, size_i64))
 }
 
+/// The arguments of one sparrow run. A retry of a refused layout (`extra_try` above 0) uses the
+/// seed plus `extra_try`, and the `-x` flag, which stops the solve when nothing improves. The first
+/// try gets the arguments it always had.
+fn sparrow_args(
+    input: &std::path::Path,
+    extra_try: u32,
+    seed: Option<i64>,
+    attempt_limit: u32,
+    workers: u32,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "-i".into(),
+        input.into(),
+        "-t".into(),
+        attempt_limit.to_string().into(),
+    ];
+    let seed = match seed {
+        Some(s) if extra_try > 0 => {
+            let n = i64::from(extra_try);
+            Some(s.checked_add(n).unwrap_or(n))
+        }
+        other => other,
+    };
+    if let Some(s) = seed {
+        args.push("-s".into());
+        args.push(s.to_string().into());
+    }
+    if workers > 0 {
+        args.push("--workers".into());
+        args.push(workers.to_string().into());
+    }
+    if extra_try > 0 {
+        args.push("-x".into());
+    }
+    args
+}
+
 /// Run the pinned sparrow binary on one instance, synchronously (called inside
 /// `spawn_blocking`). Returns the parsed solution; `SolverError::Ended` when
 /// the nest was ended mid-solve (the process was killed).
@@ -1942,16 +1986,13 @@ fn run_sparrow_blocking(
     std::fs::write(&input, inst.to_json()).map_err(|e| SolverError::Malformed(e.to_string()))?;
     let mut cmd = std::process::Command::new(bin);
     apply_cpu_limit_std(&mut cmd, cpu_cores);
-    cmd.arg("-i")
-        .arg(&input)
-        .arg("-t")
-        .arg(attempt_limit.to_string());
-    if let Some(s) = seed {
-        cmd.arg("-s").arg(s.to_string());
-    }
-    if workers > 0 {
-        cmd.arg("--workers").arg(workers.to_string());
-    }
+    cmd.args(sparrow_args(
+        &input,
+        inst.extra_try,
+        seed,
+        attempt_limit,
+        workers,
+    ));
     cmd.current_dir(work.path());
     // stderr goes to a file, so a killed solve never leaves the child blocked
     // on a full pipe; stdout is unused.
@@ -2115,6 +2156,8 @@ fn nest_manifest(
             "strip_width_mm": s.strip_width,
             "utilization": s.layout.utilization,
             "placed_count": s.layout.placements.len(),
+            // Solves the accepted layout of this sheet took (more than 1 after a refused layout).
+            "solver_tries": s.tries,
             // The sheet's mounting holes (the `MOUNT` layer of the DXF), with what the placement
             // achieved; `null` when the nest placed none on this sheet.
             "mounts": mounts.as_ref().map(|m| serde_json::json!({
@@ -3524,6 +3567,38 @@ exit 4
         )
     }
 
+    /// The sparrow arguments of one try with a 60 s limit, in one line.
+    fn sparrow_line(extra_try: u32, seed: Option<i64>, workers: u32) -> String {
+        sparrow_args(std::path::Path::new("inst.json"), extra_try, seed, 60, workers)
+            .iter()
+            .map(|a| a.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn the_first_try_of_sparrow_uses_the_seed_and_the_full_limit() {
+        assert_eq!(
+            sparrow_line(0, Some(7), 4),
+            "-i inst.json -t 60 -s 7 --workers 4"
+        );
+        assert_eq!(sparrow_line(0, None, 0), "-i inst.json -t 60");
+    }
+
+    #[test]
+    fn an_extra_try_of_sparrow_uses_another_seed_and_the_early_stop() {
+        assert_eq!(
+            sparrow_line(2, Some(7), 4),
+            "-i inst.json -t 60 -s 9 --workers 4 -x"
+        );
+        assert_eq!(sparrow_line(1, None, 0), "-i inst.json -t 60 -x");
+        // The seed after the largest one is not a negative number.
+        assert_eq!(
+            sparrow_line(1, Some(i64::MAX), 0),
+            "-i inst.json -t 60 -s 1 -x"
+        );
+    }
+
     fn cfg_with_cli(cli: Option<&str>) -> WorkerConfig {
         WorkerConfig {
             poll_interval: Duration::from_millis(1),
@@ -3538,6 +3613,7 @@ exit 4
             router_layers: false,
             name: "test-worker".to_string(),
             kinds: None,
+            nest_extra_tries: 2,
         }
     }
 

@@ -75,7 +75,7 @@ impl DesignProperties for SolidCraftProperties {
         if let Some((key, id)) = stamp {
             map.insert(key.to_string(), serde_json::json!({"design": id}));
         }
-        run_metadata_set(&self.cli, file, serde_json::json!({"values": map}))
+        run_metadata_set(&self.cli, file, serde_json::json!({"values": map}), "the design properties")
     }
 }
 

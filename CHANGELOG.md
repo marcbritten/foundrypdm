@@ -5,6 +5,29 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Fixed
+- **The agent never saves a design that SolidCraft rebuilt with another shape.** From SolidCraft
+  0.77.0, `solidcraft-cli` can rebuild a saved design with another shape than the bodies saved in it.
+  It then exits 0, and only its report names the change. The agent writes its design id and the
+  design properties with a save, and that save kept the rebuilt bodies. So a check-out or an add could
+  change the part, with no message. Now a check run without a save comes first. If SolidCraft names
+  a change, the agent leaves the design as it was, does not write the value, and says what to do. A
+  check-out and a check-in go on with that note. An add with `design_stamp_key` set and
+  `checkin --other-design` stop, because they must write the design id. The split, the flat STEP
+  copy and the size check of `cam-push` and `cam-refresh` name each changed body. With a changed body,
+  the size check sends CamCraft no box, because CamCraft imports the bodies as they were saved.
+  Before, CamCraft refused such a job with a message about a component. The SolidCraft connector's
+  new setting `rebuilt_bodies` (`warn` by default, or `refuse`) says whether these steps go on or
+  stop.
+- **A nest refuses a layout with one part inside another.** The check of a solved sheet measured the
+  distance between the outlines of two parts. A small part in the middle of a large one is far from
+  its outline, so the check accepted such a layout from the solver. The check now refuses it, as it
+  refuses parts that are too close. Nest in cut-outs still puts parts in cut-outs.
+- **A nest no longer takes an extra sheet because of one bad layout from the solver.** The solver
+  sometimes returns a layout in which parts are too close or overlap, and the server refuses it. The
+  server then solved the same parts once more and moved a part to the next sheet. It now solves them
+  up to two more times, with another seed and with the solver's early stop. `PDM_NEST_EXTRA_TRIES`
+  sets the number of extra tries (0 to 10). The log names each refused layout and its reason, and the
+  nest's `manifest.json` gives `solver_tries` for each sheet.
 - **The first-run setup page closes when the setup is done.** After **Finish setup**, the portal opened below the setup form, so the form stayed on the screen with its button off until a reload. The page now hides the form when it opens the portal.
 - **A hard delete keeps the release PDFs of other items.** `DELETE /items/{id}` and `DELETE /projects/{id}`
   answer 409 with reason `release_pdf_in_use` when another item's release has a PDF made from a drawing
@@ -14,6 +37,10 @@ Foundry PDM server. Dates are UTC.
   409 with reason `project_version_in_use` when an item outside the project uses a version of an item in
   it, or has a release that pins one. Before, it answered 500 with the database error. The message names
   the outside items and the parts they use, and says to archive the project or delete those items first.
+- **Agent: a file stays read-only when the agent cannot replace it.** The agent keeps a local copy
+  read-only while it is not checked out, and it clears that mark to replace the file. When the write
+  failed, the mark stayed cleared, so the old file could be edited without a check-out. This applied to
+  designs, and to the programs and setup sheets on the shop floor. The agent now sets the mark again.
 - **The Dutchman repository can be changed again in images built from `docker/Dockerfile.dev`.**
   The dev image baked `PDM_DUTCHMAN_REPO=ocpistol-bec/dutchman` (an old fork stuck at v0.4.0)
   into its environment, and a set `PDM_DUTCHMAN_REPO` locks Settings › System › Dutchman
@@ -33,6 +60,12 @@ Foundry PDM server. Dates are UTC.
   The headers and the bytes do not change, and a file that is missing in the store still gets
   `502`. If the store fails after the first bytes, the server ends the connection before the
   last byte.
+- **The server log no longer shows the database password.** At each start the server logged the
+  address of the database with its password. It hid only the default password `pdm`. The log now
+  gives the host, the port and the name of the database. The server refuses an address that is not a
+  URL, or that has special characters in the password that are not encoded, because the password then
+  gets into other parts of the address. A log of an earlier version can hold the password, so set a
+  new one if someone else has such a log.
 
 ### Added
 - **Releases: a BOM at each release** (issue #220). Each release records the lines of its version:
@@ -54,6 +87,13 @@ Foundry PDM server. Dates are UTC.
   route: `GET /items/{id}/revisions/compare`.
   The Where used tab lists the released parents of an item, with the newer release of the item.
   `pdm-cli make-release-boms` makes the BOMs of the releases from before this change.
+- **BOM types of SolidCraft in the release BOM (capability `bom_types`).** A use in a design's bill of materials
+  has one of five types: `normal`, `phantom`, `reference`, `purchased` or `inseparable`. A check-in gives the
+  types with `bom_types`, and `own_bodies` says whether the design has bodies of its own. The release BOM
+  lists the counted rows, and `not_counted` lists the references and the phantoms with no row. The flat list,
+  the CSV (a `bom_type` column) and the compare follow the types. Old check-ins and clients that send no types
+  give the same answers as before. A new setting `release_bom_skip_purchased` (default off) lets a purchased
+  part go without a production release. Migration `0077_bom_types.sql` adds the columns.
 - **Release PDFs: a `release.drawings` message when the PDFs of a release are made.** The job that
   makes the PDFs queues the message at its end, with `ready`, `none` or `failed`. Migration 0075 adds
   the index of the waiting rows.

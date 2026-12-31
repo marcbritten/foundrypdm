@@ -3,18 +3,30 @@
 //! `eval` writes a JSON file with `bodies[]`, each with `name` and `bbox: {min, max}` in mm. It exits 1
 //! when a body cannot be measured. Then the totals are partial, so no list is used.
 
+use crate::rebuilt::{self, REBUILT_KEY};
 use crate::stamp::run_limited;
-use pdm_agent_core::place::{BodyBox, BodyBoxes};
+use pdm_agent_core::config::RebuiltBodies;
+use pdm_agent_core::place::{BodyBox, BodyBoxes, Rebuilt};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The boxes of a design's bodies, from the `solidcraft-cli` at `cli`, each run for at most `limit`.
+/// `rebuilt_bodies` is the connector's setting for a design that the CLI rebuilt differently.
 pub struct CliBodyBoxes {
     pub cli: PathBuf,
     pub limit: Duration,
+    pub rebuilt_bodies: RebuiltBodies,
 }
+
+/// What the agent does with a changed body when the setting refuses it.
+const REFUSE_DID: &str = "The connector setting rebuilt_bodies is \"refuse\", so the agent builds or refreshes no CAM job from this version.";
+/// What the agent does with a changed body when the setting only warns.
+const WARN_DID: &str = "solidcraft-cli measured the rebuilt bodies, so the agent did not check that the CAM program put the model where the design puts it. A CAM program that reads the design itself imports the bodies as they were saved, and a STEP copy has the rebuilt bodies.";
+/// What the agent says when only a sketch changed.
+const NO_BODY_DID: &str = "No body changed.";
 
 impl BodyBoxes for CliBodyBoxes {
     fn extensions(&self) -> Vec<String> {
@@ -22,8 +34,14 @@ impl BodyBoxes for CliBodyBoxes {
     }
 
     fn measure(&self, design: &Path) -> Result<Vec<BodyBox>, String> {
+        self.measure_rebuilt(design).0
+    }
+
+    /// One `eval` run gives both the boxes and the list of what the CLI rebuilt differently.
+    fn measure_rebuilt(&self, design: &Path) -> (Result<Vec<BodyBox>, String>, Option<Rebuilt>) {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let work = std::env::temp_dir().join(format!("pdm-agent-eval-{}-{nanos}", std::process::id()));
+        let mut rebuilt = None;
         let result = (|| {
             std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
             let json = work.join("eval.json");
@@ -38,11 +56,32 @@ impl BodyBoxes for CliBodyBoxes {
             }
             let text = std::fs::read_to_string(&json).map_err(|e| format!("{}: {e}", json.display()))?;
             let eval: Value = serde_json::from_str(&text).map_err(|e| format!("eval.json doesn't parse: {e}"))?;
+            // The list is kept even when the boxes do not read: a changed body still counts.
+            let sketches = std::fs::read(design).map(|b| rebuilt::sketch_names(&b)).unwrap_or_default();
+            let name = design.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| design.display().to_string());
+            rebuilt = rebuilt_of(&eval, &sketches, self.rebuilt_bodies, &name);
             boxes_from_eval(&eval)
         })();
         let _ = std::fs::remove_dir_all(&work);
-        result
+        (result, rebuilt)
     }
+}
+
+/// What `eval` said it rebuilt differently in the design named `name`, with its sketch names, as the
+/// placement check reads it. None when the report has no list, or the list is empty.
+pub fn rebuilt_of(eval: &Value, sketches: &BTreeSet<String>, rebuilt_bodies: RebuiltBodies, name: &str) -> Option<Rebuilt> {
+    eval.get(REBUILT_KEY).and_then(Value::as_array)?;
+    let sorted = rebuilt::Rebuilt::sort(rebuilt::listed(eval), sketches);
+    if sorted.is_empty() {
+        return None;
+    }
+    let bodies = sorted.changes_bodies();
+    let (refuse, did) = match (bodies, rebuilt_bodies) {
+        (false, _) => (false, NO_BODY_DID),
+        (true, RebuiltBodies::Refuse) => (true, REFUSE_DID),
+        (true, RebuiltBodies::Warn) => (false, WARN_DID),
+    };
+    Some(Rebuilt { note: sorted.note(name, did), bodies, refuse })
 }
 
 /// The last `n` characters of `text`, trimmed.
@@ -113,9 +152,44 @@ mod tests {
         assert!(boxes_from_eval(&json!({"bodies": "Base"})).unwrap_err().contains("eval gave no body list"));
     }
 
+    fn sketch_set() -> BTreeSet<String> {
+        ["Right".to_string()].into_iter().collect()
+    }
+
+    const BODY_LINE: &str = "Pin came out differently when this version of SolidCraft rebuilt the design (10 faces saved, 12 rebuilt; volume 141.372 mm³ saved): the design is used without it";
+    const SKETCH_LINE: &str = "Right: its constraints are not solved in this version of SolidCraft";
+
+    #[test]
+    fn no_list_or_an_empty_list_gives_no_rebuilt() {
+        let none = json!({"bodies": []});
+        assert!(rebuilt_of(&none, &sketch_set(), RebuiltBodies::Warn, "Plate.sc").is_none());
+        let empty = json!({"bodies": [], "rebuilt_differently": []});
+        assert!(rebuilt_of(&empty, &sketch_set(), RebuiltBodies::Refuse, "Plate.sc").is_none());
+    }
+
+    #[test]
+    fn a_changed_body_warns_or_refuses_by_the_setting() {
+        let eval = json!({"rebuilt_differently": [BODY_LINE]});
+        let warn = rebuilt_of(&eval, &sketch_set(), RebuiltBodies::Warn, "Plate.sc").unwrap();
+        assert!(warn.bodies && !warn.refuse, "{warn:?}");
+        assert!(warn.note.contains(WARN_DID) && warn.note.contains("Plate.sc"), "{}", warn.note);
+
+        let refuse = rebuilt_of(&eval, &sketch_set(), RebuiltBodies::Refuse, "Plate.sc").unwrap();
+        assert!(refuse.bodies && refuse.refuse, "{refuse:?}");
+        assert!(refuse.note.contains(REFUSE_DID), "{}", refuse.note);
+    }
+
+    #[test]
+    fn a_changed_sketch_is_no_body_change() {
+        let eval = json!({"rebuilt_differently": [SKETCH_LINE]});
+        let r = rebuilt_of(&eval, &sketch_set(), RebuiltBodies::Refuse, "Plate.sc").unwrap();
+        assert!(!r.bodies && !r.refuse, "{r:?}");
+        assert!(r.note.contains("No body changed."), "{}", r.note);
+    }
+
     #[test]
     fn a_cli_that_does_not_start_is_refused_by_name() {
-        let m = CliBodyBoxes { cli: PathBuf::from("/no/such/solidcraft-cli"), limit: Duration::from_secs(10) };
+        let m = CliBodyBoxes { cli: PathBuf::from("/no/such/solidcraft-cli"), limit: Duration::from_secs(10), rebuilt_bodies: RebuiltBodies::Warn };
         let e = m.measure(Path::new("Plate.sc")).unwrap_err();
         assert!(e.contains("couldn't start"), "{e}");
     }

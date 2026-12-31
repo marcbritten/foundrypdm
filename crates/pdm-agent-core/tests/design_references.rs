@@ -9,11 +9,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use pdm_agent_core::links::{DesignLinks, FileLink};
+use pdm_agent_core::server::BomType;
 use pdm_agent_core::lock::{LockConvention, LockInfo, LockState, now_secs};
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::props::{Conflict, Side};
 use pdm_agent_core::registry::Registry;
-use pdm_agent_core::server::{Holder, Link, LinkKind, MemoryServer, Server, Unresolved, collapse_links, collapse_unresolved};
+use pdm_agent_core::server::{Holder, Link, LinkKind, MemoryServer, Server, Unresolved, collapse_links, collapse_links_typed, collapse_unresolved};
 use pdm_agent_core::workspace::{CheckIn, CheckedIn, Workspace, WorkspaceError};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -32,17 +33,19 @@ impl DesignLinks for LkLinks {
     fn read(&self, bytes: &[u8]) -> Result<Vec<FileLink>, String> {
         let v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         // An entry is a path (one use), or an object with a path and a count.
-        let list = |key: &str| -> Vec<(String, u32)> {
+        // An object entry may name a BOM type with `bom_type`. A word that is not one is unknown.
+        let list = |key: &str| -> Vec<(String, u32, Option<String>)> {
             v.get(key)
                 .and_then(Value::as_array)
                 .map(|a| {
                     a.iter()
                         .filter_map(|x| match x {
-                            Value::String(path) => Some((path.clone(), 1)),
+                            Value::String(path) => Some((path.clone(), 1, None)),
                             Value::Object(o) => {
                                 let path = o.get("path")?.as_str()?.to_string();
                                 let count = o.get("count").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
-                                Some((path, count))
+                                let word = o.get("bom_type").and_then(Value::as_str).map(str::to_string);
+                                Some((path, count, word))
                             }
                             _ => None,
                         })
@@ -50,9 +53,26 @@ impl DesignLinks for LkLinks {
                 })
                 .unwrap_or_default()
         };
-        let mut out: Vec<FileLink> = list("links").into_iter().map(|(path, count)| FileLink { path, from_drawing: false, count }).collect();
-        out.extend(list("sources").into_iter().map(|(path, count)| FileLink { path, from_drawing: true, count }));
+        let mut out: Vec<FileLink> = list("links")
+            .into_iter()
+            .map(|(path, count, word)| {
+                let (bom_type, unknown_bom_type) = match word {
+                    None => (BomType::Normal, None),
+                    Some(w) => match BomType::parse(&w) {
+                        Some(t) => (t, None),
+                        None => (BomType::Normal, Some(w)),
+                    },
+                };
+                FileLink { path, from_drawing: false, count, bom_type, unknown_bom_type }
+            })
+            .collect();
+        out.extend(list("sources").into_iter().map(|(path, count, _)| FileLink { path, from_drawing: true, count, bom_type: BomType::Normal, unknown_bom_type: None }));
         Ok(out)
+    }
+
+    fn own_bodies(&self, bytes: &[u8]) -> Option<bool> {
+        let v: Value = serde_json::from_slice(bytes).ok()?;
+        v.get("own_bodies")?.as_bool()
     }
 }
 
@@ -192,7 +212,7 @@ fn a_check_in_sends_the_recorded_versions_it_links() {
     let out = check_in(&mut ws, "Job/asm.lk").unwrap();
     let CheckIn::NewVersion(version) = &out.result else { panic!("{:?}", out.result) };
     let bolt = lab.item("Lib/bolt.lk");
-    assert_eq!(version.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model }]);
+    assert_eq!(version.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal }]);
     assert_eq!(out.references.sent, 1);
 }
 
@@ -207,12 +227,12 @@ fn a_drawing_source_is_a_drawing_reference_and_a_part_wins() {
     lab.write("Job/drw.lk", &lk(&[], &["../Lib/bolt.lk"], "drawing"));
     ws.add_noting(&p("Job/drw.lk")).unwrap();
     let drw = lab.item("Job/drw.lk");
-    assert_eq!(drw.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Drawing }]);
+    assert_eq!(drw.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Drawing, bom_type: BomType::Normal }]);
 
     lab.write("Job/both.lk", &lk(&["../Lib/bolt.lk"], &["../Lib/bolt.lk"], "both"));
     ws.add_noting(&p("Job/both.lk")).unwrap();
     let both = lab.item("Job/both.lk");
-    assert_eq!(both.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model }]);
+    assert_eq!(both.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal }]);
 }
 
 #[test]
@@ -274,8 +294,8 @@ fn an_add_adds_the_linked_files_first() {
     let bolt = lab.item("Lib/bolt.lk");
     let sub = lab.item("Job/sub.lk");
     let asm = lab.item("Job/asm.lk");
-    assert_eq!(asm.current.links, vec![Link { item: sub.id.clone(), version: sub.current.id.clone(), kind: LinkKind::Model }]);
-    assert_eq!(sub.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model }]);
+    assert_eq!(asm.current.links, vec![Link { item: sub.id.clone(), version: sub.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal }]);
+    assert_eq!(sub.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal }]);
 }
 
 #[test]
@@ -350,7 +370,7 @@ fn a_link_cycle_is_cut() {
     let a = lab.item("Job/a.lk");
     assert_eq!(b.current.unresolved.len(), 1);
     assert_eq!(b.current.unresolved[0].name, "a.lk");
-    assert_eq!(a.current.links, vec![Link { item: b.id.clone(), version: b.current.id.clone(), kind: LinkKind::Model }]);
+    assert_eq!(a.current.links, vec![Link { item: b.id.clone(), version: b.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal }]);
 }
 
 #[test]
@@ -388,8 +408,8 @@ fn a_shared_child_is_added_once() {
     assert_eq!(
         asm1.current.links,
         vec![
-            Link { item: sub.id.clone(), version: sub.current.id.clone(), kind: LinkKind::Model },
-            Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model },
+            Link { item: sub.id.clone(), version: sub.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal },
+            Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal },
         ]
     );
 
@@ -401,11 +421,11 @@ fn a_shared_child_is_added_once() {
     assert_eq!(
         asm2.current.links,
         vec![
-            Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model },
-            Link { item: sub2.id.clone(), version: sub2.current.id.clone(), kind: LinkKind::Model },
+            Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal },
+            Link { item: sub2.id.clone(), version: sub2.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal },
         ]
     );
-    assert_eq!(sub2.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model }]);
+    assert_eq!(sub2.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal }]);
 }
 
 #[test]
@@ -452,7 +472,7 @@ fn a_file_in_the_pdm_with_no_record_and_other_bytes_refuses() {
     lab.write("Lib/bolt.lk", &lk(&[], &[], "bolt v1"));
     ws.add_noting(&p("Job/asm.lk")).unwrap();
     let asm = lab.item("Job/asm.lk");
-    assert_eq!(asm.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model }]);
+    assert_eq!(asm.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal }]);
 }
 
 #[test]
@@ -477,7 +497,7 @@ fn refused_references_make_no_version_and_drop_nothing() {
     let out = check_in(&mut ws, "Job/asm.lk").unwrap();
     let CheckIn::NewVersion(version) = &out.result else { panic!("{:?}", out.result) };
     let bolt = lab.item("Lib/bolt.lk");
-    assert_eq!(version.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model }]);
+    assert_eq!(version.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal }]);
 }
 
 #[test]
@@ -496,7 +516,7 @@ fn a_refused_add_makes_no_item_and_a_new_add_works() {
     ws.add_noting(&p("Job/asm.lk")).unwrap();
     let asm = lab.item("Job/asm.lk");
     let bolt = lab.item("Lib/bolt.lk");
-    assert_eq!(asm.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model }]);
+    assert_eq!(asm.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal }]);
 }
 
 #[test]
@@ -624,7 +644,7 @@ fn a_part_used_two_times_counts_two_and_a_drawing_adds_nothing() {
     lab.write("Job/asm.lk", &json!({ "links": [{ "path": "../Lib/bolt.lk", "count": 2 }], "sources": [], "body": "asm" }).to_string().into_bytes());
     ws.add_noting(&p("Job/asm.lk")).unwrap();
     let bolt = lab.item("Lib/bolt.lk");
-    let want = Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model };
+    let want = Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal };
     let sent = lab.server.sent_uses().unwrap();
     assert_eq!(sent.links.len(), 2);
     assert_eq!(collapse_links(&sent.links), vec![(want.clone(), 2)]);
@@ -649,7 +669,7 @@ fn a_missing_file_used_two_times_is_one_name_with_two_uses() {
     lab.write("Job/asm.lk", &json!({ "links": [{ "path": "none.lk", "count": 2 }], "sources": [], "body": "asm" }).to_string().into_bytes());
     let added = ws.add_noting(&p("Job/asm.lk")).unwrap();
     let sent = lab.server.sent_uses().unwrap();
-    assert_eq!(collapse_unresolved(&sent.unresolved), vec![(Unresolved { name: "none.lk".into(), kind: LinkKind::Model }, 2)]);
+    assert_eq!(collapse_unresolved(&sent.unresolved), vec![(Unresolved { name: "none.lk".into(), kind: LinkKind::Model, bom_type: BomType::Normal }, 2)]);
     let lines = added.references.lines();
     assert_eq!(lines.iter().filter(|l| l.contains("none.lk is not in the PDM")).count(), 1, "{lines:?}");
 }
@@ -691,7 +711,7 @@ fn a_symlink_inside_the_root_links_the_real_file() {
     ws.add_noting(&p("Job/asm.lk")).unwrap();
     let bolt = lab.item("Lib/bolt.lk");
     let asm = lab.item("Job/asm.lk");
-    assert_eq!(asm.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model }]);
+    assert_eq!(asm.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal }]);
     assert!(lab.server.find(&p("Job/alias.lk")).unwrap().is_none());
 }
 
@@ -730,7 +750,7 @@ fn over_the_limit_the_links_stay_and_the_names_go() {
     let added = ws.add_noting(&p("Job/asm.lk")).unwrap();
     let bolt = lab.item("Lib/bolt.lk");
     let asm = lab.item("Job/asm.lk");
-    assert_eq!(asm.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model }]);
+    assert_eq!(asm.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal }]);
     assert!(asm.current.unresolved.is_empty());
     let lines = added.references.lines();
     assert!(lines.iter().any(|l| l.contains("leaves out the 5000 names")), "{lines:?}");
@@ -747,8 +767,62 @@ fn an_empty_link_name_is_left_out_alone() {
     let added = ws.add_noting(&p("Job/asm.lk")).unwrap();
     let bolt = lab.item("Lib/bolt.lk");
     let asm = lab.item("Job/asm.lk");
-    assert_eq!(asm.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model }]);
+    assert_eq!(asm.current.links, vec![Link { item: bolt.id.clone(), version: bolt.current.id.clone(), kind: LinkKind::Model, bom_type: BomType::Normal }]);
     assert!(asm.current.unresolved.is_empty());
     let lines = added.references.lines();
     assert!(lines.iter().any(|l| l == "A link with an empty name is not sent to the server."), "{lines:?}");
+}
+
+#[test]
+fn a_bom_type_of_a_link_is_read_and_an_unknown_word_is_noted() {
+    let lab = Lab::new();
+    let mut ws = lab.ws();
+    lab.write("Lib/bolt.lk", &lk(&[], &[], "bolt"));
+    let asm = json!({
+        "links": [{ "path": "../Lib/bolt.lk", "bom_type": "reference" }, { "path": "../Lib/bolt.lk", "bom_type": "weird" }],
+        "sources": [],
+        "body": "asm",
+    });
+    lab.write("Job/asm.lk", &asm.to_string().into_bytes());
+    let added = ws.add_noting(&p("Job/asm.lk")).unwrap();
+    let sent = lab.server.sent_uses().unwrap();
+    let typed = collapse_links_typed(&sent.links);
+    assert_eq!(typed.len(), 1);
+    assert_eq!(typed[0].count, 2);
+    assert_eq!(typed[0].types, BTreeMap::from([(BomType::Normal, 1), (BomType::Reference, 1)]));
+    let lines = added.references.lines();
+    assert!(lines.iter().any(|l| l == "Job/asm.lk: the BOM type \"weird\" is new to this agent, so it counts as normal."), "{lines:?}");
+    // The memory server keeps no BOM types, so the note is said once, however many uses are typed.
+    assert_eq!(lines.iter().filter(|l| l.contains("does not keep BOM types")).count(), 1, "{lines:?}");
+}
+
+#[test]
+fn the_note_about_a_server_without_bom_types_is_said_once_for_all_levels() {
+    let lab = Lab::new();
+    let mut ws = lab.ws();
+    let typed = |path: &str, body: &str| json!({ "links": [{ "path": path, "bom_type": "phantom" }], "sources": [], "body": body }).to_string().into_bytes();
+    lab.write("Lib/bolt.lk", &lk(&[], &[], "bolt"));
+    lab.write("Job/set.lk", &typed("../Lib/bolt.lk", "set"));
+    lab.write("Job/asm.lk", &typed("set.lk", "asm"));
+    let added = ws.add_noting(&p("Job/asm.lk")).unwrap();
+    let lines = added.references.lines();
+    assert_eq!(lines.iter().filter(|l| l.contains("does not keep BOM types")).count(), 1, "{lines:?}");
+}
+
+#[test]
+fn an_add_and_a_check_in_say_whether_the_design_has_bodies_of_its_own() {
+    let lab = Lab::new();
+    let mut ws = lab.ws();
+    let design = |own: Option<bool>, body: &str| json!({ "links": [], "sources": [], "own_bodies": own, "body": body }).to_string().into_bytes();
+    lab.write("Job/set.lk", &design(Some(true), "one"));
+    ws.add_noting(&p("Job/set.lk")).unwrap();
+    assert_eq!(lab.server.sent_uses().unwrap().own_bodies, Some(true));
+    ws.check_out(&p("Job/set.lk")).unwrap();
+    lab.write("Job/set.lk", &design(Some(false), "two"));
+    check_in(&mut ws, "Job/set.lk").unwrap();
+    assert_eq!(lab.server.sent_uses().unwrap().own_bodies, Some(false));
+    ws.check_out(&p("Job/set.lk")).unwrap();
+    lab.write("Job/set.lk", &design(None, "three"));
+    check_in(&mut ws, "Job/set.lk").unwrap();
+    assert_eq!(lab.server.sent_uses().unwrap().own_bodies, None);
 }

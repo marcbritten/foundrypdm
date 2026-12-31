@@ -1243,6 +1243,7 @@ impl<'s> Workspace<'s> {
         }
         let local = self.local_path(path);
         let bytes = std::fs::read(&local)?;
+        let uses = &Uses { own_bodies: self.own_bodies_of(path, &bytes), ..uses.clone() };
         let item = self.server.add_numbered(path, &self.holder, uses, &ItemFields::default(), &mut |_: &str| Ok::<Vec<u8>, String>(bytes.clone()))?;
         self.record(path, &item.current, false);
         self.write_export_properties(path, &item.id, item.current.number, &bytes);
@@ -1549,6 +1550,7 @@ impl<'s> Workspace<'s> {
         references: &mut ReferenceNote,
     ) -> Result<(Version, PropertyNote)> {
         let note = self.export_note(path, bytes);
+        let uses = &Uses { own_bodies: self.own_bodies_of(path, bytes), ..uses.clone() };
         let version = self.server.check_in_using(&lf.item, &lf.version, bytes, &self.holder, uses, keep, note.as_deref())?;
         references.sent = version.links.len();
         self.record(path, &version, keep);

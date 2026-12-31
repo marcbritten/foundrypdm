@@ -14,6 +14,11 @@ use sqlx::FromRow;
 use thiserror::Error;
 use uuid::Uuid;
 
+pub use bom_types::{
+    BomEntry, BomTypeCounts, BomType, BomView, UnknownBomType, bom_leads_on, bom_walk,
+};
+
+pub mod bom_types;
 pub mod branding;
 pub mod gcode;
 pub mod reading_font;
@@ -878,6 +883,8 @@ pub struct VersionReference {
     pub version_id: Uuid,
     pub occurrences: i32,
     pub kind: String,
+    /// The uses of each BOM type other than `normal`. The rest of the occurrences are `normal`.
+    pub bom_types: BomTypeCounts,
 }
 
 /// Checks the references of one check-in before anything is written. A version is given once. At
@@ -922,6 +929,9 @@ pub struct UnresolvedReference {
     pub occurrences: i32,
     #[serde(default = "default_reference_kind")]
     pub kind: String,
+    /// The uses of each BOM type other than `normal`. The rest of the occurrences are `normal`.
+    #[serde(default)]
+    pub bom_types: BomTypeCounts,
 }
 
 fn default_occurrences() -> i32 {
@@ -1424,6 +1434,16 @@ pub struct BomLine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[sqlx(default)]
     pub level: Option<i32>,
+    /// The BOM type of the use. Every query that reads lines selects it.
+    pub bom_type: BomType,
+    /// True when the line is a row of the BOM. False for a reference, and for a phantom with no
+    /// row. Not serialized. Every query that reads lines selects it.
+    #[serde(skip)]
+    pub counted: bool,
+    /// Whether the child version has bodies of its own. None when the client did not say, or on a
+    /// name line. Not serialized.
+    #[serde(skip)]
+    pub own_bodies: Option<bool>,
 }
 
 /// One warning of a BOM. `code` is `unresolved_reference`, `child_obsolete`, `child_unreleased`
@@ -1439,22 +1459,31 @@ pub struct BomWarning {
 
 /// The totals of a BOM. `parts` counts the resolved model and assembly lines. `drawings` counts
 /// the resolved drawing lines. `unresolved` counts the name lines of any kind. `warnings` counts
-/// the warnings of [`bom_warnings`].
+/// the warnings of [`bom_warnings`]. `not_counted` counts the lines that are not rows. All of
+/// these count the counted rows only, except `not_counted`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BomCounts {
     pub parts: usize,
     pub drawings: usize,
     pub unresolved: usize,
     pub warnings: usize,
+    pub not_counted: usize,
 }
 
 /// The warnings of a BOM, in line order. Only lines of kind `model` or `assembly` give warnings.
-/// A name line gives `unresolved_reference` and nothing else. A resolved line gives
-/// `child_obsolete` when its child is obsolete, then `child_unreleased` or `child_preliminary`.
-pub fn bom_warnings(lines: &[BomLine]) -> Vec<BomWarning> {
+/// A reference line gives no warning. A name line gives `unresolved_reference` and nothing else,
+/// except that a reference name gives nothing. A resolved line gives `child_obsolete` when its
+/// child is obsolete, then `child_unreleased` or `child_preliminary`. With `skip_purchased`, a
+/// purchased line that is resolved gives neither `child_unreleased` nor `child_preliminary`. A
+/// phantom that is not counted, and whose version has no known `own_bodies`, gives
+/// `phantom_bodies_unknown`. No warning refuses a release.
+pub fn bom_warnings(lines: &[BomLine], skip_purchased: bool) -> Vec<BomWarning> {
     let mut out = Vec::new();
     for line in lines {
         if line.kind != "model" && line.kind != "assembly" {
+            continue;
+        }
+        if line.bom_type == BomType::Reference {
             continue;
         }
         if let Some(name) = &line.name {
@@ -1471,10 +1500,16 @@ pub fn bom_warnings(lines: &[BomLine]) -> Vec<BomWarning> {
         if line.obsolete {
             codes.push("child_obsolete");
         }
-        if line.release_id.is_none() {
-            codes.push("child_unreleased");
-        } else if line.release_kind.as_deref() == Some("preliminary") {
-            codes.push("child_preliminary");
+        let skip = skip_purchased && line.bom_type == BomType::Purchased;
+        if !skip {
+            if line.release_id.is_none() {
+                codes.push("child_unreleased");
+            } else if line.release_kind.as_deref() == Some("preliminary") {
+                codes.push("child_preliminary");
+            }
+        }
+        if !line.counted && line.bom_type == BomType::Phantom && line.own_bodies.is_none() {
+            codes.push("phantom_bodies_unknown");
         }
         for code in codes {
             out.push(BomWarning {
@@ -1489,10 +1524,18 @@ pub fn bom_warnings(lines: &[BomLine]) -> Vec<BomWarning> {
     out
 }
 
-/// The totals of a BOM, with the warning count of [`bom_warnings`].
-pub fn bom_counts(lines: &[BomLine]) -> BomCounts {
-    let mut counts = BomCounts { warnings: bom_warnings(lines).len(), ..BomCounts::default() };
+/// The totals of a BOM, with the warning count of [`bom_warnings`]. Only counted rows add to the
+/// part, drawing and name totals. `not_counted` counts the other lines.
+pub fn bom_counts(lines: &[BomLine], skip_purchased: bool) -> BomCounts {
+    let mut counts = BomCounts {
+        warnings: bom_warnings(lines, skip_purchased).len(),
+        ..BomCounts::default()
+    };
     for line in lines {
+        if !line.counted {
+            counts.not_counted += 1;
+            continue;
+        }
         match (line.name.is_some(), line.kind.as_str()) {
             (true, _) => counts.unresolved += 1,
             (false, "drawing") => counts.drawings += 1,
@@ -1509,6 +1552,8 @@ pub struct BomCompareSide {
     pub kind: String,
     /// The sum of the occurrences of the child's lines.
     pub quantity: i64,
+    /// The sum of the occurrences of the child's lines for each BOM type, by its word.
+    pub bom_types: std::collections::BTreeMap<String, i64>,
     /// The `seq` of each version of the child in the BOM, in order. Empty on a name line.
     pub versions: Vec<i32>,
     /// The label of the child's release that the line shows.
@@ -1518,7 +1563,8 @@ pub struct BomCompareSide {
 }
 
 /// One entry of a BOM comparison. `status` is "added", "removed", "changed" or "same". `changes`
-/// lists the fields that differ, in this order: "kind", "quantity", "version", "release".
+/// lists the fields that differ, in this order: "kind", "quantity", "version", "release",
+/// "bom_type".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BomCompareEntry {
     pub child_item_id: Option<Uuid>,
@@ -1558,7 +1604,7 @@ fn bom_compare_groups(
 ) -> std::collections::BTreeMap<BomCompareKey, BomCompareGroup> {
     let mut groups: std::collections::BTreeMap<BomCompareKey, BomCompareGroup> =
         std::collections::BTreeMap::new();
-    for line in lines {
+    for line in lines.iter().filter(|line| line.counted) {
         let key = match line.child_item_id {
             Some(id) => BomCompareKey::Item(id, line.kind == "drawing"),
             None => BomCompareKey::Name(line.name.clone().unwrap_or_default()),
@@ -1569,12 +1615,15 @@ fn bom_compare_groups(
             side: BomCompareSide {
                 kind: line.kind.clone(),
                 quantity: 0,
+                bom_types: std::collections::BTreeMap::new(),
                 versions: Vec::new(),
                 release_label: line.release_label.clone(),
                 release_kind: line.release_kind.clone(),
             },
         });
         group.side.quantity += i64::from(line.occurrences);
+        *group.side.bom_types.entry(line.bom_type.as_str().to_string()).or_insert(0) +=
+            i64::from(line.occurrences);
         if let Some(seq) = line.version {
             let is_newest = group.side.versions.iter().all(|v| *v < seq);
             if is_newest {
@@ -1609,6 +1658,11 @@ fn bom_compare_changes(a: &BomCompareSide, b: &BomCompareSide) -> Vec<String> {
     }
     if a.release_label != b.release_label || a.release_kind != b.release_kind {
         changes.push("release".to_string());
+    }
+    let set_differs = a.bom_types.keys().ne(b.bom_types.keys());
+    let split_differs = a.quantity == b.quantity && a.bom_types != b.bom_types;
+    if set_differs || split_differs {
+        changes.push("bom_type".to_string());
     }
     changes
 }
@@ -1701,6 +1755,11 @@ pub struct BomEdge {
     pub kind: String,
     /// How many times the child is used.
     pub occurrences: i32,
+    /// The BOM type of this part of the uses. A use with two types gives two edges.
+    pub bom_type: BomType,
+    /// Whether the child version has bodies of its own. None when the client did not say, or on a
+    /// name.
+    pub own_bodies: Option<bool>,
 }
 
 /// Why a flat BOM walk is refused.
@@ -1733,83 +1792,6 @@ impl BomWalkError {
             ),
         }
     }
-}
-
-/// One entry of a flat BOM. It is one child version, or one name that the PDM does not hold.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FlatEntry {
-    pub child_item_id: Option<Uuid>,
-    pub child_version_id: Option<Uuid>,
-    pub name: Option<String>,
-    /// The sum over all paths from the root of the product of the occurrences on the path.
-    pub quantity: i64,
-    /// The smallest level where the entry is found. Level 1 holds the children of the root.
-    pub level: usize,
-}
-
-/// Walks a BOM level by level and gives its flat list. `levels[0]` holds the edges from `root`,
-/// and `levels[n]` holds the edges from the versions that level `n` reaches. Only `model` and
-/// `assembly` edges count, so a `drawing` edge is not walked and not counted. The entries are
-/// sorted by level, then by item id, version id and name.
-pub fn bom_flatten(root: Uuid, levels: &[Vec<BomEdge>]) -> Result<Vec<FlatEntry>, BomWalkError> {
-    if levels.len() > MAX_BOM_LEVELS {
-        return Err(BomWalkError::TooDeep);
-    }
-    type Key = (Option<Uuid>, Option<Uuid>, Option<String>);
-    let mut entries: std::collections::HashMap<Key, FlatEntry> = std::collections::HashMap::new();
-    // The sum of the path products to each version of the current level.
-    let mut paths: std::collections::HashMap<Uuid, i64> = std::collections::HashMap::new();
-    paths.insert(root, 1);
-    for (index, edges) in levels.iter().enumerate() {
-        let level = index + 1;
-        let mut next: std::collections::HashMap<Uuid, i64> = std::collections::HashMap::new();
-        for edge in edges {
-            if edge.kind != "model" && edge.kind != "assembly" {
-                continue;
-            }
-            let Some(&multiplier) = paths.get(&edge.from) else {
-                continue;
-            };
-            let contribution = multiplier
-                .checked_mul(i64::from(edge.occurrences))
-                .ok_or(BomWalkError::Overflow)?;
-            let key: Key = (edge.child_item_id, edge.child_version_id, edge.name.clone());
-            match entries.get_mut(&key) {
-                Some(entry) => {
-                    entry.quantity =
-                        entry.quantity.checked_add(contribution).ok_or(BomWalkError::Overflow)?;
-                }
-                None => {
-                    let entry = FlatEntry {
-                        child_item_id: edge.child_item_id,
-                        child_version_id: edge.child_version_id,
-                        name: edge.name.clone(),
-                        quantity: contribution,
-                        level,
-                    };
-                    entries.insert(key, entry);
-                    if entries.len() > MAX_FLAT_BOM_LINES {
-                        return Err(BomWalkError::TooLarge);
-                    }
-                }
-            }
-            if let Some(version) = edge.child_version_id {
-                let sum = next.entry(version).or_insert(0);
-                *sum = sum.checked_add(contribution).ok_or(BomWalkError::Overflow)?;
-            }
-        }
-        paths = next;
-    }
-    let mut out: Vec<FlatEntry> = entries.into_values().collect();
-    out.sort_by(|a, b| {
-        (a.level, a.child_item_id, a.child_version_id, &a.name).cmp(&(
-            b.level,
-            b.child_item_id,
-            b.child_version_id,
-            &b.name,
-        ))
-    });
-    Ok(out)
 }
 
 /// One CSV cell, as RFC 4180 says. A value with a comma, a quote, a CR or a LF is quoted, and
@@ -3462,7 +3444,12 @@ mod version_reference_tests {
     use super::*;
 
     fn reference(version_id: Uuid, occurrences: i32, kind: &str) -> VersionReference {
-        VersionReference { version_id, occurrences, kind: kind.to_string() }
+        VersionReference {
+            version_id,
+            occurrences,
+            kind: kind.to_string(),
+            bom_types: BomTypeCounts::default(),
+        }
     }
 
     #[test]
@@ -3512,7 +3499,12 @@ mod unresolved_reference_tests {
     use super::*;
 
     fn unresolved(name: &str, occurrences: i32, kind: &str) -> UnresolvedReference {
-        UnresolvedReference { name: name.to_string(), occurrences, kind: kind.to_string() }
+        UnresolvedReference {
+            name: name.to_string(),
+            occurrences,
+            kind: kind.to_string(),
+            bom_types: BomTypeCounts::default(),
+        }
     }
 
     #[test]
@@ -3606,6 +3598,9 @@ mod bom_tests {
             obsolete: false,
             quantity: None,
             level: None,
+            bom_type: BomType::Normal,
+            counted: true,
+            own_bodies: None,
         }
     }
 
@@ -3629,11 +3624,14 @@ mod bom_tests {
             obsolete: false,
             quantity: None,
             level: None,
+            bom_type: BomType::Normal,
+            counted: true,
+            own_bodies: None,
         }
     }
 
     fn codes(lines: &[BomLine]) -> Vec<String> {
-        bom_warnings(lines).into_iter().map(|w| w.code).collect()
+        bom_warnings(lines, false).into_iter().map(|w| w.code).collect()
     }
 
     #[test]
@@ -3652,7 +3650,7 @@ mod bom_tests {
 
     #[test]
     fn a_name_line_gives_unresolved_reference() {
-        let warnings = bom_warnings(&[name_line("far.sc", "model")]);
+        let warnings = bom_warnings(&[name_line("far.sc", "model")], false);
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].code, "unresolved_reference");
         assert_eq!(warnings[0].name.as_deref(), Some("far.sc"));
@@ -3711,12 +3709,12 @@ mod bom_tests {
             resolved("B", "drawing"),
             name_line("far.sc", "model"),
         ];
-        assert_eq!(bom_counts(&lines), BomCounts { parts: 2, drawings: 1, unresolved: 1, warnings: 2 });
+        assert_eq!(bom_counts(&lines, false), BomCounts { parts: 2, drawings: 1, unresolved: 1, warnings: 2, not_counted: 0 });
     }
 
     #[test]
     fn a_name_drawing_counts_as_unresolved_without_a_warning() {
-        let counts = bom_counts(&[name_line("sheet.dxf", "drawing")]);
+        let counts = bom_counts(&[name_line("sheet.dxf", "drawing")], false);
         assert_eq!(counts.unresolved, 1);
         assert_eq!(counts.warnings, 0);
         assert_eq!(counts.parts, 0);
@@ -3727,6 +3725,35 @@ mod bom_tests {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod bom_flat_tests {
     use super::*;
+
+    /// One entry of a flat BOM. It is one child version, or one name that the PDM does not hold.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct FlatEntry {
+        child_item_id: Option<Uuid>,
+        child_version_id: Option<Uuid>,
+        name: Option<String>,
+        /// The sum over all paths from the root of the product of the occurrences on the path.
+        quantity: i64,
+        /// The smallest level where the entry is found. Level 1 holds the children of the root.
+        level: usize,
+    }
+
+    /// Walks a BOM level by level and gives its flat list of counted entries, without the types. It is
+    /// [`bom_walk`] in the flat view. `levels[0]` holds the edges from `root`, and `levels[n]` holds the
+    /// edges from the versions that level `n` reaches. A `drawing` edge is not counted. The entries are
+    /// sorted by level, then by item id, version id and name.
+    fn bom_flatten(root: Uuid, levels: &[Vec<BomEdge>]) -> Result<Vec<FlatEntry>, BomWalkError> {
+        Ok(bom_walk(root, levels, BomView::Flat)?
+            .into_iter()
+            .map(|e| FlatEntry {
+                child_item_id: e.child_item_id,
+                child_version_id: e.child_version_id,
+                name: e.name,
+                quantity: e.quantity,
+                level: e.level,
+            })
+            .collect())
+    }
 
     fn id(n: u128) -> Uuid {
         Uuid::from_u128(n)
@@ -3741,6 +3768,8 @@ mod bom_flat_tests {
             name: None,
             kind: kind.to_string(),
             occurrences,
+            bom_type: BomType::Normal,
+            own_bodies: None,
         }
     }
 
@@ -3758,6 +3787,8 @@ mod bom_flat_tests {
             name: Some(name.to_string()),
             kind: kind.to_string(),
             occurrences,
+            bom_type: BomType::Normal,
+            own_bodies: None,
         }
     }
 
@@ -3963,6 +3994,9 @@ mod bom_compare_tests {
             obsolete: false,
             quantity: None,
             level: None,
+            bom_type: BomType::Normal,
+            counted: true,
+            own_bodies: None,
         }
     }
 
@@ -3986,6 +4020,9 @@ mod bom_compare_tests {
             obsolete: false,
             quantity: None,
             level: None,
+            bom_type: BomType::Normal,
+            counted: true,
+            own_bodies: None,
         }
     }
 

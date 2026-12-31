@@ -9,14 +9,21 @@
 //! Demand is expressed as [`NestLine`]s: a part (by index) with a quantity and
 //! per-line options (allow-mirror, grain). The same part may appear on several
 //! lines with different options.
+//!
+//! The solver sometimes returns a layout in which two parts are too close or
+//! overlap. `sheet::build_sheet` refuses it. The same set of parts is then solved
+//! again, up to `NestConfig::extra_tries` more times, before a copy moves to the
+//! next sheet. Each refused layout is logged.
 
 use crate::geom::Point;
 use crate::part::Part;
 use crate::sheet::{self, CopyRef, SheetLayout, StockMapping};
 use crate::solver::{self, SolverInstance, SolverItem, SolverSolution};
 use crate::{GrainDir, NestConfig};
-use std::time::Instant;
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 use thiserror::Error;
+use tracing::{info, warn};
 
 #[derive(Debug, Error)]
 pub enum BatchError {
@@ -65,6 +72,19 @@ pub struct BatchSheet {
     pub copies: Vec<CopyRef>,
     pub layout: SheetLayout,
     pub strip_width: f64,
+    /// How many times the parts of this sheet were solved together, 1 when the first layout was
+    /// good. Solves of larger sets do not count.
+    #[serde(default)]
+    pub tries: u32,
+}
+
+/// Why a candidate set gave no sheet.
+#[derive(Debug, Clone, Copy)]
+struct Refused {
+    /// The last solve ended with a bad layout (`SheetError::is_bad_layout`).
+    bad_layout: bool,
+    /// Solves run for this set.
+    tries: u32,
 }
 
 /// Pre-check that every line's part fits a stock sheet in at least one allowed
@@ -235,11 +255,18 @@ pub fn build_instance(
         min_item_separation: mapping.separation,
         strip_height: mapping.strip_height,
         items,
+        extra_try: 0,
     }
 }
 
 /// Run the batch. Returns one layout per sheet. Fails with `Partial` if copies
 /// remain after `max_sheets` (or the budget is exhausted without progress).
+///
+/// A set whose layout is refused as bad (`SheetError::is_bad_layout`) is solved
+/// again, up to `cfg.extra_tries` more times, before the split takes a copy
+/// away. The extra tries of the whole batch have time of their own: no new one
+/// starts after a quarter of the time budget. A set that does not fit, and a
+/// solver error, get no extra try. Each refusal is logged.
 pub fn run_batch<F: Fn(&SolverInstance) -> Result<SolverSolution, solver::SolverError>>(
     lines: &[NestLine],
     parts: &[Part],
@@ -274,40 +301,117 @@ pub fn run_batch<F: Fn(&SolverInstance) -> Result<SolverSolution, solver::Solver
     });
 
     let start = Instant::now();
-    let budget = std::time::Duration::from_secs(cfg.time_budget_sec as u64);
+    let budget = Duration::from_secs(cfg.time_budget_sec as u64);
+    // The extra tries have time of their own, at most a quarter of the budget. So they take
+    // nothing from the other solves, and a nest that fits the budget without them still does.
+    let extra_budget = budget / 4;
+    let extra_spent = Cell::new(Duration::ZERO);
+    let over_budget = || start.elapsed() > budget + extra_spent.get();
     let mut sheets: Vec<BatchSheet> = Vec::new();
     let usable =
         (cfg.stock_width - 2.0 * cfg.edge_margin) * (cfg.stock_height - 2.0 * cfg.edge_margin);
     let pack_factor = 0.85;
 
-    // Solve a candidate set; Ok = a validated layout that fits the stock.
-    let try_solve = |copies: &[CopyRef], sheet_no: usize| -> Result<(SheetLayout, f64), ()> {
-        let name = format!("sheet{sheet_no}");
-        let inst = build_instance(lines, parts, copies, cfg, &mapping, &name);
-        let sol = oracle(&inst).map_err(|_| ())?;
+    // Solve one candidate set, up to `1 + cfg.extra_tries` times. Ok = a validated
+    // layout that fits the stock, with the number of solves it took.
+    let solve_set = |copies: &[CopyRef],
+                     sheet_no: usize|
+     -> Result<(SheetLayout, f64, u32), Refused> {
         let ids = sheet::assign_item_ids(copies);
-        // Fill from the corner on both axes (see `snap_down`). Should the moved layout not
-        // validate, the solver's own is used.
-        let snapped = snap_down(&sol, &inst, mapping.separation);
-        sheet::build_sheet(&snapped, &ids, parts, cfg, &mapping)
-            .or_else(|_| sheet::build_sheet(&sol, &ids, parts, cfg, &mapping))
-            .map(|l| (l, sol.strip_width))
-            .map_err(|_| ())
+        let mut tries = 0u32;
+        loop {
+            if tries > 0 && (over_budget() || extra_spent.get() >= extra_budget) {
+                return Err(Refused {
+                    bad_layout: true,
+                    tries,
+                });
+            }
+            let name = format!("sheet{sheet_no}");
+            let mut inst = build_instance(lines, parts, copies, cfg, &mapping, &name);
+            inst.extra_try = tries;
+            tries += 1;
+            let solve_start = Instant::now();
+            let solved = oracle(&inst);
+            if inst.extra_try > 0 {
+                extra_spent.set(extra_spent.get() + solve_start.elapsed());
+            }
+            let sol = match solved {
+                Ok(sol) => sol,
+                Err(e) => {
+                    if !matches!(e, solver::SolverError::Ended) {
+                        warn!(
+                            sheet = sheet_no + 1,
+                            copies = copies.len(),
+                            attempt = tries,
+                            reason = %e,
+                            "nest solver failed"
+                        );
+                    }
+                    return Err(Refused {
+                        bad_layout: false,
+                        tries,
+                    });
+                }
+            };
+            // Fill from the corner on both axes (see `snap_down`). Should the moved layout not
+            // validate, the solver's own is used. The error of the second check is the reason.
+            let snapped = snap_down(&sol, &inst, mapping.separation);
+            match sheet::build_sheet(&snapped, &ids, parts, cfg, &mapping)
+                .or_else(|_| sheet::build_sheet(&sol, &ids, parts, cfg, &mapping))
+            {
+                Ok(layout) => return Ok((layout, sol.strip_width, tries)),
+                Err(e) => {
+                    let bad_layout = e.is_bad_layout();
+                    let too_large = matches!(
+                        e,
+                        sheet::SheetError::OutOfBounds { .. } | sheet::SheetError::StripTooWide(_)
+                    );
+                    if too_large {
+                        info!(
+                            sheet = sheet_no + 1,
+                            copies = copies.len(),
+                            attempt = tries,
+                            reason = %e,
+                            "nest layout does not fit the sheet"
+                        );
+                    } else {
+                        warn!(
+                            sheet = sheet_no + 1,
+                            copies = copies.len(),
+                            attempt = tries,
+                            reason = %e,
+                            "nest layout refused"
+                        );
+                    }
+                    if !bad_layout || tries > cfg.extra_tries {
+                        return Err(Refused { bad_layout, tries });
+                    }
+                }
+            }
+        }
     };
 
     for _ in 0..cfg.max_sheets {
         if remaining.is_empty() {
             break;
         }
-        if start.elapsed() > budget {
+        if over_budget() {
             break;
         }
-        let placed: Option<(Vec<CopyRef>, SheetLayout, f64)> =
+        // The solves of the full set, when none of them gave a sheet.
+        let mut full_set_tries = 0;
+        // Set when the full set was refused as a bad layout after two or more solves.
+        let mut full_set_spent = false;
+        let placed: Option<(Vec<CopyRef>, SheetLayout, f64, u32)> =
             if total_area(&remaining, parts) <= usable * pack_factor {
                 // Everything left plausibly fits one sheet: solve it all at once.
-                match try_solve(&remaining, sheets.len()) {
-                    Ok((layout, sw)) => Some((remaining.clone(), layout, sw)),
-                    Err(()) => None,
+                match solve_set(&remaining, sheets.len()) {
+                    Ok((layout, sw, tries)) => Some((remaining.clone(), layout, sw, tries)),
+                    Err(refused) => {
+                        full_set_tries = refused.tries;
+                        full_set_spent = refused.bad_layout && refused.tries >= 2;
+                        None
+                    }
                 }
             } else {
                 None
@@ -323,23 +427,33 @@ pub fn run_batch<F: Fn(&SolverInstance) -> Result<SolverSolution, solver::Solver
                     k += 1;
                     acc += parts[lines[remaining[k - 1].part].part].area;
                 }
+                // The full set already had its extra solves, so start with one copy less.
+                let top = if full_set_spent && k == remaining.len() {
+                    k - 1
+                } else {
+                    k
+                };
                 let mut found = None;
-                for kk in (1..=k).rev() {
-                    if start.elapsed() > budget {
+                for kk in (1..=top).rev() {
+                    if over_budget() {
                         break;
                     }
                     let cand = &remaining[..kk];
-                    if try_solve(cand, sheets.len()).is_ok_and(|(layout, sw)| {
-                        found = Some((cand.to_vec(), layout, sw));
-                        true
-                    }) {
+                    if let Ok((layout, sw, tries)) = solve_set(cand, sheets.len()) {
+                        // The full set can be solved here again: count all its solves.
+                        let before = if kk == remaining.len() {
+                            full_set_tries
+                        } else {
+                            0
+                        };
+                        found = Some((cand.to_vec(), layout, sw, before + tries));
                         break;
                     }
                 }
                 found
             }
         };
-        let Some((cand, layout, strip_width)) = placed else {
+        let Some((cand, layout, strip_width, tries)) = placed else {
             break;
         };
         remaining = remaining[cand.len()..].to_vec();
@@ -347,6 +461,7 @@ pub fn run_batch<F: Fn(&SolverInstance) -> Result<SolverSolution, solver::Solver
             copies: cand,
             layout,
             strip_width,
+            tries,
         });
         // Copies that would need another sheet can still sit inside a
         // cut-out of one already placed (opt-in, `cfg.nest_in_cutouts`).
@@ -358,7 +473,7 @@ pub fn run_batch<F: Fn(&SolverInstance) -> Result<SolverSolution, solver::Solver
                 parts,
                 cfg,
                 &mapping,
-                start + budget,
+                start + budget + extra_spent.get(),
             );
             crate::cutouts::seat_placed_copies(
                 sheets.last_mut().unwrap(),
@@ -366,7 +481,7 @@ pub fn run_batch<F: Fn(&SolverInstance) -> Result<SolverSolution, solver::Solver
                 parts,
                 cfg,
                 &mapping,
-                start + budget,
+                start + budget + extra_spent.get(),
             );
         }
     }
@@ -878,5 +993,222 @@ mod tests {
                 "{corner:?}: {side_gap:.3} mm from the fill side, {edge_gap:.3} mm from the edge"
             );
         }
+    }
+
+    #[test]
+    fn a_wide_layout_is_not_solved_again() {
+        // A layout wider than the sheet is not a bad layout: the parts do not fit, so the set is
+        // not solved again. Every solve here is wide, so the count is the same as before the
+        // retry rule: one solve of the full set, then one each for the split candidates.
+        let parts = vec![l_part()];
+        let lines = vec![line(0, 2)];
+        let cfg = NestConfig {
+            stock_width: 400.0,
+            stock_height: 300.0,
+            edge_margin: 10.0,
+            gap_x: 5.0,
+            gap_y: 5.0,
+            chord_tol: 0.05,
+            join_tol: 0.01,
+            max_sheets: 1,
+            extra_tries: 2,
+            ..Default::default()
+        };
+        let mapping = sheet::StockMapping::from_config(&cfg).unwrap();
+        let calls = Cell::new(0usize);
+        let row = row_oracle(mapping.separation, false, 0.0);
+        let wide = |inst: &SolverInstance| -> Result<SolverSolution, solver::SolverError> {
+            calls.set(calls.get() + 1);
+            let mut sol = row(inst)?;
+            sol.strip_width = 2.0 * cfg.stock_width;
+            Ok(sol)
+        };
+        assert!(run_batch(&lines, &parts, &cfg, wide).is_err());
+        assert_eq!(calls.get(), 3);
+    }
+
+    /// A stock of 400 x 300 mm with the given extra tries, up to four sheets.
+    fn retry_cfg(extra_tries: u32) -> NestConfig {
+        NestConfig {
+            stock_width: 400.0,
+            stock_height: 300.0,
+            edge_margin: 10.0,
+            gap_x: 5.0,
+            gap_y: 5.0,
+            chord_tol: 0.05,
+            join_tol: 0.01,
+            max_sheets: 4,
+            extra_tries,
+            ..Default::default()
+        }
+    }
+
+    /// The row layout with every copy moved onto the first copy's spot: the solver's
+    /// layout breaks the spacing rule, so `build_sheet` refuses it as a bad layout.
+    fn stacked(mut sol: SolverSolution) -> SolverSolution {
+        let first = sol.placed[0].translation;
+        for p in &mut sol.placed {
+            p.translation = first;
+        }
+        sol
+    }
+
+    #[test]
+    fn a_bad_layout_is_solved_again_with_another_try() {
+        use std::cell::RefCell;
+        let parts = vec![rect_part(40.0, 30.0)];
+        let lines = vec![line(0, 2)];
+        let cfg = retry_cfg(2);
+        let mapping = sheet::StockMapping::from_config(&cfg).unwrap();
+        let row = row_oracle(mapping.separation, false, 0.0);
+        let seen = RefCell::new(Vec::new());
+        let oracle = |inst: &SolverInstance| -> Result<SolverSolution, solver::SolverError> {
+            seen.borrow_mut().push(inst.extra_try);
+            let sol = row(inst)?;
+            Ok(if inst.extra_try == 0 {
+                stacked(sol)
+            } else {
+                sol
+            })
+        };
+        let sheets = run_batch(&lines, &parts, &cfg, oracle).unwrap();
+        assert_eq!(sheets.len(), 1);
+        assert_eq!(sheets[0].copies.len(), 2);
+        assert_eq!(sheets[0].tries, 2);
+        assert_eq!(seen.borrow().as_slice(), &[0, 1]);
+    }
+
+    #[test]
+    fn a_full_set_with_bad_layouts_splits_one_copy_less() {
+        let parts = vec![rect_part(40.0, 30.0)];
+        let lines = vec![line(0, 2)];
+        let cfg = retry_cfg(2);
+        let mapping = sheet::StockMapping::from_config(&cfg).unwrap();
+        let row = row_oracle(mapping.separation, false, 0.0);
+        let full_calls = Cell::new(0u32);
+        let oracle = |inst: &SolverInstance| -> Result<SolverSolution, solver::SolverError> {
+            let sol = row(inst)?;
+            if inst.items.len() == 2 {
+                full_calls.set(full_calls.get() + 1);
+                Ok(stacked(sol))
+            } else {
+                Ok(sol)
+            }
+        };
+        let sheets = run_batch(&lines, &parts, &cfg, oracle).unwrap();
+        assert_eq!(full_calls.get(), 1 + cfg.extra_tries);
+        assert_eq!(sheets.len(), 2);
+        assert_eq!(sheets[0].copies.len(), 1);
+        assert_eq!(sheets[1].copies.len(), 1);
+    }
+
+    #[test]
+    fn extra_tries_take_no_time_from_the_other_solves() {
+        // The budget is 1 s. Two copies on one sheet are always bad, and each solve of them takes
+        // 0.4 s. The first extra try passes the limit of 0.25 s, so there is no second one. The
+        // sheets with one copy take 0.3 s each. The last of them starts at about 1.1 s: that is
+        // after the budget, but only because of the extra try.
+        let parts = vec![rect_part(40.0, 30.0)];
+        let lines = vec![line(0, 2)];
+        let mut cfg = retry_cfg(5);
+        cfg.time_budget_sec = 1;
+        let mapping = sheet::StockMapping::from_config(&cfg).unwrap();
+        let row = row_oracle(mapping.separation, false, 0.0);
+        let full_calls = Cell::new(0u32);
+        let oracle = |inst: &SolverInstance| -> Result<SolverSolution, solver::SolverError> {
+            let sol = row(inst)?;
+            Ok(if inst.items.len() == 2 {
+                full_calls.set(full_calls.get() + 1);
+                std::thread::sleep(Duration::from_millis(400));
+                stacked(sol)
+            } else {
+                std::thread::sleep(Duration::from_millis(300));
+                sol
+            })
+        };
+        let sheets = run_batch(&lines, &parts, &cfg, oracle).unwrap();
+        assert_eq!(sheets.len(), 2);
+        assert_eq!(full_calls.get(), 2);
+    }
+
+    #[test]
+    fn a_smaller_set_gets_its_own_extra_tries() {
+        // Three copies do not fit, two fit but the first layout is bad.
+        let parts = vec![rect_part(40.0, 30.0)];
+        let lines = vec![line(0, 3)];
+        let cfg = retry_cfg(1);
+        let mapping = sheet::StockMapping::from_config(&cfg).unwrap();
+        let row = row_oracle(mapping.separation, false, 0.0);
+        let oracle = |inst: &SolverInstance| -> Result<SolverSolution, solver::SolverError> {
+            let mut sol = row(inst)?;
+            match (inst.items.len(), inst.extra_try) {
+                (3, _) => sol.strip_width = 2.0 * cfg.stock_width,
+                (2, 0) => sol = stacked(sol),
+                _ => {}
+            }
+            Ok(sol)
+        };
+        let sheets = run_batch(&lines, &parts, &cfg, oracle).unwrap();
+        let got: Vec<(usize, u32)> = sheets.iter().map(|s| (s.copies.len(), s.tries)).collect();
+        assert_eq!(got, [(2, 2), (1, 1)]);
+    }
+
+    #[test]
+    fn without_extra_tries_the_split_solves_the_set_again() {
+        let parts = vec![rect_part(40.0, 30.0)];
+        let lines = vec![line(0, 2)];
+        let cfg = retry_cfg(0);
+        let mapping = sheet::StockMapping::from_config(&cfg).unwrap();
+        let row = row_oracle(mapping.separation, false, 0.0);
+        let calls = Cell::new(0u32);
+        let oracle = |inst: &SolverInstance| -> Result<SolverSolution, solver::SolverError> {
+            let sol = row(inst)?;
+            calls.set(calls.get() + 1);
+            Ok(if calls.get() == 1 { stacked(sol) } else { sol })
+        };
+        let sheets = run_batch(&lines, &parts, &cfg, oracle).unwrap();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(sheets.len(), 1);
+        assert_eq!(sheets[0].copies.len(), 2);
+        assert_eq!(sheets[0].tries, 2);
+    }
+
+    #[test]
+    fn no_extra_try_when_the_time_budget_is_spent() {
+        // The budget is whole seconds, so the first solve takes longer than the budget here.
+        use std::time::Duration;
+        let parts = vec![rect_part(40.0, 30.0)];
+        let lines = vec![line(0, 2)];
+        let cfg = NestConfig {
+            time_budget_sec: 1,
+            ..retry_cfg(2)
+        };
+        let mapping = sheet::StockMapping::from_config(&cfg).unwrap();
+        let row = row_oracle(mapping.separation, false, 0.0);
+        let calls = Cell::new(0u32);
+        let oracle = |inst: &SolverInstance| -> Result<SolverSolution, solver::SolverError> {
+            let sol = row(inst)?;
+            calls.set(calls.get() + 1);
+            std::thread::sleep(Duration::from_millis(1100));
+            Ok(stacked(sol))
+        };
+        assert!(run_batch(&lines, &parts, &cfg, oracle).is_err());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_solver_end_is_not_solved_again() {
+        use std::cell::RefCell;
+        let parts = vec![rect_part(40.0, 30.0)];
+        let lines = vec![line(0, 2)];
+        let cfg = retry_cfg(2);
+        let seen = RefCell::new(Vec::new());
+        let oracle = |inst: &SolverInstance| -> Result<SolverSolution, solver::SolverError> {
+            seen.borrow_mut().push(inst.extra_try);
+            Err(solver::SolverError::Ended)
+        };
+        assert!(run_batch(&lines, &parts, &cfg, oracle).is_err());
+        assert!(!seen.borrow().is_empty());
+        assert!(seen.borrow().iter().all(|&t| t == 0));
     }
 }

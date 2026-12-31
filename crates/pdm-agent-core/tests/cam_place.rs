@@ -6,11 +6,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use pdm_agent_core::cam::{CamRecords, push_to_cam, refresh_jobs};
+use pdm_agent_core::cam::{CamError, CamRecords, push_to_cam, refresh_jobs};
 use pdm_agent_core::connector::{CHECK_PLACE_STEP, Connector, ConnectorError, ConnectorInfo, ConnectorStatus, IMPORT_MODEL_STEP, Operation};
 use pdm_agent_core::hash::sha256_file;
 use pdm_agent_core::paths::ProjectPath;
-use pdm_agent_core::place::{BodyBox, BodyBoxes};
+use pdm_agent_core::place::{BodyBox, BodyBoxes, Rebuilt};
 use pdm_agent_core::registry::Registry;
 use pdm_agent_core::server::{CamEvent, Holder, MemoryServer, Server};
 use pdm_agent_core::workspace::Workspace;
@@ -31,6 +31,8 @@ struct Shared {
     bodies: Vec<BodyBox>,
     /// The SolidCraft stand-in cannot measure the design: its words.
     measure_fail: Option<String>,
+    /// What the design program said it rebuilt differently, if anything.
+    rebuilt: Option<Rebuilt>,
     /// The box the CAM program's model has, when it is known.
     cam_bounds: Option<([f64; 3], [f64; 3])>,
     /// Calls of the CAM program: operation and arguments.
@@ -180,7 +182,14 @@ impl BodyBoxes for Measurer {
             None => Ok(s.bodies.clone()),
         }
     }
+    fn measure_rebuilt(&self, design: &Path) -> (Result<Vec<BodyBox>, String>, Option<Rebuilt>) {
+        let rebuilt = self.state.lock().unwrap().rebuilt.clone();
+        (self.measure(design), rebuilt)
+    }
 }
+
+/// The note that the stand-in gives for a rebuilt body or sketch.
+const REBUILT_NOTE: &str = "SolidCraft rebuilt Plate.sc with another shape than the one saved in it. test note.";
 
 struct Bed {
     root: tempfile::TempDir,
@@ -423,4 +432,91 @@ fn a_relink_to_step_is_checked_too() {
     assert!(r.pinned && r.reimported && r.step_copy.is_some(), "{r:?}");
     let relink = bed.calls(Operation::CamRefreshModel).into_iter().rev().find(|a| a.get("linked").is_some()).unwrap();
     assert!(relink["expect_bounds"].is_object(), "{relink}");
+}
+
+/// Sets what the design program rebuilt differently: a changed body or only a sketch, and the setting.
+fn rebuilt(bed: &Bed, bodies: bool, refuse: bool) {
+    bed.set(|s| s.rebuilt = Some(Rebuilt { note: REBUILT_NOTE.into(), bodies, refuse }));
+}
+
+#[test]
+fn a_rebuilt_body_is_built_without_a_box_and_with_its_note() {
+    let bed = Bed::new();
+    let mut reg = bed.registry(true);
+    plate(&bed);
+    rebuilt(&bed, true, false);
+    let ws = open(&bed, "Project A/Plate.sc", b"plate v1");
+    let push = push_to_cam(&ws, &mut reg, &p("CAM"), &p("Project A/Plate.sc"), None, None).unwrap();
+    let builds = bed.calls(Operation::CamBuildJob);
+    assert!(builds[0].get("expect_bounds").is_none(), "{builds:?}");
+    assert_eq!(push.rebuilt.as_deref(), Some(REBUILT_NOTE));
+    assert!(push.place_note.is_none(), "{:?}", push.place_note);
+    let records = bed.records();
+    let built = records.outbox.iter().map(|o| &o.record).find(|r| matches!(r.event, CamEvent::Built { .. })).unwrap();
+    assert!(built.warnings.iter().any(|w| w.as_str() == REBUILT_NOTE), "{:?}", built.warnings);
+}
+
+#[test]
+fn a_rebuilt_body_that_the_setting_refuses_builds_no_job() {
+    let bed = Bed::new();
+    let mut reg = bed.registry(true);
+    plate(&bed);
+    rebuilt(&bed, true, true);
+    let ws = open(&bed, "Project A/Plate.sc", b"plate v1");
+    let e = push_to_cam(&ws, &mut reg, &p("CAM"), &p("Project A/Plate.sc"), None, None).unwrap_err();
+    assert!(matches!(&e, CamError::Rebuilt(note) if note == REBUILT_NOTE), "{e}");
+    assert!(bed.calls(Operation::CamBuildJob).is_empty(), "no CAM build call");
+    assert!(!bed.local("CAM/Project A/Plate/Plate.camproj").exists(), "no job file");
+    assert!(!bed.local("CAM/Project A/Plate/model/Plate.sc").exists(), "no pinned copy");
+    assert!(bed.records().jobs.is_empty());
+}
+
+#[test]
+fn a_rebuilt_sketch_keeps_the_box_of_the_bodies() {
+    let bed = Bed::new();
+    let mut reg = bed.registry(true);
+    plate(&bed);
+    rebuilt(&bed, false, false);
+    let ws = open(&bed, "Project A/Plate.sc", b"plate v1");
+    let push = push_to_cam(&ws, &mut reg, &p("CAM"), &p("Project A/Plate.sc"), None, None).unwrap();
+    let builds = bed.calls(Operation::CamBuildJob);
+    assert_eq!(builds[0]["expect_bounds"], json!({"min": [0.0, 0.0, 0.0], "max": [40.0, 30.0, 10.0], "tolerance_mm": 0.01}));
+    assert_eq!(push.rebuilt.as_deref(), Some(REBUILT_NOTE));
+}
+
+#[test]
+fn a_refresh_to_a_rebuilt_body_that_the_setting_refuses_keeps_the_old_job() {
+    let bed = Bed::new();
+    let mut reg = bed.registry(true);
+    plate(&bed);
+    let ws = open(&bed, "Project A/Plate.sc", b"plate v1");
+    push_to_cam(&ws, &mut reg, &p("CAM"), &p("Project A/Plate.sc"), None, None).unwrap();
+
+    bed.new_version("Project A/Plate.sc", b"plate v2");
+    rebuilt(&bed, true, true);
+    let done = refresh_jobs(&ws, &mut reg, &p("Project A/Plate.sc")).unwrap();
+    let r = &done[0];
+    assert!(!r.reimported, "{r:?}");
+    assert_eq!(r.note.as_deref(), Some(REBUILT_NOTE), "{r:?}");
+    assert!(r.rebuilt.is_none(), "{r:?}");
+    assert!(bed.calls(Operation::CamRefreshModel).is_empty(), "no refresh call");
+}
+
+#[test]
+fn a_refresh_to_a_rebuilt_body_is_imported_without_a_box_and_with_its_note() {
+    let bed = Bed::new();
+    let mut reg = bed.registry(true);
+    plate(&bed);
+    let ws = open(&bed, "Project A/Plate.sc", b"plate v1");
+    push_to_cam(&ws, &mut reg, &p("CAM"), &p("Project A/Plate.sc"), None, None).unwrap();
+
+    bed.new_version("Project A/Plate.sc", b"plate v2");
+    rebuilt(&bed, true, false);
+    let done = refresh_jobs(&ws, &mut reg, &p("Project A/Plate.sc")).unwrap();
+    let r = &done[0];
+    assert!(r.reimported, "{r:?}");
+    assert_eq!(r.rebuilt.as_deref(), Some(REBUILT_NOTE), "{r:?}");
+    assert!(r.place_note.is_none(), "{r:?}");
+    let asked = bed.calls(Operation::CamRefreshModel);
+    assert!(asked.last().unwrap().get("expect_bounds").is_none(), "{asked:?}");
 }

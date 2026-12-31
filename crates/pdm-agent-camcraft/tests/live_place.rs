@@ -7,14 +7,15 @@
 //! Skipped unless `PDM_LIVE_CAMCRAFT` is set, `PDM_LIVE_SOLIDCRAFT` is `1`, a `camcraft-cli` answers and
 //! `PDM_TEST_CAM_TEMPLATE` names a CamCraft job template. Each test also needs its own design variable:
 //! `PDM_TEST_SC_PLACE_PART`, `PDM_TEST_SC_PLACE_LINK_ONE`, `PDM_TEST_SC_PLACE_LINK_TWO`,
-//! `PDM_TEST_SC_PLACE_OLD_LINK_ONE` or `PDM_TEST_SC_PLACE_OLD_IN_COMPONENT`. `PDM_SOLIDCRAFT_CLI` names the
+//! `PDM_TEST_SC_PLACE_OLD_LINK_ONE` or `PDM_TEST_SC_PLACE_OLD_IN_COMPONENT`, or `PDM_TEST_SC_REBUILT_DESIGN`
+//! (a design that the CLI rebuilds with another shape than its saved bodies). `PDM_SOLIDCRAFT_CLI` names the
 //! `solidcraft-cli` to run (default: on the PATH). The build steps and the tool are test values, not shop data.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use pdm_agent_camcraft::cli::CamCraftPrograms;
 use pdm_agent_camcraft::connector::CamCraftConnector;
-use pdm_agent_core::cam::{CamRecords, job_paths, push_to_cam};
+use pdm_agent_core::cam::{CamError, CamRecords, job_paths, push_to_cam};
 use pdm_agent_core::config::AgentConfig;
 use pdm_agent_core::connector::{CHECK_PLACE_STEP, Connector, ConnectorError, Operation};
 use pdm_agent_core::hash::sha256_file;
@@ -78,7 +79,13 @@ fn sample(var: &str, what: &str) -> Option<PathBuf> {
 
 /// The CamCraft connector configuration, with the SolidCraft connector when `with_solidcraft` is set.
 fn config(template: &Path, state: &Path, with_solidcraft: bool) -> AgentConfig {
-    let solidcraft = if with_solidcraft { format!("\n[[connector]]\nid = \"solidcraft\"\nkind = \"solidcraft\"\ncli = \"{}\"\n", toml(&sc_cli())) } else { String::new() };
+    config_with(template, state, with_solidcraft, "")
+}
+
+/// [`config`], with `solidcraft_extra` as more lines of the SolidCraft connector table. Each line ends with a newline,
+/// for example `rebuilt_bodies = "refuse"`.
+fn config_with(template: &Path, state: &Path, with_solidcraft: bool, solidcraft_extra: &str) -> AgentConfig {
+    let solidcraft = if with_solidcraft { format!("\n[[connector]]\nid = \"solidcraft\"\nkind = \"solidcraft\"\ncli = \"{}\"\n{solidcraft_extra}", toml(&sc_cli())) } else { String::new() };
     AgentConfig::from_toml(&format!(
         r#"[[connector]]
 id = "camcraft"
@@ -100,9 +107,10 @@ build_steps = [
     .unwrap()
 }
 
-/// The CamCraft connector and the SolidCraft connector, from one configuration.
-fn registry(template: &Path, state: &Path) -> Registry {
-    let config = config(template, state, true);
+/// The CamCraft connector and the SolidCraft connector, from one configuration, with `solidcraft_extra` in the
+/// SolidCraft connector table (see [`config_with`]).
+fn registry_with(template: &Path, state: &Path, solidcraft_extra: &str) -> Registry {
+    let config = config_with(template, state, true, solidcraft_extra);
     let camcraft = CamCraftConnector::from_config(&config.connectors[0]);
     let solidcraft = SolidCraftConnector::from_config(&config.connectors[1]);
     let connectors: Vec<Box<dyn Connector>> = vec![Box::new(camcraft), Box::new(solidcraft)];
@@ -129,10 +137,16 @@ fn p(s: &str) -> ProjectPath {
 
 /// Push the design at `Project A/<name>` to a CAM job, with the CamCraft and SolidCraft connectors.
 fn push(design: &Path, name: &str, template: &Path) -> Result<pdm_agent_core::cam::CamPush, pdm_agent_core::cam::CamError> {
+    push_with(design, name, template, "").0
+}
+
+/// [`push`], with `solidcraft_extra` in the SolidCraft connector table. It also gives the folder of the run, so a
+/// test can look at the files that the run left (the job folder of a refused build holds none of the design).
+fn push_with(design: &Path, name: &str, template: &Path, solidcraft_extra: &str) -> (Result<pdm_agent_core::cam::CamPush, CamError>, tempfile::TempDir) {
     let (root, server) = bed(design, name);
     let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
     ws.add(&p(&format!("Project A/{name}"))).unwrap();
-    let mut reg = registry(template, &root.path().join("state"));
+    let mut reg = registry_with(template, &root.path().join("state"), solidcraft_extra);
     let result = push_to_cam(&ws, &mut reg, &p("CAM"), &p(&format!("Project A/{name}")), None, None);
     // The job file of a refused build must not be there.
     if result.is_err() {
@@ -141,7 +155,12 @@ fn push(design: &Path, name: &str, template: &Path) -> Result<pdm_agent_core::ca
         let records = CamRecords::load(root.path()).unwrap();
         assert!(records.jobs.is_empty(), "{:?}", records.jobs);
     }
-    result
+    (result, root)
+}
+
+/// The design of the rebuilt-bodies tests: a SolidCraft design that the CLI rebuilds with another shape.
+fn rebuilt_design() -> Option<PathBuf> {
+    sample("PDM_TEST_SC_REBUILT_DESIGN", "a SolidCraft design that the installed solidcraft-cli rebuilds with another shape")
 }
 
 #[test]
@@ -226,4 +245,36 @@ fn live_a_refresh_that_camcraft_misplaces_keeps_the_job() {
     eprintln!("refused: {e}");
     assert!(matches!(&e, ConnectorError::StepFailed { step, .. } if step == CHECK_PLACE_STEP), "{e:?}");
     assert_eq!(std::fs::read(&job).unwrap(), saved, "the job's bytes did not change");
+}
+
+/// A SolidCraft design that the CLI rebuilds with another shape. With the default `warn` setting the build goes on
+/// with no place check, and the note says so. Only with `PDM_LIVE_CAMCRAFT` and its other live conditions, and
+/// with `PDM_TEST_SC_REBUILT_DESIGN` naming that design.
+#[test]
+fn live_a_rebuilt_design_builds_with_no_place_check_and_a_note() {
+    let Some(template) = live() else { return };
+    let Some(design) = rebuilt_design() else { return };
+    let push = push(&design, "Rebuilt.sc", &template).unwrap();
+    let note = push.rebuilt.clone().unwrap_or_default();
+    eprintln!("note: {note}");
+    assert!(note.contains("did not check"), "{note}");
+    assert!(note.contains("SolidCraft said:"), "{note}");
+    assert!(push.place_note.is_none(), "{:?}", push.place_note);
+}
+
+/// The same design with `rebuilt_bodies = "refuse"`: the build stops, and no job or pinned copy of the design is left.
+/// Only under the same conditions as the test above.
+#[test]
+fn live_a_rebuilt_design_is_refused_with_refuse() {
+    let Some(template) = live() else { return };
+    let Some(design) = rebuilt_design() else { return };
+    let (result, root) = push_with(&design, "Rebuilt.sc", &template, "rebuilt_bodies = \"refuse\"\n");
+    let e = result.unwrap_err();
+    eprintln!("refused: {e}");
+    match &e {
+        CamError::Rebuilt(note) => assert!(note.contains("builds or refreshes no CAM job"), "{note}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let (_, model) = job_paths(&p("CAM"), &p("Project A/Rebuilt.sc"), "camproj").unwrap();
+    assert!(!model.to_local(root.path()).exists(), "the job folder holds a pinned copy of the design");
 }
