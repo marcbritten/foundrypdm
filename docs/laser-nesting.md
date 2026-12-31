@@ -501,3 +501,11 @@ contract and `docs/sparrow-laser-implementation-plan.md` for the full design.
   pattern's layers listed with their guessed role, a plan pinned on a part
   line, an all-auto line storing no plan, and malformed plans refused.
 - The live PDM API + worker exercise the full create → nest → export path.
+- `apps/pdm-server/tests/e2e_item_outputs.rs` (live, `PDM_E2E=1`):
+  `e2e_item_outputs_rebuilt_design_warns_on_outputs_and_nests`: with the fake CLI
+  (`tests/fixtures/fake-outputs-cli.sh`), the rebuilt texts on the outputs, on validate, create,
+  the detail and the list, and no warning after the repair with a DXF of the same bytes.
+- `crates/pdm-worker`: `live_flat_pattern_of_a_design_that_solidcraft_rebuilt` runs the flat
+  pattern job with a real `solidcraft-cli`. Set `PDM_LIVE_SOLIDCRAFT_CLI`, a design that an older
+  SolidCraft saved as `PDM_TEST_SC_REBUILT_SHEET_DESIGN`, `PDM_LIVE_REBUILT_EXPECT` (`rebuilt` or
+  `same`) and `PDM_TEST_DATABASE_URL`.

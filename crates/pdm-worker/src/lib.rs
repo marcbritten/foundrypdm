@@ -1195,14 +1195,15 @@ fn export_run(
     run
 }
 
-/// True when an older solidcraft-cli refused one of the report options. solidcraft-cli 0.77.0
-/// says `error: run doesn't take --<option> (...)`. The words of an older CLI are not known, so a
-/// failed run whose error names one of the three options counts too.
+/// True when an older solidcraft-cli refused one of the report options. solidcraft-cli 0.50.0 and
+/// 0.77.0 both say `error: run doesn't take --<option> (...)` for an option they do not know. An
+/// error that only names an option (a report that cannot be written) does not count, so that run
+/// fails as before and is not run again without its report.
 fn refuses_report_options(stderr: &[u8]) -> bool {
     let text = String::from_utf8_lossy(stderr);
-    ["--results", "--timings", "--json-out"]
+    ["doesn't take --results", "doesn't take --timings", "doesn't take --json-out"]
         .iter()
-        .any(|option| text.contains(option))
+        .any(|refusal| text.contains(refusal))
 }
 
 /// The rebuilt texts of one export run. A report that cannot be read counts as
@@ -5135,7 +5136,7 @@ exit 0
         assert!(not_a_list.changes_bodies(), "it counts as a body line");
 
         assert!(refuses_report_options(b"error: run doesn't take --timings (it takes --in)"));
-        assert!(refuses_report_options(b"error: unexpected argument '--json-out' found"));
+        assert!(!refuses_report_options(b"error: --json-out /x/report.json: permission denied"));
         assert!(!refuses_report_options(b"error: there is no sheet metal body"));
 
         let missing = rebuilt_of_report(Err("no file".to_string()), &sketches);
@@ -5371,6 +5372,32 @@ exit 0
             panic!("the flat pattern blob should be stored");
         };
         assert!(String::from_utf8_lossy(&dxf).contains("OUTLINE"), "the new DXF is stored");
+
+        // A hand-attached DXF with the same bytes for the same version comes later. It has no
+        // texts, and it must not hide the texts of the generated flat pattern.
+        pdm_db::create_item_output(
+            &pool,
+            org_id,
+            item_id,
+            pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF,
+            &sha,
+            i64::try_from(dxf.len()).unwrap(),
+            version_id,
+            "uploaded",
+            "attached by hand",
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        let key = (item_id, version_id, sha.clone());
+        let texts = pdm_db::flat_pattern_rebuilt_texts(&pool, org_id, std::slice::from_ref(&key))
+            .await
+            .unwrap();
+        assert_eq!(
+            texts.get(&key).map(|(_, bodies)| bodies.clone()),
+            Some(vec![body.to_string()]),
+            "the generated flat pattern keeps its texts after a hand-attached copy"
+        );
     }
 
     /// An older CLI refuses the report options. The job runs it again without them, makes the DXF
