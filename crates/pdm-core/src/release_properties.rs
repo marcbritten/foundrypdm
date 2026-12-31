@@ -112,6 +112,22 @@ const OTHER_DESIGN_EXTS: [&str; 27] = [
     "pvz",
     "onshape-bundle",
 ];
+/// File extensions of the designs that the agent copies the design properties of (lower case).
+/// These are the default file types of its SolidCraft connector. A test compares the two lists.
+const DESIGN_PROPERTY_EXTS: [&str; 2] = ["sc", "solidcraft"];
+/// The property keys that the agent copies between a design and its item. A test compares this list
+/// with the agent's list.
+const DESIGN_PROPERTY_KEYS: [&str; 8] =
+    ["project", "revision", "author", "organization", "description", "material", "finish", "license"];
+
+/// The extension of a file name, in lower case. Empty when the name has no extension.
+fn extension_of(filename: &str) -> String {
+    std::path::Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default()
+}
 
 /// The kind of a version, or None for a file that is never checked (documents, images, and so on).
 ///
@@ -119,11 +135,7 @@ const OTHER_DESIGN_EXTS: [&str; 27] = [
 /// a drawing has a drawing use and no bodies of its own, and any other design is a part. A part
 /// is assumed when the client did not report its uses.
 pub fn design_kind(evidence: &KindEvidence<'_>) -> Option<KindFound> {
-    let ext = std::path::Path::new(evidence.filename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
+    let ext = extension_of(evidence.filename);
     let named = |kind| Some(KindFound { kind, assumed: false });
     if DRAWING_EXTS.contains(&ext.as_str()) {
         return named(DesignKind::Drawing);
@@ -315,13 +327,19 @@ pub struct RequiredPropertiesCheck {
     pub required: Vec<String>,
     /// The keys of `required` that have no value, in the order of `required`.
     pub missing: Vec<String>,
+    /// The keys of `missing` that the design can also give. An agent with the default settings
+    /// copies them from the design properties at a check-in. Empty for a file type whose design
+    /// properties such an agent does not copy.
+    pub from_design: Vec<String>,
 }
 
 /// Checks a snapshot against the rules, for the kind that the evidence gives. With no kind, or
-/// with the mode off, nothing is required and nothing is missing.
+/// with the mode off, nothing is required and nothing is missing. `filename` is the file name of
+/// the version, with its native format as extension.
 pub fn check_required_properties(
     rules: &RequiredProperties,
     found: Option<KindFound>,
+    filename: &str,
     snapshot: &Value,
 ) -> RequiredPropertiesCheck {
     let Some(found) = found else {
@@ -331,6 +349,7 @@ pub fn check_required_properties(
             mode: RequireMode::Off,
             required: Vec::new(),
             missing: Vec::new(),
+            from_design: Vec::new(),
         };
     };
     let rule = rules.rule(found.kind);
@@ -340,18 +359,29 @@ pub fn check_required_properties(
     } else {
         (rule.keys.clone(), missing_properties(snapshot, &rule.keys))
     };
+    let from_design: Vec<String> = if DESIGN_PROPERTY_EXTS.contains(&extension_of(filename).as_str()) {
+        missing
+            .iter()
+            .filter(|key| DESIGN_PROPERTY_KEYS.contains(&key.as_str()))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     RequiredPropertiesCheck {
         kind: Some(found.kind),
         kind_assumed,
         mode: rule.mode,
         required,
         missing,
+        from_design,
     }
 }
 
 impl RequiredPropertiesCheck {
     /// The refusal text of a strict check with missing keys. None in every other case. The text
-    /// names the part, the kind, and the missing keys.
+    /// names the part, the kind, and the missing keys. It names the design properties only for
+    /// the keys in `from_design`.
     pub fn refusal(&self, part_number: &str) -> Option<String> {
         if self.mode != RequireMode::Strict || self.missing.is_empty() {
             return None;
@@ -362,8 +392,16 @@ impl RequiredPropertiesCheck {
         } else {
             ""
         };
+        let hint = if self.from_design.is_empty() {
+            "Set each value on the item page. Then release again.".to_string()
+        } else {
+            format!(
+                "Set each value on the item page, or set {} in the design properties and check in the design with the agent. Then release again.",
+                self.from_design.join(", ")
+            )
+        };
         Some(format!(
-            "{part_number} was not released. A production release of {article} needs a value for: {}. {assumed}Set each value on the item page, or in the design properties and check in the design with the agent. Then release again.",
+            "{part_number} was not released. A production release of {article} needs a value for: {}. {assumed}{hint}",
             self.missing.join(", ")
         ))
     }
@@ -626,15 +664,15 @@ mod tests {
             ..RequiredProperties::default()
         };
         // The default assembly rule is off, so the two rules differ.
-        assert!(check_required_properties(&rules, found, &snapshot).kind_assumed);
+        assert!(check_required_properties(&rules, found, "a.sc", &snapshot).kind_assumed);
         rules.assembly = rules.part.clone();
-        assert!(!check_required_properties(&rules, found, &snapshot).kind_assumed);
+        assert!(!check_required_properties(&rules, found, "a.sc", &snapshot).kind_assumed);
         let sure = Some(KindFound { kind: DesignKind::Part, assumed: false });
-        assert!(!check_required_properties(&rules, sure, &snapshot).kind_assumed);
+        assert!(!check_required_properties(&rules, sure, "a.sc", &snapshot).kind_assumed);
         // Two rules that check nothing do not differ, also when their lists or modes do.
         rules.part.mode = RequireMode::Off;
         rules.assembly = KindRule { mode: RequireMode::Strict, keys: vec![] };
-        assert!(!check_required_properties(&rules, found, &snapshot).kind_assumed);
+        assert!(!check_required_properties(&rules, found, "a.sc", &snapshot).kind_assumed);
     }
 
     #[test]
@@ -644,7 +682,7 @@ mod tests {
             part: KindRule { mode: RequireMode::Strict, keys: vec!["material".into()] },
             ..RequiredProperties::default()
         };
-        let none = check_required_properties(&rules, None, &snapshot);
+        let none = check_required_properties(&rules, None, "a.sc", &snapshot);
         assert_eq!(none.kind, None);
         assert_eq!(none.mode, RequireMode::Off);
         assert!(none.required.is_empty() && none.missing.is_empty());
@@ -652,6 +690,7 @@ mod tests {
         let off = check_required_properties(
             &rules,
             Some(KindFound { kind: DesignKind::Part, assumed: false }),
+            "a.sc",
             &snapshot,
         );
         assert!(off.required.is_empty() && off.missing.is_empty());
@@ -671,12 +710,13 @@ mod tests {
         let check = check_required_properties(
             &rules,
             Some(KindFound { kind: DesignKind::Assembly, assumed: false }),
+            "a.sc",
             &snapshot,
         );
         assert_eq!(
             check.refusal("SC-7").as_deref(),
             Some(
-                "SC-7 was not released. A production release of an assembly needs a value for: material, finish. Set each value on the item page, or in the design properties and check in the design with the agent. Then release again."
+                "SC-7 was not released. A production release of an assembly needs a value for: material, finish. Set each value on the item page, or set material, finish in the design properties and check in the design with the agent. Then release again."
             )
         );
     }
@@ -691,13 +731,71 @@ mod tests {
         let check = check_required_properties(
             &rules,
             Some(KindFound { kind: DesignKind::Part, assumed: true }),
+            "a.sc",
             &snapshot,
         );
         assert_eq!(
             check.refusal("SC-7").as_deref(),
             Some(
-                "SC-7 was not released. A production release of a part needs a value for: material. The PDM took this design for a part, because its client did not report the designs that it uses. Set each value on the item page, or in the design properties and check in the design with the agent. Then release again."
+                "SC-7 was not released. A production release of a part needs a value for: material. The PDM took this design for a part, because its client did not report the designs that it uses. Set each value on the item page, or set material in the design properties and check in the design with the agent. Then release again."
             )
+        );
+    }
+
+    #[test]
+    fn the_hint_names_the_design_only_for_a_file_and_a_key_that_the_agent_copies() {
+        let snapshot = json!({ "properties": [] });
+        let keys = vec!["material".to_string(), "erp.cost_center".to_string()];
+        let rules = RequiredProperties {
+            part: KindRule { mode: RequireMode::Strict, keys: keys.clone() },
+            assembly: KindRule { mode: RequireMode::Strict, keys: keys.clone() },
+            drawing: KindRule { mode: RequireMode::Strict, keys },
+        };
+        let design_hint = "Set each value on the item page, or set material in the design properties and check in the design with the agent. Then release again.";
+        let item_hint = "Set each value on the item page. Then release again.";
+
+        // A `.sc` file that holds only a drawing is a drawing, and the agent copies its properties.
+        let only_a_drawing =
+            KindEvidence { draws_design: true, own_bodies: Some(false), ..evidence("d.sc") };
+        for (evidence, kind) in [
+            (evidence("a.sc"), DesignKind::Part),
+            (evidence("P.SOLIDCRAFT"), DesignKind::Part),
+            (only_a_drawing, DesignKind::Drawing),
+        ] {
+            let filename = evidence.filename;
+            let check = check_required_properties(&rules, design_kind(&evidence), filename, &snapshot);
+            assert_eq!(check.kind, Some(kind), "{filename}");
+            assert_eq!(check.from_design, vec!["material"], "{filename}");
+            let text = check.refusal("P-1").expect("refused");
+            assert!(text.ends_with(design_hint), "{filename}: {text}");
+        }
+
+        for filename in ["a.scdwg", "a.scasm", "a.scprt", "a.step", "a.sldprt"] {
+            let found = design_kind(&evidence(filename));
+            let check = check_required_properties(&rules, found, filename, &snapshot);
+            assert_eq!(check.missing.len(), 2, "{filename}");
+            assert!(check.from_design.is_empty(), "{filename}");
+            let text = check.refusal("P-1").expect("refused");
+            assert!(text.ends_with(item_hint), "{filename}: {text}");
+            assert!(!text.contains("design properties"), "{filename}: {text}");
+        }
+
+        let found = Some(KindFound { kind: DesignKind::Drawing, assumed: false });
+        let check = check_required_properties(&rules, found, "a.scdwg", &snapshot);
+        assert_eq!(
+            check.refusal("D-1").as_deref(),
+            Some(
+                "D-1 was not released. A production release of a drawing needs a value for: material, erp.cost_center. Set each value on the item page. Then release again."
+            )
+        );
+    }
+
+    #[test]
+    fn the_design_property_lists_are_the_agents() {
+        assert_eq!(DESIGN_PROPERTY_KEYS, pdm_agent_core::props::SYNCED);
+        assert_eq!(
+            DESIGN_PROPERTY_EXTS,
+            pdm_agent_core::config::ConnectorKind::Solidcraft.default_extensions()
         );
     }
 
@@ -709,11 +807,11 @@ mod tests {
             ..RequiredProperties::default()
         };
         let found = Some(KindFound { kind: DesignKind::Drawing, assumed: false });
-        let warn = check_required_properties(&rules, found, &snapshot);
+        let warn = check_required_properties(&rules, found, "a.sc", &snapshot);
         assert_eq!(warn.missing, vec!["material"]);
         assert_eq!(warn.refusal("D-1"), None);
         rules.drawing.mode = RequireMode::Strict;
-        let strict = check_required_properties(&rules, found, &json!({ "properties": [{ "key": "material", "value_type": "text", "value": "oak" }] }));
+        let strict = check_required_properties(&rules, found, "a.sc", &json!({ "properties": [{ "key": "material", "value_type": "text", "value": "oak" }] }));
         assert_eq!(strict.refusal("D-1"), None);
     }
 }

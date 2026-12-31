@@ -296,15 +296,36 @@ test("a warn organization lists the missing keys in the release dialog, with no 
 });
 
 test("a strict organization adds the line for a production release, and hides it for a preliminary one", async () => {
-  const h = dialogHarness({ kind: "part", kind_assumed: false, mode: "strict", required: ["material"], missing: ["material"] });
+  const h = dialogHarness({ kind: "part", kind_assumed: false, mode: "strict", required: ["material"], missing: ["material"], from_design: ["material"] });
   await h.ctx.releaseItem();
-  const line = "This organization refuses a production release until each one has a value. Set the values on the item page, or in the design properties and check in the design again.";
+  const line = "This organization refuses a production release until each one has a value. Set the values on the item page, or set material in the design properties and check in the design with the agent.";
   assert.match(h.modals[0].extra, new RegExp("<div id='rp-strict-note'>" + line + "</div>"));
   const field = h.modals[0].fields.find(f => f.id === "kind");
   field.onChange("preliminary", { label: { value: "" } });
   assert.equal(h.noteEl.style.display, "none");
   field.onChange("production", { label: { value: "" } });
   assert.equal(h.noteEl.style.display, "");
+});
+
+test("a strict line with an empty from_design names only the item page", async () => {
+  const h = dialogHarness({ kind: "drawing", kind_assumed: false, mode: "strict", required: ["material"], missing: ["material"], from_design: [] });
+  await h.ctx.releaseItem();
+  assert.match(h.modals[0].extra, /<div id='rp-strict-note'>This organization refuses a production release until each one has a value\. Set the values on the item page\.<\/div>/);
+  assert.doesNotMatch(h.modals[0].extra, /design properties/);
+});
+
+test("a strict line for an answer without from_design names only the item page", async () => {
+  const h = dialogHarness({ kind: "part", kind_assumed: false, mode: "strict", required: ["erp.cost_center"], missing: ["erp.cost_center"] });
+  await h.ctx.releaseItem();
+  assert.match(h.modals[0].extra, /<div id='rp-strict-note'>This organization refuses a production release until each one has a value\. Set the values on the item page\.<\/div>/);
+  assert.doesNotMatch(h.modals[0].extra, /design properties/);
+});
+
+test("a key with HTML characters in from_design is escaped in the strict line", async () => {
+  const h = dialogHarness({ kind: "part", kind_assumed: false, mode: "strict", required: ["<i>x</i>", "a\"b"], missing: ["<i>x</i>", "a\"b"], from_design: ["<i>x</i>", "a\"b"] });
+  await h.ctx.releaseItem();
+  assert.match(h.modals[0].extra, /or set &lt;i&gt;x&lt;\/i&gt;, a&quot;b in the design properties/);
+  assert.doesNotMatch(h.modals[0].extra, /<i>x<\/i>/);
 });
 
 test("a strict organization with nothing missing shows no required property note", async () => {

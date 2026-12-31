@@ -91,6 +91,7 @@ pub fn check_json(version_id: Uuid, check: &RequiredPropertiesCheck) -> Value {
         "mode": check.mode,
         "required": check.required,
         "missing": check.missing,
+        "from_design": check.from_design,
     })
 }
 

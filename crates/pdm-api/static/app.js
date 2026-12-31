@@ -13133,7 +13133,9 @@ async function releaseItemNow(){
   // The required properties of the version (Settings, Release checks). A failed read shows nothing, and the release goes ahead.
   const reqProps = await api("GET", "/versions/" + head.id + "/release-properties").catch(() => null);
   const reqMissing = reqProps && Array.isArray(reqProps.missing) ? reqProps.missing : [];
-  const reqStrictNote = reqMissing.length && reqProps.mode === "strict" ? "<div id='rp-strict-note'>This organization refuses a production release until each one has a value. Set the values on the item page, or in the design properties and check in the design again.</div>" : "";
+  const reqFromDesign = reqProps && Array.isArray(reqProps.from_design) ? reqProps.from_design : [];
+  const reqHint = reqFromDesign.length ? ", or set " + esc(reqFromDesign.join(", ")) + " in the design properties and check in the design with the agent." : ".";
+  const reqStrictNote = reqMissing.length && reqProps.mode === "strict" ? "<div id='rp-strict-note'>This organization refuses a production release until each one has a value. Set the values on the item page" + reqHint + "</div>" : "";
   const reqWarn = (reqMissing.length ? "<div class='modal-note' style='margin-bottom:10px;color:var(--warn)'>" +
     "No value for these required properties: " + esc(reqMissing.join(", ")) + "." + reqStrictNote + "</div>" : "") +
     (reqProps && reqProps.kind_assumed ? "<div class='modal-note' style='margin-bottom:10px'>The PDM cannot tell if this design is a part or an assembly, " +
