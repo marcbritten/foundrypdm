@@ -650,4 +650,48 @@ mod tests {
             assert!((max[axis] - want_max).abs() <= 0.01, "max axis {axis}: {}", max[axis]);
         }
     }
+
+    /// A design that SolidCraft rebuilds with another shape than the bodies saved in it. With the `refuse`
+    /// setting the export makes no STEP file. With `warn` it goes on and writes one. Only with
+    /// `PDM_LIVE_SOLIDCRAFT=1`, and with `PDM_TEST_SC_REBUILT_DESIGN` naming that design.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn live_a_rebuilt_design_gets_no_step_copy_with_refuse() {
+        if std::env::var("PDM_LIVE_SOLIDCRAFT").as_deref() != Ok("1") {
+            eprintln!("skipped: set PDM_LIVE_SOLIDCRAFT=1 to run the installed solidcraft-cli");
+            return;
+        }
+        let Some(source) = std::env::var_os("PDM_TEST_SC_REBUILT_DESIGN").map(PathBuf::from).filter(|p| p.is_file()) else {
+            eprintln!("skipped: set PDM_TEST_SC_REBUILT_DESIGN to a SolidCraft design that the installed solidcraft-cli rebuilds with another shape");
+            return;
+        };
+        let cli = std::env::var_os("PDM_SOLIDCRAFT_CLI").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("solidcraft-cli"));
+        let connector = |rebuilt_bodies: RebuiltBodies| SolidCraftConnector {
+            info: ConnectorInfo { id: "solidcraft".into(), kind: "solidcraft".into(), extensions: vec!["sc".into()] },
+            program: PathBuf::from("solidcraft"),
+            control_dir: None,
+            cli: cli.clone(),
+            rebuilt_bodies,
+            conn: None,
+            subscribed: false,
+            port: None,
+            failed: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        let refused = dir.path().join("refuse").join("rebuilt.step");
+        let mut c = connector(RebuiltBodies::Refuse);
+        let e = c.export(&source, &refused, "step").unwrap_err();
+        let text = e.to_string();
+        eprintln!("refused: {text}");
+        assert!(text.contains("made no STEP copy"), "{text}");
+        assert!(text.contains("SolidCraft said:"), "{text}");
+        assert!(!refused.exists(), "a STEP file was written with refuse");
+
+        let warned = dir.path().join("warn").join("rebuilt.step");
+        let mut c = connector(RebuiltBodies::Warn);
+        c.export(&source, &warned, "step").unwrap();
+        let text = std::fs::read_to_string(&warned).unwrap();
+        assert!(text.starts_with("ISO-10303-21;"), "{}", text.chars().take(80).collect::<String>());
+    }
 }
