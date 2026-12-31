@@ -14,6 +14,10 @@ Foundry PDM server. Dates are UTC.
   409 with reason `project_version_in_use` when an item outside the project uses a version of an item in
   it, or has a release that pins one. Before, it answered 500 with the database error. The message names
   the outside items and the parts they use, and says to archive the project or delete those items first.
+- **Agent: a file stays read-only when the agent cannot replace it.** The agent keeps a local copy
+  read-only while it is not checked out, and it clears that mark to replace the file. When the write
+  failed, the mark stayed cleared, so the old file could be edited without a check-out. This applied to
+  designs, and to the programs and setup sheets on the shop floor. The agent now sets the mark again.
 - **The Dutchman repository can be changed again in images built from `docker/Dockerfile.dev`.**
   The dev image baked `PDM_DUTCHMAN_REPO=ocpistol-bec/dutchman` (an old fork stuck at v0.4.0)
   into its environment, and a set `PDM_DUTCHMAN_REPO` locks Settings › System › Dutchman
