@@ -454,6 +454,8 @@ fn a_failed_pull_leaves_the_program_on_the_floor_read_only() {
 
     let err = pull_program(&ws, &id, &dest, true).unwrap_err();
     assert!(matches!(err, CamError::Io(_)), "{err}");
+    assert!(err.to_string().contains(&dest.display().to_string()), "{err}");
+    assert!(err.to_string().contains("could not write"), "{err}");
     assert!(std::fs::metadata(&dest).unwrap().permissions().readonly(), "still read-only");
     assert_eq!(std::fs::read(&dest).unwrap(), b"G0 X0 ; old");
     assert_eq!(std::fs::read_dir(floor_dir.path()).unwrap().count(), 1);
@@ -495,6 +497,8 @@ fn a_failed_pull_leaves_the_setup_sheet_read_only() {
 
     let err = pull_router_setup_sheet(&ws, &program, &dir, true).unwrap_err();
     assert!(matches!(err, CamError::Io(_)), "{err}");
+    assert!(err.to_string().contains(&sheet.display().to_string()), "{err}");
+    assert!(err.to_string().contains("could not write"), "{err}");
     assert!(std::fs::metadata(&sheet).unwrap().permissions().readonly(), "still read-only");
     assert_eq!(std::fs::read(&sheet).unwrap(), b"the floor's own sheet");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);

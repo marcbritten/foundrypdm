@@ -240,7 +240,7 @@ fn save(root: &Path, jobs: &[QueuedJob]) -> Result<(), String> {
     }
     let rows: Vec<Value> = jobs.iter().map(QueuedJob::to_value).collect();
     let bytes = serde_json::to_vec_pretty(&json!({"jobs": rows})).map_err(|e| e.to_string())?;
-    pdm_agent_core::fsutil::write_atomic(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))
+    pdm_agent_core::fsutil::write_atomic(&file, &bytes).map_err(|e| e.to_string())
 }
 
 /// Keep a queued job, and drop the oldest past [`KEEP`].

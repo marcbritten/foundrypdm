@@ -87,7 +87,7 @@ impl Windows {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let json = serde_json::to_vec_pretty(records).map_err(|e| e.to_string())?;
-        pdm_agent_core::fsutil::write_atomic(&self.file, &json).map_err(|e| format!("{}: {e}", self.file.display()))
+        pdm_agent_core::fsutil::write_atomic(&self.file, &json).map_err(|e| e.to_string())
     }
 
     pub fn add(&self, record: WindowRecord) -> Result<(), String> {

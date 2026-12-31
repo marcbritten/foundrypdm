@@ -32,7 +32,7 @@
 //!   Without `shop_dir` nothing about shop files is checked, and the result says so.
 
 use crate::connector::{CHECK_PLACE_STEP, Connector, ConnectorError, IMPORT_MODEL_STEP, Operation, extension_of};
-use crate::fsutil::{replace_file, set_read_only, write_atomic};
+use crate::fsutil::{file_error, make_folder, read_file, replace_file, set_read_only, write_atomic};
 use crate::hash::{sha256_bytes, sha256_file};
 use crate::lock::now_secs;
 use crate::paths::ProjectPath;
@@ -242,11 +242,12 @@ impl CamRecords {
     }
 
     pub fn load(root: &Path) -> std::io::Result<CamRecords> {
-        match std::fs::read(CamRecords::file(root)) {
+        let file = CamRecords::file(root);
+        match read_file(&file) {
             Ok(bytes) => {
-                let r: CamRecords = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+                let r: CamRecords = serde_json::from_slice(&bytes).map_err(|e| std::io::Error::other(format!("{} doesn't read: {e}", file.display())))?;
                 if r.format > CAM_FORMAT {
-                    return Err(std::io::Error::other(format!("cam.json format {} is newer than this agent reads", r.format)));
+                    return Err(std::io::Error::other(format!("{} format {} is newer than this agent reads", file.display(), r.format)));
                 }
                 Ok(r)
             }
@@ -260,7 +261,7 @@ impl CamRecords {
         this.format = CAM_FORMAT;
         let file = CamRecords::file(root);
         if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir)?;
+            make_folder(dir)?;
         }
         write_atomic(&file, &serde_json::to_vec_pretty(&this).map_err(std::io::Error::other)?)
     }
@@ -655,7 +656,7 @@ pub fn post_job(
             return Err(CamError::Shop(vec![format!("{} changed while the program was written{kept}", changed.join(", "))]));
         }
     }
-    let program = std::fs::read(&posted)?;
+    let program = read_file(&posted)?;
     let mut records = CamRecords::load(root)?;
     let pinned = records.jobs.get(&job.key()).cloned();
     let sheet = records.sheets.get(&job.key()).cloned();
@@ -879,7 +880,7 @@ pub fn push_to_cam(
             match std::fs::remove_file(&job_file) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(CamError::Io(e.to_string())),
+                Err(e) => return Err(CamError::Io(file_error(e, "remove", &job_file).to_string())),
             }
             let step_model = step_path(&model).map_err(CamError::Io)?;
             let step_file = step_model.to_local(ws.root());
@@ -1890,7 +1891,7 @@ pub fn pull_program(ws: &Workspace, record: &str, dest: &Path, replace: bool) ->
     let pristine = pristine_copy(ws.root(), &sha);
     if !pristine.exists() {
         if let Some(dir) = pristine.parent() {
-            std::fs::create_dir_all(dir)?;
+            make_folder(dir)?;
         }
         write_atomic(&pristine, &bytes)?;
     }

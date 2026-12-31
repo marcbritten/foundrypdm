@@ -754,3 +754,22 @@ fn a_checked_out_part_is_refused() {
     ws.check_out(&part).unwrap();
     assert!(matches!(ws.put_generated(&part, b"other", &links), Err(WorkspaceError::CheckedOut(_))));
 }
+
+/// A get whose local write fails names the design in its error. The name is too long for the
+/// temp file of the write, so the write fails for root too.
+#[test]
+fn a_get_that_cannot_write_names_the_design() {
+    let server = MemoryServer::new();
+    let root_a = tempfile::tempdir().unwrap();
+    let mut a = Workspace::open(root_a.path(), &server, designer()).unwrap();
+    let name = format!("{}.sc", "a".repeat(247));
+    let path = p(&name);
+    write(&a, &path, b"design");
+    a.add(&path).unwrap();
+
+    let root_b = tempfile::tempdir().unwrap();
+    let mut b = Workspace::open(root_b.path(), &server, engineer()).unwrap();
+    let err = b.get_latest(&path).unwrap_err().to_string();
+    assert!(err.contains(&name), "{err}");
+    assert!(err.contains("could not write"), "{err}");
+}

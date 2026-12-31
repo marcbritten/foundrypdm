@@ -41,6 +41,10 @@ Foundry PDM server. Dates are UTC.
   read-only while it is not checked out, and it clears that mark to replace the file. When the write
   failed, the mark stayed cleared, so the old file could be edited without a check-out. This applied to
   designs, and to the programs and setup sheets on the shop floor. The agent now sets the mark again.
+- **Agent: the message of a failed file step names the file.** When the agent could not read or write a
+  local file, the message was only the text of the system, for example `Permission denied (os error 13)`.
+  It now names the file and says what the agent tried to do. For a file that is open in another program,
+  a full disk, a read-only disk and a name that is too long, it also says what to do.
 - **The Dutchman repository can be changed again in images built from `docker/Dockerfile.dev`.**
   The dev image baked `PDM_DUTCHMAN_REPO=ocpistol-bec/dutchman` (an old fork stuck at v0.4.0)
   into its environment, and a set `PDM_DUTCHMAN_REPO` locks Settings › System › Dutchman

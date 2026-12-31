@@ -6,7 +6,7 @@ use crate::hash::sha256_bytes;
 use crate::paths::ProjectPath;
 use crate::props::{self, Agreed, Conflict, DESCRIPTION, DesignProperties, DesignValues, PART_NUMBER, SYNCED, Side, Step};
 use crate::server::{ItemFields, ServerError, Uses};
-use crate::fsutil::set_read_only;
+use crate::fsutil::{read_file, set_read_only};
 use crate::stamp::DesignStamp;
 use crate::store::{LocalFile, PropertyRecord, WaitingPush};
 use std::collections::BTreeMap;
@@ -608,7 +608,7 @@ impl Workspace<'_> {
                 }
                 Ok(()) => match self.write_pulls(&p, path, &pulls) {
                     Ok(_) => {
-                        let written = std::fs::read(self.local_path(path))?;
+                        let written = read_file(&self.local_path(path))?;
                         // A file that held no edit of the user's still holds none: if the upload
                         // fails, an undo puts the version back.
                         let before = sha256_bytes(bytes);
@@ -718,7 +718,7 @@ impl Workspace<'_> {
     ) -> Result<(Item, PropertyNote)> {
         self.ensure_not_open(path)?;
         let local = self.local_path(path);
-        let bytes = std::fs::read(&local)?;
+        let bytes = read_file(&local)?;
         // The property write after this read changes no feature, so the bodies are those of these bytes.
         let uses = &Uses { own_bodies: self.own_bodies_of(path, &bytes), ..uses.clone() };
         let design = p
@@ -789,7 +789,7 @@ impl Workspace<'_> {
             let server_number = self.server.item_fields(&item.id).ok().and_then(|f| f.part_number).filter(|n| !n.is_empty()).unwrap_or_else(|| sent.clone());
             note.notes.push(format!("Part number {own} is another item's, so the server numbered this item {server_number}."));
         }
-        let after = std::fs::read(&local)?;
+        let after = read_file(&local)?;
         let number = p.read(&after).ok().map(|d| d.get(PART_NUMBER).to_string()).unwrap_or_default();
         if write_number {
             match failed {
