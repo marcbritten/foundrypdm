@@ -103,6 +103,18 @@ A name and a value that a user stores on an item, such as a material or a finish
 
 Not: attribute, field (for a property), metadata.
 
+### Design kind
+
+The kind of a design for the release checks: part, assembly or drawing. The file type sets the kind when it names one. Otherwise the designs that the version uses set it.
+
+Not: type (for a design kind), category.
+
+### Required property
+
+A property key that a production release needs for one design kind. The release check finds the key missing when the item has no value for it. A check-in never asks for a value.
+
+Not: mandatory property, field.
+
 ### Owner
 
 The user that an item names in its Owner field. The server sets the owner to the user who creates the item. An editor can change the owner with Assign owner.

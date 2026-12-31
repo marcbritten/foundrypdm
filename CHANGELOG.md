@@ -77,6 +77,12 @@ Foundry PDM server. Dates are UTC.
   new `external_ids` field, and the Revisions tab gets an **ERP sync** column. The new scope is
   `erp.write`. A service token made before this version does not have it, so issue a new token for
   write-back. Migration 0076.
+- **Releases check required properties.** An organization names the property keys that a production
+  release of each design kind (part, assembly, drawing) needs. `warn` releases and lists the missing
+  keys in the answer. `strict` refuses the release with `409` and reason `properties_missing`, and a
+  request for approval gets the same check. The rule is set with `GET` and `PUT /settings/release-properties`,
+  and `GET /versions/{id}/release-properties` checks one version. The capability is
+  `release_required_properties`. The default is off.
 - **Releases: a BOM at each release** (issue #220). Each release records the lines of its version:
   the parts, their counts, and the release, part number and description that each part has at that
   moment. The Revisions tab gets a **BOM** column. The release dialog lists the parts that are

@@ -1242,6 +1242,11 @@ pub const RELEASE_DRAWING_PDF_KEY: &str = "release_drawing_pdf";
 /// Missing means false.
 pub const RELEASE_BOM_SKIP_PURCHASED_KEY: &str = "release_bom_skip_purchased";
 
+/// The key in the organization's `settings` that holds the required properties of a production
+/// release: an object with a rule for each design kind (`part`, `assembly`, `drawing`). Missing
+/// means every rule is off. See `pdm_core::release_properties`.
+pub const RELEASE_REQUIRED_PROPERTIES_KEY: &str = "release_required_properties";
+
 /// The org's revision settings (`settings->'revision_scheme'`); unset reads as the default
 /// (letters scheme, "P" preliminary prefix).
 pub async fn get_revision_settings(
@@ -9235,6 +9240,16 @@ async fn release_revision_in(
     {
         return Err(PdmError::conflict_because("bom_unreleased", message));
     }
+    // A production release checks the values that the revision stores (after the BOM check). A
+    // strict organization refuses a missing value. The caller's transaction then rolls back.
+    if kind == ReleaseKind::Production
+        && let Some(check) =
+            check_release_properties(&mut *tx, org_id, version_id, revision.snapshot.as_ref()).await?
+        && let Some(message) =
+            check.refusal(&snapshot_part_number(revision.snapshot.as_ref()))
+    {
+        return Err(PdmError::conflict_because("properties_missing", message));
+    }
     // With the setting on, the release queues its drawing PDFs. The job goes in the release
     // transaction, so a crash after the commit cannot lose it, and a refused release queues none.
     let drawing_pdf_on: bool = sqlx::query_scalar(
@@ -10608,7 +10623,15 @@ pub async fn create_approval_request(
             }
         }
     }
-    type CreatedRow = (Uuid, Uuid, Uuid, Option<Uuid>, String, DateTime<Utc>);
+    type CreatedRow = (
+        Uuid,
+        Uuid,
+        Uuid,
+        Option<Uuid>,
+        String,
+        DateTime<Utc>,
+        Option<serde_json::Value>,
+    );
     // The documents the request would pin (issue #83), captured under the item lock above:
     // approving the request pins exactly what the approver saw, and a document added, removed
     // or checked in since the request refuses the approve (release_documents_changed) instead
@@ -10641,7 +10664,7 @@ pub async fn create_approval_request(
                                  FROM items i WHERE i.id = $2) END,
                     $9::jsonb
               WHERE EXISTS (SELECT 1 FROM items WHERE id = $2 AND org_id = $1)
-             RETURNING id, org_id, item_id, requested_by, status, created_at",
+             RETURNING id, org_id, item_id, requested_by, status, created_at, release_snapshot",
         snapshot = item_snapshot_sql("$2")
     );
     let row: Option<CreatedRow> = sqlx::query_as(&insert_sql)
@@ -10657,9 +10680,19 @@ pub async fn create_approval_request(
         .fetch_optional(&mut *tx)
         .await
         .map_err(PdmError::Db)?;
-    let Some((id, _org, req_item, requested_by, status, created_at)) = row else {
+    let Some((id, _org, req_item, requested_by, status, created_at, stored_snapshot)) = row else {
         return Err(PdmError::NotFound(format!("item {item_id}")));
     };
+    // A production release request checks the snapshot it stores. A refusal rolls back, so no
+    // request is made and the item keeps its state.
+    if let Some(ask) = release
+        && ask.kind == ReleaseKind::Production
+        && let Some(check) =
+            check_release_properties(&mut tx, org_id, ask.version_id, stored_snapshot.as_ref()).await?
+        && let Some(message) = check.refusal(&snapshot_part_number(stored_snapshot.as_ref()))
+    {
+        return Err(PdmError::conflict_because("properties_missing", message));
+    }
     if release.is_some() {
         sqlx::query(
             "UPDATE items SET lifecycle_state = 'in_review', updated_at = now()
@@ -11059,6 +11092,14 @@ pub async fn decide_approval_request(
                 PdmError::Conflict(m) => PdmError::Conflict(format!(
                     "{m}. Reject this request, then ask for the release again with another label."
                 )),
+                PdmError::ConflictBecause { reason: "properties_missing", message } => {
+                    PdmError::conflict_because(
+                        "properties_missing",
+                        format!(
+                            "{message} Reject this request first, because it keeps the values that the approver saw."
+                        ),
+                    )
+                }
                 other => other,
             })?;
             released = Some((revision, seq));
@@ -14113,6 +14154,151 @@ pub async fn release_bom_skip_purchased(
     .fetch_one(&mut *conn)
     .await
     .map_err(PdmError::Db)
+}
+
+/// The organization's required properties (`settings->'release_required_properties'`). Missing
+/// means every kind is off.
+pub async fn required_properties(
+    pool: impl sqlx::PgExecutor<'_>,
+    org_id: Uuid,
+) -> Result<pdm_core::RequiredProperties, PdmError> {
+    let v: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT settings->$1 FROM organizations WHERE id = $2",
+    )
+    .bind(RELEASE_REQUIRED_PROPERTIES_KEY)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?
+    .flatten();
+    Ok(pdm_core::RequiredProperties::from_stored(v.as_ref()))
+}
+
+/// Store the rules of the named kinds and keep the others. One UPDATE merges the named kinds into
+/// the stored object, so two admins who save two kinds at once keep both. Returns the stored rules
+/// of all three kinds.
+pub async fn set_required_properties(
+    pool: &PgPool,
+    org_id: Uuid,
+    changes: &std::collections::BTreeMap<pdm_core::DesignKind, pdm_core::KindRule>,
+) -> Result<pdm_core::RequiredProperties, PdmError> {
+    if changes.is_empty() {
+        return required_properties(pool, org_id).await;
+    }
+    let changes: serde_json::Map<String, serde_json::Value> = changes
+        .iter()
+        .map(|(kind, rule)| {
+            serde_json::to_value(rule).map(|v| (kind.as_str().to_string(), v))
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|e| PdmError::Internal(e.to_string()))?;
+    let stored: Option<serde_json::Value> = sqlx::query_scalar(
+        "UPDATE organizations
+            SET settings = jsonb_set(COALESCE(settings, '{}'::jsonb), ARRAY[$1::text],
+                                     COALESCE(settings->$1, '{}'::jsonb) || $3::jsonb, true)
+          WHERE id = $2
+          RETURNING settings->$1",
+    )
+    .bind(RELEASE_REQUIRED_PROPERTIES_KEY)
+    .bind(org_id)
+    .bind(serde_json::Value::Object(changes))
+    .fetch_optional(pool)
+    .await
+    .map_err(PdmError::Db)?
+    .flatten();
+    Ok(pdm_core::RequiredProperties::from_stored(stored.as_ref()))
+}
+
+/// The distinct property keys of the organization's items, sorted, at most 500.
+pub async fn used_property_keys(pool: &PgPool, org_id: Uuid) -> Result<Vec<String>, PdmError> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT p.prop_key FROM properties p
+           JOIN items i ON i.id = p.item_id
+          WHERE i.org_id = $1
+          ORDER BY p.prop_key
+          LIMIT 500",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// The required-properties check of one version of the organization, against its rules. With
+/// `snapshot`, the check reads it. Without, it reads the item's values now. None when the version
+/// is not the organization's. The kind comes from the file name, and from the uses that the
+/// version stored at check-in (one query).
+pub async fn check_release_properties(
+    conn: &mut sqlx::PgConnection,
+    org_id: Uuid,
+    version_id: Uuid,
+    snapshot: Option<&serde_json::Value>,
+) -> Result<Option<pdm_core::RequiredPropertiesCheck>, PdmError> {
+    type Evidence = (String, String, Uuid, Option<bool>, Option<bool>, bool, bool);
+    let evidence: Option<Evidence> = sqlx::query_as(
+        "SELECT f.filename, v.native_format, f.item_id, v.own_bodies, v.references_reported,
+                EXISTS (SELECT 1 FROM version_references r
+                         WHERE r.from_version_id = v.id AND r.kind IN ('model', 'assembly')
+                           AND r.occurrences > r.reference_count)
+                OR EXISTS (SELECT 1 FROM version_unresolved_references u
+                            WHERE u.from_version_id = v.id AND u.kind IN ('model', 'assembly')
+                              AND u.occurrences > u.reference_count) AS uses_design,
+                EXISTS (SELECT 1 FROM version_references r
+                         WHERE r.from_version_id = v.id AND r.kind = 'drawing')
+                OR EXISTS (SELECT 1 FROM version_unresolved_references u
+                            WHERE u.from_version_id = v.id AND u.kind = 'drawing') AS draws_design
+           FROM file_versions v
+           JOIN files f ON f.id = v.file_id
+           JOIN items i ON i.id = f.item_id
+          WHERE v.id = $1 AND i.org_id = $2",
+    )
+    .bind(version_id)
+    .bind(org_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(PdmError::Db)?;
+    let Some((filename, native_format, item_id, own_bodies, references_reported, uses_design, draws_design)) =
+        evidence
+    else {
+        return Ok(None);
+    };
+    let found = pdm_core::release_properties::design_kind_of_version(
+        &filename,
+        &native_format,
+        uses_design,
+        draws_design,
+        own_bodies,
+        references_reported,
+    );
+    let rules = required_properties(&mut *conn, org_id).await?;
+    let current;
+    let snapshot = match snapshot {
+        Some(s) => s,
+        None => {
+            // The item can be deleted after the first query. Its snapshot is then null.
+            let read: Option<serde_json::Value> =
+                sqlx::query_scalar(&format!("SELECT {}", item_snapshot_sql("$1")))
+                    .bind(item_id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(PdmError::Db)?;
+            let Some(read) = read else {
+                return Ok(None);
+            };
+            current = read;
+            &current
+        }
+    };
+    Ok(Some(pdm_core::release_properties::check_required_properties(&rules, found, snapshot)))
+}
+
+/// The part number of a release snapshot, or an empty text when it has none.
+pub(crate) fn snapshot_part_number(snapshot: Option<&serde_json::Value>) -> String {
+    snapshot
+        .and_then(|s| s.get("part_number"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -24134,6 +24320,276 @@ mod release_drawing_db_tests {
         assert!(message.contains("RP-A uses RP-B"), "{message}");
         assert!(item_exists(&pool, used).await?);
         assert!(item_exists(&pool, user_item).await?);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod required_properties_db_tests {
+    use super::*;
+    use pdm_core::{DesignKind, KindRule, RequireMode};
+    use serde_json::json;
+    use sqlx::postgres::PgPoolOptions;
+    use std::collections::BTreeMap;
+
+    async fn pool() -> Result<PgPool, Box<dyn std::error::Error>> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&std::env::var("PDM_TEST_DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        Ok(pool)
+    }
+
+    fn rule(mode: RequireMode, keys: &[&str]) -> KindRule {
+        KindRule { mode, keys: keys.iter().map(|k| k.to_string()).collect() }
+    }
+
+    /// One change to one kind.
+    fn one(kind: DesignKind, rule: KindRule) -> BTreeMap<DesignKind, KindRule> {
+        BTreeMap::from([(kind, rule)])
+    }
+
+    /// Makes a new version of a new item, with a blob of its own.
+    #[allow(clippy::too_many_arguments)]
+    async fn version_of(
+        pool: &PgPool,
+        org_id: Uuid,
+        project_id: Uuid,
+        user_id: Uuid,
+        stamp: Uuid,
+        pn: &str,
+        filename: &str,
+        n: u32,
+    ) -> Result<(Uuid, FileVersion), Box<dyn std::error::Error>> {
+        let item = create_item(pool, org_id, project_id, None, pn, "Panel", "BE", None).await?;
+        let file = ensure_file(pool, item.id, filename, "application/octet-stream").await?;
+        let sha = format!("{}{:032}", stamp.simple(), n);
+        let blob = upload_blob(pool, org_id, &sha, 1, &sha).await?;
+        let version = create_version(pool, file.id, blob.id, user_id, "", None, "", false).await?;
+        Ok((item.id, version))
+    }
+
+    /// Makes a release of a version with `kind`. Returns the result.
+    async fn release(
+        pool: &PgPool,
+        org_id: Uuid,
+        item_id: Uuid,
+        version_id: Uuid,
+        user_id: Uuid,
+        kind: ReleaseKind,
+    ) -> Result<FileRevision, PdmError> {
+        release_revision(pool, org_id, item_id, None, version_id, Some(user_id), "", "alpha", kind)
+            .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn strict_refuses_a_production_release_until_the_value_is_set()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = pool().await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("rp-strict-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "rp1@test.invalid", "RP", "editor", None).await?;
+        let project = create_project(&pool, org.id, "RP", "").await?;
+        set_required_properties(&pool, org.id, &one(DesignKind::Part, rule(RequireMode::Strict, &["material"]))).await?;
+
+        let (item, v1) = version_of(&pool, org.id, project.id, editor.id, stamp, "RP-1", "panel.sldprt", 1).await?;
+        // The version uses another one, so its release writes a BOM line.
+        let (_, used) = version_of(&pool, org.id, project.id, editor.id, stamp, "RP-USED", "used.sldprt", 3).await?;
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'model', 2)")
+            .bind(v1.id)
+            .bind(used.id)
+            .execute(&pool)
+            .await?;
+        let refused = release(&pool, org.id, item, v1.id, editor.id, ReleaseKind::Production).await;
+        match refused {
+            Err(PdmError::ConflictBecause { reason, message }) => {
+                assert_eq!(reason, "properties_missing");
+                assert_eq!(
+                    message,
+                    "RP-1 was not released. A production release of a part needs a value for: material. Set each value on the item page, or in the design properties and check in the design with the agent. Then release again."
+                );
+            }
+            other => return Err(format!("not refused: {other:?}").into()),
+        }
+        assert!(list_revisions(&pool, item).await?.is_empty(), "no revision is stored");
+        // The check runs after the BOM lines are written, so the refusal must take them back.
+        const BOM_LINES: &str = "SELECT COUNT(*) FROM release_bom_lines WHERE org_id = $1";
+        let lines: i64 = sqlx::query_scalar(BOM_LINES).bind(org.id).fetch_one(&pool).await?;
+        assert_eq!(lines, 0, "no BOM line stays");
+        let state: String = sqlx::query_scalar("SELECT lifecycle_state FROM items WHERE id = $1")
+            .bind(item)
+            .fetch_one(&pool)
+            .await?;
+        assert_ne!(state, "released", "the item keeps its state");
+
+        // A preliminary release works while the value is missing.
+        let (other, v2) = version_of(&pool, org.id, project.id, editor.id, stamp, "RP-2", "panel-two.sldprt", 2).await?;
+        let prelim = release(&pool, org.id, other, v2.id, editor.id, ReleaseKind::Preliminary).await?;
+        assert_eq!(prelim.kind, "preliminary");
+
+        // With the value set, the same production release works.
+        upsert_property(&pool, org.id, item, "material", "text", &json!("oak")).await?;
+        let released = release(&pool, org.id, item, v1.id, editor.id, ReleaseKind::Production).await?;
+        assert_eq!(released.kind, "production");
+        let lines: i64 = sqlx::query_scalar(BOM_LINES).bind(org.id).fetch_one(&pool).await?;
+        assert_eq!(lines, 1, "the release that works writes its BOM line");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn warn_releases_and_the_check_lists_the_missing_key() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = pool().await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("rp-warn-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "rp2@test.invalid", "RP", "editor", None).await?;
+        let project = create_project(&pool, org.id, "RP", "").await?;
+        set_required_properties(&pool, org.id, &one(DesignKind::Part, rule(RequireMode::Warn, &["material", "finish"]))).await?;
+
+        let (item, v1) = version_of(&pool, org.id, project.id, editor.id, stamp, "RW-1", "w.sldprt", 1).await?;
+        upsert_property(&pool, org.id, item, "material", "text", &json!("oak")).await?;
+        release(&pool, org.id, item, v1.id, editor.id, ReleaseKind::Production).await?;
+
+        let mut conn = pool.acquire().await?;
+        let check = check_release_properties(&mut conn, org.id, v1.id, None)
+            .await?
+            .ok_or("the version is the organization's")?;
+        assert_eq!(check.kind, Some(DesignKind::Part));
+        assert_eq!(check.mode, RequireMode::Warn);
+        assert_eq!(check.missing, vec!["finish"]);
+        assert_eq!(check.refusal("RW-1"), None);
+        // Another organization cannot read the check.
+        let other = create_org(&pool, &format!("rp-warn-other-{stamp}")).await?;
+        assert_eq!(check_release_properties(&mut conn, other.id, v1.id, None).await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn approval_refuses_a_missing_value_at_request_and_at_approval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = pool().await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("rp-approve-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "rp3@test.invalid", "RP", "editor", None).await?;
+        let project = create_project(&pool, org.id, "RP", "").await?;
+        set_required_properties(&pool, org.id, &one(DesignKind::Part, rule(RequireMode::Strict, &["material"]))).await?;
+        let (item, v1) = version_of(&pool, org.id, project.id, editor.id, stamp, "RA-1", "a.sldprt", 1).await?;
+        let ask = ReleaseAsk { version_id: v1.id, label: None, note: None, kind: ReleaseKind::Production };
+
+        let made = create_approval_request(&pool, org.id, item, Some(editor.id), &[editor.id], Some(&ask)).await;
+        assert!(matches!(made, Err(PdmError::ConflictBecause { reason: "properties_missing", .. })));
+        let requests: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM approval_requests WHERE item_id = $1")
+            .bind(item)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(requests, 0, "a refused request stores nothing");
+
+        // A request made while the mode was off waits. Strict then refuses its approval.
+        set_required_properties(&pool, org.id, &one(DesignKind::Part, rule(RequireMode::Off, &["material"]))).await?;
+        let request = create_approval_request(&pool, org.id, item, Some(editor.id), &[editor.id], Some(&ask)).await?;
+        set_required_properties(&pool, org.id, &one(DesignKind::Part, rule(RequireMode::Strict, &["material"]))).await?;
+        let approved = decide_approval_request(&pool, org.id, request.id, editor.id, false, "approve", "").await;
+        match approved {
+            Err(PdmError::ConflictBecause { reason, message }) => {
+                assert_eq!(reason, "properties_missing");
+                assert!(message.ends_with(" Reject this request first, because it keeps the values that the approver saw."));
+            }
+            other => return Err(format!("approve not refused: {other:?}").into()),
+        }
+        assert!(list_revisions(&pool, item).await?.is_empty());
+        let status: String = sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1")
+            .bind(request.id)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(status, "pending", "the request stays pending");
+        decide_approval_request(&pool, org.id, request.id, editor.id, false, "reject", "").await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn the_kind_comes_from_the_name_and_the_uses() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = pool().await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("rp-kind-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "rp4@test.invalid", "RP", "editor", None).await?;
+        let project = create_project(&pool, org.id, "RP", "").await?;
+        let (_, leaf_v) = version_of(&pool, org.id, project.id, editor.id, stamp, "RK-LEAF", "leaf.sc", 1).await?;
+        let mut n = 10;
+        let mut next = || {
+            n += 1;
+            n
+        };
+
+        // A design that uses a model: an assembly.
+        let (_, asm_v) = version_of(&pool, org.id, project.id, editor.id, stamp, "RK-ASM", "asm.sc", next()).await?;
+        sqlx::query("UPDATE file_versions SET references_reported = true, own_bodies = false WHERE id = $1")
+            .bind(asm_v.id).execute(&pool).await?;
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'model', 1)")
+            .bind(asm_v.id).bind(leaf_v.id).execute(&pool).await?;
+        // Only a reference use: a part.
+        let (_, refd_v) = version_of(&pool, org.id, project.id, editor.id, stamp, "RK-REF", "ref.sc", next()).await?;
+        sqlx::query("UPDATE file_versions SET references_reported = true WHERE id = $1").bind(refd_v.id).execute(&pool).await?;
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences, reference_count) VALUES ($1, $2, 'model', 1, 1)")
+            .bind(refd_v.id).bind(leaf_v.id).execute(&pool).await?;
+        // A name the PDM does not hold: an assembly.
+        let (_, named_v) = version_of(&pool, org.id, project.id, editor.id, stamp, "RK-NAME", "named.sc", next()).await?;
+        sqlx::query("UPDATE file_versions SET references_reported = true WHERE id = $1").bind(named_v.id).execute(&pool).await?;
+        sqlx::query("INSERT INTO version_unresolved_references (from_version_id, name, kind, occurrences) VALUES ($1, 'far.sc', 'model', 1)")
+            .bind(named_v.id).execute(&pool).await?;
+        // A drawing use and no bodies: a drawing.
+        let (_, drw_v) = version_of(&pool, org.id, project.id, editor.id, stamp, "RK-DRW", "sheet.sc", next()).await?;
+        sqlx::query("UPDATE file_versions SET references_reported = true, own_bodies = false WHERE id = $1").bind(drw_v.id).execute(&pool).await?;
+        sqlx::query("INSERT INTO version_references (from_version_id, to_version_id, kind, occurrences) VALUES ($1, $2, 'drawing', 1)")
+            .bind(drw_v.id).bind(leaf_v.id).execute(&pool).await?;
+        // A PDF is never checked.
+        let (_, pdf_v) = version_of(&pool, org.id, project.id, editor.id, stamp, "RK-PDF", "spec.pdf", next()).await?;
+        // A design with no report: an assumed part.
+        let (_, assumed_v) = version_of(&pool, org.id, project.id, editor.id, stamp, "RK-ASSUMED", "old.sc", next()).await?;
+
+        // The rules: part and assembly differ, so the assumed kind counts.
+        set_required_properties(&pool, org.id, &one(DesignKind::Part, rule(RequireMode::Warn, &["material"]))).await?;
+        let mut conn = pool.acquire().await?;
+        let kind_of = |check: Option<pdm_core::RequiredPropertiesCheck>| check.map(|c| (c.kind, c.kind_assumed));
+        assert_eq!(kind_of(check_release_properties(&mut conn, org.id, asm_v.id, None).await?), Some((Some(DesignKind::Assembly), false)));
+        assert_eq!(kind_of(check_release_properties(&mut conn, org.id, refd_v.id, None).await?), Some((Some(DesignKind::Part), false)));
+        assert_eq!(kind_of(check_release_properties(&mut conn, org.id, named_v.id, None).await?), Some((Some(DesignKind::Assembly), false)));
+        assert_eq!(kind_of(check_release_properties(&mut conn, org.id, drw_v.id, None).await?), Some((Some(DesignKind::Drawing), false)));
+        assert_eq!(kind_of(check_release_properties(&mut conn, org.id, pdf_v.id, None).await?), Some((None, false)));
+        assert_eq!(kind_of(check_release_properties(&mut conn, org.id, assumed_v.id, None).await?), Some((Some(DesignKind::Part), true)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn two_kinds_saved_together_keep_both_and_other_organizations_keep_theirs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = pool().await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("rp-merge-{stamp}")).await?;
+        let other = create_org(&pool, &format!("rp-other-{stamp}")).await?;
+        let project = create_project(&pool, org.id, "RP", "").await?;
+        let editor = create_user(&pool, org.id, "rp5@test.invalid", "RP", "editor", None).await?;
+
+        set_required_properties(&pool, org.id, &one(DesignKind::Part, rule(RequireMode::Warn, &["material"]))).await?;
+        let after = set_required_properties(&pool, org.id, &one(DesignKind::Drawing, rule(RequireMode::Strict, &["title"]))).await?;
+        assert_eq!(after.part, rule(RequireMode::Warn, &["material"]));
+        assert_eq!(after.drawing, rule(RequireMode::Strict, &["title"]));
+        assert_eq!(after.assembly, KindRule::default());
+        assert_eq!(required_properties(&pool, org.id).await?, after);
+        assert_eq!(required_properties(&pool, other.id).await?, pdm_core::RequiredProperties::default());
+
+        // The keys that the org's items use, sorted and without duplicates.
+        let (item, _) = version_of(&pool, org.id, project.id, editor.id, stamp, "RU-1", "u.sc", 1).await?;
+        upsert_property(&pool, org.id, item, "zinc", "text", &json!("a")).await?;
+        upsert_property(&pool, org.id, item, "alloy", "text", &json!("b")).await?;
+        let keys = used_property_keys(&pool, org.id).await?;
+        assert!(keys.windows(2).all(|w| w[0] < w[1]), "sorted and distinct: {keys:?}");
+        assert!(keys.contains(&"alloy".to_string()) && keys.contains(&"zinc".to_string()));
+        assert!(!used_property_keys(&pool, other.id).await?.contains(&"zinc".to_string()));
         Ok(())
     }
 }

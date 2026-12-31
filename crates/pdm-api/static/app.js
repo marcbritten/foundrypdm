@@ -7849,6 +7849,141 @@ async function releaseApprovalCard(box, canEdit){
     };
   }
   releaseBomPart($("release-bom-check"), canEdit);
+  // The required properties of a production release (Settings, Release checks). It loads and saves on
+  // its own, in one PUT for the kinds that changed. A server without the capability answers 404: the part shows nothing.
+  async function releasePropertiesPart(part, canEdit){
+    if (!part) return;
+    const kinds = [["part", "Parts"], ["assembly", "Assemblies"], ["drawing", "Drawings"]];
+    const modes = [["off", "Do not check"], ["warn", "Warn and release"], ["strict", "Refuse a production release"]];
+    const norm = raw => {
+      const out = {};
+      for (const [k] of kinds){
+        const r = (raw && raw[k]) || {};
+        out[k] = { mode: modes.some(m => m[0] === r.mode) ? r.mode : "off",
+          keys: Array.isArray(r.keys) ? r.keys.map(String) : [] };
+      }
+      return out;
+    };
+    let cur, saved, usedKeys = [];
+    const showState = () => {
+      const st = $("rp-state");
+      if (st) st.textContent = JSON.stringify(cur) !== saved ? "Unsaved changes" : "";
+    };
+    const setMsg = (kind, text) => { const m = $("rp-" + kind + "-msg"); if (m) m.textContent = text; };
+    // The datalist offers description first, then the keys that the items use, without duplicates.
+    const options = () => {
+      const seen = new Set(), out = [];
+      for (const key of ["description", ...usedKeys]) if (!seen.has(key)) { seen.add(key); out.push(key); }
+      return out.map(key => "<option value='" + esc(key) + "'></option>").join("");
+    };
+    const renderList = kind => {
+      const list = $("rp-" + kind + "-list");
+      if (!list) return;
+      const keys = cur[kind].keys;
+      list.innerHTML = keys.length ? keys.map((key, i) => "<li><span class='mono'>" + esc(key) + "</span>" +
+        (canEdit ? " <button type='button' class='small' id='rp-" + kind + "-rm-" + i + "' data-rp-kind='" + kind +
+          "' data-rp-index='" + i + "' aria-label='Remove " + esc(key) + "'>Remove</button>" : "") + "</li>").join("")
+        : "<li class='dim'>No properties yet.</li>";
+    };
+    // Adds the typed name to the list of the kind. False when there is none, or it is in the list already.
+    const addKey = kind => {
+      const input = $("rp-" + kind + "-input");
+      const text = input.value.trim();
+      if (!text){ setMsg(kind, "Type a property name first."); input.focus(); return false; }
+      if (cur[kind].keys.includes(text)){
+        input.setAttribute("aria-invalid", "true");
+        setMsg(kind, text + " is already in the list.");
+        input.focus();
+        return false;
+      }
+      input.removeAttribute("aria-invalid");
+      cur[kind].keys.push(text);
+      input.value = "";
+      renderList(kind); showState();
+      setMsg(kind, "Added " + text + ".");
+      input.focus();
+      return true;
+    };
+    const draw = () => {
+      const dis = canEdit ? "" : " disabled";
+      part.innerHTML = "<h2 class='sec'>Required properties</h2><div class='card'>" +
+        "<p class='dim' id='rp-hint'>A production release checks that each property in the list has a value. A check-in never asks for one. Default: off.</p>" +
+        "<p class='dim' id='rp-kinds-hint'>An assembly is a design that uses other designs. A part is a design that uses none. A drawing is a drawing file.</p>" +
+        kinds.map(([k, title]) => "<fieldset id='rp-" + k + "-set'><legend>" + title + "</legend>" +
+          "<div class='row'><label for='rp-" + k + "-mode'>When a value is missing</label>" +
+          "<select id='rp-" + k + "-mode' aria-describedby='rp-hint'" + dis + ">" +
+          modes.map(([v, t]) => "<option value='" + v + "'" + (cur[k].mode === v ? " selected" : "") + ">" + t + "</option>").join("") +
+          "</select></div>" +
+          "<p class='dim' id='rp-" + k + "-keys-label'>Properties to check</p>" +
+          "<ul id='rp-" + k + "-list' aria-labelledby='rp-" + k + "-keys-label'></ul>" +
+          (canEdit ? "<form id='rp-" + k + "-form' class='row' novalidate>" +
+            "<label for='rp-" + k + "-input'>Property name</label>" +
+            "<input id='rp-" + k + "-input' list='rp-" + k + "-opts' autocomplete='off' aria-describedby='rp-" + k + "-msg'>" +
+            "<datalist id='rp-" + k + "-opts'>" + options() + "</datalist>" +
+            "<button type='submit' id='rp-" + k + "-add'>Add property</button>" +
+            "</form>" : "") +
+          "<p class='dim' id='rp-" + k + "-msg' role='status'></p></fieldset>").join("") +
+        "<div class='row'>" + (canEdit ? "<button id='rp-save'>Save required properties</button>" : "") +
+        "<span class='dim' id='rp-state' role='status'></span></div></div>";
+      for (const [k] of kinds){
+        renderList(k);
+        const list = $("rp-" + k + "-list");
+        if (list) list.onclick = ev => {
+          const b = ev.target && ev.target.closest ? ev.target.closest("button[data-rp-index]") : null;
+          if (!b || !canEdit) return;
+          const i = Number(b.dataset.rpIndex);
+          const removed = cur[k].keys.splice(i, 1)[0];
+          renderList(k); showState();
+          setMsg(k, "Removed " + removed + ".");
+          // The next key moves into this place. With no key left there, the focus goes to the input.
+          const next = $("rp-" + k + "-rm-" + i) || $("rp-" + k + "-input");
+          if (next) next.focus();
+        };
+        const sel = $("rp-" + k + "-mode");
+        if (sel) sel.onchange = () => { cur[k].mode = sel.value; showState(); };
+        const form = $("rp-" + k + "-form");
+        if (form) form.onsubmit = ev => { ev.preventDefault(); addKey(k); };
+      }
+      const save = $("rp-save");
+      if (save) save.onclick = async () => {
+        if (save.disabled) return;
+        // A name that is typed but not added yet is part of what the admin wants to save.
+        for (const [k] of kinds) if ($("rp-" + k + "-input").value.trim() && !addKey(k)) return;
+        // Only the kinds that changed: a rule that another admin saved after this page loaded stays.
+        const before = JSON.parse(saved), changes = {};
+        for (const [k] of kinds) if (JSON.stringify(cur[k]) !== JSON.stringify(before[k])) changes[k] = cur[k];
+        if (!Object.keys(changes).length){ $("rp-state").textContent = "No changes to save"; return; }
+        const lock = on => { save.disabled = on; for (const [k] of kinds) $("rp-" + k + "-set").disabled = on; };
+        lock(true); save.textContent = "Saving…";
+        try {
+          const d = await api("PUT", "/settings/release-properties", changes);
+          cur = norm(d); saved = JSON.stringify(cur);
+          if (Array.isArray(d && d.used_keys)) usedKeys = d.used_keys;
+          for (const [k] of kinds){
+            renderList(k);
+            const sel = $("rp-" + k + "-mode"); if (sel) sel.value = cur[k].mode;
+            const dl = $("rp-" + k + "-opts"); if (dl) dl.innerHTML = options();
+          }
+          const st = $("rp-state"); if (st) st.textContent = "Saved";
+        } catch(e){ toast("Required properties not saved: " + e.message, "err"); }
+        finally { lock(false); save.textContent = "Save required properties"; }
+      };
+    };
+    part.innerHTML = "<h2 class='sec'>Required properties</h2><div class='card'><p class='dim'>Loading…</p></div>";
+    let raw;
+    try { raw = (await api("GET", "/settings/release-properties")) || {}; }
+    catch(e){
+      if (e.status === 404){ part.innerHTML = ""; return; }
+      part.innerHTML = "<h2 class='sec'>Required properties</h2><div class='card'><p>Required properties not loaded: " +
+        esc(e.message) + "</p><button id='rp-retry'>Try again</button></div>";
+      $("rp-retry").onclick = () => releasePropertiesPart(part, canEdit);
+      return;
+    }
+    cur = norm(raw); saved = JSON.stringify(cur);
+    usedKeys = Array.isArray(raw.used_keys) ? raw.used_keys : [];
+    draw();
+  }
+  releasePropertiesPart($("release-properties"), canEdit);
   const cb = $("ra-on"), save = $("ra-save"), state = $("ra-state");
   if (!save) return;
   cb.onchange = () => { state.textContent = cb.checked !== on ? "Unsaved changes" : ""; };
@@ -9374,6 +9509,7 @@ async function viewSettings(v){
     "<p class='dim muted' style='margin-top:10px'>Existing items keep their part numbers. A new prefix applies only to part numbers that the server assigns after the change.</p></div>" +
     "<div id='release-approval'></div>" +
     "<div id='release-bom-check'></div>" +
+    "<div id='release-properties'></div>" +
     "<div id='release-drawing-pdf'></div>" +
     "<div id='revision-scheme'></div>" +
     (myPasswordAllowed() ? "<h2 class='sec'>My account</h2>" +
@@ -12994,6 +13130,14 @@ async function releaseItemNow(){
     "Warnings about the parts of this version:<ul>" + bomList.map(w => "<li>" +
       esc(w.code === "unresolved_reference" ? (w.name || "A name") : (w.part_number || "A part")) + " " +
       esc(bomTexts[w.code] || "has a warning") + "</li>").join("") + "</ul>" + bomStrictNote + "</div>";
+  // The required properties of the version (Settings, Release checks). A failed read shows nothing, and the release goes ahead.
+  const reqProps = await api("GET", "/versions/" + head.id + "/release-properties").catch(() => null);
+  const reqMissing = reqProps && Array.isArray(reqProps.missing) ? reqProps.missing : [];
+  const reqStrictNote = reqMissing.length && reqProps.mode === "strict" ? "<div id='rp-strict-note'>This organization refuses a production release until each one has a value. Set the values on the item page, or in the design properties and check in the design again.</div>" : "";
+  const reqWarn = (reqMissing.length ? "<div class='modal-note' style='margin-bottom:10px;color:var(--warn)'>" +
+    "No value for these required properties: " + esc(reqMissing.join(", ")) + "." + reqStrictNote + "</div>" : "") +
+    (reqProps && reqProps.kind_assumed ? "<div class='modal-note' style='margin-bottom:10px'>The PDM cannot tell if this design is a part or an assembly, " +
+    "because its client did not report the designs that it uses. The rule for parts applies.</div>" : "");
   // The documents the release also pins (issue #83): every document of the part at its head
   // version now. The server pins them in the same transaction as the revision.
   const docs = DETAIL.docs || [];
@@ -13008,7 +13152,7 @@ async function releaseItemNow(){
   const kindNote = (prelim ? "<br>v" + esc(head.seq) + " has preliminary release " + esc(prelim.label) +
     ". A production release of v" + esc(head.seq) + " is possible." : "") +
     "<br>A preliminary release sends v" + esc(head.seq) + " out for approval. It gets the next P label and does not mark the item released.";
-  const note = unresolved + bomWarn + docsNote + "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
+  const note = unresolved + bomWarn + reqWarn + docsNote + "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
     esc(head.author_name || "someone") + " at " + clockTime(head.committed_at) + "." +
     (lock ? "<br><span style='color:var(--warn)'>This item is " + esc(lockSummary(lock)) +
       ". If a newer version is checked in first, this release stops so you can look at it.</span>" : "") +
@@ -13023,6 +13167,8 @@ async function releaseItemNow(){
       onChange: (v, inputs) => {
         const strictNote = typeof document !== "undefined" && document.getElementById("bom-strict-note");
         if (strictNote) strictNote.style.display = v === "production" ? "" : "none";
+        const reqNote = typeof document !== "undefined" && document.getElementById("rp-strict-note");
+        if (reqNote) reqNote.style.display = v === "production" ? "" : "none";
         if (inputs.label.value !== filled && inputs.label.value !== "") return;
         filled = next[v] || "";
         inputs.label.value = filled;
