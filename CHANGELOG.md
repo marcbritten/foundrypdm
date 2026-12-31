@@ -4,6 +4,9 @@ Foundry PDM server. Dates are UTC.
 
 ## Unreleased
 
+### Added
+- **A `CONTRIBUTING.md` states that issues and pull requests are welcome**, with how to report a problem and what a pull request must include (issue #276).
+
 ### Fixed
 - **The agent never saves a design that SolidCraft rebuilt with another shape.** From SolidCraft
   0.77.0, `solidcraft-cli` can rebuild a saved design with another shape than the bodies saved in it.
