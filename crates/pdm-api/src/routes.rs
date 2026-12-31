@@ -1901,23 +1901,25 @@ pub async fn get_nest_defaults(
 }
 
 /// PUT /settings/nest-defaults — save the org's laser-nest defaults (admin).
+///
+/// Mounting holes: omitted keeps the saved values; an explicit `null` clears
+/// them; a table must be complete and valid to be saved. The request is read
+/// as raw JSON for this one distinction: `null` deserializes to `None` for
+/// the double-`Option`, the same as an omitted field, so the typed body
+/// cannot tell a clear from an omission.
 pub async fn save_nest_defaults(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
-    Json(mut body): Json<pdm_core::NestDefaults>,
+    Json(raw): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_admin(&authed)?;
     let org = require_org(&authed);
-    // Mounting holes: omitted keeps the saved values; an explicit null clears
-    // them; a table must be complete and valid to be saved.
-    if body.mount_holes.is_none() {
-        body.mount_holes = pdm_db::get_org_nest_defaults(&state.pool, org)
-            .await?
-            .and_then(|d| d.mount_holes);
-    } else if body.mount_holes == Some(None) {
-        body.mount_holes = None;
-    } else if let Some(v) = body.mount_holes.as_ref().and_then(|inner| inner.as_ref()) {
-        match serde_json::from_value::<pdm_nesting::mount::MountHoleSettings>(v.clone()) {
+    if matches!(raw.get("mountHoles"), Some(v) if !v.is_null()) {
+        // A table (or any other non-null value) must be a complete, valid
+        // mounting-hole settings table.
+        match serde_json::from_value::<pdm_nesting::mount::MountHoleSettings>(
+            raw["mountHoles"].clone(),
+        ) {
             Ok(s) if s.validate().is_empty() => {}
             Ok(s) => {
                 return Err(AppError(PdmError::Validation(format!(
@@ -1931,6 +1933,19 @@ pub async fn save_nest_defaults(
                 ))));
             }
         }
+    }
+    let clear_mount_holes = raw.get("mountHoles").is_some_and(|v| v.is_null());
+    let omit_mount_holes = raw.get("mountHoles").is_none();
+    let mut body: pdm_core::NestDefaults =
+        serde_json::from_value(raw).map_err(|e| AppError(PdmError::Validation(e.to_string())))?;
+    if clear_mount_holes {
+        // Explicit clear.
+        body.mount_holes = None;
+    } else if omit_mount_holes {
+        // Omitted: keep the saved values.
+        body.mount_holes = pdm_db::get_org_nest_defaults(&state.pool, org)
+            .await?
+            .and_then(|d| d.mount_holes);
     }
     pdm_db::set_org_nest_defaults(&state.pool, org, &body).await?;
     Ok(serde_json::json!({ "defaults": body }).into())

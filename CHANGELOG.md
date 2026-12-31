@@ -20,7 +20,20 @@ Foundry PDM server. Dates are UTC.
   (shop default, vacuum, tabs, onion skin). Mounting-hole values can be set, cleared and unit-
   converted in the Nesting defaults form; a router nest with no mounting holes now says why.
 
+### Added
+- **Router runbook.** `docs/router-onshape-runbook.md` writes down the end-to-end
+  Onshape → nest → CamCraft run: prerequisites, setup (CLI enablement, Onshape
+  keys, mounting-hole values, thickness hand-entry, runner reporting), the
+  eight run steps with their checks, and what to record. The fake-Onshape /
+  real-SolidCraft / real-sparrow e2e run is recorded as verified.
+
 ### Fixed
+- **Clearing mounting-hole values now works.** `PUT /settings/nest-defaults`
+  with `mountHoles: null` was read as an omission (JSON `null` deserializes to
+  `None` for the double-`Option`), so the Nesting defaults form's clear and
+  any API clear silently kept the saved table. The handler now keys the clear
+  off the raw request body; a regression e2e test covers set, clear, omission
+  and incomplete tables.
 - **SPLINE and ELLIPSE flat patterns nest.** The nest's DXF reader samples splines (control-point
   and fit-point, closed and rational) and ellipses (whole and partial) into polylines on their
   layers, within 0.01 mm of the true curve.
