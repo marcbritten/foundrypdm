@@ -441,7 +441,7 @@ async fn e2e_erp_writeback_service_token() {
     assert!(s.is_success(), "read the properties: {s} {v}");
     let props = v["properties"].as_array().cloned().unwrap_or_default();
     assert!(
-        props.iter().any(|p| p["key"] == json!("erp.cost_center") && p["value"] == json!("CC-42")),
+        props.iter().any(|p| p["prop_key"] == json!("erp.cost_center") && p["value"] == json!("CC-42")),
         "the property is on the item: {props:?}"
     );
 
