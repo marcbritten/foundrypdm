@@ -11,18 +11,22 @@
 # - `run <script> --in <design> --results` (the worker's probes): the sheet-metal probe
 #   fails like a restated design ("no sheet metal body"), while the measure and
 #   face probes name one body with a flat +Z top face.
-# - `run <script> --in <design>` (the export): writes the fixture flat pattern
-#   — outline, a cut-out and a 6.35 mm top pocket (19 - 12.65) — to the
-#   script's "path", in the layers SolidCraft's sheet.export_dxf writes.
+# - `run <script> --in <design> --results --timings --json-out <report>` (the export):
+#   writes the fixture flat pattern — outline, a cut-out and a 6.35 mm top pocket
+#   (19 - 12.65) — to the script's "path", in the layers SolidCraft's
+#   sheet.export_dxf writes. It also writes an empty JSON report (no rebuilt
+#   texts) to the --json-out path.
 # - anything else: an empty JSON report, so optional jobs skip or fail cleanly.
 cmd="$1"; shift
 script=""
 out=""
+report=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --save) out="$2"; shift 2 ;;
     --in|--out) shift 2 ;;
-    --quiet|--results) shift ;;
+    --json-out) report="$2"; shift 2 ;;
+    --quiet|--results|--timings) shift ;;
     *) script="$1"; shift ;;
   esac
 done
@@ -155,6 +159,9 @@ ENDSEC
 0
 EOF
 DXF
+      if [ -n "$report" ]; then
+        printf '%s' '{"results":[],"timings":[],"total_ms":0}' > "$report"
+      fi
       exit 0
     fi
     if [ -n "$out" ]; then

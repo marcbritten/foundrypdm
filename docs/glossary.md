@@ -347,6 +347,12 @@ The flat outline of a sheet metal part, as a DXF file. A background job makes it
 
 Not: unfold, blank, DXF (alone).
 
+### Rebuilt by SolidCraft
+
+The mark on a flat pattern that SolidCraft made from a design that it rebuilt with another body shape than the one saved in the design. SolidCraft 0.77.0 and later say this in their report, and the server keeps their texts with the flat pattern. The Outputs tab, the nests and the release dialog of a router NC program show the mark. The server warns and does not refuse. The mark goes away when a user saves the design in the current SolidCraft, checks it in and makes the flat pattern again.
+
+Not: changed, modified, stale (a stale output has a newer source version, which is another thing).
+
 ### Nest
 
 A layout of flat patterns on one or more sheets, for a laser or a router. The nesting engine makes it in a background job. A nest keeps the exact versions and flat patterns that it used. Re-run makes a new nest from the same parts. When a user checks in a design change to a source item, the server marks the nest as stale and does not change it. The Nesting page lists the nests.

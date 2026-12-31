@@ -16550,6 +16550,116 @@ pub async fn list_laser_nest_parts(
     .map_err(PdmError::Db)
 }
 
+/// The texts SolidCraft wrote when it rebuilt the design of each flat pattern, keyed by
+/// (item, source version, DXF sha). A key matches only the newest generated flat-pattern output
+/// with the same item, source version and sha, so a later flat pattern of the same bytes is read
+/// on its own. A hand-attached DXF has no texts of SolidCraft, so it is not read. Only keys whose
+/// output has SolidCraft's texts are in the map.
+pub async fn flat_pattern_rebuilt_texts(
+    pool: &PgPool,
+    org_id: Uuid,
+    keys: &[(Uuid, Uuid, String)],
+) -> Result<std::collections::HashMap<(Uuid, Uuid, String), (Vec<String>, Vec<String>)>, PdmError>
+{
+    use sqlx::Row;
+    let mut out = std::collections::HashMap::new();
+    if keys.is_empty() {
+        return Ok(out);
+    }
+    let item_ids: Vec<Uuid> = keys.iter().map(|k| k.0).collect();
+    let version_ids: Vec<Uuid> = keys.iter().map(|k| k.1).collect();
+    let shas: Vec<String> = keys.iter().map(|k| k.2.clone()).collect();
+    let rows = sqlx::query(
+        "SELECT k.item_id, k.version_id, k.sha, o.inputs
+         FROM unnest($2::uuid[], $3::uuid[], $4::text[]) AS k(item_id, version_id, sha)
+         CROSS JOIN LATERAL (
+             SELECT inputs FROM item_outputs o
+             WHERE o.org_id = $1 AND o.kind = 'flat_pattern_dxf' AND o.origin = 'generated'
+               AND o.item_id = k.item_id AND o.source_version_id = k.version_id AND o.sha256 = k.sha
+             ORDER BY o.created_at DESC, o.id DESC LIMIT 1) o",
+    )
+    .bind(org_id)
+    .bind(item_ids)
+    .bind(version_ids)
+    .bind(shas)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    for row in rows {
+        let item_id: Uuid = row.try_get("item_id").map_err(PdmError::Db)?;
+        let version_id: Uuid = row.try_get("version_id").map_err(PdmError::Db)?;
+        let sha: String = row.try_get("sha").map_err(PdmError::Db)?;
+        let inputs: serde_json::Value = row.try_get("inputs").map_err(PdmError::Db)?;
+        let (all, bodies) = pdm_core::rebuilt_texts(&inputs);
+        if all.is_empty() {
+            continue;
+        }
+        out.insert((item_id, version_id, sha), (all, bodies));
+    }
+    Ok(out)
+}
+
+/// The nest parts whose flat pattern SolidCraft rebuilt with another body shape, by nest id.
+/// A part counts only when the newest generated flat-pattern output of its item, source version
+/// and DXF sha has a changed body. One entry per (item, version) in a nest, in part order.
+pub async fn laser_nest_rebuilt_parts(
+    pool: &PgPool,
+    org_id: Uuid,
+    nest_ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, Vec<pdm_core::RebuiltNestPart>>, PdmError> {
+    use sqlx::Row;
+    let mut out: std::collections::HashMap<Uuid, Vec<pdm_core::RebuiltNestPart>> =
+        std::collections::HashMap::new();
+    if nest_ids.is_empty() {
+        return Ok(out);
+    }
+    let rows = sqlx::query(
+        "SELECT p.nest_id, p.item_id, p.file_version_id, p.part_number, o.inputs
+         FROM laser_nest_parts p
+         CROSS JOIN LATERAL (
+             SELECT inputs FROM item_outputs o
+             WHERE o.org_id = p.org_id AND o.kind = 'flat_pattern_dxf' AND o.origin = 'generated'
+               AND o.item_id = p.item_id AND o.source_version_id = p.file_version_id
+               AND o.sha256 = p.dxf_sha
+             ORDER BY o.created_at DESC, o.id DESC LIMIT 1) o
+         WHERE p.org_id = $1 AND p.nest_id = ANY($2)
+           AND jsonb_typeof(o.inputs->'rebuilt_bodies') = 'array'
+           AND jsonb_array_length(o.inputs->'rebuilt_bodies') > 0
+         ORDER BY p.nest_id, p.ordinal, p.item_id",
+    )
+    .bind(org_id)
+    .bind(nest_ids.to_vec())
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    for row in rows {
+        let nest_id: Uuid = row.try_get("nest_id").map_err(PdmError::Db)?;
+        let item_id: Uuid = row.try_get("item_id").map_err(PdmError::Db)?;
+        let file_version_id: Uuid = row.try_get("file_version_id").map_err(PdmError::Db)?;
+        let part_number: String = row.try_get("part_number").map_err(PdmError::Db)?;
+        let inputs: serde_json::Value = row.try_get("inputs").map_err(PdmError::Db)?;
+        let (all, bodies) = pdm_core::rebuilt_texts(&inputs);
+        if bodies.is_empty() {
+            continue;
+        }
+        let parts = out.entry(nest_id).or_default();
+        if parts
+            .iter()
+            .any(|p| p.item_id == item_id && p.file_version_id == file_version_id)
+        {
+            continue;
+        }
+        parts.push(pdm_core::RebuiltNestPart {
+            item_id,
+            file_version_id,
+            part_number,
+            rebuilt_differently: all,
+            rebuilt_bodies: bodies,
+        });
+    }
+    Ok(out)
+}
+
 pub async fn list_laser_nest_sheets(
     pool: &PgPool,
     nest_id: Uuid,

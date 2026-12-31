@@ -8,6 +8,25 @@ Foundry PDM server. Dates are UTC.
 - **A `CONTRIBUTING.md` states that issues and pull requests are welcome**, with how to report a problem and what a pull request must include (issue #276).
 
 ### Fixed
+- **The server warns about a flat pattern that SolidCraft made from a design that it rebuilt with
+  another shape.** From SolidCraft 0.77.0, `solidcraft-cli` can rebuild a saved design with another
+  shape than the bodies saved in it. It then writes the flat pattern of the rebuilt shape and exits 0.
+  The job `sheet.flat-pattern` stored that DXF with no message, and a nest took it. Now the export run
+  also writes SolidCraft's JSON report. The flat pattern's output row keeps SolidCraft's texts in
+  `inputs.rebuilt_differently`, and the texts about a changed body in `inputs.rebuilt_bodies`. The DXF
+  is still made, and nothing is refused.
+  - The Outputs tab shows the texts at that flat pattern.
+  - Before a nest with such a part is queued, the nest panel names the part and asks.
+  - The nest list, the nest detail and the release dialog of a router NC program from that nest name
+    each such part with SolidCraft's texts.
+  - The API gives the texts: `rebuilt_differently` and `rebuilt_bodies` on each output and nest part,
+    and `rebuilt_parts` on the nest answers (validate, create, rerun, detail and list).
+  - A nest finds the texts by the part's item, version and DXF hash together. So after the user saves
+    the design in the new SolidCraft, checks it in and makes the flat pattern again, the part has no
+    warning, also when the new DXF has the same bytes.
+  - A text about a sketch only gives no warning on a nest.
+  - The agent and the server read SolidCraft's texts with the same rules, now in the crate
+    `pdm-solidcraft-rebuilt`.
 - **The agent never saves a design that SolidCraft rebuilt with another shape.** From SolidCraft
   0.77.0, `solidcraft-cli` can rebuild a saved design with another shape than the bodies saved in it.
   It then exits 0, and only its report names the change. The agent writes its design id and the

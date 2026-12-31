@@ -42,9 +42,9 @@ function output(o){
 function ctx(){
   const c = loadFunctions(
     ["esc", "fmtDate", "bytes", "outputStatePill", "outputInputsText", "outputDownloadName",
-      "outputRowHtml", "outputsTableHtml"],
+      "outputRebuiltHtml", "outputRowHtml", "outputsTableHtml"],
     {},
-    ["OUTPUT_KINDS", "OUTPUT_STATES"],
+    ["OUTPUT_KINDS", "OUTPUT_STATES", "REBUILT_WHAT_TO_DO"],
   );
   // fmtTime is relative to now; pin it so the rows are deterministic.
   vm.runInContext("fmtTime = () => '1h ago';", c);
@@ -155,4 +155,67 @@ test("the table renders every row, or the empty state that says where outputs co
   assert(table.includes("never edited in place"), table);
   assert(table.includes("pinned to that release"), table);
   assert(table.includes("in use"), table);
+});
+
+// ── flat patterns SolidCraft rebuilt with another shape ──────────────────
+const WHAT_TO_DO = "Open the design in the current version of SolidCraft, compare it with the bodies saved in it, and save it. Then check it in and make the flat pattern again.";
+
+test("a body change shows the banner with SolidCraft's texts and the next step", () => {
+  const c = ctx();
+  const html = c.outputRebuiltHtml(output({
+    rebuilt_differently: ["Body 'Plate' has 3 faces less"],
+    rebuilt_bodies: ["Body 'Plate' has 3 faces less"],
+  }));
+  assert.match(html, /^<div class='banner' role='status'>/);
+  assert.match(html, /<b>Rebuilt by SolidCraft\.<\/b> SolidCraft rebuilt this design with another shape than the one saved in it, so this flat pattern has the rebuilt shape\. /);
+  assert.ok(html.includes("SolidCraft said: Body &#39;Plate&#39; has 3 faces less. "), html);
+  assert.ok(html.includes(WHAT_TO_DO), html);
+  assert.ok(!html.includes("did not change"), "no sketch line with a body change");
+});
+
+test("texts are joined with a bar and stay escaped", () => {
+  const c = ctx();
+  const html = c.outputRebuiltHtml(output({
+    rebuilt_differently: ["<b>x</b>", "Sketch 2 & 3"],
+    rebuilt_bodies: ["<b>x</b>"],
+  }));
+  assert.ok(html.includes("SolidCraft said: &lt;b&gt;x&lt;/b&gt; | Sketch 2 &amp; 3. "), html);
+  assert.ok(!html.includes("<b>x</b>"), "no raw server markup");
+});
+
+test("a sketch-only text gives the quiet line and no banner", () => {
+  const c = ctx();
+  const html = c.outputRebuiltHtml(output({
+    rebuilt_differently: ["Sketch 'Hole pattern' moved"],
+    rebuilt_bodies: [],
+  }));
+  assert.equal(html, "<div class='dim muted' style='font-size:var(--fs-sm)'>SolidCraft rebuilt sketches of " +
+    "this design differently. The bodies did not change. SolidCraft said: Sketch &#39;Hole pattern&#39; moved.</div>");
+  assert.ok(!html.includes("banner"));
+});
+
+test("no SolidCraft text, or missing keys, give no note and no change to the row", () => {
+  const c = ctx();
+  assert.equal(c.outputRebuiltHtml(output({ rebuilt_differently: [], rebuilt_bodies: [] })), "");
+  assert.equal(c.outputRebuiltHtml(output({})), "", "a server without the keys");
+  const plain = c.outputRowHtml(output({}), false);
+  assert.ok(!plain.includes("Rebuilt by SolidCraft"), plain);
+  assert.equal(c.outputRowHtml(output({ rebuilt_differently: [], rebuilt_bodies: [] }), false), plain);
+});
+
+test("a row with a body change shows the banner in its Output cell", () => {
+  const c = ctx();
+  const row = c.outputRowHtml(output({
+    rebuilt_differently: ["Body 'Plate' has 3 faces less"],
+    rebuilt_bodies: ["Body 'Plate' has 3 faces less"],
+  }), false);
+  const cell = row.slice(0, row.indexOf("</td>"));
+  assert.ok(cell.includes("role='status'"), "banner sits in the Output cell");
+  assert.equal((row.match(/<td/g) || []).length, 8, "row keeps its eight cells");
+});
+
+test("the Outputs footer says what the Rebuilt by SolidCraft mark means", () => {
+  const c = ctx();
+  const table = c.outputsTableHtml([output({ rebuilt_differently: ["x"], rebuilt_bodies: ["x"] })], false);
+  assert.ok(table.includes("A flat pattern marked “Rebuilt by SolidCraft” has the shape that this version of SolidCraft rebuilt, not the shape saved in the design."), table);
 });
