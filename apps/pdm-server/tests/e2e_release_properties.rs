@@ -19,11 +19,13 @@
 //!      empty key or a repeated key gives 422, and stores nothing.
 //!   2. A `PUT` that names one kind keeps the other kinds.
 //!   3. In `strict`, a part with no value for `material` gives 409 `properties_missing`, names the
-//!      key, and makes no revision. A check-in of the same item still works.
+//!      key, and makes no revision. The message names only the item page, because the agent copies
+//!      no design properties from a `.step` file. A check-in of the same item still works.
 //!   4. A preliminary release works while the value is missing.
 //!   5. After a value is set, the production release works, and its answer lists no missing key.
 //!   6. In `warn`, a production release works and its answer lists the missing key.
-//!   7. `GET /versions/{id}/release-properties` gives the kind, the mode and the missing keys.
+//!   7. `GET /versions/{id}/release-properties` gives the kind, the mode, the missing keys and
+//!      `from_design` (empty for a `.step` file).
 //!   8. With release approval on and `strict`, a production request with no value gives 409 and
 //!      makes no revision. With `off`, the request is made. Then `strict` refuses its approval with
 //!      409 and the request stays open. A rejection closes it.
@@ -196,6 +198,7 @@ async fn required_properties_checks(c: Client, proj: String, editor: String, vie
     let message = refusal_message(s, &v, "properties_missing");
     assert!(message.contains("material"), "{message}");
     assert!(message.contains("was not released"), "{message}");
+    assert!(!message.contains("design properties"), "the agent copies none from a .step file: {message}");
     assert_eq!(revision_count(&c, &admin, &no_value).await, 0, "no revision is made");
     let (s, v) = send(
         &c,
@@ -270,6 +273,8 @@ async fn required_properties_checks(c: Client, proj: String, editor: String, vie
     assert_eq!(v["kind"], "part", "{v}");
     assert_eq!(v["mode"], "warn", "{v}");
     assert_eq!(v["missing"], json!(["finish"]), "{v}");
+    // The agent copies no design properties from a .step file.
+    assert_eq!(v["from_design"], json!([]), "{v}");
     let (s, v) = send(
         &c,
         Method::GET,

@@ -14289,7 +14289,8 @@ pub async fn check_release_properties(
             &current
         }
     };
-    Ok(Some(pdm_core::release_properties::check_required_properties(&rules, found, snapshot)))
+    let name = pdm_core::version_filename(&filename, &native_format);
+    Ok(Some(pdm_core::release_properties::check_required_properties(&rules, found, &name, snapshot)))
 }
 
 /// The part number of a release snapshot, or an empty text when it has none.
@@ -24408,7 +24409,7 @@ mod required_properties_db_tests {
                 assert_eq!(reason, "properties_missing");
                 assert_eq!(
                     message,
-                    "RP-1 was not released. A production release of a part needs a value for: material. Set each value on the item page, or in the design properties and check in the design with the agent. Then release again."
+                    "RP-1 was not released. A production release of a part needs a value for: material. Set each value on the item page. Then release again."
                 );
             }
             other => return Err(format!("not refused: {other:?}").into()),
@@ -24463,6 +24464,37 @@ mod required_properties_db_tests {
         // Another organization cannot read the check.
         let other = create_org(&pool, &format!("rp-warn-other-{stamp}")).await?;
         assert_eq!(check_release_properties(&mut conn, other.id, v1.id, None).await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn the_hint_names_the_design_for_a_design_file_and_a_copied_key_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = pool().await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("rp-hint-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "rp6@test.invalid", "RP", "editor", None).await?;
+        let project = create_project(&pool, org.id, "RP", "").await?;
+        let mut rules = one(DesignKind::Part, rule(RequireMode::Strict, &["material"]));
+        rules.insert(DesignKind::Drawing, rule(RequireMode::Strict, &["material"]));
+        set_required_properties(&pool, org.id, &rules).await?;
+
+        let (_, sc_v) = version_of(&pool, org.id, project.id, editor.id, stamp, "RH-SC", "panel.sc", 1).await?;
+        let (_, drw_v) = version_of(&pool, org.id, project.id, editor.id, stamp, "RH-DRW", "sheet.scdwg", 2).await?;
+
+        let mut conn = pool.acquire().await?;
+        let sc = check_release_properties(&mut conn, org.id, sc_v.id, None)
+            .await?
+            .ok_or("the version is the organization's")?;
+        assert_eq!(sc.from_design, vec!["material"]);
+        assert!(sc.refusal("RH-SC").ok_or("refused")?.contains("or set material in the design properties"));
+        let drw = check_release_properties(&mut conn, org.id, drw_v.id, None)
+            .await?
+            .ok_or("the version is the organization's")?;
+        assert!(drw.from_design.is_empty());
+        let text = drw.refusal("RH-DRW").ok_or("refused")?;
+        assert!(!text.contains("design properties"), "{text}");
         Ok(())
     }
 
