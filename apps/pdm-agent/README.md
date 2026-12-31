@@ -196,6 +196,7 @@ The live tests read their sample files from environment variables. A test whose 
 | `PDM_TEST_SPLIT_BODIES_4` | The fourth split sample. |
 | `PDM_TEST_SC_STAMP_DESIGN` | A small SolidCraft design with no PDM stamp. |
 | `PDM_TEST_SC_REBUILT_DESIGN` | A SolidCraft design that the installed `solidcraft-cli` rebuilds with another shape than the bodies saved in it (it says so in `rebuilt_differently`), such as a design that an older SolidCraft saved. |
+| `PDM_TEST_SC_REBUILT_SKETCH_DESIGN` | A SolidCraft design with a sketch and no body that the installed `solidcraft-cli` rebuilds differently. It says so on stderr only, because the design has no saved model. |
 
 ### Router programs from a nest
 
