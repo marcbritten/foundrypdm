@@ -15,7 +15,8 @@ Foundry PDM server. Dates are UTC.
   also writes SolidCraft's JSON report. The flat pattern's output row keeps SolidCraft's texts in
   `inputs.rebuilt_differently`, and the texts about a changed body in `inputs.rebuilt_bodies`. The DXF
   is still made, and nothing is refused.
-  - The Outputs tab shows the texts at that flat pattern.
+  - The Outputs tab shows the texts of the current flat pattern above the table, and the row of each
+    such flat pattern has the mark "rebuilt by SolidCraft".
   - Before a nest with such a part is queued, the nest panel names the part and asks.
   - The nest list, the nest detail and the release dialog of a router NC program from that nest name
     each such part with SolidCraft's texts.
