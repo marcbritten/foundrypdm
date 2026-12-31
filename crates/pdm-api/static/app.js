@@ -4422,15 +4422,15 @@ function ncPartListHtml(){
 function ncRebuiltLineText(part){
   return "SolidCraft rebuilt this part with another shape. " + REBUILT_WHAT_TO_DO;
 }
-// The text of the confirm before a nest is queued with rebuilt parts. Plain text.
-function ncRebuiltConfirmText(parts){
+// The body of the dialog before a nest is queued with rebuilt parts. The texts are escaped.
+function ncRebuiltConfirmHTML(parts){
   const list = parts || [];
   const n = list.length;
-  const head = "SolidCraft rebuilt the design of " + (n === 1 ? "1 part" : n + " parts") +
+  return "<p>SolidCraft rebuilt the design of " + (n === 1 ? "1 part" : n + " parts") +
     " with another shape than the one saved in it, so " +
-    (n === 1 ? "the flat pattern has" : "their flat patterns have") + " the rebuilt shape:";
-  const lines = list.map(p => p.part_number + ": " + (p.rebuilt_bodies || []).join(" | "));
-  return [head, "", ...lines, "", REBUILT_WHAT_TO_DO, "", "Queue the nest anyway?"].join("\n");
+    (n === 1 ? "the flat pattern has" : "their flat patterns have") + " the rebuilt shape:</p><ul>" +
+    list.map(p => "<li><b>" + esc(p.part_number) + "</b>: " + esc((p.rebuilt_bodies || []).join(" | ")) + "</li>").join("") +
+    "</ul><p>" + esc(REBUILT_WHAT_TO_DO) + "</p>";
 }
 function ncPartParamsHtml(){
   const i = NC.selPart; const l = NC.lines[i];
@@ -4733,7 +4733,8 @@ async function queueLaserNest(){
       }
     }
     const rebuilt = (pre && pre.rebuilt_parts) || [];
-    if (rebuilt.length && !confirm(ncRebuiltConfirmText(rebuilt))){
+    if (rebuilt.length && (await openModal("Queue the nest with rebuilt parts?", [],
+        { label: "Queue nest" }, ncRebuiltConfirmHTML(rebuilt))) === null){
       NC.preflight = {};
       NC.preflightMsg = "SolidCraft rebuilt parts of this nest with another shape (marked below).";
       NC.busy = false; q.textContent = "Queue nest";

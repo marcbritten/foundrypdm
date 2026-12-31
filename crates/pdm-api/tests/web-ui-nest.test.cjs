@@ -515,17 +515,19 @@ const rebuiltOne = { item_id: "a", file_version_id: "v1", part_number: "BR-100",
 const rebuiltTwo = { item_id: "b", file_version_id: "v2", part_number: "BR-200",
   rebuilt_differently: ["Body 'Tab' is new", "Body 'Ear' is new"], rebuilt_bodies: ["Body 'Tab' is new", "Body 'Ear' is new"] };
 
-test("the confirm text names one part or several, with the texts, the next step and the question", () => {
+test("the dialog before a nest is queued names one part or several, with escaped texts and the next step", () => {
   const ctx = loadNest();
-  const one = ctx.ncRebuiltConfirmText([rebuiltOne]);
-  assert.equal(one, "SolidCraft rebuilt the design of 1 part with another shape than the one saved in it, " +
-    "so the flat pattern has the rebuilt shape:\n\nBR-100: Body 'Plate' has 3 faces less\n\n" +
-    WHAT_TO_DO + "\n\nQueue the nest anyway?");
-  const two = ctx.ncRebuiltConfirmText([rebuiltOne, rebuiltTwo]);
-  assert.match(two, /^SolidCraft rebuilt the design of 2 parts with another shape than the one saved in it, so their flat patterns have the rebuilt shape:\n\n/);
-  assert.ok(two.includes("BR-200: Body 'Tab' is new | Body 'Ear' is new\n"), two);
-  assert.ok(two.endsWith("\n\n" + WHAT_TO_DO + "\n\nQueue the nest anyway?"), two);
+  const one = ctx.ncRebuiltConfirmHTML([rebuiltOne]);
+  assert.equal(one, "<p>SolidCraft rebuilt the design of 1 part with another shape than the one saved in it, " +
+    "so the flat pattern has the rebuilt shape:</p><ul><li><b>BR-100</b>: Body &#39;Plate&#39; has 3 faces less</li></ul><p>" +
+    WHAT_TO_DO + "</p>");
+  const two = ctx.ncRebuiltConfirmHTML([rebuiltOne, rebuiltTwo]);
+  assert.match(two, /^<p>SolidCraft rebuilt the design of 2 parts with another shape than the one saved in it, so their flat patterns have the rebuilt shape:<\/p><ul>/);
+  assert.ok(two.includes("<li><b>BR-200</b>: Body &#39;Tab&#39; is new | Body &#39;Ear&#39; is new</li>"), two);
+  assert.ok(two.endsWith("</ul><p>" + WHAT_TO_DO + "</p>"), two);
   assert.ok(!two.includes("—") && !two.includes("–"), "no dashes");
+  const raw = ctx.ncRebuiltConfirmHTML([{ part_number: "<BR>", rebuilt_bodies: ["<b>Plate</b>"] }]);
+  assert.ok(raw.includes("<li><b>&lt;BR&gt;</b>: &lt;b&gt;Plate&lt;/b&gt;</li>"), raw);
 });
 
 test("the rebuilt banner is empty for no parts and lists each part with escaped texts", () => {
@@ -573,9 +575,11 @@ test("a finished nest with rebuilt parts shows the banner and a badge on each re
   assert.ok(!box.innerHTML.includes("BR-300</b> ×1 <span class='badge'"), "no badge on the other line");
 });
 
-test("a nest with rebuilt parts asks before it is queued, and creates when confirmed", async () => {
+test("a nest with rebuilt parts asks in the portal dialog before it is queued, and creates when confirmed", async () => {
   const created = [], asked = [];
-  const ctx = loadNest({ confirm: t => { asked.push(t); return true; }, api: async (m, url, body) => {
+  const ctx = loadNest({ confirm: () => { throw new Error("no browser dialog"); },
+    openModal: async (title, fields, submit, html) => { asked.push({ title, fields, submit, html }); return {}; },
+    api: async (m, url, body) => {
     if (url === "/laser-nests/validate") return { ok: true, problems: [], rebuilt_parts: [rebuiltOne] };
     if (url === "/laser-nests") created.push(body);
     return url === "/laser-nests" ? { nest: { status: "queued" } } : { layers: [] };
@@ -584,13 +588,17 @@ test("a nest with rebuilt parts asks before it is queued, and creates when confi
   ctx.dom.$("nc_name").value = "N";
   await ctx.queueLaserNest();
   assert.equal(asked.length, 1, "asks once");
-  assert.equal(asked[0], ctx.ncRebuiltConfirmText([rebuiltOne]));
+  assert.equal(asked[0].title, "Queue the nest with rebuilt parts?");
+  assert.equal(asked[0].fields.length, 0, "no fields");
+  assert.equal(asked[0].submit.label, "Queue nest");
+  assert.equal(asked[0].html, ctx.ncRebuiltConfirmHTML([rebuiltOne]));
   assert.equal(created.length, 1, "creates the nest when confirmed");
 });
 
 test("declining the rebuilt prompt keeps the panel open, marks the part line, and does not create", async () => {
   const created = [];
-  const ctx = loadNest({ confirm: () => false, api: async (m, url, body) => {
+  const ctx = loadNest({ confirm: () => { throw new Error("no browser dialog"); }, openModal: async () => null,
+    api: async (m, url, body) => {
     if (url === "/laser-nests/validate") return { ok: true, problems: [], rebuilt_parts: [rebuiltOne] };
     if (url === "/laser-nests") created.push(body);
     return url === "/laser-nests" ? { nest: { status: "queued" } } : { layers: [] };
@@ -609,7 +617,8 @@ test("declining the rebuilt prompt keeps the panel open, marks the part line, an
 
 test("a server without rebuilt_parts queues without a prompt", async () => {
   const created = [];
-  const ctx = loadNest({ confirm: () => { throw new Error("no prompt"); }, api: async (m, url, body) => {
+  const ctx = loadNest({ confirm: () => { throw new Error("no prompt"); },
+    openModal: async () => { throw new Error("no prompt"); }, api: async (m, url, body) => {
     if (url === "/laser-nests/validate") return { ok: true, problems: [] };
     if (url === "/laser-nests") created.push(body);
     return url === "/laser-nests" ? { nest: { status: "queued" } } : { layers: [] };
