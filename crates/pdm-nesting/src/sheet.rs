@@ -3,7 +3,7 @@
 //! export DXF.
 
 use crate::dxf;
-use crate::geom::{BBox, Point, Transform};
+use crate::geom::{BBox, Point, Transform, point_in_ring};
 use crate::part::Part;
 use crate::solver::{Placed, SolverSolution};
 use crate::{GrainDir, NestConfig, NestingCorner};
@@ -211,6 +211,8 @@ pub enum SheetError {
         distance: f64,
         required: f64,
     },
+    #[error("part {inner} lies inside part {outer}")]
+    PartInside { inner: usize, outer: usize },
     #[error("solver strip width {0} leaves a part past the right margin")]
     StripTooWide(f64),
 }
@@ -383,6 +385,16 @@ pub fn build_sheet(
                     distance: d,
                     required,
                 });
+            }
+            // One part inside the other: the distance between their outlines can still be well over
+            // the spacing. The check above refused outlines that touch or cross, so one point of
+            // the inner outline decides it. A part in the notch of a concave part is outside its
+            // outline. The solver gets solid outlines, so it puts no part in a cut-out either:
+            // `cutouts` does that after this check, with its own check of the cut-out's wall.
+            for (inner, outer) in [(i, j), (j, i)] {
+                if point_in_ring(outlines[inner][0], &outlines[outer]) {
+                    return Err(SheetError::PartInside { inner, outer });
+                }
             }
         }
     }
@@ -1068,6 +1080,123 @@ mod tests {
     #[test]
     fn build_sheet_accepts_parts_at_the_spacing() {
         assert_eq!(two_squares(5.0).unwrap().placements.len(), 2);
+    }
+
+    /// A 60 x 60 part, with a 40 x 40 cut-out in its middle when `cutout`, and a 10 x 10 part
+    /// with its corner at `at` from the corner of the large one.
+    fn small_on_large(cutout: bool, at: f64, small_first: bool) -> Result<SheetLayout, SheetError> {
+        let ring = |from: f64, size: f64| P::Polyline {
+            layer: "cut".into(),
+            points: vec![
+                Point::new(from, from),
+                Point::new(from + size, from),
+                Point::new(from + size, from + size),
+                Point::new(from, from + size),
+            ],
+            bulges: vec![None; 4],
+            closed: true,
+        };
+        let mut prims = vec![ring(0.0, 60.0)];
+        if cutout {
+            prims.push(ring(10.0, 40.0));
+        }
+        let large = assemble(&prims, &["cut".to_string()], &[], 0.05, 0.01)
+            .unwrap()
+            .parts
+            .pop()
+            .unwrap();
+        assert_eq!(large.holes.len(), usize::from(cutout));
+        let parts = vec![large, square_part()];
+        let (cfg, mapping) = bounds_cfg();
+        let ids = assign_item_ids(&[CopyRef { part: 0, copy: 0 }, CopyRef { part: 1, copy: 0 }]);
+        let place = |id: u64, x: f64| Placed {
+            item_id: id,
+            reflected: false,
+            rotation_deg: 0.0,
+            translation: [x, x],
+        };
+        let mut placed = vec![place(ids[0], 5.0), place(ids[1], 5.0 + at)];
+        if small_first {
+            placed.reverse();
+        }
+        let solution = SolverSolution {
+            strip_width: 70.0,
+            placed,
+        };
+        build_sheet(&solution, &ids, &parts, &cfg, &mapping)
+    }
+
+    #[test]
+    fn build_sheet_rejects_a_part_inside_another() {
+        // 25 mm from the outline of the large part on each side, with 5 mm spacing asked for.
+        for small_first in [false, true] {
+            match small_on_large(false, 25.0, small_first) {
+                Err(SheetError::PartInside { inner, outer }) => {
+                    assert_eq!((inner, outer), if small_first { (0, 1) } else { (1, 0) });
+                }
+                other => panic!("expected PartInside, got {other:?}"),
+            }
+        }
+        // Inside too, but nearer to the outline than the spacing.
+        assert!(matches!(
+            small_on_large(false, 3.0, false),
+            Err(SheetError::TooClose { .. })
+        ));
+    }
+
+    #[test]
+    fn build_sheet_accepts_a_part_in_the_notch_of_another() {
+        // A U, 60 x 60, with a 30 mm wide notch that is open at the top. The 10 x 10 part sits
+        // 10 mm from the notch's sides and its bottom, so its box is inside the box of the U.
+        let u = P::Polyline {
+            layer: "cut".into(),
+            points: [
+                (0.0, 0.0),
+                (60.0, 0.0),
+                (60.0, 60.0),
+                (45.0, 60.0),
+                (45.0, 15.0),
+                (15.0, 15.0),
+                (15.0, 60.0),
+                (0.0, 60.0),
+            ]
+            .map(|(x, y)| Point::new(x, y))
+            .to_vec(),
+            bulges: vec![None; 8],
+            closed: true,
+        };
+        let u = assemble(&[u], &["cut".to_string()], &[], 0.05, 0.01)
+            .unwrap()
+            .parts
+            .pop()
+            .unwrap();
+        let parts = vec![u, square_part()];
+        let (cfg, mapping) = bounds_cfg();
+        let ids = assign_item_ids(&[CopyRef { part: 0, copy: 0 }, CopyRef { part: 1, copy: 0 }]);
+        let place = |id: u64, x: f64, y: f64| Placed {
+            item_id: id,
+            reflected: false,
+            rotation_deg: 0.0,
+            translation: [x, y],
+        };
+        let solution = SolverSolution {
+            strip_width: 70.0,
+            placed: vec![place(ids[0], 5.0, 5.0), place(ids[1], 30.0, 30.0)],
+        };
+        let layout = build_sheet(&solution, &ids, &parts, &cfg, &mapping).unwrap();
+        assert_eq!(layout.placements.len(), 2);
+    }
+
+    #[test]
+    fn build_sheet_rejects_a_solver_part_in_a_cut_out() {
+        // The solver sees no cut-outs, and this check does not measure to a cut-out's wall:
+        // 15 mm from the wall and 1 mm from the wall are both refused.
+        for at in [25.0, 11.0] {
+            assert!(matches!(
+                small_on_large(true, at, false),
+                Err(SheetError::PartInside { inner: 1, outer: 0 })
+            ));
+        }
     }
 
     #[test]

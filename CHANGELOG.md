@@ -5,6 +5,10 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Fixed
+- **A nest refuses a layout with one part inside another.** The check of a solved sheet measured the
+  distance between the outlines of two parts. A small part in the middle of a large one is far from
+  its outline, so the check accepted such a layout from the solver. The check now refuses it, as it
+  refuses parts that are too close. Nest in cut-outs still puts parts in cut-outs.
 - **The first-run setup page closes when the setup is done.** After **Finish setup**, the portal opened below the setup form, so the form stayed on the screen with its button off until a reload. The page now hides the form when it opens the portal.
 - **A hard delete keeps the release PDFs of other items.** `DELETE /items/{id}` and `DELETE /projects/{id}`
   answer 409 with reason `release_pdf_in_use` when another item's release has a PDF made from a drawing
