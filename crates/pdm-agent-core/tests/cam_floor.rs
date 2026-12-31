@@ -438,3 +438,65 @@ fn an_unreleased_program_brings_no_setup_sheet() {
     assert!(pull_router_setup_sheet(&ws, &program, floor_dir.path(), false).is_err());
     assert!(!floor_dir.path().join("Sheet 1 0b9e-setup.md").exists());
 }
+
+/// A pull that fails while it writes leaves the floor file as it was: read-only, with its bytes,
+/// and no record. The name is 250 bytes: the file fits, but its temp file's name does not.
+#[test]
+fn a_failed_pull_leaves_the_program_on_the_floor_read_only() {
+    let (root, server, floor_dir) = (tempfile::tempdir().unwrap(), MemoryServer::new(), tempfile::tempdir().unwrap());
+    let ws = Workspace::open(root.path(), &server, floor()).unwrap();
+    let id = posted(&server, "CAM/A/Cube/Cube.camproj", "Cube.sbp", b"G0 X1 ; new");
+    server.set_released(&id, true).unwrap();
+    server.set_role(Some("viewer"));
+    let dest = floor_dir.path().join(format!("{}.sbp", "a".repeat(246)));
+    std::fs::write(&dest, b"G0 X0 ; old").unwrap();
+    set_read_only(&dest, true).unwrap();
+
+    let err = pull_program(&ws, &id, &dest, true).unwrap_err();
+    assert!(matches!(err, CamError::Io(_)), "{err}");
+    assert!(std::fs::metadata(&dest).unwrap().permissions().readonly(), "still read-only");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"G0 X0 ; old");
+    assert_eq!(std::fs::read_dir(floor_dir.path()).unwrap().count(), 1);
+    assert!(CamRecords::load(root.path()).unwrap().pulled.is_empty());
+}
+
+/// A setup sheet whose write fails leaves the sheet on the floor as it was: read-only, with its
+/// bytes. Its path is 4088 bytes: Linux allows 4095, but the path of its temp file is longer.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_pull_leaves_the_setup_sheet_read_only() {
+    let root = tempfile::tempdir().unwrap();
+    let server = MemoryServer::new();
+    let ws = Workspace::open(root.path(), &server, floor()).unwrap();
+    server.add(&p(SHEET), b"server sheet", &floor(), &[]).unwrap();
+    let mount = posted(&server, &router_job("1-mount"), "Sheet 1 0b9e-1.sbp", b"G0 X1");
+    server.set_released(&mount, true).unwrap();
+    server.set_role(Some("viewer"));
+    let program = server.cam_program(&mount).unwrap();
+
+    // A folder path of 4066 bytes, so the sheet's path (4066 + "/" + 21 bytes) is 4088 bytes.
+    // Names of 200 bytes, then one last name of the length that is needed.
+    const DIR_LEN: usize = 4066;
+    let floor_dir = tempfile::tempdir().unwrap();
+    let mut dir = floor_dir.path().to_path_buf();
+    let mut remaining = DIR_LEN - dir.as_os_str().len();
+    while remaining > 202 {
+        dir.push("d".repeat(200));
+        remaining -= 201;
+    }
+    dir.push("e".repeat(remaining - 1));
+    assert_eq!(dir.as_os_str().len(), DIR_LEN);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let sheet = dir.join("Sheet 1 0b9e-setup.md");
+    assert!((4085..=4090).contains(&sheet.as_os_str().len()), "{}", sheet.as_os_str().len());
+    std::fs::write(&sheet, b"the floor's own sheet").unwrap();
+    set_read_only(&sheet, true).unwrap();
+
+    let err = pull_router_setup_sheet(&ws, &program, &dir, true).unwrap_err();
+    assert!(matches!(err, CamError::Io(_)), "{err}");
+    assert!(std::fs::metadata(&sheet).unwrap().permissions().readonly(), "still read-only");
+    assert_eq!(std::fs::read(&sheet).unwrap(), b"the floor's own sheet");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    floor_dir.close().unwrap();
+}
