@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use pdm_agent_core::links::{DesignLinks, FileLink};
+use pdm_agent_core::server::BomType;
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::props::{DesignProperties, DesignValues, SYNCED};
 use pdm_agent_core::server::{Holder, MemoryServer, Server};
@@ -125,7 +126,7 @@ impl DesignLinks for DsnLinks {
         Ok(list
             .iter()
             .filter_map(|x| x.as_str())
-            .map(|path| FileLink { path: path.to_string(), from_drawing: false, count: 1 })
+            .map(|path| FileLink { path: path.to_string(), from_drawing: false, count: 1, bom_type: BomType::Normal, unknown_bom_type: None })
             .collect())
     }
 }

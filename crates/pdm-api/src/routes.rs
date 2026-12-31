@@ -117,6 +117,10 @@ pub struct CheckinReq {
     /// the PDM.
     #[serde(default)]
     pub unresolved_references: Option<Vec<UnresolvedReferenceReq>>,
+    /// The design of this version has bodies of its own, besides the versions it links. Unset
+    /// when the client does not say.
+    #[serde(default)]
+    pub own_bodies: Option<bool>,
 }
 
 /// One file that a check-in uses but the PDM does not hold (`unresolved_references`).
@@ -128,6 +132,10 @@ pub struct UnresolvedReferenceReq {
     pub occurrences: Option<i32>,
     /// `model` (the default), `assembly` or `drawing`.
     pub kind: Option<String>,
+    /// The uses of each BOM type other than `normal`, as a map of type word to count. A use that
+    /// the map does not name is `normal`.
+    #[serde(default)]
+    pub bom_types: Option<std::collections::BTreeMap<String, i32>>,
 }
 
 /// One version that a check-in uses (`references`).
@@ -138,6 +146,10 @@ pub struct ReferenceReq {
     pub occurrences: Option<i32>,
     /// `model` (the default), `assembly` or `drawing`.
     pub kind: Option<String>,
+    /// The uses of each BOM type other than `normal`, as a map of type word to count. A use that
+    /// the map does not name is `normal`.
+    #[serde(default)]
+    pub bom_types: Option<std::collections::BTreeMap<String, i32>>,
 }
 
 /// The `offset` and `limit` of a reference list. `offset` defaults to 0, and `limit` to 100 and
@@ -502,6 +514,7 @@ pub const API_VERSION: u32 = 1;
 pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
     let mut features = vec![
         "agent_jobs",
+        "bom_types",
         "device_sign_in",
         "events_stream",
         "item_impact",
@@ -4330,23 +4343,29 @@ pub async fn checkin(
         .references
         .unwrap_or_default()
         .into_iter()
-        .map(|r| pdm_core::VersionReference {
-            version_id: r.version_id,
-            occurrences: r.occurrences.unwrap_or(1),
-            kind: r.kind.unwrap_or_else(|| "model".to_string()),
+        .map(|r| {
+            let occurrences = r.occurrences.unwrap_or(1);
+            let kind = r.kind.unwrap_or_else(|| "model".to_string());
+            let bom_types = pdm_core::BomTypeCounts::from_map(occurrences, &kind, r.bom_types.as_ref())
+                .map_err(|m| {
+                    AppError(PdmError::Validation(format!("reference to version {}: {m}", r.version_id)))
+                })?;
+            Ok(pdm_core::VersionReference { version_id: r.version_id, occurrences, kind, bom_types })
         })
-        .collect();
+        .collect::<Result<_, AppError>>()?;
     pdm_core::validate_version_references(&references)?;
     let unresolved: Vec<pdm_core::UnresolvedReference> = body
         .unresolved_references
         .unwrap_or_default()
         .into_iter()
-        .map(|r| pdm_core::UnresolvedReference {
-            name: r.name,
-            occurrences: r.occurrences.unwrap_or(1),
-            kind: r.kind.unwrap_or_else(|| "model".to_string()),
+        .map(|r| {
+            let occurrences = r.occurrences.unwrap_or(1);
+            let kind = r.kind.unwrap_or_else(|| "model".to_string());
+            let bom_types = pdm_core::BomTypeCounts::from_map(occurrences, &kind, r.bom_types.as_ref())
+                .map_err(|m| AppError(PdmError::Validation(format!("unresolved reference {}: {m}", r.name))))?;
+            Ok(pdm_core::UnresolvedReference { name: r.name, occurrences, kind, bom_types })
         })
-        .collect();
+        .collect::<Result<_, AppError>>()?;
     pdm_core::validate_unresolved_references(&unresolved)?;
     pdm_core::check_reference_total(references.len(), unresolved.len())?;
     let ids: Vec<Uuid> = references.iter().map(|r| r.version_id).collect();
@@ -4423,6 +4442,7 @@ pub async fn checkin(
         &references,
         &unresolved,
         references_reported,
+        body.own_bodies,
     )
     .await?
     {
@@ -5844,13 +5864,16 @@ pub async fn get_version_bom(
     let (header, lines) = pdm_db::version_bom(&state.pool, org, version_id)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound(format!("version {version_id}"))))?;
-    let page = releases::bom_page(lines, offset, limit);
+    let skip_purchased =
+        pdm_db::org_setting_bool(&state.pool, org, pdm_db::RELEASE_BOM_SKIP_PURCHASED_KEY).await?;
+    let page = releases::bom_page(lines, offset, limit, skip_purchased);
     Ok(serde_json::json!({
         "version": header,
         "counts": page.counts,
         "warnings": page.warnings,
         "lines": page.lines,
         "total": page.total,
+        "not_counted": page.not_counted,
         "offset": offset,
         "limit": limit,
     })
@@ -6657,7 +6680,11 @@ pub async fn release(
                 .as_deref()
                 == Some("strict")
             && let Some((_, lines)) = pdm_db::version_bom(&state.pool, org, target_id).await?
-            && let Some(message) = pdm_db::bom_release_refusal(&lines)
+            && let Some(message) = pdm_db::bom_release_refusal(
+                &lines,
+                pdm_db::org_setting_bool(&state.pool, org, pdm_db::RELEASE_BOM_SKIP_PURCHASED_KEY)
+                    .await?,
+            )
         {
             return Err(AppError(PdmError::conflict_because("bom_unreleased", message)));
         }
@@ -6770,13 +6797,15 @@ pub async fn release(
 
     // The BOM that the release wrote (issue #220): its counts and warnings over all its lines.
     // The release is stored, so a delete of the item before this read gives null, not a 404.
+    let skip_purchased =
+        pdm_db::org_setting_bool(&state.pool, org, pdm_db::RELEASE_BOM_SKIP_PURCHASED_KEY).await?;
     let bom = pdm_db::release_bom(&state.pool, org, revision.id)
         .await?
         .map(|(_, lines)| {
             serde_json::json!({
-                "lines": lines.len(),
-                "counts": pdm_core::bom_counts(&lines),
-                "warnings": pdm_core::bom_warnings(&lines),
+                "lines": lines.iter().filter(|l| l.counted).count(),
+                "counts": pdm_core::bom_counts(&lines, skip_purchased),
+                "warnings": pdm_core::bom_warnings(&lines, skip_purchased),
             })
         });
     Ok(serde_json::json!({ "revision": revision, "bom": bom }).into())
@@ -14880,6 +14909,13 @@ mod tests {
     fn capability_features_lists_release_bom_check() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"release_bom_check"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_bom_types() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"bom_types"));
         }
     }
 

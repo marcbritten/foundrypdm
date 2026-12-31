@@ -143,24 +143,33 @@ pub fn bom_paging(query: &BomPageQuery) -> Result<(i64, i64), AppError> {
 }
 
 /// A BOM read cut to its page. The counts and warnings cover every line, not only the page.
+/// `lines` and `total` hold the counted rows. `not_counted` holds the other lines, not paged.
 pub struct BomPage {
     pub counts: pdm_core::BomCounts,
     pub warnings: Vec<pdm_core::BomWarning>,
     pub lines: Vec<pdm_core::BomLine>,
     pub total: usize,
+    pub not_counted: Vec<pdm_core::BomLine>,
 }
 
-/// Cuts the lines of a BOM to one page.
-pub fn bom_page(lines: Vec<pdm_core::BomLine>, offset: i64, limit: i64) -> BomPage {
-    let counts = pdm_core::bom_counts(&lines);
-    let warnings = pdm_core::bom_warnings(&lines);
-    let total = lines.len();
-    let lines = lines
+/// Cuts the lines of a BOM to one page. The lines that are not counted are split off first.
+/// `skip_purchased` is the setting `release_bom_skip_purchased`.
+pub fn bom_page(
+    lines: Vec<pdm_core::BomLine>,
+    offset: i64,
+    limit: i64,
+    skip_purchased: bool,
+) -> BomPage {
+    let counts = pdm_core::bom_counts(&lines, skip_purchased);
+    let warnings = pdm_core::bom_warnings(&lines, skip_purchased);
+    let (counted, not_counted): (Vec<_>, Vec<_>) = lines.into_iter().partition(|l| l.counted);
+    let total = counted.len();
+    let lines = counted
         .into_iter()
         .skip(offset as usize)
         .take(limit as usize)
         .collect();
-    BomPage { counts, warnings, lines, total }
+    BomPage { counts, warnings, lines, total, not_counted }
 }
 
 /// The query of a release BOM read. `view` is `level` (the default) or `flat`. `parent` is a
@@ -175,7 +184,7 @@ pub struct ReleaseBomQuery {
 }
 
 /// The header row of the CSV of a release BOM.
-const BOM_CSV_HEADER: [&str; 12] = [
+const BOM_CSV_HEADER: [&str; 13] = [
     "level",
     "parent_part_number",
     "part_number",
@@ -188,6 +197,7 @@ const BOM_CSV_HEADER: [&str; 12] = [
     "item_id",
     "version_id",
     "name",
+    "bom_type",
 ];
 
 /// The file name of the CSV of a release BOM, as `<part number>-<label>-bom.csv`. The flat view
@@ -246,6 +256,7 @@ fn bom_csv(
             line.child_item_id.map(|id| id.to_string()).unwrap_or_default(),
             line.child_version_id.map(|id| id.to_string()).unwrap_or_default(),
             line.name.clone().unwrap_or_default(),
+            line.bom_type.as_str().to_string(),
         ];
         let escaped: Vec<String> = cells.iter().map(|c| pdm_core::csv_cell(c)).collect();
         out.push_str(&pdm_core::csv_row(&escaped));
@@ -271,6 +282,8 @@ pub async fn get_release_bom(
         offset: query.offset,
         limit: query.limit,
     })?;
+    let skip_purchased =
+        pdm_db::org_setting_bool(&state.pool, org, pdm_db::RELEASE_BOM_SKIP_PURCHASED_KEY).await?;
     let flat = match query.view.as_deref() {
         None | Some("level") => false,
         Some("flat") => true,
@@ -328,7 +341,9 @@ pub async fn get_release_bom(
             _ => header.part_number.clone(),
         };
         let level = if query.parent.is_some() && !flat { "2" } else { "1" };
-        let body = bom_csv(&lines, &parent_part_number, level, flat);
+        // The CSV has the counted rows only.
+        let counted: Vec<pdm_core::BomLine> = lines.into_iter().filter(|l| l.counted).collect();
+        let body = bom_csv(&counted, &parent_part_number, level, flat);
         let label = header.label.clone().unwrap_or_default();
         let name = bom_csv_name(&header.part_number, &label, flat);
         let response = axum::http::Response::builder()
@@ -342,7 +357,7 @@ pub async fn get_release_bom(
     let bom = header
         .bom_recorded_at
         .map(|at| json!({ "recorded_at": at, "source": header.bom_source }));
-    let page = bom_page(lines, offset, limit);
+    let page = bom_page(lines, offset, limit, skip_purchased);
     let mut answer = json!({
         "release": header,
         "bom": bom,
@@ -350,6 +365,7 @@ pub async fn get_release_bom(
         "warnings": page.warnings,
         "lines": page.lines,
         "total": page.total,
+        "not_counted": page.not_counted,
         "offset": offset,
         "limit": limit,
     });

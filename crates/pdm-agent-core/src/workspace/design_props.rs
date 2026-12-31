@@ -719,6 +719,8 @@ impl Workspace<'_> {
         self.ensure_not_open(path)?;
         let local = self.local_path(path);
         let bytes = std::fs::read(&local)?;
+        // The property write after this read changes no feature, so the bodies are those of these bytes.
+        let uses = &Uses { own_bodies: self.own_bodies_of(path, &bytes), ..uses.clone() };
         let design = p
             .read(&bytes)
             .map_err(|why| WorkspaceError::Io(format!("{path}: the design properties don't read ({why}), so it was not added")))?;

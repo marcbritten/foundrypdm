@@ -7797,37 +7797,50 @@ async function releaseApprovalCard(box, canEdit){
   async function releaseBomPart(part, canEdit){
     if (!part) return;
     part.innerHTML = "<h2 class='sec'>Release checks</h2><div class='card'><p class='dim'>Loading…</p></div>";
-    let mode;
-    try { mode = (await api("GET", "/settings/release-bom")).release_bom_check === "strict" ? "strict" : "warn"; }
+    let cfg;
+    try { cfg = (await api("GET", "/settings/release-bom")) || {}; }
     catch(e){
       part.innerHTML = "<h2 class='sec'>Release checks</h2><div class='card'><p>Unreleased parts setting not loaded: " +
         esc(e.message) + "</p><button id='rb-retry'>Try again</button></div>";
       $("rb-retry").onclick = () => releaseBomPart(part, canEdit);
       return;
     }
+    // An answer from an older server has no skip setting: it counts as off.
+    const mode = cfg.release_bom_check === "strict" ? "strict" : "warn";
+    const skip = cfg.release_bom_skip_purchased === true;
     const sel = (v) => mode === v ? " selected" : "";
+    const dis = canEdit ? "" : " disabled";
     part.innerHTML = "<h2 class='sec'>Release checks</h2><div class='card'>" +
       "<div class='row'><label for='rb-mode'>Unreleased parts in a release</label>" +
-      "<select id='rb-mode' aria-describedby='rb-hint'" + (canEdit ? "" : " disabled") + ">" +
+      "<select id='rb-mode' aria-describedby='rb-hint'" + dis + ">" +
       "<option value='warn'" + sel("warn") + ">Warn and release</option>" +
       "<option value='strict'" + sel("strict") + ">Refuse a production release</option></select></div>" +
       "<p class='dim' id='rb-hint'>A production release with a part that has no production release, or a part that is not in the PDM, is refused when this is set to refuse. The default is to warn.</p>" +
+      "<label><input id='rb-skip' type='checkbox' aria-describedby='rb-skip-hint'" + (skip ? " checked" : "") + dis +
+      "> Purchased parts need no production release</label>" +
+      "<p class='dim' id='rb-skip-hint'>When on, a purchased part without a production release gives no warning and does not refuse a release. Default: off.</p>" +
       (canEdit ? "<div class='row'><button id='rb-save'>Save unreleased parts setting</button>" +
         "<span class='dim' id='rb-state' role='status'></span></div>" : "") + "</div>";
-    const selEl = $("rb-mode"), save = $("rb-save"), state = $("rb-state");
+    const selEl = $("rb-mode"), skipEl = $("rb-skip"), save = $("rb-save"), state = $("rb-state");
     if (!save) return;
-    let saved = mode;
-    selEl.onchange = () => { state.textContent = selEl.value !== saved ? "Unsaved changes" : ""; };
+    let saved = mode, savedSkip = skip;
+    const showChanges = () => {
+      state.textContent = selEl.value !== saved || skipEl.checked !== savedSkip ? "Unsaved changes" : "";
+    };
+    selEl.onchange = showChanges;
+    skipEl.onchange = showChanges;
     save.onclick = async () => {
       if (save.disabled) return;
-      save.disabled = selEl.disabled = true; save.textContent = "Saving…";
+      save.disabled = selEl.disabled = skipEl.disabled = true; save.textContent = "Saving…";
       try {
-        const d = await api("PUT", "/settings/release-bom", { release_bom_check: selEl.value });
+        const d = await api("PUT", "/settings/release-bom", { release_bom_check: selEl.value, release_bom_skip_purchased: skipEl.checked });
         saved = d.release_bom_check === "strict" ? "strict" : "warn";
+        savedSkip = d.release_bom_skip_purchased === true;
         selEl.value = saved;
+        skipEl.checked = savedSkip;
         state.textContent = "Saved";
       } catch(e){ toast("Unreleased parts setting not saved: " + e.message, "err"); }
-      finally { save.disabled = selEl.disabled = false; save.textContent = "Save unreleased parts setting"; }
+      finally { save.disabled = selEl.disabled = skipEl.disabled = false; save.textContent = "Save unreleased parts setting"; }
     };
   }
   releaseBomPart($("release-bom-check"), canEdit);
@@ -12967,7 +12980,8 @@ async function releaseItemNow(){
   const bomDoc = await api("GET", "/versions/" + head.id + "/bom?limit=500").catch(() => null);
   const bomList = bomDoc && Array.isArray(bomDoc.warnings) ? bomDoc.warnings : [];
   const bomTexts = { unresolved_reference: "is not in the PDM", child_obsolete: "is obsolete",
-    child_unreleased: "has no release", child_preliminary: "has only a preliminary release" };
+    child_unreleased: "has no release", child_preliminary: "has only a preliminary release",
+    phantom_bodies_unknown: "is a phantom, and the PDM cannot tell if it has bodies of its own" };
   const bomStrict = bomList.some(w => ["unresolved_reference", "child_unreleased", "child_preliminary"].includes(w.code)) &&
     (await api("GET", "/settings/release-bom").catch(() => ({}))).release_bom_check === "strict";
   const bomStrictNote = bomStrict ? "<div id='bom-strict-note'>This organization refuses a production release while a part has no production release or is not in the PDM.</div>" : "";
@@ -13254,10 +13268,35 @@ function bomWarningText(w){
     unresolved_reference: "is not in the PDM",
     child_obsolete: "is obsolete",
     child_unreleased: "has no release",
-    child_preliminary: "has only a preliminary release"
+    child_preliminary: "has only a preliminary release",
+    phantom_bodies_unknown: "is a phantom, and the PDM cannot tell if it has bodies of its own"
   };
   const what = w.code === "unresolved_reference" ? (w.name || "A name") : (w.part_number || "A part");
   return esc(what) + " " + esc(texts[w.code] || "has a warning");
+}
+
+// The BOM type of one line, escaped. A line with no type is Normal, as before. An unknown word shows as it is.
+function bomTypeText(l){
+  const words = { normal: "Normal", phantom: "Phantom", reference: "Reference", purchased: "Purchased", inseparable: "Inseparable" };
+  const t = l && l.bom_type ? String(l.bom_type) : "normal";
+  return esc(Object.prototype.hasOwnProperty.call(words, t) ? words[t] : t);
+}
+
+// The lines that the BOM does not count: a reference, and a phantom with no row of its own. The note
+// says why each one is no row. `list` is `not_counted` of the answer. It gives "" when the list is empty.
+function bomNotCountedHTML(list){
+  if (!list || !list.length) return "";
+  const rows = list.map(l => {
+    const part = l.child_item_id
+      ? "<a href='#/items/" + esc(l.child_item_id) + "'><span class='mono'>" + esc(l.part_number) + "</span></a>"
+      : "<span class='mono'>" + esc(l.name) + "</span>";
+    const note = l.bom_type === "phantom" ? "Its parts count in this BOM" : l.bom_type === "reference" ? "For reference only" : "";
+    return "<tr><td>" + part + "</td><td>" + bomTypeText(l) + "</td><td>" + esc(l.occurrences) + "</td>" +
+      "<td class='muted'>" + esc(note) + "</td></tr>";
+  }).join("");
+  return "<div style='font-weight:600;margin:12px 0 4px'>Not counted</div>" +
+    "<table><thead><tr><th>Part number</th><th>BOM type</th><th>Uses</th><th>Note</th></tr></thead><tbody>" +
+    rows + "</tbody></table>";
 }
 
 // The BOM box of a release: the heading, the view buttons, the counts, the warnings, then the
@@ -13278,7 +13317,8 @@ function bomBoxHTML(d, view){
   let html = "<div style='font-weight:600;margin:16px 0 4px'>BOM of " + esc(h.part_number) +
     " revision " + esc(h.label || "") + "</div>" +
     "<div class='dim'>" + count(c.parts, "part", "parts") + ", " + count(c.drawings, "drawing", "drawings") + ", " +
-    esc(c.unresolved) + " not in the PDM, " + count(c.warnings, "warning", "warnings") + ".</div>" +
+    esc(c.unresolved) + " not in the PDM, " + count(c.warnings, "warning", "warnings") +
+    (c.not_counted > 0 ? ", " + esc(c.not_counted) + " not counted" : "") + ".</div>" +
     (bom ? "<div class='dim'>Recorded at " + esc(fmtDate(bom.recorded_at)) + "</div>" : "") +
     bomToolbarHTML(flat ? "flat" : "level", true);
   if (warnings.length){
@@ -13287,7 +13327,7 @@ function bomBoxHTML(d, view){
   if (flat){
     html += bomFlatTable(lines);
   } else {
-    html += "<table><thead><tr><th>Part number</th><th>Description</th><th>Version</th><th>Quantity</th><th>Release</th><th>Note</th><th></th></tr></thead><tbody>" +
+    html += "<table><thead><tr><th>Part number</th><th>Description</th><th>Version</th><th>Quantity</th><th>BOM type</th><th>Release</th><th>Note</th><th></th></tr></thead><tbody>" +
       bomBranchRows(parts, 0) +
       "</tbody></table>";
     if (drawings.length){
@@ -13299,11 +13339,13 @@ function bomBoxHTML(d, view){
     }
     if (names.length){
       html += "<div style='font-weight:600;margin:12px 0 4px'>Not in the PDM</div>" +
-        "<table><thead><tr><th>Name</th><th>Kind</th><th>Uses</th></tr></thead><tbody>" +
-        names.map(l => "<tr><td class='mono'>" + esc(l.name) + "</td><td>" + esc(l.kind) + "</td><td>" + esc(l.occurrences) + "</td></tr>").join("") +
+        "<table><thead><tr><th>Name</th><th>Kind</th><th>Uses</th><th>BOM type</th></tr></thead><tbody>" +
+        names.map(l => "<tr><td class='mono'>" + esc(l.name) + "</td><td>" + esc(l.kind) + "</td><td>" + esc(l.occurrences) +
+          "</td><td>" + bomTypeText(l) + "</td></tr>").join("") +
         "</tbody></table>";
     }
   }
+  html += bomNotCountedHTML(Array.isArray(d.not_counted) ? d.not_counted : []);
   if ((d.total || 0) > lines.length){
     html += "<div class='dim' style='margin-top:8px'>Showing " + esc(lines.length) + " of " + esc(d.total) + " lines.</div>";
   }
@@ -13332,6 +13374,7 @@ function bomPartRow(l, depth){
     "<td>" + esc(l.description) + "</td>" +
     "<td>v" + esc(l.version) + "</td>" +
     "<td>" + esc(l.occurrences) + "</td>" +
+    "<td>" + bomTypeText(l) + "</td>" +
     "<td>" + (l.release_label ? esc(l.release_label) + " " + revisionKindCell({ kind: l.release_kind }) : "None") + "</td>" +
     "<td class='muted'>" + notes.join("<br>") + "</td>" +
     "<td>" + open + "</td></tr>";
@@ -13341,14 +13384,14 @@ function bomPartRow(l, depth){
 function bomNameRow(l, depth){
   return "<tr data-bom-depth='" + depth + "'>" +
     "<td style='padding-left:" + (8 + depth * 20) + "px'><span class='mono'>" + esc(l.name) + "</span></td>" +
-    "<td></td><td></td><td>" + esc(l.occurrences) + "</td><td></td>" +
+    "<td></td><td></td><td>" + esc(l.occurrences) + "</td><td>" + bomTypeText(l) + "</td><td></td>" +
     "<td class='muted'>Not in the PDM</td><td></td></tr>";
 }
 
 // The rows of the lines below one level. A level with no lines says so.
 function bomBranchRows(lines, depth){
   if (!lines.length){
-    return "<tr data-bom-depth='" + depth + "'><td colspan='7' class='dim'>No parts.</td></tr>";
+    return "<tr data-bom-depth='" + depth + "'><td colspan='8' class='dim'>No parts.</td></tr>";
   }
   return lines.map(l => l.child_item_id ? bomPartRow(l, depth) : bomNameRow(l, depth)).join("");
 }
@@ -13365,11 +13408,12 @@ function bomFlatTable(lines){
     return "<tr><td>" + part + "</td><td>" + esc(l.description) + "</td>" +
       "<td>" + (named ? "" : "v" + esc(l.version)) + "</td>" +
       "<td>" + esc(l.quantity ?? l.occurrences) + "</td>" +
+      "<td>" + bomTypeText(l) + "</td>" +
       "<td>" + release + "</td>" +
       "<td>" + esc(l.level) + "</td></tr>";
   }).join("");
-  return "<table><thead><tr><th>Part number</th><th>Description</th><th>Version</th><th>Quantity</th><th>Release</th><th>Level</th></tr></thead><tbody>" +
-    (rows || "<tr><td colspan='6' class='dim'>No parts.</td></tr>") + "</tbody></table>";
+  return "<table><thead><tr><th>Part number</th><th>Description</th><th>Version</th><th>Quantity</th><th>BOM type</th><th>Release</th><th>Level</th></tr></thead><tbody>" +
+    (rows || "<tr><td colspan='7' class='dim'>No parts.</td></tr>") + "</tbody></table>";
 }
 
 // The file name of the CSV of a release BOM. It follows the server rule: each character that is
@@ -13493,6 +13537,18 @@ async function compareReleaseBoms(box){
   }
 }
 
+// The BOM types of one side of a comparison, as one line such as "BOM type: 3 normal, 1 purchased".
+// The five known types come first, in that order, then any other word. A side with only normal uses
+// gives "". `types` maps each type to its count (`bom_types`).
+function bomTypesHTML(types){
+  if (!types || typeof types !== "object") return "";
+  const known = ["normal", "phantom", "reference", "purchased", "inseparable"];
+  const words = known.concat(Object.keys(types).filter(w => !known.includes(w)));
+  const counted = words.filter(w => Number(types[w]) > 0);
+  if (!counted.some(w => w !== "normal")) return "";
+  return "BOM type: " + counted.map(w => esc(types[w]) + " " + esc(w)).join(", ");
+}
+
 // The result of a BOM comparison: the heading and the counts, then a table of the lines that changed,
 // were added or were removed. The lines that did not change fold under a details element. A value that
 // changed is bold. `d` is the answer of GET /items/{id}/revisions/compare.
@@ -13510,9 +13566,11 @@ function bomCompareHTML(d){
     const release = side.release_label
       ? "Release " + esc(side.release_label) + " " + revisionKindCell({ kind: side.release_kind })
       : "No release";
+    const types = bomTypesHTML(side.bom_types);
     return mark("Quantity " + esc(side.quantity), changes.includes("quantity")) + "<br>" +
       mark(versionText(side.versions), changes.includes("version")) + "<br>" +
-      mark(release, changes.includes("release"));
+      mark(release, changes.includes("release")) +
+      (types ? "<br>" + mark(types, changes.includes("bom_type")) : "");
   };
   const rowHTML = e => {
     const part = e.child_item_id
@@ -13520,7 +13578,7 @@ function bomCompareHTML(d){
       : "<span class='mono'>" + esc(e.name) + "</span>";
     const changes = e.changes || [];
     return "<tr><td>" + part + "</td><td>" + esc(statusText[e.status] || e.status) + "</td>" +
-      "<td>" + esc(changes.join(", ")) + "</td>" +
+      "<td>" + esc(changes.map(c => c === "bom_type" ? "BOM type" : c).join(", ")) + "</td>" +
       "<td>" + sideCell(e.a, changes) + "</td><td>" + sideCell(e.b, changes) + "</td></tr>";
   };
   const tableHTML = rows => "<table><thead><tr><th>Part number</th><th>Status</th><th>Change</th>" +

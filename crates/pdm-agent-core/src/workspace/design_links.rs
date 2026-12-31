@@ -3,7 +3,7 @@
 use super::{AddMode, Result, Workspace, WorkspaceError};
 use crate::links::{DesignLinks, LinkTarget, link_target, real_target};
 use crate::paths::ProjectPath;
-use crate::server::{Link, LinkKind, MAX_REFERENCES, Unresolved, Uses, collapse_links, collapse_unresolved, unresolved_name_fault};
+use crate::server::{BomType, Link, LinkKind, MAX_REFERENCES, Unresolved, Uses, collapse_links, collapse_unresolved, unresolved_name_fault};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -49,13 +49,16 @@ impl ReferenceNote {
     }
 }
 
+/// A file to add with a link plan: the kind and BOM type of each use, and the link text.
+pub(super) type PlannedAdd = (ProjectPath, Vec<(LinkKind, BomType)>, String);
+
 /// The links of one file, sorted before anything changes. `Workspace::link_plan` gives it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkPlan {
     /// Links to versions that the agent knows (rules 1 and 3).
     pub(super) links: Vec<Link>,
-    /// Files to add first (rule 4), once each, with one kind for each use the file has, and the link text.
-    pub(super) to_add: Vec<(ProjectPath, Vec<LinkKind>, String)>,
+    /// Files to add first (rule 4), once each, with the kind and BOM type of each use the file has, and the link text.
+    pub(super) to_add: Vec<PlannedAdd>,
     /// Links that are not in the PDM, and why (rules 3 to 7).
     pub(super) unresolved: Vec<(Unresolved, String)>,
     /// Linked files with an edit of the user's (rule 2), or with other bytes than the server's (rule 3).
@@ -88,10 +91,21 @@ fn push_path(list: &mut Vec<ProjectPath>, path: ProjectPath) {
     }
 }
 
+/// Adds `line` to `notes` unless it is there already, so that each note is said once.
+fn push_note(notes: &mut Vec<String>, line: String) {
+    if !notes.contains(&line) {
+        notes.push(line);
+    }
+}
+
 /// Adds `item` to `list` `n` times: one entry for each use of a link.
 fn push_times<T: Clone>(list: &mut Vec<T>, item: T, n: usize) {
     list.extend(std::iter::repeat_n(item, n));
 }
+
+/// The note for a design with BOM types on a server that does not keep them. It is about the server,
+/// so a linked file's note is not said again with its name.
+const TYPES_NOT_KEPT: &str = "The server does not keep BOM types, so every use counts as normal.";
 
 /// The reason for a link that is not in the PDM and is not added.
 const MISSING_HERE: &str = "missing here";
@@ -116,6 +130,11 @@ fn fault_note(name: &str, reason: &str) -> String {
 }
 
 impl Workspace<'_> {
+    /// Whether the design in `bytes`, the file at `path`, has bodies of its own (see [`crate::links::DesignLinks::own_bodies`]).
+    pub(super) fn own_bodies_of(&self, path: &ProjectPath, bytes: &[u8]) -> Option<bool> {
+        self.links_for(path).and_then(|reader| reader.own_bodies(bytes))
+    }
+
     /// Read the links of design files with these readers (from `Registry::design_links`). An empty list turns the step off.
     pub fn set_design_links(&mut self, readers: Vec<Arc<dyn DesignLinks>>) {
         self.design_links = readers;
@@ -191,9 +210,20 @@ impl Workspace<'_> {
             }
         };
         plan.read = true;
+        // Each unknown type word of the file is said once. Its uses count as normal.
+        let unknown: BTreeSet<&String> = found.iter().filter_map(|l| l.unknown_bom_type.as_ref()).collect();
+        for word in unknown {
+            push_note(&mut plan.notes, format!("{path}: the BOM type \"{}\" is new to this agent, so it counts as normal.", shown_name(word)));
+        }
+        // A typed use that the server does not keep is said once. Such a use counts as normal on the server.
+        let typed = found.iter().any(|l| !l.from_drawing && l.bom_type != BomType::Normal);
+        if typed && !self.server.keeps_bom_types() {
+            push_note(&mut plan.notes, TYPES_NOT_KEPT.into());
+        }
         for link in found {
             let kind = if link.from_drawing { LinkKind::Drawing } else { LinkKind::Model };
-            // Each use of the link is one entry, so a part placed twice counts twice.
+            // A drawing's source is always normal. Each use of the link is one entry, so a part placed twice counts twice.
+            let bom_type = if link.from_drawing { BomType::Normal } else { link.bom_type };
             let n = link.count.max(1) as usize;
             let text = link.path;
             // A path under the root may be a symlink or junction to a file outside it. The real
@@ -204,7 +234,7 @@ impl Workspace<'_> {
             };
             let child = match target {
                 LinkTarget::Outside => {
-                    push_times(&mut plan.unresolved, (Unresolved { name: text, kind }, "outside the PDM folder".into()), n);
+                    push_times(&mut plan.unresolved, (Unresolved { name: text, kind, bom_type }, "outside the PDM folder".into()), n);
                     continue;
                 }
                 LinkTarget::UnderRoot(child) => child,
@@ -214,40 +244,40 @@ impl Workspace<'_> {
                 continue;
             }
             if adding.contains(&child.key()) {
-                push_times(&mut plan.unresolved, (Unresolved { name: text, kind }, "links back to a file that is being added".into()), n);
+                push_times(&mut plan.unresolved, (Unresolved { name: text, kind, bom_type }, "links back to a file that is being added".into()), n);
                 continue;
             }
             if let Some(lf) = self.state.get(&child) {
                 if self.has_local_edits(&child)? {
                     push_path(&mut plan.changed, child);
                 } else {
-                    push_times(&mut plan.links, Link { item: lf.item.clone(), version: lf.version.clone(), kind }, n);
+                    push_times(&mut plan.links, Link { item: lf.item.clone(), version: lf.version.clone(), kind, bom_type }, n);
                 }
                 continue;
             }
             if let Some(item) = self.server.find(&child)? {
                 match self.local_sha(&child)? {
                     Some(sha) if sha == item.current.sha256 => {
-                        push_times(&mut plan.links, Link { item: item.id.clone(), version: item.current.id.clone(), kind }, n);
+                        push_times(&mut plan.links, Link { item: item.id.clone(), version: item.current.id.clone(), kind, bom_type }, n);
                     }
                     Some(_) => push_path(&mut plan.changed, child),
-                    None => push_times(&mut plan.unresolved, (Unresolved { name: text, kind }, MISSING_HERE.into()), n),
+                    None => push_times(&mut plan.unresolved, (Unresolved { name: text, kind, bom_type }, MISSING_HERE.into()), n),
                 }
                 continue;
             }
             if !self.local_path(&child).is_file() {
-                push_times(&mut plan.unresolved, (Unresolved { name: text, kind }, MISSING_HERE.into()), n);
+                push_times(&mut plan.unresolved, (Unresolved { name: text, kind, bom_type }, MISSING_HERE.into()), n);
                 continue;
             }
             if self.ensure_not_open(&child).is_err() {
                 push_path(&mut plan.open, child.clone());
             }
-            // One file, one add, with one kind for each use. The kinds are sorted at the collapse.
+            // One file, one add, with one kind and BOM type for each use. The kinds are sorted at the collapse.
             match plan.to_add.iter_mut().find(|(p, _, _)| p.key() == child.key()) {
-                Some((_, kinds, _)) => push_times(kinds, kind, n),
+                Some((_, kinds, _)) => push_times(kinds, (kind, bom_type), n),
                 None => {
                     let mut kinds = Vec::with_capacity(n);
-                    push_times(&mut kinds, kind, n);
+                    push_times(&mut kinds, (kind, bom_type), n);
                     plan.to_add.push((child, kinds, text));
                 }
             }
@@ -269,25 +299,30 @@ impl Workspace<'_> {
         let read = plan.read;
         let mut links = plan.links;
         let mut unresolved = plan.unresolved;
-        note.notes.extend(plan.notes);
+        for line in plan.notes {
+            push_note(&mut note.notes, line);
+        }
         for (child, kinds, text) in plan.to_add {
             if let Some(lf) = self.state.get(&child) {
-                for kind in kinds {
-                    links.push(Link { item: lf.item.clone(), version: lf.version.clone(), kind });
+                for (kind, bom_type) in kinds {
+                    links.push(Link { item: lf.item.clone(), version: lf.version.clone(), kind, bom_type });
                 }
                 continue;
             }
             match self.add_inner(&child, adding, mode) {
                 Ok(added) => {
-                    for kind in kinds {
-                        links.push(Link { item: added.item.id.clone(), version: added.item.current.id.clone(), kind });
+                    for (kind, bom_type) in kinds {
+                        links.push(Link { item: added.item.id.clone(), version: added.item.current.id.clone(), kind, bom_type });
                     }
                     // What the linked file's own reference step found is said with its name.
                     for (name, why) in &added.references.unresolved {
                         note.notes.push(format!("{child} links {}, which is not in the PDM ({why}).", shown_name(name)));
                     }
+                    // A line that already names the file is not named again, and so is the line about the server.
+                    let named = format!("{child}: ");
                     for line in &added.references.notes {
-                        note.notes.push(format!("{child}: {line}"));
+                        let line = if line.starts_with(&named) || line == TYPES_NOT_KEPT { line.clone() } else { format!("{child}: {line}") };
+                        push_note(&mut note.notes, line);
                     }
                     note.added.push(child);
                     note.added.extend(added.references.added);
@@ -296,8 +331,8 @@ impl Workspace<'_> {
                     if let WorkspaceError::AfterAdding { added, .. } = &e {
                         note.added.extend(added.iter().cloned());
                     }
-                    for kind in kinds {
-                        unresolved.push((Unresolved { name: text.clone(), kind }, format!("not added: {e}")));
+                    for (kind, bom_type) in kinds {
+                        unresolved.push((Unresolved { name: text.clone(), kind, bom_type }, format!("not added: {e}")));
                     }
                 }
             }
@@ -322,6 +357,7 @@ impl Workspace<'_> {
             links,
             unresolved: if self.server.keeps_unresolved() { names } else { Vec::new() },
             reported: read,
+            own_bodies: None,
         };
         // The limit counts distinct targets: a file used twice is one reference. Over the limit by
         // the links alone, the version has no references. Over it with the names, the links stay.
@@ -335,7 +371,7 @@ impl Workspace<'_> {
             note.notes.push(format!(
                 "The design links more than {MAX_REFERENCES} files, so the new version keeps its {distinct_links} files in the PDM and leaves out the {distinct_names} names of files that are not in the PDM."
             ));
-            return Uses { links: uses.links, unresolved: Vec::new(), reported: uses.reported };
+            return Uses { links: uses.links, unresolved: Vec::new(), reported: uses.reported, own_bodies: uses.own_bodies };
         }
         uses
     }

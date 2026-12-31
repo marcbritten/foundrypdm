@@ -40,6 +40,7 @@ fn the_agent_takes_a_name_exactly_when_the_server_does() {
             name: name.clone(),
             occurrences: 1,
             kind: "model".into(),
+            bom_types: Default::default(),
         }])
         .is_ok();
         assert_eq!(

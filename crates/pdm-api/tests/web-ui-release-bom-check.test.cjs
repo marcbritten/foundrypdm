@@ -36,7 +36,8 @@ function harness(cfg, canEdit){
       if (url !== "/settings/release-bom") return { require_approval_on_release:false };
       if (method === "PUT") {
         if (cfg.put) throw cfg.put;
-        return { release_bom_check: body.release_bom_check };
+        // `cfg.putReply` is the answer of a server that stores something other than what was sent.
+        return cfg.putReply || { release_bom_check: body.release_bom_check, release_bom_skip_purchased: body.release_bom_skip_purchased };
       }
       if (cfg.get instanceof Error) throw cfg.get;
       return cfg.get;
@@ -66,13 +67,16 @@ test("a strict organization shows refuse as the selected option", async () => {
   assert.doesNotMatch(part, /<option value='warn' selected>/);
 });
 
-test("saving the unreleased parts setting sends the choice and shows it saved in place", async () => {
+test("saving the unreleased parts setting sends both choices in one PUT and shows it saved in place", async () => {
   const h = harness({ get:{ release_bom_check:"warn" } }, true);
   await h.run();
   h.$("rb-mode").value = "strict";
+  h.$("rb-skip").checked = true;
   await h.$("rb-save").onclick();
-  const put = h.calls.find(x => x.method === "PUT");
-  assert.equal(JSON.stringify(put.body), JSON.stringify({ release_bom_check:"strict" }));
+  const puts = h.calls.filter(x => x.method === "PUT");
+  assert.equal(puts.length, 1, "one PUT for both controls");
+  const put = puts[0];
+  assert.equal(JSON.stringify(put.body), JSON.stringify({ release_bom_check:"strict", release_bom_skip_purchased:true }));
   assert.equal(put.url, "/settings/release-bom");
   assert.equal(h.$("rb-state").textContent, "Saved");
   assert.equal(h.$("rb-save").disabled, false);
@@ -82,9 +86,79 @@ test("a failed save says so and keeps the choice", async () => {
   const h = harness({ get:{ release_bom_check:"warn" }, put: new Error("admin only") }, true);
   await h.run();
   h.$("rb-mode").value = "strict";
+  h.$("rb-skip").checked = true;
   await h.$("rb-save").onclick();
   assert.deepEqual(h.notes[0], ["Unreleased parts setting not saved: admin only", "err"]);
   assert.equal(h.$("rb-mode").value, "strict");
+  assert.equal(h.$("rb-skip").checked, true, "the skip choice stays too");
+  assert.equal(h.$("rb-skip").disabled, false, "both controls are enabled again");
+});
+
+test("the purchased parts checkbox is off by default, with its label and help text", async () => {
+  const h = harness({ get:{ release_bom_check:"warn", release_bom_skip_purchased:false } }, true);
+  await h.run();
+  const part = h.$("release-bom-check").innerHTML;
+  assert.match(part, /<input id='rb-skip' type='checkbox' aria-describedby='rb-skip-hint'> Purchased parts need no production release<\/label>/);
+  assert.doesNotMatch(part, /id='rb-skip'[^>]*checked/);
+  assert.match(part, /<p class='dim' id='rb-skip-hint'>When on, a purchased part without a production release gives no warning and does not refuse a release\. Default: off\.<\/p>/);
+});
+
+test("the purchased parts checkbox is checked when the organization turned it on", async () => {
+  const h = harness({ get:{ release_bom_check:"strict", release_bom_skip_purchased:true } }, true);
+  await h.run();
+  assert.match(h.$("release-bom-check").innerHTML, /<input id='rb-skip' type='checkbox' aria-describedby='rb-skip-hint' checked>/);
+});
+
+test("an answer from an older server, with no skip setting, shows the checkbox off and still saves", async () => {
+  const h = harness({ get:{ release_bom_check:"strict" }, putReply:{ release_bom_check:"strict" } }, true);
+  await h.run();
+  assert.match(h.$("release-bom-check").innerHTML, /<option value='strict' selected>/);
+  assert.doesNotMatch(h.$("release-bom-check").innerHTML, /id='rb-skip'[^>]*checked/);
+  h.$("rb-mode").value = "strict";
+  h.$("rb-skip").checked = true;
+  h.$("rb-skip").onchange();
+  assert.equal(h.$("rb-state").textContent, "Unsaved changes");
+  await h.$("rb-save").onclick();
+  assert.equal(h.$("rb-state").textContent, "Saved");
+  assert.equal(h.$("rb-skip").checked, false, "an answer with no skip setting reads as off");
+});
+
+test("the answer of the save sets both controls", async () => {
+  const h = harness({ get:{ release_bom_check:"warn", release_bom_skip_purchased:false },
+    putReply:{ release_bom_check:"strict", release_bom_skip_purchased:true } }, true);
+  await h.run();
+  h.$("rb-mode").value = "warn";
+  h.$("rb-skip").checked = true;
+  await h.$("rb-save").onclick();
+  assert.equal(h.$("rb-mode").value, "strict");
+  assert.equal(h.$("rb-skip").checked, true);
+  assert.equal(h.$("rb-state").textContent, "Saved");
+});
+
+test("the Unsaved changes text follows either control and clears when both match the saved values", async () => {
+  const h = harness({ get:{ release_bom_check:"warn", release_bom_skip_purchased:false } }, true);
+  await h.run();
+  h.$("rb-mode").value = "warn"; // The harness does not read the select option. Set the saved value here.
+  h.$("rb-skip").checked = true;
+  h.$("rb-skip").onchange();
+  assert.equal(h.$("rb-state").textContent, "Unsaved changes", "the checkbox alone");
+  h.$("rb-skip").checked = false;
+  h.$("rb-skip").onchange();
+  assert.equal(h.$("rb-state").textContent, "", "back to the saved value");
+  h.$("rb-mode").value = "strict";
+  h.$("rb-mode").onchange();
+  assert.equal(h.$("rb-state").textContent, "Unsaved changes", "the select alone");
+  h.$("rb-mode").value = "warn";
+  h.$("rb-mode").onchange();
+  assert.equal(h.$("rb-state").textContent, "");
+});
+
+test("members see the purchased parts checkbox disabled and have no save button", async () => {
+  const h = harness({ get:{ release_bom_check:"warn", release_bom_skip_purchased:true } }, false);
+  await h.run();
+  const part = h.$("release-bom-check").innerHTML;
+  assert.match(part, /<input id='rb-skip' type='checkbox' aria-describedby='rb-skip-hint' checked disabled>/);
+  assert.doesNotMatch(part, /rb-save/);
 });
 
 test("members who are not admins see the setting but cannot change it", async () => {
@@ -136,6 +210,14 @@ test("a strict organization says below the warnings that the release is refused"
   const note = h.modals[0].extra;
   assert.match(note, new RegExp("id='bom-strict-note'>" + STRICT_SENTENCE));
   assert.ok(note.indexOf(STRICT_SENTENCE) > note.indexOf("CH-2 has no release"), "the sentence is below the list");
+});
+
+test("a phantom with unknown bodies gives no strict sentence, even in strict", async () => {
+  const phantom = { code: "phantom_bodies_unknown", child_item_id: "item-p", part_number: "PH-1", version: 1, name: null };
+  const h = dialogHarness("strict", [phantom]);
+  await h.ctx.releaseItem();
+  assert.match(h.modals[0].extra, /PH-1 is a phantom, and the PDM cannot tell if it has bodies of its own/);
+  assert.doesNotMatch(h.modals[0].extra, /refuses a production release/);
 });
 
 test("a name that the PDM does not hold and a preliminary child also get the sentence in strict", async () => {

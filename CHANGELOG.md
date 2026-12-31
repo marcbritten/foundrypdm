@@ -74,6 +74,13 @@ Foundry PDM server. Dates are UTC.
   route: `GET /items/{id}/revisions/compare`.
   The Where used tab lists the released parents of an item, with the newer release of the item.
   `pdm-cli make-release-boms` makes the BOMs of the releases from before this change.
+- **BOM types of SolidCraft in the release BOM (capability `bom_types`).** A use in a design's bill of materials
+  has one of five types: `normal`, `phantom`, `reference`, `purchased` or `inseparable`. A check-in gives the
+  types with `bom_types`, and `own_bodies` says whether the design has bodies of its own. The release BOM
+  lists the counted rows, and `not_counted` lists the references and the phantoms with no row. The flat list,
+  the CSV (a `bom_type` column) and the compare follow the types. Old check-ins and clients that send no types
+  give the same answers as before. A new setting `release_bom_skip_purchased` (default off) lets a purchased
+  part go without a production release. Migration `0077_bom_types.sql` adds the columns.
 - **Release PDFs: a `release.drawings` message when the PDFs of a release are made.** The job that
   makes the PDFs queues the message at its end, with `ready`, `none` or `failed`. Migration 0075 adds
   the index of the waiting rows.
