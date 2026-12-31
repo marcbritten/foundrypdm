@@ -3822,6 +3822,8 @@ function ncDefaultState(){
     // leaving the view and coming back keeps the user's edits.
     name: "", defaultsApplied: false, defaultsNote: "", unitNote: "", touched: {},
     preflight: {}, preflightMsg: "", busy: false,
+    // Parts SolidCraft rebuilt with another shape: item_id → line text.
+    rebuilt: {},
     // Per-item flat-pattern layer lists, fetched on demand for the line's
     // "what each layer is" controls: item_id → {status, layers?} | {status, err?}.
     layerInfo: {},
@@ -4405,14 +4407,30 @@ function ncPartListHtml(){
   return NC.lines.map((l, i) => {
     const name = ncPartName(l.item_id);
     const pf = (NC.preflight[l.item_id] || "").replace(/^validation error:\s*/i, "");
+    const rb = (NC.rebuilt || {})[l.item_id] || "";
     return "<div class='nc-partrow" + (i===NC.selPart?" sel":"") + "' data-i='"+i+"'>" +
       "<b>" + esc(name) + "</b> ×" + l.quantity +
       (l.mirror_mode && l.mirror_mode!=="original" ? " · " + ({both:"flips allowed",mirror:"mirror-only"}[l.mirror_mode]) : "") +
       " <button type='button' class='nc-rmline' data-i='"+i+"' title='Remove this line' aria-label='Remove " + esc(name) + "'>×</button>" +
       (pf ? "<span class='nc-err nc-lineerr'>" + esc(pf) +
         (/flat.?pattern/i.test(pf) ? ". Open the item's Sheet metal tab." : "") + "</span>" : "") +
+      (rb ? "<span class='nc-linewarn nc-lineerr'>" + esc(rb) + "</span>" : "") +
       "</div>";
   }).join("");
+}
+// What to tell the user about a part SolidCraft rebuilt with another shape.
+function ncRebuiltLineText(part){
+  return "SolidCraft rebuilt this part with another shape. " + REBUILT_WHAT_TO_DO;
+}
+// The text of the confirm before a nest is queued with rebuilt parts. Plain text.
+function ncRebuiltConfirmText(parts){
+  const list = parts || [];
+  const n = list.length;
+  const head = "SolidCraft rebuilt the design of " + (n === 1 ? "1 part" : n + " parts") +
+    " with another shape than the one saved in it, so " +
+    (n === 1 ? "the flat pattern has" : "their flat patterns have") + " the rebuilt shape:";
+  const lines = list.map(p => p.part_number + ": " + (p.rebuilt_bodies || []).join(" | "));
+  return [head, "", ...lines, "", REBUILT_WHAT_TO_DO, "", "Queue the nest anyway?"].join("\n");
 }
 function ncPartParamsHtml(){
   const i = NC.selPart; const l = NC.lines[i];
@@ -4486,7 +4504,7 @@ function ncRebindParts(){
     if (!picked.length) return toast("Tick one or more parts first", "err");
     picked.forEach(id => NC.lines.push(ncDefaultLine(id)));
     NC.selPart = NC.lines.length - 1;
-    NC.preflight = {}; NC.preflightMsg = "";
+    NC.preflight = {}; NC.preflightMsg = ""; NC.rebuilt = {};
     ncRerenderParts();
   };
   const list = $("ncPartList");
@@ -4504,7 +4522,7 @@ function ncRebindParts(){
         e.stopPropagation();
         NC.lines.splice(+btn.dataset.i, 1);
         NC.selPart = Math.max(0, Math.min(NC.selPart, NC.lines.length - 1));
-        NC.preflight = {}; NC.preflightMsg = "";
+        NC.preflight = {}; NC.preflightMsg = ""; NC.rebuilt = {};
         ncRerenderParts();
       };
     });
@@ -4679,6 +4697,8 @@ async function queueLaserNest(){
   try {
     NC.busy = true; q.disabled = true; q.textContent = "Queueing…";
     const pre = await api("POST", "/laser-nests/validate", body);
+    NC.rebuilt = {};
+    ((pre && pre.rebuilt_parts) || []).forEach(p => { NC.rebuilt[p.item_id] = ncRebuiltLineText(p); });
     if (pre && pre.ok === false){
       const n = (pre.problems || []).length, msgs = [];
       if (n) msgs.push(n === 1 ? "One part line needs attention (marked below)." : n + " part lines need attention (marked below).");
@@ -4711,6 +4731,15 @@ async function queueLaserNest(){
         ncRerenderParts();
         return;
       }
+    }
+    const rebuilt = (pre && pre.rebuilt_parts) || [];
+    if (rebuilt.length && !confirm(ncRebuiltConfirmText(rebuilt))){
+      NC.preflight = {};
+      NC.preflightMsg = "SolidCraft rebuilt parts of this nest with another shape (marked below).";
+      NC.busy = false; q.textContent = "Queue nest";
+      ncSwitchTab("parts");
+      ncRerenderParts();
+      return;
     }
     const r = await api("POST", "/laser-nests", body);
     NC = ncDefaultState();
@@ -4842,6 +4871,15 @@ function nestErrorText(err){
   return (k === 1 ? "1 copy" : k + " copies") + " did not fit. Add a sheet size, allow more sheets or " +
     "reduce quantities, then use Edit and re-run. Details: " + esc(err);
 }
+// The banner at the top of a finished nest that has rebuilt parts. "" when there are none.
+function nestRebuiltHtml(parts){
+  if (!Array.isArray(parts) || !parts.length) return "";
+  return "<div class='banner' role='alert'><div><b>Rebuilt by SolidCraft.</b> SolidCraft rebuilt the design of " +
+    "these parts with another shape than the one saved in it, so their flat patterns in this nest " +
+    "have the rebuilt shape:<ul>" +
+    parts.map(p => "<li><b>" + esc(p.part_number) + "</b>: " + esc((p.rebuilt_bodies || []).join(" | ")) + "</li>").join("") +
+    "</ul>" + esc(REBUILT_WHAT_TO_DO) + " Then nest the parts again.</div></div>";
+}
 function nestRow(n, jobs){
   const u = smDisp();
   const grain = (n.grain_direction && n.grain_direction !== "any")
@@ -4851,6 +4889,10 @@ function nestRow(n, jobs){
     "<div class='ln-top'><b>" + esc(n.name) + "</b> " + statusPill(n.status) +
     " <span class='ln-prog'>" + prog + "</span>" +
     (n.stale ? " <span class='badge'>stale</span>" : "") +
+    // The parts that SolidCraft rebuilt. A server that does not send the key gives none.
+    (Array.isArray(n.rebuilt_parts) && n.rebuilt_parts.length
+      ? " <span class='badge' title='" + esc(n.rebuilt_parts.map(p => p.part_number).join(", ")) +
+        "'>rebuilt parts: " + n.rebuilt_parts.length + "</span>" : "") +
     " <span class='dim'>" + fmtSize(n.stock_width_mm, n.stock_height_mm, u) +
     grain +
     (n.material ? " · " + esc(n.material) : "") + " · " + fmtTime(n.created_at) + "</span></div>" +
@@ -4885,19 +4927,21 @@ async function toggleNestDetail(row, force){
           (d2.quantity == null ? " (as needed)" : " ×" + d2.quantity)).join(", ") : "";
     const partLines = (det.parts||[]).map(p => {
       const tags = [];
+      const rebuiltBadge = (p.rebuilt_bodies && p.rebuilt_bodies.length)
+        ? " <span class='badge' title='" + esc(p.rebuilt_bodies.join(" | ")) + "'>rebuilt by SolidCraft</span>" : "";
       if (p.mirror) tags.push("mirrored");
       if (p.allow_mirror) tags.push("flips allowed");
       if (p.part_grain && p.part_grain !== "any") tags.push(p.part_grain.replace("along_","") + " grain");
       if (p.step_angle && p.step_angle !== 90) tags.push(p.step_angle + "° steps");
       if (p.use_bounding_box) tags.push("bounding box");
       if (p.label) tags.push("“" + p.label + "”");
-      return "<div class='ln-partline'><b>" + esc(p.part_number) + "</b> ×" + p.quantity +
+      return "<div class='ln-partline'><b>" + esc(p.part_number) + "</b> ×" + p.quantity + rebuiltBadge +
         (tags.length ? " <span class='dim'>(" + esc(tags.join(", ")) + ")</span>" : "") + "</div>";
     }).join("");
     const noSheets = { failed: "No sheets: the run failed.", cancelled: "No sheets: the run was cancelled.",
       completed: "No sheets were produced." }[n.status] || "No sheets yet (still " + esc(n.status) + ").";
     const finished = ["completed", "failed", "cancelled"].includes(n.status);
-    box.innerHTML =
+    box.innerHTML = nestRebuiltHtml(det.rebuilt_parts) +
       "<div class='ln-meta dim'>" + (det.parts||[]).reduce((a,p)=>a+p.quantity,0) +
       " part(s) across " + det.parts.length + " line item(s) · " + sheets.length + " sheet(s)" +
       spacing + margin + esc(grain) + esc(corner) + defs + "</div>" +
@@ -5784,7 +5828,7 @@ function nestProgressInner(n, jobs){
 function nestListSignature(n, jobs){
   const job = (jobs || []).find(j => j && j.payload && String(j.payload.nest_id) === String(n.id) &&
     (j.status === "running" || j.status === "queued"));
-  return [n.status, n.error || "", n.stale ? "1" : "0", n.stale_reason || "",
+  return [n.status, n.error || "", n.stale ? "1" : "0", n.stale_reason || "", String(Array.isArray(n.rebuilt_parts) ? n.rebuilt_parts.length : 0),
     job ? [job.status, typeof job.progress === "number" ? job.progress : "", job.progress_note || ""].join(":") : ""
   ].join("|");
 }
@@ -11781,6 +11825,9 @@ async function tabSheetMetal(box){
 // regenerating appends a new recorded output, so one pinned to a release keeps
 // its own. The server computes each state; these helpers only present it.
 
+// What to do when SolidCraft rebuilt a design with another shape than the one saved in it.
+const REBUILT_WHAT_TO_DO = "Open the design in the current version of SolidCraft, compare it with the bodies saved in it, and save it. Then check it in and make the flat pattern again.";
+
 // The kinds with a regenerate action on the server (a PDF generator does not
 // exist yet). Kept next to the badge mapping so both stay in step.
 const OUTPUT_KINDS = {
@@ -11828,6 +11875,17 @@ function outputDownloadName(partNumber, kind){
   return clean + suffix;
 }
 
+// The note under a flat pattern that SolidCraft rebuilt. "" when it said nothing.
+function outputRebuiltHtml(o){
+  const bodies = (o && o.rebuilt_bodies) || [];
+  const texts = (o && o.rebuilt_differently) || [];
+  if (bodies.length) return "<div class='banner' role='status'><div><b>Rebuilt by SolidCraft.</b> SolidCraft rebuilt " +
+    "this design with another shape than the one saved in it, so this flat pattern has the rebuilt shape. " +
+    "SolidCraft said: " + esc(texts.join(" | ")) + ". " + esc(REBUILT_WHAT_TO_DO) + "</div></div>";
+  if (texts.length) return "<div class='dim muted' style='font-size:var(--fs-sm)'>SolidCraft rebuilt sketches of " +
+    "this design differently. The bodies did not change. SolidCraft said: " + esc(texts.join(" | ")) + ".</div>";
+  return "";
+}
 // One row. The regenerate button is the supported way to refresh an output;
 // there is no edit or replace for a recorded output (a hand-attached DXF goes
 // through the Sheet metal tab and is labelled as such here).
@@ -11853,10 +11911,11 @@ function outputRowHtml(o, canEdit){
     : "";
   const drawing = o.drawing_name
     ? "<div class='dim muted' style='font-size:var(--fs-sm)'>" + esc(o.drawing_name) + "</div>" : "";
+  const rebuilt = outputRebuiltHtml(o);
   return "<tr>" +
     "<td><span class='badge " + kind.badge + "'>" + esc(kind.tag) + "</span> " + esc(kind.label) +
       (o.origin === "uploaded" ? " <span class='badge' title='attached by hand, not generated'>hand-attached</span>" : "") +
-      inUse + rel + drawing + "</td>" +
+      inUse + rel + drawing + rebuilt + "</td>" +
     "<td>" + outputStatePill(o) +
       (o.state_reason && o.state !== "current"
         ? "<div class='dim muted' style='font-size:var(--fs-sm)'>" + esc(o.state_reason) + "</div>" : "") + "</td>" +
@@ -11884,7 +11943,9 @@ function outputsTableHtml(rows, canEdit){
     "version and inputs it was generated from. Outputs are never edited in place: regenerating adds " +
     "a new one, and an output whose source version was released stays pinned to that release " +
     "(shown as its label). The flat pattern marked “in use” is the item's current one. An output " +
-    "marked “Modified outside the PDM” no longer matches its recorded SHA-256 — regenerate it.</div>";
+    "marked “Modified outside the PDM” no longer matches its recorded SHA-256 — regenerate it. " +
+    "A flat pattern marked “Rebuilt by SolidCraft” has the shape that this version of SolidCraft rebuilt, " +
+    "not the shape saved in the design.</div>";
 }
 
 async function tabOutputs(box){

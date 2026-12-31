@@ -986,6 +986,7 @@ table.dense th, table.dense td, html.dense table th, html.dense table td { paddi
 .nc-partrow.sel .nc-rmline:hover, .nc-partrow.sel .nc-rmline:focus-visible {
   color:var(--acc); background:var(--on-acc); outline-color:var(--on-acc); }
 .nc-lineerr { flex-basis:100%; }
+.nc-linewarn { color:var(--warn); flex-basis:100%; }
 /* Part preview image (flat pattern / 3D thumbnail) */
 .nc-partimg { width:100%; height:200px; border:1px solid var(--line); border-radius:7px;
   display:block; background:var(--canvas, #111); overflow:hidden; }
