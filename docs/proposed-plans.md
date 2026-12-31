@@ -23,7 +23,7 @@ Legend: ✅ have · 🟡 partial · ❌ missing.
 | Library part locking (protect shared hardware libraries) | ❌ | `docs/shared-libraries-implementation-plan.md` (no issue yet). |
 | Where-used and rename safety | ✅ | [#184](https://github.com/ocpistol-bec/foundrypdm/issues/184) done: `GET /items/{id}/impact` shows the users and the breaks before a rename, a move or a new version; `POST /items/{id}/relink` points the users at a new version (all at once, one by one, or picked); `PUT /items/{id}` with `part_number` renames, and the references stay intact. |
 | Visual history and restore | 🟡 | [#185](https://github.com/ocpistol-bec/foundrypdm/issues/185) restore a project as of a date, compare versions, retention. |
-| Beginner-friendly setup | 🟡 | [#188](https://github.com/ocpistol-bec/foundrypdm/issues/188) first-run setup in the browser; [#80](https://github.com/ocpistol-bec/foundrypdm/issues/80) installers; [#79](https://github.com/ocpistol-bec/foundrypdm/issues/79) SolidCraft opt-in connection. |
+| Beginner-friendly setup | 🟡 | [#188](https://github.com/ocpistol-bec/foundrypdm/issues/188) first-run setup in the browser; [#80](https://github.com/ocpistol-bec/foundrypdm/issues/80) packaging in `packaging/` + `docs/installation.md` (Linux `.deb` verified; `.rpm`, macOS `.app`, Windows installer pending native runner verification); [#79](https://github.com/ocpistol-bec/foundrypdm/issues/79) SolidCraft opt-in connection. |
 
 ## Should-haves
 

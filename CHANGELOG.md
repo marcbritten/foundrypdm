@@ -68,6 +68,11 @@ Foundry PDM server. Dates are UTC.
   new one if someone else has such a log.
 
 ### Added
+- **Packages for Linux, macOS and Windows** (issue #80). `packaging/` builds a `.deb`, an `.rpm`, a
+  macOS app and a Windows installer. `docs/installation.md` says where each one keeps its settings
+  and data, and which of them are tested: the macOS app and the Windows installer are not yet tested
+  on their own systems. The server reads its listen address from `PDM_LISTEN` when `--listen` is not
+  given, and finds the portal files of a package without `PDM_PORTAL_DIR`.
 - **ERP write-back: an ERP can store its own fields on items and releases** (issue #156 part 3). A
   service token can now write three things: item properties whose key starts with `erp.`, an external
   ID per item and outside system, and the sync status of a release (`pending`, `synced` with the ERP

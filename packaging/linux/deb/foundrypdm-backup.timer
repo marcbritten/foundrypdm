@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the FoundryPDM backup every night
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

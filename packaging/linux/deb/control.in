@@ -1,0 +1,13 @@
+Package: foundrypdm
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: FoundryPDM contributors <https://github.com/ocpistol-bec/foundrypdm>
+Section: misc
+Priority: optional
+Depends: adduser, bash, ca-certificates, coreutils, findutils, locales, postgresql, tar
+Recommends: dbus, systemd
+Homepage: https://github.com/ocpistol-bec/foundrypdm
+Description: Self-hosted engineering data management server
+ FoundryPDM stores versioned CAD files, check-in/out leases, BOM metadata,
+ and manufacturing outputs with a web portal and REST API backed by
+ PostgreSQL.

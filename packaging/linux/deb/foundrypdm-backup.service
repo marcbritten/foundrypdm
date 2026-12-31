@@ -1,0 +1,7 @@
+[Unit]
+Description=Nightly FoundryPDM backup
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/share/foundrypdm/backup.sh

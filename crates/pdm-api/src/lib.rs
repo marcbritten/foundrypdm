@@ -72,12 +72,35 @@ pub use session::SessionLimits;
 pub use setup::announce_first_run;
 pub use state::AppState;
 
-/// Resolve the portal static directory. Uses PDM_PORTAL_DIR if set, otherwise the
-/// `static/` directory next to this crate's source. `None` if it does not exist.
+/// Candidate portal static directories relative to a server executable path.
+fn packaged_portal_candidates(exe_path: &Path) -> Vec<std::path::PathBuf> {
+    let Some(exe_dir) = exe_path.parent() else {
+        return Vec::new();
+    };
+    let mut candidates = vec![exe_dir.join("portal")];
+    if let Some(prefix) = exe_dir.parent() {
+        // Linux packages (.deb/.rpm): /usr/bin/pdm-server -> /usr/share/foundrypdm/portal
+        candidates.push(prefix.join("share").join("foundrypdm").join("portal"));
+        // macOS app bundle: FoundryPDM.app/Contents/MacOS/pdm-server -> ../Resources/portal
+        candidates.push(prefix.join("Resources").join("portal"));
+    }
+    candidates
+}
+
+/// Resolve the portal static directory. Uses `PDM_PORTAL_DIR` if set, otherwise checks
+/// standard packaged locations next to the executable, and finally falls back to the
+/// `static/` directory next to this crate's source (development checkouts).
 fn portal_dir() -> Option<std::path::PathBuf> {
     if let Ok(dir) = std::env::var("PDM_PORTAL_DIR") {
         let p = Path::new(&dir).to_path_buf();
         return if p.is_dir() { Some(p) } else { None };
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for candidate in packaged_portal_candidates(&exe) {
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
     }
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("static");
     if p.is_dir() { Some(p) } else { None }
@@ -154,4 +177,24 @@ pub fn build_router(state: AppState) -> Router {
         }));
 
     router.with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::packaged_portal_candidates;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn packaged_portal_candidates_cover_linux_macos_and_sibling_layouts() {
+        let linux = packaged_portal_candidates(Path::new("/usr/bin/pdm-server"));
+        assert!(linux.contains(&PathBuf::from("/usr/bin/portal")));
+        assert!(linux.contains(&PathBuf::from("/usr/share/foundrypdm/portal")));
+
+        let macos = packaged_portal_candidates(Path::new(
+            "/Applications/FoundryPDM.app/Contents/MacOS/pdm-server",
+        ));
+        assert!(macos.contains(&PathBuf::from(
+            "/Applications/FoundryPDM.app/Contents/Resources/portal"
+        )));
+    }
 }

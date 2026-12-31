@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+case "${1:-}" in
+    remove)
+        echo "foundrypdm: removed program files. Configuration (/etc/foundrypdm), vault blobs (/var/lib/pdm/blobs), backups (/var/backups/foundrypdm), and the PostgreSQL database 'pdm' were preserved."
+        ;;
+    purge)
+        rm -f /etc/foundrypdm/server.env
+        echo "foundrypdm: purged generated server.env. Vault blobs (/var/lib/pdm/blobs), secrets (/etc/foundrypdm/secrets), backups (/var/backups/foundrypdm), and the PostgreSQL database 'pdm' are kept on purpose; remove them manually only if you have backups."
+        ;;
+esac

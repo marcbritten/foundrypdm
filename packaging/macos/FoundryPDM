@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# FoundryPDM.app launcher for macOS.
+#
+# Stores all mutable state outside the .app bundle so replacing FoundryPDM.app in
+# /Applications upgrades cleanly without touching config, secrets, database, or blobs:
+#   Data root:  ~/Library/Application Support/FoundryPDM/  (override: PDM_DATA_DIR)
+#   Config:     <data>/config/{foundrypdm.env,pdm.env}
+#   Secrets:    <data>/secrets/settings.key (mode 0600, created once)
+#   Vault:      <data>/vault/blobs
+#   Postgres:   <data>/postgres (managed local cluster unless PDM_EXTERNAL_DB=1)
+#   Backups:    <data>/backups
+#   Logs:       ~/Library/Logs/FoundryPDM/                 (override: PDM_LOG_DIR)
+set -Eeuo pipefail
+umask 077
+
+APP_MACOS=$(cd "$(dirname "$0")" && pwd)
+APP_CONTENTS=$(cd "$APP_MACOS/.." && pwd)
+RESOURCES="$APP_CONTENTS/Resources"
+
+DATA_DIR=${PDM_DATA_DIR:-"$HOME/Library/Application Support/FoundryPDM"}
+LOG_DIR=${PDM_LOG_DIR:-"$HOME/Library/Logs/FoundryPDM"}
+CONFIG_DIR="$DATA_DIR/config"
+SECRET_DIR="$DATA_DIR/secrets"
+VAULT_DIR="$DATA_DIR/vault/blobs"
+PG_DATA="$DATA_DIR/postgres"
+BACKUP_DIR="$DATA_DIR/backups"
+PID_FILE="$DATA_DIR/pdm-server.pid"
+
+foreground=0
+open_browser=1
+command=start
+
+for arg in "$@"; do
+    case "$arg" in
+        --foreground) foreground=1 ;;
+        --no-browser) open_browser=0 ;;
+        start|stop|restart|status|init-only) command=$arg ;;
+        -h|--help)
+            echo "Usage: FoundryPDM [start|stop|restart|status|init-only] [--foreground] [--no-browser]"
+            exit 0
+            ;;
+        *) echo "FoundryPDM: unknown argument: $arg" >&2; exit 2 ;;
+    esac
+done
+
+mkdir -p "$DATA_DIR" "$LOG_DIR" "$CONFIG_DIR" "$SECRET_DIR" "$VAULT_DIR" "$BACKUP_DIR"
+chmod 700 "$DATA_DIR" "$CONFIG_DIR" "$SECRET_DIR" "$VAULT_DIR" "$BACKUP_DIR"
+
+val() { sed -n "s/^$1=//p" "$CONFIG_DIR/foundrypdm.env" 2>/dev/null | tail -n 1; }
+
+init_config() {
+    if [ ! -f "$CONFIG_DIR/foundrypdm.env" ]; then
+        pw=$(LC_ALL=C od -An -tx1 -N24 /dev/urandom | tr -d ' \n')
+        cat > "$CONFIG_DIR/foundrypdm.env" <<EOF
+# FoundryPDM macOS settings. Edited by the user; preserved across app upgrades.
+PDM_LISTEN=127.0.0.1:8080
+PDM_PG_PORT=55432
+PDM_DB_PASSWORD=$pw
+PDM_EXTERNAL_DB=0
+# PDM_DATABASE_URL=postgresql://pdm:password@127.0.0.1:5432/pdm
+PDM_MAX_UPLOAD_BYTES=2147483648
+PDM_BACKUP_DIR=$BACKUP_DIR
+PDM_BACKUP_KEEP_DAYS=14
+PDM_BACKUP_KEEP_MIN=3
+PDM_SETTINGS_KEY_FILE=$SECRET_DIR/settings.key
+EOF
+        chmod 600 "$CONFIG_DIR/foundrypdm.env"
+    fi
+    if [ ! -f "$CONFIG_DIR/pdm.env" ]; then
+        cp "$RESOURCES/config/pdm.env.example" "$CONFIG_DIR/pdm.env"
+        chmod 600 "$CONFIG_DIR/pdm.env"
+    fi
+    keyfile=$(val PDM_SETTINGS_KEY_FILE)
+    keyfile=${keyfile:-"$SECRET_DIR/settings.key"}
+    if [ ! -e "$keyfile" ]; then
+        mkdir -p "$(dirname "$keyfile")"
+        { LC_ALL=C od -An -tx1 -N32 /dev/urandom | tr -d ' \n'; echo; } > "$keyfile"
+        chmod 600 "$keyfile"
+    fi
+}
+
+find_pg_bin() {
+    for d in \
+        "${PDM_PG_BIN:-}" \
+        /opt/homebrew/opt/postgresql@17/bin \
+        /opt/homebrew/opt/postgresql@16/bin \
+        /opt/homebrew/bin \
+        /usr/local/opt/postgresql@17/bin \
+        /usr/local/opt/postgresql@16/bin \
+        /usr/local/bin \
+        /usr/lib/postgresql/*/bin; do
+        if [ -n "$d" ] && [ -x "$d/pg_ctl" ] && [ -x "$d/initdb" ] && [ -x "$d/psql" ]; then
+            echo "$d"
+            return 0
+        fi
+    done
+    if command -v pg_ctl >/dev/null 2>&1 && command -v initdb >/dev/null 2>&1 && command -v psql >/dev/null 2>&1; then
+        dirname "$(command -v pg_ctl)"
+        return 0
+    fi
+    return 1
+}
+
+ensure_postgres() {
+    local ext pg_port pg_bin pw
+    ext=$(val PDM_EXTERNAL_DB); ext=${ext:-0}
+    if [ "$ext" = "1" ]; then
+        return 0
+    fi
+    pg_port=$(val PDM_PG_PORT); pg_port=${pg_port:-55432}
+    pw=$(val PDM_DB_PASSWORD)
+    pg_bin=$(find_pg_bin) || {
+        echo "FoundryPDM: PostgreSQL binaries (initdb, pg_ctl, psql) not found." >&2
+        echo "Install PostgreSQL (e.g. 'brew install postgresql@17') or set PDM_EXTERNAL_DB=1 and PDM_DATABASE_URL in $CONFIG_DIR/foundrypdm.env." >&2
+        exit 1
+    }
+    if [ ! -f "$PG_DATA/PG_VERSION" ]; then
+        mkdir -p "$PG_DATA"
+        chmod 700 "$PG_DATA"
+        "$pg_bin/initdb" -D "$PG_DATA" -U postgres --encoding=UTF8 --locale=C --auth-local=trust --auth-host=scram-sha-256 >> "$LOG_DIR/postgres.log" 2>&1
+    fi
+    local pg_sock="/tmp/foundrypdm-pg-$(id -u)-$pg_port"
+    mkdir -p "$pg_sock"
+    chmod 700 "$pg_sock"
+    if ! "$pg_bin/pg_ctl" -D "$PG_DATA" status >/dev/null 2>&1; then
+        "$pg_bin/pg_ctl" -D "$PG_DATA" \
+            -l "$LOG_DIR/postgres.log" \
+            -o "-h 127.0.0.1 -p $pg_port -k $pg_sock" \
+            start >> "$LOG_DIR/postgres.log" 2>&1
+    fi
+    for _ in $(seq 1 30); do
+        "$pg_bin/pg_isready" -h 127.0.0.1 -p "$pg_port" >/dev/null 2>&1 && break
+        sleep 1
+    done
+    "$pg_bin/pg_isready" -h 127.0.0.1 -p "$pg_port" >/dev/null 2>&1 || {
+        echo "FoundryPDM: local PostgreSQL failed to start; see $LOG_DIR/postgres.log" >&2
+        exit 1
+    }
+    "$pg_bin/psql" -h "$pg_sock" -p "$pg_port" -U postgres -d postgres -v ON_ERROR_STOP=1 -q <<SQL
+DO \$\$ BEGIN
+    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'pdm') THEN CREATE ROLE pdm LOGIN; END IF;
+END \$\$;
+ALTER ROLE pdm WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '$pw';
+SQL
+    if [ "$("$pg_bin/psql" -h "$pg_sock" -p "$pg_port" -U postgres -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = 'pdm'")" != "1" ]; then
+        "$pg_bin/createdb" -h "$pg_sock" -p "$pg_port" -U postgres --owner pdm --encoding UTF8 --template template0 pdm
+    fi
+}
+
+export_env() {
+    local ext listen pg_port pw db_url upload keyfile
+    set -a
+    # shellcheck disable=SC1090
+    source "$CONFIG_DIR/pdm.env"
+    set +a
+    ext=$(val PDM_EXTERNAL_DB); ext=${ext:-0}
+    listen=$(val PDM_LISTEN); listen=${listen:-127.0.0.1:8080}
+    pg_port=$(val PDM_PG_PORT); pg_port=${pg_port:-55432}
+    pw=$(val PDM_DB_PASSWORD)
+    upload=$(val PDM_MAX_UPLOAD_BYTES); upload=${upload:-2147483648}
+    keyfile=$(val PDM_SETTINGS_KEY_FILE); keyfile=${keyfile:-"$SECRET_DIR/settings.key"}
+    if [ "$ext" = "1" ]; then
+        db_url=$(val PDM_DATABASE_URL)
+        [ -n "$db_url" ] || { echo "FoundryPDM: PDM_EXTERNAL_DB=1 requires PDM_DATABASE_URL in $CONFIG_DIR/foundrypdm.env" >&2; exit 1; }
+    else
+        db_url="postgresql://pdm:$pw@127.0.0.1:$pg_port/pdm"
+    fi
+    export PDM_LISTEN="$listen"
+    export PDM_DATABASE_URL="$db_url"
+    export PDM_STORAGE_LOCAL="$VAULT_DIR"
+    export PDM_MAX_UPLOAD_BYTES="$upload"
+    export PDM_PORTAL_DIR="$RESOURCES/portal"
+    export PDM_SETTINGS_KEY_FILE="$keyfile"
+    [ ! -x "$APP_MACOS/sparrow" ] || export PDM_SPARROW_CLI="$APP_MACOS/sparrow"
+    [ ! -x "$APP_MACOS/solidcraft-cli" ] || export PDM_SOLVECRAFT_CLI="$APP_MACOS/solidcraft-cli"
+}
+
+server_pid() {
+    if [ -f "$PID_FILE" ]; then
+        local pid
+        pid=$(cat "$PID_FILE" 2>/dev/null || true)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            echo "$pid"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+wait_healthy() {
+    local listen host port url
+    listen=$PDM_LISTEN
+    host=${listen%:*}; port=${listen##*:}
+    [ "$host" = "0.0.0.0" ] && host=127.0.0.1
+    url="http://$host:$port/healthz"
+    for _ in $(seq 1 60); do
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsS --max-time 2 "$url" >/dev/null 2>&1 && return 0
+        else
+            timeout 2 bash -c "exec 3<>/dev/tcp/$host/$port && printf 'GET /healthz HTTP/1.0\r\n\r\n' >&3 && grep -q ok <&3" 2>/dev/null && return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+stop_server() {
+    local pid pg_bin ext
+    if pid=$(server_pid); then
+        kill "$pid" 2>/dev/null || true
+        for _ in $(seq 1 20); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.5
+        done
+        kill -9 "$pid" 2>/dev/null || true
+        rm -f "$PID_FILE"
+        echo "FoundryPDM: stopped server (pid $pid)"
+    else
+        echo "FoundryPDM: server is not running"
+    fi
+    ext=$(val PDM_EXTERNAL_DB); ext=${ext:-0}
+    if [ "$ext" != "1" ] && [ -f "$PG_DATA/PG_VERSION" ]; then
+        if pg_bin=$(find_pg_bin); then
+            if "$pg_bin/pg_ctl" -D "$PG_DATA" status >/dev/null 2>&1; then
+                "$pg_bin/pg_ctl" -D "$PG_DATA" stop -m fast >> "$LOG_DIR/postgres.log" 2>&1 || true
+            fi
+        fi
+    fi
+}
+
+init_config
+
+case "$command" in
+    init-only)
+        echo "FoundryPDM: initialized $DATA_DIR"
+        exit 0
+        ;;
+    status)
+        if pid=$(server_pid); then
+            echo "FoundryPDM: running (pid $pid) on $(val PDM_LISTEN)"
+            exit 0
+        fi
+        echo "FoundryPDM: stopped"
+        exit 1
+        ;;
+    stop)
+        stop_server
+        exit 0
+        ;;
+    restart)
+        stop_server
+        ;;
+    start)
+        if pid=$(server_pid); then
+            echo "FoundryPDM: already running (pid $pid)"
+            if [ "$open_browser" = "1" ] && command -v open >/dev/null 2>&1; then
+                open "http://$(val PDM_LISTEN)/"
+            fi
+            exit 0
+        fi
+        ;;
+esac
+
+ensure_postgres
+export_env
+
+if [ "$foreground" = "1" ]; then
+    echo $$ > "$PID_FILE"
+    trap 'rm -f "$PID_FILE"' EXIT
+    exec "$APP_MACOS/pdm-server" --listen "$PDM_LISTEN"
+fi
+
+nohup "$APP_MACOS/pdm-server" --listen "$PDM_LISTEN" >> "$LOG_DIR/server.log" 2>&1 < /dev/null &
+pid=$!
+echo "$pid" > "$PID_FILE"
+
+if ! wait_healthy; then
+    echo "FoundryPDM: server did not become healthy; see $LOG_DIR/server.log" >&2
+    exit 1
+fi
+
+echo "FoundryPDM: running on http://$PDM_LISTEN/ (pid $pid)"
+echo "FoundryPDM: setup code (first run only): grep 'setup page' '$LOG_DIR/server.log'"
+if [ "$open_browser" = "1" ] && command -v open >/dev/null 2>&1; then
+    open "http://$PDM_LISTEN/"
+fi
