@@ -1248,8 +1248,11 @@ impl<'s> Workspace<'s> {
         let item = self.server.add_numbered(path, &self.holder, uses, &ItemFields::default(), &mut |_: &str| Ok::<Vec<u8>, String>(bytes.clone()))?;
         self.record(path, &item.current, false);
         self.write_export_properties(path, &item.id, item.current.number, &bytes);
-        set_read_only(&local, true)?;
+        let mark = set_read_only(&local, true);
         self.save_state()?;
+        if let Err(e) = mark {
+            return Err(WorkspaceError::Io(format!("{path} is in the PDM as version {}, but {e}", item.current.number)));
+        }
         Ok((item, note))
     }
 
@@ -1418,6 +1421,16 @@ impl<'s> Workspace<'s> {
         self.server.check_out(&item.id, &self.holder)?;
 
         let local = self.local_path(path);
+        // A step on the local file that fails gives back only a lease that this call took. A file that
+        // was checked out before keeps its lease: the record still has the check-out, and the file can
+        // hold changes that are not checked in.
+        let had_lease = existing.as_ref().is_some_and(|lf| lf.checked_out);
+        let give_back = || {
+            if !had_lease {
+                let _ = self.server.release(&item.id, &self.holder);
+            }
+        };
+        let make_writable = || set_read_only(&local, false).inspect_err(|_| give_back());
         let mut kept_changes_from = None;
         match &existing {
             // Changes on an older version stay; check-in will say the base is stale.
@@ -1425,26 +1438,26 @@ impl<'s> Workspace<'s> {
                 if lf.version != item.current.id {
                     kept_changes_from = Some(lf.number);
                 }
-                set_read_only(&local, false)?;
+                make_writable()?;
                 self.state.put(LocalFile { checked_out: true, ..lf.clone() });
             }
             Some(lf) if local_sha.is_some() && lf.version == item.current.id => {
-                set_read_only(&local, false)?;
+                make_writable()?;
                 self.record(path, &item.current, true);
             }
             None if adopt => {
-                set_read_only(&local, false)?;
+                make_writable()?;
                 self.record(path, &item.current, true);
             }
             _ => {
                 if let Err(e) = self.download_to(path, &item.current, false) {
-                    let _ = self.server.release(&item.id, &self.holder);
+                    give_back();
                     return Err(e);
                 }
                 self.record(path, &item.current, true);
             }
         }
-        let mut properties = self.after_check_out(path, existing.as_ref().is_some_and(|lf| lf.checked_out));
+        let mut properties = self.after_check_out(path, had_lease);
         self.number_at_check_out(path, &mut properties);
         self.stamp_at_check_out(path, &mut properties);
         self.save_state()?;
@@ -1512,14 +1525,18 @@ impl<'s> Workspace<'s> {
         // The plan can change the record, so it is read again.
         let lf = self.state.get(path).cloned().ok_or_else(|| WorkspaceError::NotInPdm(path.clone()))?;
         if sha256_bytes(&bytes) == lf.sha256 {
+            let mut mark: std::io::Result<()> = Ok(());
             if !keep {
                 self.server.release(&lf.item, &self.holder)?;
-                set_read_only(&local, true)?;
+                mark = set_read_only(&local, true);
             }
             let number = lf.number;
             self.state.put(LocalFile { checked_out: keep, ..lf });
             let properties = self.finish_check_in(path, plan, number);
             self.save_state()?;
+            if let Err(e) = mark {
+                return Err(WorkspaceError::Io(format!("the check-out of {path} is given back, but {e}")));
+            }
             return Ok(CheckedIn { result: CheckIn::Unchanged, properties, references: ReferenceNote::default() });
         }
         self.check_design(path, &lf, &bytes)?;
@@ -1556,11 +1573,15 @@ impl<'s> Workspace<'s> {
         references.sent = version.links.len();
         self.record(path, &version, keep);
         self.write_export_properties(path, &lf.item, version.number, bytes);
+        let mut mark: std::io::Result<()> = Ok(());
         if !keep {
-            set_read_only(&self.local_path(path), true)?;
+            mark = set_read_only(&self.local_path(path), true);
         }
         let properties = self.finish_check_in(path, plan, version.number);
         self.save_state()?;
+        if let Err(e) = mark {
+            return Err(WorkspaceError::Io(format!("{path} is checked in as version {}, but {e}", version.number)));
+        }
         Ok((version, properties))
     }
 

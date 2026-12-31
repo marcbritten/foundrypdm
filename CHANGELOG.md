@@ -45,6 +45,10 @@ Foundry PDM server. Dates are UTC.
   local file, the message was only the text of the system, for example `Permission denied (os error 13)`.
   It now names the file and says what the agent tried to do. For a file that is open in another program,
   a full disk, a read-only disk and a name that is too long, it also says what to do.
+  When a new check-out could not make the file writable, the lock stayed on the server. The agent now
+  gives it back. A file that is already checked out keeps its lock when a second check-out fails. After an
+  add or a check-in that cannot set the read-only mark, the agent now saves its record first, and the
+  message says that the version is in the PDM.
 - **The Dutchman repository can be changed again in images built from `docker/Dockerfile.dev`.**
   The dev image baked `PDM_DUTCHMAN_REPO=ocpistol-bec/dutchman` (an old fork stuck at v0.4.0)
   into its environment, and a set `PDM_DUTCHMAN_REPO` locks Settings › System › Dutchman

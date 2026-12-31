@@ -784,13 +784,12 @@ impl Workspace<'_> {
             }
         };
         self.record(path, &item.current, false);
-        set_read_only(&self.local_path(path), true)?;
+        let mark = set_read_only(&local, true);
         if let Some(own) = taken_own {
             let server_number = self.server.item_fields(&item.id).ok().and_then(|f| f.part_number).filter(|n| !n.is_empty()).unwrap_or_else(|| sent.clone());
             note.notes.push(format!("Part number {own} is another item's, so the server numbered this item {server_number}."));
         }
-        let after = read_file(&local)?;
-        let number = p.read(&after).ok().map(|d| d.get(PART_NUMBER).to_string()).unwrap_or_default();
+        let number = read_file(&local).ok().and_then(|after| p.read(&after).ok()).map(|d| d.get(PART_NUMBER).to_string()).unwrap_or_default();
         if write_number {
             match failed {
                 Some(why) => {
@@ -807,6 +806,9 @@ impl Workspace<'_> {
         }
         note.absorb(self.after_add(path, item.current.number, false));
         self.save_state()?;
+        if let Err(e) = mark {
+            return Err(WorkspaceError::Io(format!("{path} is in the PDM as version {}, but {e}", item.current.number)));
+        }
         Ok((item, note))
     }
 

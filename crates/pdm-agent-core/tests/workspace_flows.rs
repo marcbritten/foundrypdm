@@ -773,3 +773,272 @@ fn a_get_that_cannot_write_names_the_design() {
     assert!(err.contains(&name), "{err}");
     assert!(err.contains("could not write"), "{err}");
 }
+
+/// Which server call moves the local file away, so that the local mark after it fails.
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    Add,
+    CheckOut,
+    CheckIn,
+    Release,
+}
+
+/// The memory server, with one local file that is moved away once, after the chosen call. The mark
+/// that follows the call then fails with `NotFound`. The file is then at [`moved`]. Each other call goes to the memory server.
+struct Vanish {
+    inner: MemoryServer,
+    armed: Mutex<Option<(std::path::PathBuf, Step)>>,
+}
+
+/// Where [`Vanish`] puts the file.
+fn moved(file: &std::path::Path) -> std::path::PathBuf {
+    file.with_extension("moved")
+}
+
+type ServerResult<T> = pdm_agent_core::server::Result<T>;
+
+impl Vanish {
+    fn arm(&self, file: std::path::PathBuf, step: Step) {
+        *self.armed.lock().unwrap() = Some((file, step));
+    }
+
+    /// Move the armed file away when the call is the armed one, then disarm.
+    fn vanish(&self, step: Step) {
+        let mut armed = self.armed.lock().unwrap();
+        if armed.as_ref().is_some_and(|(_, at)| *at == step)
+            && let Some((file, _)) = armed.take()
+        {
+            std::fs::rename(&file, moved(&file)).unwrap();
+        }
+    }
+}
+
+impl Server for Vanish {
+    fn item(&self, id: &str) -> ServerResult<pdm_agent_core::server::Item> {
+        self.inner.item(id)
+    }
+    fn find(&self, path: &ProjectPath) -> ServerResult<Option<pdm_agent_core::server::Item>> {
+        self.inner.find(path)
+    }
+    fn path_check(&self, path: &ProjectPath) -> ServerResult<pdm_agent_core::server::PathCheck> {
+        self.inner.path_check(path)
+    }
+    fn version_of(&self, item: &str, id: &str) -> ServerResult<pdm_agent_core::server::Version> {
+        self.inner.version_of(item, id)
+    }
+    fn download(&self, version: &str) -> ServerResult<Vec<u8>> {
+        self.inner.download(version)
+    }
+    fn add(&self, path: &ProjectPath, bytes: &[u8], by: &Holder, links: &[Link]) -> ServerResult<pdm_agent_core::server::Item> {
+        self.inner.add(path, bytes, by, links)
+    }
+    fn add_numbered(
+        &self,
+        path: &ProjectPath,
+        by: &Holder,
+        uses: &pdm_agent_core::server::Uses,
+        fields: &pdm_agent_core::server::ItemFields,
+        first: &mut dyn FnMut(&str) -> std::result::Result<Vec<u8>, String>,
+    ) -> ServerResult<pdm_agent_core::server::Item> {
+        let item = self.inner.add_numbered(path, by, uses, fields, first)?;
+        self.vanish(Step::Add);
+        Ok(item)
+    }
+    fn check_out(&self, item: &str, holder: &Holder) -> ServerResult<pdm_agent_core::server::Lease> {
+        let lease = self.inner.check_out(item, holder)?;
+        self.vanish(Step::CheckOut);
+        Ok(lease)
+    }
+    fn release(&self, item: &str, holder: &Holder) -> ServerResult<()> {
+        self.inner.release(item, holder)?;
+        self.vanish(Step::Release);
+        Ok(())
+    }
+    fn check_in(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool) -> ServerResult<pdm_agent_core::server::Version> {
+        self.inner.check_in(item, base, bytes, holder, links, keep_lease)
+    }
+    fn check_in_noted(&self, item: &str, base: &str, bytes: &[u8], holder: &Holder, links: &[Link], keep_lease: bool, note: &str) -> ServerResult<pdm_agent_core::server::Version> {
+        self.inner.check_in_noted(item, base, bytes, holder, links, keep_lease, note)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn check_in_using(
+        &self,
+        item: &str,
+        base: &str,
+        bytes: &[u8],
+        holder: &Holder,
+        uses: &pdm_agent_core::server::Uses,
+        keep_lease: bool,
+        note: Option<&str>,
+    ) -> ServerResult<pdm_agent_core::server::Version> {
+        let version = self.inner.check_in_using(item, base, bytes, holder, uses, keep_lease, note)?;
+        self.vanish(Step::CheckIn);
+        Ok(version)
+    }
+    fn items(&self) -> ServerResult<Vec<pdm_agent_core::server::Item>> {
+        self.inner.items()
+    }
+    fn versions(&self, item: &str) -> ServerResult<Vec<pdm_agent_core::server::Version>> {
+        self.inner.versions(item)
+    }
+    fn keeps_links(&self) -> bool {
+        self.inner.keeps_links()
+    }
+    fn keeps_unresolved(&self) -> bool {
+        self.inner.keeps_unresolved()
+    }
+    fn role(&self) -> Option<String> {
+        self.inner.role()
+    }
+    fn offers(&self, feature: &str) -> bool {
+        self.inner.offers(feature)
+    }
+    fn properties(&self, item: &str) -> ServerResult<std::collections::BTreeMap<String, serde_json::Value>> {
+        self.inner.properties(item)
+    }
+    fn set_property(&self, item: &str, key: &str, value: &serde_json::Value) -> ServerResult<()> {
+        self.inner.set_property(item, key, value)
+    }
+    fn item_fields(&self, item: &str) -> ServerResult<pdm_agent_core::server::ItemFields> {
+        self.inner.item_fields(item)
+    }
+    fn set_description(&self, item: &str, text: &str) -> ServerResult<()> {
+        self.inner.set_description(item, text)
+    }
+    fn part_number_taken(&self, number: &str) -> ServerResult<bool> {
+        self.inner.part_number_taken(number)
+    }
+}
+
+/// A check-out whose read-only mark fails gives its lease back, so the server holds no lease.
+#[test]
+fn a_failed_check_out_mark_gives_the_lease_back() {
+    let server = Vanish { inner: MemoryServer::new(), armed: Mutex::new(None) };
+    let root = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::open(root.path(), &server, designer()).unwrap();
+    let bracket = p("Project A/Bracket.sc");
+    write(&ws, &bracket, b"v1");
+    let item = ws.add(&bracket).unwrap();
+
+    server.arm(ws.local_path(&bracket), Step::CheckOut);
+    let err = match ws.check_out(&bracket) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("the failed mark is an error"),
+    };
+    assert!(err.contains("could not clear the read-only mark of"), "{err}");
+    assert!(server.item(&item.id).unwrap().lease.is_none(), "the lease is given back");
+}
+
+/// A second check-out of a file that is checked out here, whose mark fails: the lease stays, because
+/// the file can hold changes that are not checked in. The record and the changes stay too.
+#[test]
+fn a_failed_mark_keeps_a_check_out_that_was_there() {
+    let server = Vanish { inner: MemoryServer::new(), armed: Mutex::new(None) };
+    let root = tempfile::tempdir().unwrap();
+    let (mut reg, _) = registry();
+    let bracket = p("Project A/Bracket.sc");
+    let mut ws = Workspace::open(root.path(), &server, designer()).unwrap();
+    write(&ws, &bracket, b"v1");
+    let item = ws.add(&bracket).unwrap();
+    ws.check_out(&bracket).unwrap();
+    write(&ws, &bracket, b"my changes");
+    let local = ws.local_path(&bracket);
+
+    server.arm(local.clone(), Step::CheckOut);
+    let err = ws.check_out(&bracket).unwrap_err().to_string();
+    assert!(err.contains("could not clear the read-only mark of"), "{err}");
+    std::fs::rename(moved(&local), &local).unwrap();
+
+    let lease = server.item(&item.id).unwrap().lease.expect("the lease stays");
+    assert_eq!(lease.holder, designer());
+    let record = ws.state().get(&bracket).unwrap();
+    assert!(record.checked_out, "the check-out stays in the record");
+    assert_eq!(record.number, 1);
+    assert_eq!(std::fs::read(&local).unwrap(), b"my changes");
+    ws.check_in(&bracket, &mut reg, &mut |_, _| true, false).unwrap();
+    assert_eq!(server.item(&item.id).unwrap().current.number, 2);
+}
+
+/// A check-out that must download the file, and can't write it. A new check-out gives its lease back.
+/// A file that was checked out here before, and is missing now, keeps its lease. The name is too long
+/// for the temp file of the write.
+#[test]
+fn a_failed_download_gives_back_only_a_new_check_out() {
+    let server = MemoryServer::new();
+    let root_a = tempfile::tempdir().unwrap();
+    let mut a = Workspace::open(root_a.path(), &server, designer()).unwrap();
+    let path = p(&format!("{}.sc", "a".repeat(247)));
+    write(&a, &path, b"design");
+    let item = a.add(&path).unwrap();
+
+    let root_b = tempfile::tempdir().unwrap();
+    let mut b = Workspace::open(root_b.path(), &server, engineer()).unwrap();
+    let err = b.check_out(&path).unwrap_err().to_string();
+    assert!(err.contains("could not write"), "{err}");
+    assert!(server.item(&item.id).unwrap().lease.is_none(), "the new lease is given back");
+
+    a.check_out(&path).unwrap();
+    std::fs::remove_file(a.local_path(&path)).unwrap();
+    let err = a.check_out(&path).unwrap_err().to_string();
+    assert!(err.contains("could not write"), "{err}");
+    assert_eq!(server.item(&item.id).unwrap().lease.expect("the lease stays").holder, designer());
+    assert!(a.state().get(&path).unwrap().checked_out, "the check-out stays in the record");
+}
+
+/// A check-in whose read-only mark fails still saves the record: the version is in the PDM, the
+/// error says so, and a new workspace on the same root has version 2 and no check-out.
+#[test]
+fn a_failed_check_in_mark_saves_the_new_version() {
+    let server = Vanish { inner: MemoryServer::new(), armed: Mutex::new(None) };
+    let root = tempfile::tempdir().unwrap();
+    let (mut reg, _) = registry();
+    let bracket = p("Project A/Bracket.sc");
+    let item_id = {
+        let mut ws = Workspace::open(root.path(), &server, designer()).unwrap();
+        write(&ws, &bracket, b"v1");
+        let item = ws.add(&bracket).unwrap();
+        ws.check_out(&bracket).unwrap();
+        write(&ws, &bracket, b"v2");
+
+        server.arm(ws.local_path(&bracket), Step::CheckIn);
+        let err = match ws.check_in(&bracket, &mut reg, &mut no, false) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("the failed mark is an error"),
+        };
+        assert!(err.contains("is checked in as version 2"), "{err}");
+        assert!(err.contains("could not set the read-only mark of"), "{err}");
+        item.id
+    };
+    assert_eq!(server.item(&item_id).unwrap().current.number, 2);
+    let ws = Workspace::open(root.path(), &server, designer()).unwrap();
+    let record = ws.state().get(&bracket).unwrap();
+    assert_eq!(record.number, 2);
+    assert!(!record.checked_out, "no check-out is left in the record");
+}
+
+/// An add, and a check-in with no change, whose read-only mark fails: each saves its record first,
+/// and the error says what is done.
+#[test]
+fn a_failed_mark_after_an_add_or_an_unchanged_check_in_saves_the_record() {
+    let server = Vanish { inner: MemoryServer::new(), armed: Mutex::new(None) };
+    let root = tempfile::tempdir().unwrap();
+    let (mut reg, _) = registry();
+    let bracket = p("Project A/Bracket.sc");
+    {
+        let mut ws = Workspace::open(root.path(), &server, designer()).unwrap();
+        write(&ws, &bracket, b"v1");
+        server.arm(ws.local_path(&bracket), Step::Add);
+        let err = ws.add(&bracket).unwrap_err().to_string();
+        assert!(err.contains("is in the PDM as version 1, but"), "{err}");
+    }
+    let mut ws = Workspace::open(root.path(), &server, designer()).unwrap();
+    assert_eq!(ws.state().get(&bracket).unwrap().number, 1);
+    ws.check_out(&bracket).unwrap();
+
+    server.arm(ws.local_path(&bracket), Step::Release);
+    let err = ws.check_in(&bracket, &mut reg, &mut no, false).unwrap_err().to_string();
+    assert!(err.contains("the check-out of Project A/Bracket.sc is given back, but"), "{err}");
+    drop(ws);
+    let ws = Workspace::open(root.path(), &server, designer()).unwrap();
+    assert!(!ws.state().get(&bracket).unwrap().checked_out, "no check-out is left in the record");
+}
