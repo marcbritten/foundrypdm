@@ -308,6 +308,9 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
             if let Some(note) = &push.place_note {
                 println!("{note}");
             }
+            if let Some(note) = &push.rebuilt {
+                println!("{note}");
+            }
             if shop.is_none() {
                 println!("shop files not checked: no shop_dir in the configuration");
             }
@@ -372,6 +375,9 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
                     println!("{}: {note}", r.job);
                 }
                 if let Some(note) = &r.place_note {
+                    println!("{}: {note}", r.job);
+                }
+                if let Some(note) = &r.rebuilt {
                     println!("{}: {note}", r.job);
                 }
             }

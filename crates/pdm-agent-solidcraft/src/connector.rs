@@ -276,7 +276,7 @@ impl Connector for SolidCraftConnector {
     }
 
     fn body_boxes(&self) -> Option<Arc<dyn pdm_agent_core::place::BodyBoxes>> {
-        Some(Arc::new(crate::measure::CliBodyBoxes { cli: self.cli.clone(), limit: EXPORT_LIMIT }))
+        Some(Arc::new(crate::measure::CliBodyBoxes { cli: self.cli.clone(), limit: EXPORT_LIMIT, rebuilt_bodies: self.rebuilt_bodies }))
     }
 
     fn design_links(&self) -> Option<Arc<dyn pdm_agent_core::links::DesignLinks>> {
