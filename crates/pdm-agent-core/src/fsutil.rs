@@ -22,15 +22,22 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Replace the file at `path` with `bytes` (making folders as needed), whether or not it is
-/// read-only now, and leave it read-only or writable as asked.
+/// read-only now, and leave it read-only or writable as asked. When the write fails, the old file
+/// keeps its content and its read-only mark, and the error of the write is returned.
 pub fn replace_file(path: &Path, bytes: &[u8], read_only_after: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if path.exists() {
+    let was_read_only = path.exists() && is_read_only(path)?;
+    if was_read_only {
         set_read_only(path, false)?;
     }
-    write_atomic(path, bytes)?;
+    if let Err(e) = write_atomic(path, bytes) {
+        if was_read_only {
+            let _ = set_read_only(path, true);
+        }
+        return Err(e);
+    }
     set_read_only(path, read_only_after)
 }
 
@@ -155,5 +162,36 @@ mod tests {
         assert_eq!(std::fs::read(&f).unwrap(), b"old");
         let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+    }
+
+    #[test]
+    fn a_failed_replace_leaves_a_read_only_file_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        // 250 bytes: the file name fits, but the name of its temp file is longer than 255 bytes.
+        let f = dir.path().join(format!("{}.sc", "a".repeat(247)));
+        std::fs::write(&f, b"old").unwrap();
+        set_read_only(&f, true).unwrap();
+        let err = replace_file(&f, b"new", false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidFilename);
+        assert!(is_read_only(&f).unwrap());
+        assert_eq!(std::fs::read(&f).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let err = replace_file(&f, b"new", true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidFilename);
+        assert!(is_read_only(&f).unwrap());
+        assert_eq!(std::fs::read(&f).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_replace_leaves_a_writable_file_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join(format!("{}.sc", "a".repeat(247)));
+        std::fs::write(&f, b"old").unwrap();
+        assert_eq!(replace_file(&f, b"new", true).unwrap_err().kind(), std::io::ErrorKind::InvalidFilename);
+        assert!(!is_read_only(&f).unwrap());
+        assert_eq!(std::fs::read(&f).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

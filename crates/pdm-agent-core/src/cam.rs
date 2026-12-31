@@ -1857,13 +1857,8 @@ pub fn pull_program(ws: &Workspace, record: &str, dest: &Path, replace: bool) ->
     let mut records = CamRecords::load(ws.root())?;
     if dest.exists() {
         check_floor_dest(ws, &p, dest, replace)?;
-        set_read_only(dest, false)?;
     }
-    if let Some(dir) = dest.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    write_atomic(dest, &bytes)?;
-    set_read_only(dest, true)?;
+    replace_file(dest, &bytes, true)?;
     // The program as pulled, to compare floor edits with later.
     let pristine = pristine_copy(ws.root(), &sha);
     if !pristine.exists() {
@@ -1977,11 +1972,8 @@ pub fn pull_router_setup_sheet(
                 dest.display()
             ))));
         }
-        set_read_only(&dest, false)?;
     }
-    std::fs::create_dir_all(dir)?;
-    write_atomic(&dest, &bytes)?;
-    set_read_only(&dest, true)?;
+    replace_file(&dest, &bytes, true)?;
     Ok(Some(SetupSheetPull::Pulled(dest)))
 }
 
