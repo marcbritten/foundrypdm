@@ -1,6 +1,7 @@
 //! The files a design links, sent as the references of each new version at add and check-in.
 
 use super::{AddMode, Result, Workspace, WorkspaceError};
+use crate::fsutil::read_file;
 use crate::links::{DesignLinks, LinkTarget, link_target, real_target};
 use crate::paths::ProjectPath;
 use crate::server::{BomType, Link, LinkKind, MAX_REFERENCES, Unresolved, Uses, collapse_links, collapse_unresolved, unresolved_name_fault};
@@ -149,7 +150,7 @@ impl Workspace<'_> {
     /// The links of the local file at `path`, sorted as an add or check-in would send them. It
     /// changes nothing.
     pub fn link_plan(&self, path: &ProjectPath) -> Result<LinkPlan> {
-        let bytes = std::fs::read(self.local_path(path))?;
+        let bytes = read_file(&self.local_path(path))?;
         let mut plan = self.plan_links(path, &bytes, &BTreeSet::new())?;
         self.plan_deeper(path, &mut plan, &BTreeSet::new())?;
         Ok(plan)

@@ -4,7 +4,7 @@
 //! Kept in `<local root>/.pdm-agent/state.json`, written crash-safely after each change. The
 //! folder starts with a dot, so the folder watcher ignores it.
 
-use crate::fsutil::write_atomic;
+use crate::fsutil::{make_folder, read_file, write_atomic};
 use crate::paths::ProjectPath;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -124,7 +124,7 @@ impl State {
     /// The state kept under `root`, or an empty one when there is none yet.
     pub fn load(root: &Path) -> std::io::Result<State> {
         let path = State::file_path(root);
-        let bytes = match std::fs::read(&path) {
+        let bytes = match read_file(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
             Err(e) => return Err(e),
@@ -144,7 +144,7 @@ impl State {
     pub fn save(&self, root: &Path) -> std::io::Result<()> {
         let path = State::file_path(root);
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            make_folder(dir)?;
         }
         // Written in this agent's format, whatever format it was read in.
         let mut this = self.clone();
