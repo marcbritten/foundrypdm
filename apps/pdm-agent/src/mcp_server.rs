@@ -17,6 +17,7 @@
 //! them on its own stdio with the workspace in that process, for development and tests.
 
 use pdm_agent_core::cam::{CamRecords, ShopPin, check_job, post_job, push_sheet_to_cam, push_to_cam, refused_program_extension, shop_news, shop_news_of};
+use pdm_agent_core::config::RebuiltBodies;
 use pdm_agent_core::connector::{ConnectorStatus, Operation};
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::registry::Registry;
@@ -107,6 +108,8 @@ pub struct PdmTools<'w, 's> {
     /// `solidcraft-cli`, for `pdm_split`: the SolidCraft connector's `cli` setting, else
     /// `solidcraft-cli` on the path.
     pub solidcraft_cli: std::path::PathBuf,
+    /// The SolidCraft connector's `rebuilt_bodies` setting, for `pdm_split`.
+    pub solidcraft_rebuilt_bodies: RebuiltBodies,
     /// The configuration's `[cam] runner_pool`: the pool `pdm_cam_queue` uses without a `pool`.
     pub cam_pool: Option<String>,
     /// The configuration's `program_extension`: with it, a posted program must have this type.
@@ -667,7 +670,7 @@ impl PdmTools<'_, '_> {
                     format!("Split {p} (version {}) into parts? The agent adds or checks in one DXF item for each part in {project}/Parts/{}/.", item.current.number, p.stem()),
                     by,
                 )?;
-                let cli = pdm_agent_solidcraft::split::flow::InstalledCli::new(self.solidcraft_cli.clone());
+                let cli = pdm_agent_solidcraft::split::flow::InstalledCli::new(self.solidcraft_cli.clone()).with_rebuilt_bodies(self.solidcraft_rebuilt_bodies);
                 let report = pdm_agent_solidcraft::split::flow::split_design(self.workspace, &p, &cli).map_err(|e| e.to_string())?;
                 serde_json::to_value(&report).map_err(|e| e.to_string())
             }),
@@ -1249,7 +1252,7 @@ mod tests {
         let mut reg = registry();
         let asked = Rc::new(RefCell::new(Vec::new()));
         let approver = Scripted { answers: RefCell::new(vec![false, true]), asked: Rc::clone(&asked) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let names: Vec<String> = tools.tools().into_iter().map(|t| t.name).collect();
         assert!(names.iter().all(|n| n.starts_with("pdm_") && !n.contains('.')), "{names:?}");
@@ -1291,7 +1294,7 @@ mod tests {
         let asked = Rc::new(RefCell::new(Vec::new()));
         // Allow the check-in, then say "no, not saved".
         let approver = Scripted { answers: RefCell::new(vec![true, false]), asked: Rc::clone(&asked) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
         let out = tools.call("pdm_check_in", &json!({"path": "Bracket.pdf"})).unwrap();
         assert!(out.is_error && out.text.contains("can't tell whether"), "{}", out.text);
         assert_eq!(asked.borrow().len(), 2);
@@ -1329,7 +1332,7 @@ mod tests {
         let asked = Rc::new(RefCell::new(Vec::new()));
         // Denied first, then allowed.
         let approver = Scripted { answers: RefCell::new(vec![false, true]), asked: Rc::clone(&asked) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_add", &json!({"path": "Asm/Hinge.lk"})).unwrap();
         assert!(out.is_error && out.text.contains("Denied"), "{}", out.text);
@@ -1357,7 +1360,7 @@ mod tests {
         let mut reg = registry();
         let asked = Rc::new(RefCell::new(Vec::new()));
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let added = tools.change_tool("pdm_add", &json!({"path": "Hinge.sc"}), Caller::User).unwrap();
         assert!(added.is_ok(), "{added:?}");
@@ -1384,7 +1387,7 @@ mod tests {
 
         // Refused: the lease stays on the other computer.
         {
-            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(DenyAll), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(DenyAll), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
             let out = tools.call("pdm_take_over", &json!({"path": "Hinge.sc"})).unwrap();
             assert!(out.is_error && out.text.contains("Denied") && out.text.contains("Nothing was changed"), "{}", out.text);
         }
@@ -1392,7 +1395,7 @@ mod tests {
 
         // Allowed: the lease moves to this computer, and the question names where it was.
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
         let out = tools.call("pdm_take_over", &json!({"path": "Hinge.sc"})).unwrap();
         assert!(!out.is_error, "{}", out.text);
         assert_eq!(asked.borrow().len(), 1, "{:?}", asked.borrow());
@@ -1408,7 +1411,7 @@ mod tests {
         let server = MemoryServer::new();
         let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
         let mut reg = registry();
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(DenyAll), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(DenyAll), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
         assert!(tools.call("pdm_release", &json!({})).is_none(), "release is never a tool");
         let out = tools.call("pdm_item", &json!({})).unwrap();
         assert!(out.is_error && out.text.contains("`path` is required"));
@@ -1444,7 +1447,7 @@ mod tests {
         let mut reg = registry();
         let asked = Rc::new(RefCell::new(Vec::new()));
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_nest_sheet_pull", &json!({"nest": "n1"})).unwrap();
         assert!(!out.is_error, "{}", out.text);
@@ -1509,7 +1512,7 @@ mod tests {
         let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
         let mut reg = registry();
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::new(RefCell::new(Vec::new())) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_nest_sheet_pull", &json!({"nest": "n3"})).unwrap();
         assert!(!out.is_error, "{}", out.text);
@@ -1538,7 +1541,7 @@ mod tests {
         let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
         let mut reg = registry();
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::new(RefCell::new(Vec::new())) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_nest_sheet_pull", &json!({"nest": "n1", "sheet": 2})).unwrap();
         assert!(!out.is_error, "{}", out.text);
@@ -1559,7 +1562,7 @@ mod tests {
         let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
         let mut reg = registry();
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::new(RefCell::new(Vec::new())) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_nest_sheet_pull", &json!({"nest": "n1"})).unwrap();
         assert!(out.is_error && out.text.contains("the nest is cutting: only a completed nest has sheets"), "{}", out.text);
@@ -1572,7 +1575,7 @@ mod tests {
         let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
         let mut reg = registry();
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::new(RefCell::new(Vec::new())) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_nest_sheet_pull", &json!({"nest": "n1", "sheet": 3})).unwrap();
         assert!(out.is_error, "{}", out.text);
@@ -1590,7 +1593,7 @@ mod tests {
         let mut reg = registry();
         let asked = Rc::new(RefCell::new(Vec::new()));
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_nest_sheet_pull", &json!({"nest": "n1"})).unwrap();
         assert!(out.is_error && out.text.contains("Sheet 1.dxf") && out.text.contains("is on this PC already, but not in the PDM. Move or delete it, then pull again."), "{}", out.text);
@@ -1607,7 +1610,7 @@ mod tests {
         let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
         let mut reg = registry();
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::new(RefCell::new(Vec::new())) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_nest_sheet_pull", &json!({"nest": "n1"})).unwrap();
         assert!(out.is_error && out.text.contains("Sheet 2.dxf is in the PDM already, from an earlier pull. A pull never replaces an item."), "{}", out.text);
@@ -1621,7 +1624,7 @@ mod tests {
         let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
         let mut reg = registry();
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::new(RefCell::new(Vec::new())) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_nest_sheet_pull", &json!({"nest": "n1"})).unwrap();
         assert!(!out.is_error, "{}", out.text);
@@ -1644,7 +1647,7 @@ mod tests {
         let mut reg = registry();
         let asked = Rc::new(RefCell::new(Vec::new()));
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_nest_sheet_pull", &json!({"nest": "n1"})).unwrap();
         assert!(
@@ -1670,7 +1673,7 @@ mod tests {
         let mut reg = registry();
         let asked = Rc::new(RefCell::new(Vec::new()));
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_nest_sheet_pull", &json!({"nest": "n1"})).unwrap();
         assert!(out.is_error && out.text.contains("Sheet 1.nest.json is on this PC already, but not in the PDM. Move or delete it, then pull again."), "{}", out.text);
@@ -1687,7 +1690,7 @@ mod tests {
         let mut reg = registry();
         let asked = Rc::new(RefCell::new(Vec::new()));
         let approver = Scripted { answers: RefCell::new(vec![false]), asked: Rc::clone(&asked) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_nest_sheet_pull", &json!({"nest": "n1"})).unwrap();
         assert!(out.is_error && out.text.contains("Denied"), "{}", out.text);
@@ -1702,7 +1705,7 @@ mod tests {
         let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
         let mut reg = registry();
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::new(RefCell::new(Vec::new())) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_nest_sheet_pull", &json!({"nest": "n1"})).unwrap();
         assert!(out.is_error && out.text.contains("cam_jobs_dir"), "{}", out.text);
@@ -1746,7 +1749,7 @@ mod tests {
         let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
         let mut reg = registry();
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::new(RefCell::new(Vec::new())) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_nest_sheet_pull", &json!({"nest": "n2", "sheet": 1})).unwrap();
         assert!(!out.is_error, "{}", out.text);
@@ -1765,7 +1768,7 @@ mod tests {
         let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
         let mut reg = registry();
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::new(RefCell::new(Vec::new())) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()), shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_nest_sheet_pull", &json!({"nest": "n1", "sheet": 1})).unwrap();
         assert!(out.is_error, "{}", out.text);
@@ -1800,7 +1803,7 @@ mod tests {
         let mut ws = Workspace::open(root.path(), &server, me()).unwrap();
         let mut reg = registry();
         let approver = Scripted { answers: RefCell::new(Vec::new()), asked: Rc::new(RefCell::new(Vec::new())) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
         let pin = tools.call("pdm_history", &json!({"path": "Parts/Pin.sc"})).unwrap().structured.unwrap();
         assert_eq!(pin["versions"][0]["by"], "Me Myself");
         let nut = tools.call("pdm_history", &json!({"path": "Parts/Nut.sc"})).unwrap().structured.unwrap();
@@ -1824,7 +1827,7 @@ mod tests {
         let mut reg = registry();
         let asked = Rc::new(RefCell::new(Vec::new()));
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_split", &json!({"path": "Asm/Nope.sc"})).unwrap();
         assert!(out.is_error && out.text.contains("Check the design in first"), "{}", out.text);
@@ -1840,7 +1843,7 @@ mod tests {
         let mut reg = registry();
         let asked = Rc::new(RefCell::new(Vec::new()));
         let approver = Scripted { answers: RefCell::new(vec![false]), asked: Rc::clone(&asked) };
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_split", &json!({"path": "Asm/Box.sc"})).unwrap();
         assert!(out.is_error && out.text.contains("Denied") && out.text.contains("Nothing was changed"), "{}", out.text);
@@ -1859,7 +1862,7 @@ mod tests {
         let asked = Rc::new(RefCell::new(Vec::new()));
         let approver = Scripted { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
         let missing = root.path().join("no-such-solidcraft-cli.exe");
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: missing, cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: missing, solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_split", &json!({"path": "Asm/Box.sc"})).unwrap();
         assert!(out.is_error && out.text.contains("could not list the bodies"), "{}", out.text);
@@ -1961,7 +1964,7 @@ mod tests {
         ws.get_latest(&path).unwrap();
         server.set_property(&id, "material", &json!("Maple")).unwrap();
         let mut reg = registry();
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(DenyAll), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(DenyAll), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
 
         let out = tools.call("pdm_properties", &json!({"path": "A/Bracket.dsn"})).unwrap();
         assert!(!out.is_error, "{}", out.text);
@@ -1987,7 +1990,7 @@ mod tests {
         // No `properties`: refused, and the error names the key and both values. Nothing is checked in.
         {
             let approver = Choices { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
-            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
             let refused = tools.call("pdm_check_in", &json!({"path": "A/Bracket.dsn"})).unwrap();
             assert!(refused.is_error, "{}", refused.text);
             assert!(refused.text.contains("material") && refused.text.contains("\"Ash\"") && refused.text.contains("\"Maple\""), "{}", refused.text);
@@ -1998,7 +2001,7 @@ mod tests {
         // `properties: "design"`: the prompt shows the key, both values and the side that wins; the design's value goes to the server.
         {
             let approver = Choices { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
-            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
             let out = tools.call("pdm_check_in", &json!({"path": "A/Bracket.dsn", "properties": "design"})).unwrap();
             assert!(!out.is_error, "{}", out.text);
         }
@@ -2041,14 +2044,14 @@ mod tests {
         let asked = Rc::new(RefCell::new(Vec::new()));
         {
             let approver = Choices { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
-            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
             let refused = tools.call("pdm_check_in", &json!({"path": "A/Bracket.dsn"})).unwrap();
             assert!(refused.is_error && refused.text.contains("material"), "{}", refused.text);
         }
         assert_eq!(server.item(&id).unwrap().current.number, 1, "no new version");
         {
             let approver = Choices { answers: RefCell::new(vec![true]), asked: Rc::clone(&asked) };
-            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
             let out = tools.call("pdm_check_in", &json!({"path": "A/Bracket.dsn", "properties": "design"})).unwrap();
             assert!(!out.is_error, "{}", out.text);
         }
@@ -2069,7 +2072,7 @@ mod tests {
             let mut reg = registry();
             let asked = Rc::new(RefCell::new(Vec::new()));
             let approver = Choices { answers: RefCell::new(vec![false, true]), asked: Rc::clone(&asked) };
-            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
             let out = tools.change_tool("pdm_check_in", &json!({"path": "A/Bracket.dsn"}), Caller::User).unwrap();
             assert!(out.is_ok(), "{out:?}");
             assert!(asked.borrow().iter().any(|q| q.contains("Keep the design's value of material, \"Ash\"?")), "{:?}", asked.borrow());
@@ -2093,7 +2096,7 @@ mod tests {
             let asked = Rc::new(RefCell::new(Vec::new()));
             {
                 let approver = Choices { answers: RefCell::new(vec![false, false]), asked: Rc::clone(&asked) };
-                let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+                let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(approver), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
                 let out = tools.change_tool("pdm_check_in", &json!({"path": "A/Bracket.dsn"}), Caller::User).unwrap();
                 assert!(out.is_err(), "{out:?}");
             }
@@ -2112,7 +2115,7 @@ mod tests {
             ws.set_design_properties(vec![std::sync::Arc::new(DsnProps)]);
             clash_here(&mut ws, &server, &id);
             let mut reg = registry();
-            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(DenyAll), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+            let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(DenyAll), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
             let out = tools.change_tool("pdm_check_in", &json!({"path": "A/Bracket.dsn"}), Caller::User).unwrap();
             assert!(out.is_err(), "{out:?}");
             assert_eq!(server.item(&id).unwrap().current.number, 1, "no new version");
@@ -2140,7 +2143,7 @@ mod tests {
         ws.set_design_properties(vec![std::sync::Arc::new(DsnProps)]);
         clash_here(&mut ws, &server, &id);
         let mut reg = registry();
-        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(DenyAll), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), cam_pool: None, program_extension: None };
+        let mut tools = PdmTools { workspace: &mut ws, registry: &mut reg, approver: Box::new(DenyAll), cam_jobs_dir: None, shop_dir: None, floor_dir: None, solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn, cam_pool: None, program_extension: None };
         let out = tools.change_tool("pdm_check_in", &json!({"path": "A/Bracket.dsn"}), Caller::User).unwrap();
         let Err(text) = out else { panic!("a denied prompt must stop the check-in") };
         assert!(text.contains("can't tell whether"), "{text}");
@@ -2202,7 +2205,7 @@ mod cam_tools {
             cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()),
             shop_dir: None,
             floor_dir: None,
-            solidcraft_cli: "solidcraft-cli".into(),
+            solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn,
             cam_pool: None,
             program_extension: None,
         };
@@ -2318,7 +2321,7 @@ mod cam_tools {
             cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()),
             shop_dir: Some(ProjectPath::new("Shop").unwrap()),
             floor_dir: None,
-            solidcraft_cli: "solidcraft-cli".into(),
+            solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn,
             cam_pool: None,
             program_extension: None,
         };
@@ -2396,7 +2399,7 @@ mod cam_tools {
             cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()),
             shop_dir: Some(ProjectPath::new("Shop").unwrap()),
             floor_dir: None,
-            solidcraft_cli: "solidcraft-cli".into(),
+            solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn,
             cam_pool: None,
             program_extension: None,
         };
@@ -2432,7 +2435,7 @@ mod cam_tools {
             cam_jobs_dir: Some(ProjectPath::new("CAM").unwrap()),
             shop_dir: Some(ProjectPath::new("Shop").unwrap()),
             floor_dir: None,
-            solidcraft_cli: "solidcraft-cli".into(),
+            solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: RebuiltBodies::Warn,
             cam_pool: None,
             program_extension: None,
         };

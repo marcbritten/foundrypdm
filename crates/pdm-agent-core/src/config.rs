@@ -303,6 +303,20 @@ pub enum McpProfile {
     Plugin,
 }
 
+/// What the SolidCraft connector does when `solidcraft-cli` rebuilt a design with another shape than the
+/// bodies saved in it (SolidCraft 0.77.0 and later say so). The split, the flat STEP copy and the size check
+/// read it. A design write never saves such a design, whatever this says.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RebuiltBodies {
+    /// Go on with the rebuilt bodies, and say which bodies changed. A new SolidCraft release must not
+    /// stop all work, and the note names each changed body.
+    #[default]
+    Warn,
+    /// Stop before a part, a CAM job or a STEP copy is made from a design with a changed body.
+    Refuse,
+}
+
 /// One `[[connector]]`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -324,6 +338,9 @@ pub struct ConnectorConfig {
     /// `solidcraft`: the control folder, when not the default.
     #[serde(default)]
     pub control_dir: Option<PathBuf>,
+    /// `solidcraft`: [`RebuiltBodies`]. Default `warn`.
+    #[serde(default)]
+    pub rebuilt_bodies: RebuiltBodies,
     /// `mcp`: a Streamable HTTP endpoint on this computer (127.0.0.1, localhost or [::1]).
     #[serde(default)]
     pub url: Option<String>,
@@ -449,6 +466,7 @@ impl AgentConfig {
                 program: None,
                 cli: None,
                 control_dir: None,
+                rebuilt_bodies: RebuiltBodies::Warn,
                 url: None,
                 command: vec![],
                 profile: None,
@@ -1068,6 +1086,17 @@ sha256_field = "sha256"
         assert!(AgentConfig::from_toml("").unwrap().design_references);
         assert!(!AgentConfig::from_toml("design_references = false").unwrap().design_references);
         assert!(AgentConfig::from_toml("design_references = \"no\"").is_err());
+    }
+
+    #[test]
+    fn the_rebuilt_bodies_setting_is_warn_unless_the_connector_refuses() {
+        let solidcraft = |extra: &str| format!("[[connector]]\nid = \"sc\"\nkind = \"solidcraft\"\n{extra}");
+        let read = |extra: &str| AgentConfig::from_toml(&solidcraft(extra)).unwrap().connectors[0].rebuilt_bodies;
+        assert_eq!(read(""), RebuiltBodies::Warn);
+        assert_eq!(read("rebuilt_bodies = \"warn\"\n"), RebuiltBodies::Warn);
+        assert_eq!(read("rebuilt_bodies = \"refuse\"\n"), RebuiltBodies::Refuse);
+        assert_eq!(AgentConfig::default_config().connectors[0].rebuilt_bodies, RebuiltBodies::Warn);
+        assert!(AgentConfig::from_toml(&solidcraft("rebuilt_bodies = \"stop\"\n")).is_err());
     }
 
     #[test]

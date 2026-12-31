@@ -1037,6 +1037,7 @@ fn worker(opts: Options, inbox: Receiver<Job>, status: &Shared, log: &Log) {
             shop_dir,
             floor_dir: opts.config.floor_dir.clone(),
             solidcraft_cli: crate::pdm::solidcraft_cli(&opts.config),
+        solidcraft_rebuilt_bodies: crate::pdm::solidcraft_rebuilt_bodies(&opts.config),
             cam_pool: opts.config.cam.as_ref().and_then(|c| c.runner_pool.clone()),
             program_extension: opts.config.program_extension.clone(),
         };

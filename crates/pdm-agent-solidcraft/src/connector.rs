@@ -20,8 +20,9 @@
 
 use crate::channel::{self, ChannelError, Connection, Endpoint};
 use crate::lockfile::SolidCraftLocks;
+use crate::rebuilt::{self, Rebuilt};
 use crate::split::flow::{InstalledCli, SplitCli};
-use pdm_agent_core::config::ConnectorConfig;
+use pdm_agent_core::config::{ConnectorConfig, RebuiltBodies};
 use pdm_agent_core::connector::{Connector, ConnectorError, ConnectorInfo, ConnectorStatus, OpenDocument, Operation, Reopen, Result};
 use pdm_agent_core::lock::LockConvention;
 use serde_json::{Value, json};
@@ -46,6 +47,8 @@ pub struct SolidCraftConnector {
     control_dir: Option<PathBuf>,
     /// `solidcraft-cli`, which writes the design stamp.
     cli: PathBuf,
+    /// What the flat STEP copy does with a design that the CLI rebuilt with another shape.
+    rebuilt_bodies: RebuiltBodies,
     conn: Option<Connection>,
     /// Whether the open connection has subscribed to the program's events.
     subscribed: bool,
@@ -62,6 +65,7 @@ impl SolidCraftConnector {
             program: config.program.clone().unwrap_or_else(|| PathBuf::from("solidcraft")),
             control_dir: config.control_dir.clone(),
             cli: config.cli.clone().unwrap_or_else(|| PathBuf::from("solidcraft-cli")),
+            rebuilt_bodies: config.rebuilt_bodies,
             conn: None,
             subscribed: false,
             port: None,
@@ -308,7 +312,8 @@ impl Connector for SolidCraftConnector {
         }
     }
 
-    /// Export the design as one flat STEP file. Without a bodies list, `solidcraft-cli` writes an
+    /// Export the design as one flat STEP file. With the `refuse` setting, a design that the CLI rebuilt with
+    /// another shape gives no STEP file. Otherwise the export goes on. Without a bodies list, `solidcraft-cli` writes an
     /// assembly STEP file for a design with components, and a CAM program can place such a part at
     /// its component's origin. With the list, `file.export_step` puts each body where the design puts
     /// it. `file.export` with the list did the same before SolidCraft 0.74.0, and writes an assembly
@@ -339,14 +344,24 @@ impl Connector for SolidCraftConnector {
 
 impl SolidCraftConnector {
     /// The two runs of the export: list the bodies, then write them all to `target`. Each run
-    /// gets its own folder under `work`.
+    /// gets its own folder under `work`. The list run also gives what the CLI rebuilt differently.
+    /// With the `refuse` setting, a changed body stops the export before any file is written.
     fn export_flat(&self, source: &Path, target: &Path, work: &Path) -> Result<()> {
-        let cli = InstalledCli { program: self.cli.clone(), limit: EXPORT_LIMIT };
+        let cli = InstalledCli { program: self.cli.clone(), limit: EXPORT_LIMIT, rebuilt_bodies: self.rebuilt_bodies };
         let list_dir = work.join("list");
         std::fs::create_dir_all(&list_dir).map_err(|e| ConnectorError::Failed(format!("{}: {e}", list_dir.display())))?;
-        let listed = cli
-            .run(source, &[json!({"command": "inspect.measure", "params": {"names_only": true}})], &list_dir)
+        let (listed, rebuilt_lines) = cli
+            .run_rebuilt(source, &[json!({"command": "inspect.measure", "params": {"names_only": true}})], &list_dir)
             .map_err(|why| ConnectorError::Failed(format!("{} could not list the bodies of {}: {why}", self.cli.display(), source.display())))?;
+        let sketches = std::fs::read(source).map(|b| rebuilt::sketch_names(&b)).unwrap_or_default();
+        let rebuilt = Rebuilt::sort(rebuilt_lines, &sketches);
+        if rebuilt.changes_bodies() && self.rebuilt_bodies == RebuiltBodies::Refuse {
+            let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| source.display().to_string());
+            return Err(ConnectorError::Failed(rebuilt.note(
+                &name,
+                "The connector setting rebuilt_bodies is \"refuse\", so the agent made no STEP copy.",
+            )));
+        }
         let names = export_bodies(&listed)
             .map_err(|why| ConnectorError::Failed(format!("{} could not export {} to STEP: {why}", self.cli.display(), source.display())))?;
         let export_dir = work.join("export");
@@ -558,6 +573,7 @@ mod tests {
             program: PathBuf::from("solidcraft"),
             control_dir: None,
             cli,
+            rebuilt_bodies: RebuiltBodies::Warn,
             conn: None,
             subscribed: false,
             port: None,
@@ -594,6 +610,7 @@ mod tests {
             program: PathBuf::from("solidcraft"),
             control_dir: None,
             cli: cli.clone(),
+            rebuilt_bodies: RebuiltBodies::Warn,
             conn: None,
             subscribed: false,
             port: None,

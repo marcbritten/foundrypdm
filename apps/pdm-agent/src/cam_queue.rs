@@ -884,7 +884,7 @@ mod tests {
             cam_jobs_dir: Some(p("CAM")),
             shop_dir: Some(p("Shop")),
             floor_dir: None,
-            solidcraft_cli: "solidcraft-cli".into(),
+            solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: pdm_agent_core::config::RebuiltBodies::Warn,
             cam_pool: Some("cam".into()),
             program_extension: None,
         };
@@ -1171,7 +1171,7 @@ mod tests {
             cam_jobs_dir: Some(p("CAM")),
             shop_dir: Some(p("Shop")),
             floor_dir: None,
-            solidcraft_cli: "solidcraft-cli".into(),
+            solidcraft_cli: "solidcraft-cli".into(), solidcraft_rebuilt_bodies: pdm_agent_core::config::RebuiltBodies::Warn,
             cam_pool: Some("cam".into()),
             program_extension: None,
         };

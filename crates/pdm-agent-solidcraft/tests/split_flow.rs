@@ -7,10 +7,12 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
+use pdm_agent_core::config::RebuiltBodies;
 use pdm_agent_core::hash;
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::server::{BomType, Holder, Link, LinkKind, MemoryServer};
 use pdm_agent_core::workspace::Workspace;
+use pdm_agent_solidcraft::rebuilt;
 use pdm_agent_solidcraft::split::dxf::{self, Primitive};
 use pdm_agent_solidcraft::split::flow::{SplitCli, SplitError, SplitReport, quantize, split_design};
 use pdm_agent_solidcraft::split::straighten::straighten;
@@ -32,6 +34,10 @@ struct StandIn {
     faces_passed: RefCell<Vec<(String, Option<String>)>>,
     /// The design path that each run got.
     designs_seen: RefCell<Vec<PathBuf>>,
+    /// What the list run (`inspect.measure`) reports as rebuilt differently.
+    rebuilt_list: Vec<String>,
+    /// The connector setting that the stand-in gives.
+    setting: RebuiltBodies,
 }
 
 impl StandIn {
@@ -40,7 +46,16 @@ impl StandIn {
             bodies,
             faces_passed: RefCell::new(Vec::new()),
             designs_seen: RefCell::new(Vec::new()),
+            rebuilt_list: Vec::new(),
+            setting: RebuiltBodies::Warn,
         }
+    }
+
+    /// The stand-in with these lines for its list run, and this connector setting.
+    fn with_rebuilt(mut self, lines: &[&str], setting: RebuiltBodies) -> Self {
+        self.rebuilt_list = lines.iter().map(|line| line.to_string()).collect();
+        self.setting = setting;
+        self
     }
 
     fn body_named(&self, name: &str) -> Result<&Body, String> {
@@ -56,6 +71,19 @@ fn param_body(commands: &[Value]) -> &str {
 }
 
 impl SplitCli for StandIn {
+    fn run_rebuilt(&self, design: &Path, commands: &[Value], work: &Path) -> Result<(Vec<Value>, Vec<String>), String> {
+        let list = if commands[0]["command"].as_str() == Some("inspect.measure") {
+            self.rebuilt_list.clone()
+        } else {
+            Vec::new()
+        };
+        self.run(design, commands, work).map(|results| (results, list))
+    }
+
+    fn rebuilt_bodies(&self) -> RebuiltBodies {
+        self.setting
+    }
+
     fn run(&self, design: &Path, commands: &[Value], work: &Path) -> Result<Vec<Value>, String> {
         self.designs_seen.borrow_mut().push(design.to_path_buf());
         let command = commands[0]["command"].as_str().unwrap_or_default();
@@ -479,4 +507,68 @@ fn quantize_removes_float_noise() {
     let clean = dxf::write(&quantize(&straighten(&prims)), None, "STOCK");
     let noisy_out = dxf::write(&quantize(&straighten(&noisy)), None, "STOCK");
     assert_eq!(clean, noisy_out);
+}
+
+const BODY_LINE: &str = "Shelf came out differently when this version of SolidCraft rebuilt the design (its corner at (2.356, 104.136, 0.000) moved or is gone; volume 141.372 mm³ saved, 141.372 mm³ rebuilt): the rebuilt body is used";
+const SKETCH_LINE: &str = "Loose came out differently when this version of SolidCraft rebuilt the design (moved by up to 0.505 mm): it is shown as rebuilt";
+
+#[test]
+fn a_changed_body_is_warned_and_the_split_goes_on() {
+    let root = tempfile::tempdir().unwrap();
+    let server = MemoryServer::new();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![body("Shelf", "shelf")]).with_rebuilt(&[BODY_LINE], RebuiltBodies::Warn);
+    let report = run_split(&mut ws, &design, &cli);
+    assert_eq!(report.parts.len(), 1);
+    assert_eq!(report.parts[0].state, "added");
+    assert_eq!(report.rebuilt_differently, vec![s(BODY_LINE)]);
+    let note = report.rebuilt_note.clone().unwrap();
+    assert!(note.contains("The split used the rebuilt bodies."), "{note}");
+    assert!(note.contains(rebuilt::WHAT_TO_DO), "{note}");
+}
+
+#[test]
+fn a_changed_body_is_refused_with_the_refuse_setting() {
+    let root = tempfile::tempdir().unwrap();
+    let server = MemoryServer::new();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let cli = StandIn::new(vec![body("Shelf", "shelf")]).with_rebuilt(&[BODY_LINE], RebuiltBodies::Refuse);
+    let err = split_design(&mut ws, &design, &cli).unwrap_err();
+    let SplitError::Rebuilt(note) = &err else {
+        panic!("got {err:?}");
+    };
+    assert!(note.contains("made no parts"), "{note}");
+    assert!(err.to_string().contains(rebuilt::WHAT_TO_DO), "{err}");
+    assert!(ws.server().find(&p("Proj/Parts/Stand/Shelf.dxf")).unwrap().is_none());
+    assert_eq!(cli.designs_seen.borrow().len(), 1, "only the list run was asked");
+}
+
+#[test]
+fn a_changed_sketch_alone_does_not_stop_the_refuse_setting() {
+    let root = tempfile::tempdir().unwrap();
+    let server = MemoryServer::new();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, br#"{"features":[{"type":"sketch","name":"Loose"}]}"#);
+    let cli = StandIn::new(vec![body("Shelf", "shelf")]).with_rebuilt(&[SKETCH_LINE], RebuiltBodies::Refuse);
+    let report = run_split(&mut ws, &design, &cli);
+    assert_eq!(report.parts.len(), 1);
+    assert_eq!(report.rebuilt_differently, vec![s(SKETCH_LINE)]);
+    let note = report.rebuilt_note.clone().unwrap();
+    assert!(note.contains("No body changed"), "{note}");
+}
+
+#[test]
+fn no_list_means_no_rebuilt_fields() {
+    let root = tempfile::tempdir().unwrap();
+    let server = MemoryServer::new();
+    let mut ws = Workspace::open(root.path(), &server, holder()).unwrap();
+    let design = add_design(&mut ws, b"design");
+    let report = run_split(&mut ws, &design, &StandIn::new(vec![body("Shelf", "shelf")]));
+    assert!(report.rebuilt_differently.is_empty());
+    assert!(report.rebuilt_note.is_none());
+    let value = serde_json::to_value(&report).unwrap();
+    assert!(value.get("rebuilt_differently").is_none());
+    assert!(value.get("rebuilt_note").is_none());
 }

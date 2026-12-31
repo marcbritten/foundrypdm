@@ -7,7 +7,7 @@
 use crate::mcp_server::Approver;
 use crate::{Failure, cam_queue, registry};
 use pdm_agent_core::cam::{CamRecords, post_job, push_to_cam, refresh_jobs, shop_news};
-use pdm_agent_core::config::AgentConfig;
+use pdm_agent_core::config::{AgentConfig, RebuiltBodies};
 use pdm_agent_core::connector::{Connector, Operation};
 use pdm_agent_core::paths::ProjectPath;
 use pdm_agent_core::props::{Conflict, Side, Step};
@@ -65,6 +65,16 @@ pub(crate) fn solidcraft_cli(config: &AgentConfig) -> PathBuf {
         .find(|c| c.enabled && c.kind == pdm_agent_core::config::ConnectorKind::Solidcraft)
         .and_then(|c| c.cli.clone())
         .unwrap_or_else(|| PathBuf::from("solidcraft-cli"))
+}
+
+/// The `rebuilt_bodies` setting of the first enabled SolidCraft connector, else `warn`.
+pub(crate) fn solidcraft_rebuilt_bodies(config: &AgentConfig) -> RebuiltBodies {
+    config
+        .connectors
+        .iter()
+        .find(|c| c.enabled && c.kind == pdm_agent_core::config::ConnectorKind::Solidcraft)
+        .map(|c| c.rebuilt_bodies)
+        .unwrap_or_default()
 }
 
 /// The readers and writers that a workspace uses, from the configuration. The same for every
@@ -495,7 +505,7 @@ pub fn run(config: AgentConfig, root: Option<PathBuf>, dev_server: Option<PathBu
         }
         Some("split") => {
             let design = target(&ws, &args)?;
-            let cli = pdm_agent_solidcraft::split::flow::InstalledCli::new(solidcraft_cli(&config));
+            let cli = pdm_agent_solidcraft::split::flow::InstalledCli::new(solidcraft_cli(&config)).with_rebuilt_bodies(solidcraft_rebuilt_bodies(&config));
             let report = pdm_agent_solidcraft::split::flow::split_design(&mut ws, &design, &cli).map_err(|e| Failure::Other(e.to_string()))?;
             println!("{}", serde_json::to_string_pretty(&report).map_err(|e| Failure::Other(e.to_string()))?);
         }
@@ -653,6 +663,7 @@ fn serve_mcp(config: &AgentConfig, ws: &mut Workspace) -> Result<(), Failure> {
         shop_dir,
         floor_dir: config.floor_dir.clone(),
         solidcraft_cli: solidcraft_cli(config),
+        solidcraft_rebuilt_bodies: solidcraft_rebuilt_bodies(config),
         cam_pool: config.cam.as_ref().and_then(|c| c.runner_pool.clone()),
         program_extension: config.program_extension.clone(),
     };
@@ -761,6 +772,20 @@ mod tests {
 
         let only_disabled = AgentConfig::from_toml("[[connector]]\nid = \"old\"\nkind = \"solidcraft\"\nenabled = false\ncli = \"C:/Old/solidcraft-cli.exe\"\n").unwrap();
         assert_eq!(solidcraft_cli(&only_disabled), PathBuf::from("solidcraft-cli"));
+    }
+
+    #[test]
+    fn solidcraft_rebuilt_bodies_is_the_setting_of_the_solidcraft_connector() {
+        let refuse = AgentConfig::from_toml("[[connector]]\nid = \"solidcraft\"\nkind = \"solidcraft\"\nrebuilt_bodies = \"refuse\"\n").unwrap();
+        assert_eq!(solidcraft_rebuilt_bodies(&refuse), RebuiltBodies::Refuse);
+        let unset = AgentConfig::from_toml("[[connector]]\nid = \"solidcraft\"\nkind = \"solidcraft\"\n").unwrap();
+        assert_eq!(solidcraft_rebuilt_bodies(&unset), RebuiltBodies::Warn);
+        let disabled_first = AgentConfig::from_toml(
+            "[[connector]]\nid = \"old\"\nkind = \"solidcraft\"\nenabled = false\nextensions = [\"old\"]\nrebuilt_bodies = \"refuse\"\n\n\
+             [[connector]]\nid = \"solidcraft\"\nkind = \"solidcraft\"\nextensions = [\"sc\"]\n",
+        )
+        .unwrap();
+        assert_eq!(solidcraft_rebuilt_bodies(&disabled_first), RebuiltBodies::Warn);
     }
 
     #[test]
