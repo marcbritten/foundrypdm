@@ -554,3 +554,191 @@ async fn e2e_item_outputs_step_tamper_and_roles() {
     let body = r.bytes().await.expect("body");
     assert_eq!(&body[..], &original[..], "the bytes are the recorded ones");
 }
+
+/// SolidCraft rebuilt a design with another body shape, so its flat pattern carries the texts on
+/// the outputs and the nests that use it warn. The match is by source version and DXF sha. A
+/// repaired design with the same DXF bytes has no warning, and a nest that pinned the old
+/// version keeps it. The warning never refuses a nest.
+#[tokio::test]
+#[ignore]
+async fn e2e_item_outputs_rebuilt_design_warns_on_outputs_and_nests() {
+    if std::env::var("PDM_E2E").ok().as_deref() != Some("1") {
+        eprintln!("PDM_E2E not set; skipping");
+        return;
+    }
+    let c = client();
+    let key = uuid::Uuid::new_v4().to_string();
+    let ed = user_with_role(&c, &key, "editor").await;
+    let project = new_project(&c, &ed, &key).await;
+
+    // Two items. The first design holds the text that the fake CLI answers with a rebuilt body.
+    let mut items: Vec<String> = Vec::new();
+    for (description, bytes) in [
+        ("Rebuilt plate", &b"design v1 REBUILT-TEST plate"[..]),
+        ("Plain plate", &b"design plain plate"[..]),
+    ] {
+        let (s, v) = send(
+            &c,
+            Method::POST,
+            &format!("/projects/{project}/items"),
+            &ed,
+            Some(json!({ "description": description })),
+        )
+        .await;
+        assert!(s.is_success(), "create item: {s} {v}");
+        let item = v["item"]["id"].as_str().expect("item").to_string();
+        checkin(&c, &ed, &item, bytes, "plate.sc").await;
+        items.push(item);
+    }
+    let first = items[0].clone();
+    let second = items[1].clone();
+
+    // The flat pattern of each item.
+    for item in [&first, &second] {
+        let (s, v) = send(
+            &c,
+            Method::POST,
+            &format!("/items/{item}/flat-pattern/generate"),
+            &ed,
+            Some(json!({})),
+        )
+        .await;
+        assert!(s.is_success(), "generate: {s} {v}");
+        let job = wait_job(&c, &ed, v["job"]["id"].as_str().expect("job id")).await;
+        assert_eq!(job["status"], "done", "generate job: {job}");
+    }
+
+    // The first flat pattern carries SolidCraft's text, in both lists. The second has none.
+    let outs = wait_output(&c, &ed, &first, |o| o["kind"] == "flat_pattern_dxf").await;
+    let o1 = outs
+        .iter()
+        .find(|o| o["kind"] == "flat_pattern_dxf")
+        .expect("flat pattern output");
+    let differently = o1["rebuilt_differently"].as_array().expect("array");
+    let bodies = o1["rebuilt_bodies"].as_array().expect("array");
+    assert_eq!(differently.len(), 1, "{o1}");
+    assert_eq!(bodies.len(), 1, "{o1}");
+    assert!(
+        differently[0]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Panel came out differently"),
+        "{o1}"
+    );
+    assert_eq!(bodies[0], differently[0], "{o1}");
+    let sha1 = o1["sha256"].as_str().expect("sha").to_string();
+
+    let outs2 = wait_output(&c, &ed, &second, |o| o["kind"] == "flat_pattern_dxf").await;
+    let o2 = outs2
+        .iter()
+        .find(|o| o["kind"] == "flat_pattern_dxf")
+        .expect("flat pattern output");
+    assert!(o2["rebuilt_differently"].as_array().expect("array").is_empty(), "{o2}");
+    assert!(o2["rebuilt_bodies"].as_array().expect("array").is_empty(), "{o2}");
+    assert!(o2["inputs"].get("rebuilt_differently").is_none(), "{o2}");
+
+    // Validate both items. The first part carries the texts. `ok` is what it is without them.
+    let nest_body = json!({
+        "name": format!("rebuilt-{key}"),
+        "project_id": project,
+        "stock_width_mm": 1000.0,
+        "stock_height_mm": 500.0,
+        "parts": [
+            { "item_id": first, "quantity": 1 },
+            { "item_id": second, "quantity": 1 },
+        ],
+    });
+    let (s, v) = send(&c, Method::POST, "/laser-nests/validate", &ed, Some(nest_body.clone())).await;
+    assert!(s.is_success(), "validate: {s} {v}");
+    assert_eq!(v["problems"], json!([]), "{v}");
+    assert_eq!(v["ok"], json!(true), "the rebuilt design does not change ok: {v}");
+    let rebuilt = v["rebuilt_parts"].as_array().expect("rebuilt_parts").clone();
+    assert_eq!(rebuilt.len(), 1, "{v}");
+    assert_eq!(rebuilt[0]["item_id"], json!(first), "{v}");
+    let part_number = v["parts"][0]["part_number"].as_str().expect("part number").to_string();
+    assert_eq!(rebuilt[0]["part_number"], json!(part_number), "{v}");
+    assert_eq!(rebuilt[0]["rebuilt_bodies"].as_array().map(Vec::len), Some(1), "{v}");
+    let v1_id = rebuilt[0]["file_version_id"].clone();
+    assert_eq!(v["parts"][0]["rebuilt_bodies"].as_array().map(Vec::len), Some(1), "{v}");
+    assert!(v["parts"][1]["rebuilt_bodies"].as_array().expect("array").is_empty(), "{v}");
+
+    // Create the nest. It answers 202 with the same warning and does not refuse.
+    let (s, v) = send(&c, Method::POST, "/laser-nests", &ed, Some(nest_body.clone())).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "create: {v}");
+    let created = v["rebuilt_parts"].as_array().expect("rebuilt_parts").clone();
+    assert_eq!(created.len(), 1, "{v}");
+    assert_eq!(created[0]["item_id"], json!(first), "{v}");
+    let nest_id = v["nest"]["id"].as_str().expect("nest id").to_string();
+
+    // The nest detail: the part entries carry the arrays, and the list has the first item.
+    let (s, v) = send(&c, Method::GET, &format!("/laser-nests/{nest_id}"), &ed, None).await;
+    assert!(s.is_success(), "detail: {s} {v}");
+    let detail_rebuilt = v["detail"]["rebuilt_parts"].as_array().expect("rebuilt_parts");
+    assert_eq!(detail_rebuilt.len(), 1, "{v}");
+    assert_eq!(detail_rebuilt[0]["item_id"], json!(first), "{v}");
+    let lines = v["detail"]["parts"].as_array().expect("parts");
+    let first_line = lines
+        .iter()
+        .find(|p| p["item_id"] == json!(first))
+        .expect("first part");
+    let second_line = lines
+        .iter()
+        .find(|p| p["item_id"] == json!(second))
+        .expect("second part");
+    assert_eq!(first_line["rebuilt_bodies"].as_array().map(Vec::len), Some(1), "{v}");
+    assert!(second_line["rebuilt_bodies"].as_array().expect("array").is_empty(), "{v}");
+
+    let (s, v) = send(
+        &c,
+        Method::GET,
+        &format!("/laser-nests?project_id={project}"),
+        &ed,
+        None,
+    )
+    .await;
+    assert!(s.is_success(), "list: {s} {v}");
+    let row = v["nests"]
+        .as_array()
+        .expect("nests")
+        .iter()
+        .find(|n| n["id"] == json!(nest_id))
+        .expect("the new nest is listed");
+    let listed = row["rebuilt_parts"].as_array().expect("rebuilt_parts");
+    assert_eq!(listed.len(), 1, "{row}");
+    assert_eq!(listed[0]["item_id"], json!(first), "{row}");
+
+    // The repair: a new version with the same DXF bytes, so SolidCraft flattens it the same way.
+    checkin(&c, &ed, &first, b"design v1 REPAIRED-ABC plate", "plate.sc").await;
+    let (s, v) = send(
+        &c,
+        Method::POST,
+        &format!("/items/{first}/flat-pattern/generate"),
+        &ed,
+        Some(json!({})),
+    )
+    .await;
+    assert!(s.is_success(), "generate after repair: {s} {v}");
+    let job = wait_job(&c, &ed, v["job"]["id"].as_str().expect("job id")).await;
+    assert_eq!(job["status"], "done", "generate job: {job}");
+    let outs = outputs_of(&c, &ed, &first).await;
+    let fresh = outs
+        .iter()
+        .find(|o| o["kind"] == "flat_pattern_dxf" && o["source_version_seq"] == 2)
+        .expect("a flat pattern of version 2");
+    assert_eq!(fresh["sha256"], json!(sha1), "the same DXF bytes: {fresh}");
+    assert!(fresh["rebuilt_differently"].as_array().expect("array").is_empty(), "{fresh}");
+    assert!(fresh["rebuilt_bodies"].as_array().expect("array").is_empty(), "{fresh}");
+
+    // A new validate pins the repaired version: no warning.
+    let (s, v) = send(&c, Method::POST, "/laser-nests/validate", &ed, Some(nest_body)).await;
+    assert!(s.is_success(), "validate after repair: {s} {v}");
+    assert!(v["rebuilt_parts"].as_array().expect("rebuilt_parts").is_empty(), "{v}");
+
+    // The nest from before the repair still pins the old version, so it keeps the warning.
+    let (s, v) = send(&c, Method::GET, &format!("/laser-nests/{nest_id}"), &ed, None).await;
+    assert!(s.is_success(), "detail after repair: {s} {v}");
+    let kept = v["detail"]["rebuilt_parts"].as_array().expect("rebuilt_parts");
+    assert_eq!(kept.len(), 1, "{v}");
+    assert_eq!(kept[0]["item_id"], json!(first), "{v}");
+    assert_eq!(kept[0]["file_version_id"], v1_id, "the nest keeps its pinned version: {v}");
+}

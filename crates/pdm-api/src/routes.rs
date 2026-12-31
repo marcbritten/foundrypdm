@@ -10833,6 +10833,9 @@ pub async fn list_item_outputs(
             .get("drawing")
             .and_then(|d| d.get("name"))
             .and_then(|n| n.as_str());
+        // SolidCraft rebuilt the design of this flat pattern with another body shape. The PDM
+        // shows its texts and does not refuse anything.
+        let (rebuilt_differently, rebuilt_bodies) = pdm_core::rebuilt_texts(&o.inputs);
         rows.push(serde_json::json!({
             "id": o.id,
             "kind": o.kind,
@@ -10844,6 +10847,8 @@ pub async fn list_item_outputs(
             "origin": o.origin,
             "generator": o.generator,
             "inputs": o.inputs,
+            "rebuilt_differently": rebuilt_differently,
+            "rebuilt_bodies": rebuilt_bodies,
             "state": state,
             "state_reason": reason,
             "release": release,
@@ -13692,6 +13697,70 @@ async fn head_dxf_version(
         .map_err(AppError)
 }
 
+/// One nest part for the rebuilt-design lookup: item, source version, DXF sha, part number.
+type RebuiltPartLine = (Uuid, Uuid, String, String);
+
+/// The rebuilt-design texts by (item, version, DXF sha). See `pdm_db::flat_pattern_rebuilt_texts`.
+type RebuiltTexts =
+    std::collections::HashMap<(Uuid, Uuid, String), (Vec<String>, Vec<String>)>;
+
+/// The texts of one nest part: (all of SolidCraft's texts, the texts about a changed body).
+/// Both lists are empty when SolidCraft rebuilt nothing for this flat pattern.
+fn rebuilt_texts_of(
+    texts: &RebuiltTexts,
+    item_id: Uuid,
+    version_id: Uuid,
+    dxf_sha: &str,
+) -> (Vec<String>, Vec<String>) {
+    texts
+        .get(&(item_id, version_id, dxf_sha.to_string()))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Read the rebuilt-design texts for the nest part lines of one request.
+async fn rebuilt_texts_for_lines(
+    state: &AppState,
+    org: Uuid,
+    lines: &[RebuiltPartLine],
+) -> Result<RebuiltTexts, PdmError> {
+    let keys: Vec<(Uuid, Uuid, String)> = lines
+        .iter()
+        .map(|(item_id, version_id, sha, _)| (*item_id, *version_id, sha.clone()))
+        .collect();
+    pdm_db::flat_pattern_rebuilt_texts(&state.pool, org, &keys).await
+}
+
+/// The parts of a nest that SolidCraft rebuilt with a changed body: one entry per (item,
+/// version), in part order. A part whose texts are about a sketch only is left out.
+fn rebuilt_nest_parts_of(
+    texts: &RebuiltTexts,
+    lines: &[RebuiltPartLine],
+) -> Vec<pdm_core::RebuiltNestPart> {
+    let mut out: Vec<pdm_core::RebuiltNestPart> = Vec::new();
+    for (item_id, version_id, sha, part_number) in lines {
+        if out
+            .iter()
+            .any(|p| p.item_id == *item_id && p.file_version_id == *version_id)
+        {
+            continue;
+        }
+        let (rebuilt_differently, rebuilt_bodies) =
+            rebuilt_texts_of(texts, *item_id, *version_id, sha);
+        if rebuilt_bodies.is_empty() {
+            continue;
+        }
+        out.push(pdm_core::RebuiltNestPart {
+            item_id: *item_id,
+            file_version_id: *version_id,
+            part_number: part_number.clone(),
+            rebuilt_differently,
+            rebuilt_bodies,
+        });
+    }
+    out
+}
+
 /// Preflight: resolve every part and report structured readiness without creating
 /// the run.
 pub async fn validate_laser_nest(
@@ -13721,6 +13790,20 @@ pub async fn validate_laser_nest(
         .windows(2)
         .all(|w| w[0].as_deref() == w[1].as_deref());
     let thickness_ok = thickness.windows(2).all(|w| w[0] == w[1]);
+    // SolidCraft rebuilt the design of some parts with another body shape. The PDM warns
+    // about them and does not refuse the nest, so `ok` and `problems` do not change.
+    let lines: Vec<RebuiltPartLine> = parts
+        .iter()
+        .map(|p| {
+            (
+                p.item_id,
+                p.file_version_id,
+                p.dxf_sha.clone(),
+                p.part_number.clone(),
+            )
+        })
+        .collect();
+    let rebuilt = rebuilt_texts_for_lines(&state, org, &lines).await?;
     Ok(serde_json::json!({
         "ok": problems.is_empty() && material_ok && thickness_ok,
         "problems": problems,
@@ -13728,15 +13811,22 @@ pub async fn validate_laser_nest(
         "mixed_thickness": !thickness_ok,
         "material": body.material.clone().or_else(|| parts.first().and_then(|p| p.material.clone())),
         "thickness_mm": body.thickness_mm.or_else(|| parts.first().and_then(|p| p.thickness_mm)),
-        "parts": parts.iter().zip(body.parts.iter()).map(|(p, req)| serde_json::json!({
-            "item_id": p.item_id,
-            "part_number": p.part_number,
-            "revision": p.revision_label,
-            "file_version_id": p.file_version_id,
-            "dxf_sha": p.dxf_sha,
-            "quantity": req.quantity,
-            "unit": p.unit,
-        })).collect::<Vec<_>>(),
+        "parts": parts.iter().zip(body.parts.iter()).map(|(p, req)| {
+            let (rebuilt_differently, rebuilt_bodies) =
+                rebuilt_texts_of(&rebuilt, p.item_id, p.file_version_id, &p.dxf_sha);
+            serde_json::json!({
+                "item_id": p.item_id,
+                "part_number": p.part_number,
+                "revision": p.revision_label,
+                "file_version_id": p.file_version_id,
+                "dxf_sha": p.dxf_sha,
+                "quantity": req.quantity,
+                "unit": p.unit,
+                "rebuilt_differently": rebuilt_differently,
+                "rebuilt_bodies": rebuilt_bodies,
+            })
+        }).collect::<Vec<_>>(),
+        "rebuilt_parts": rebuilt_nest_parts_of(&rebuilt, &lines),
     })
     .into())
 }
@@ -13826,6 +13916,21 @@ pub async fn create_laser_nest(
             }
         }
     }
+    // SolidCraft rebuilt the design of some parts with another body shape. The PDM warns
+    // about them and does not refuse the nest. The read runs before the nest is written.
+    let lines: Vec<RebuiltPartLine> = resolved
+        .iter()
+        .map(|p| {
+            (
+                p.item_id,
+                p.file_version_id,
+                p.dxf_sha.clone(),
+                p.part_number.clone(),
+            )
+        })
+        .collect();
+    let rebuilt = rebuilt_texts_for_lines(&state, org, &lines).await?;
+    let rebuilt_parts = rebuilt_nest_parts_of(&rebuilt, &lines);
     let material = body
         .material
         .clone()
@@ -13927,6 +14032,7 @@ pub async fn create_laser_nest(
             "nest": nest,
             "job": job,
             "sources": sources,
+            "rebuilt_parts": rebuilt_parts,
         })),
     )
         .into_response())
@@ -13940,7 +14046,18 @@ pub async fn list_laser_nests(
     let org = require_org(&authed);
     let nests =
         pdm_db::list_laser_nests(&state.pool, org, q.project_id, q.limit.unwrap_or(50)).await?;
-    Ok(serde_json::json!({ "nests": nests }).into())
+    // Each nest carries its rebuilt parts. SolidCraft rebuilt their designs with another body
+    // shape. The PDM warns and does not refuse.
+    let ids: Vec<Uuid> = nests.iter().map(|n| n.id).collect();
+    let mut rebuilt = pdm_db::laser_nest_rebuilt_parts(&state.pool, org, &ids).await?;
+    let mut rows = Vec::with_capacity(nests.len());
+    for nest in &nests {
+        let mut row = serde_json::to_value(nest)
+            .map_err(|e| AppError(PdmError::Internal(e.to_string())))?;
+        row["rebuilt_parts"] = serde_json::json!(rebuilt.remove(&nest.id).unwrap_or_default());
+        rows.push(row);
+    }
+    Ok(serde_json::json!({ "nests": rows }).into())
 }
 
 pub async fn get_laser_nest(
@@ -13975,6 +14092,30 @@ pub async fn get_laser_nest(
             }
         }
     }
+    // SolidCraft rebuilt the design of some parts with another body shape. The PDM warns
+    // about them and does not refuse. Each part entry carries its own texts.
+    let lines: Vec<RebuiltPartLine> = detail
+        .parts
+        .iter()
+        .map(|p| {
+            (
+                p.item_id,
+                p.file_version_id,
+                p.dxf_sha.clone(),
+                p.part_number.clone(),
+            )
+        })
+        .collect();
+    let rebuilt = rebuilt_texts_for_lines(&state, org, &lines).await?;
+    if let Some(parts) = out["parts"].as_array_mut() {
+        for (entry, p) in parts.iter_mut().zip(detail.parts.iter()) {
+            let (rebuilt_differently, rebuilt_bodies) =
+                rebuilt_texts_of(&rebuilt, p.item_id, p.file_version_id, &p.dxf_sha);
+            entry["rebuilt_differently"] = serde_json::json!(rebuilt_differently);
+            entry["rebuilt_bodies"] = serde_json::json!(rebuilt_bodies);
+        }
+    }
+    out["rebuilt_parts"] = serde_json::json!(rebuilt_nest_parts_of(&rebuilt, &lines));
     Ok(serde_json::json!({ "detail": out }).into())
 }
 
@@ -14114,6 +14255,17 @@ pub async fn rerun_laser_nest(
         })
         .collect();
     let (nest, job) = pdm_db::create_laser_nest_run(&state.pool, org, &params, &inputs).await?;
+    // SolidCraft rebuilt the design of some parts with another body shape. The PDM warns
+    // about them and does not refuse. The rerun exists already, so a failed read gives no
+    // list and the detail still shows the parts.
+    let rebuilt_parts = match pdm_db::laser_nest_rebuilt_parts(&state.pool, org, &[nest.id]).await
+    {
+        Ok(mut map) => map.remove(&nest.id).unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!(nest = %nest.id, error = %e, "rerun: rebuilt parts not read");
+            Vec::new()
+        }
+    };
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -14127,7 +14279,11 @@ pub async fn rerun_laser_nest(
     .await?;
     Ok((
         StatusCode::ACCEPTED,
-        Json(serde_json::json!({ "nest": nest, "job": job })),
+        Json(serde_json::json!({
+            "nest": nest,
+            "job": job,
+            "rebuilt_parts": rebuilt_parts,
+        })),
     )
         .into_response())
 }

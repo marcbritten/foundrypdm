@@ -823,6 +823,17 @@ own row. `flat_pattern_artifacts` (migration 0021) remains the nesting resolutio
   the item resolves to. `pinned_release` is the label of the release whose version is this
   output's source version (null when it was never released). Every output is verified against
   the blob store on read, so a changed file is caught here, not only at download.
+
+  `rebuilt_differently` and `rebuilt_bodies` are arrays of strings. Every row has them, and they
+  are empty when none apply. They hold the texts that SolidCraft wrote when it rebuilt the design
+  with another body shape. `rebuilt_differently` holds all of the texts, in order. `rebuilt_bodies`
+  holds only the texts about a changed body. A text about a sketch only is in `rebuilt_differently`
+  and not in `rebuilt_bodies`. A flat pattern from before this change, an uploaded one, and one
+  made by a SolidCraft CLI older than 0.77.0 have empty arrays. A design with no saved bodies gives
+  no texts, because SolidCraft has nothing to compare with. The PDM warns and does not refuse. To
+  clear the warning, the user opens the design in the current version of SolidCraft, compares it
+  with the bodies saved in it, saves it, checks it in, and makes the flat pattern again. The nest answers
+  carry `rebuilt_parts`. See `docs/laser-nesting.md`.
 - `GET /items/{id}/outputs/{output_id}` — the recorded output's bytes, with
   `Content-Digest: sha-256=…` and a `Content-Disposition` name of the part number plus the
   kind's suffix (`<part>-flat.dxf`, `<part>.step`, `<part>.pdf`). The stored bytes are checked
