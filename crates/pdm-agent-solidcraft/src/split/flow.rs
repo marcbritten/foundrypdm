@@ -348,6 +348,7 @@ fn split_with_work(
         return Err(SplitError::Rebuilt(rebuilt.note(
             &name,
             "The connector setting rebuilt_bodies is \"refuse\", so the split made no parts.",
+            crate::rebuilt::WHAT_TO_DO,
         )));
     }
     let (rebuilt_differently, rebuilt_note) = if rebuilt.is_empty() {
@@ -358,7 +359,7 @@ fn split_with_work(
         } else {
             "No body changed, so the split went on."
         };
-        (rebuilt.lines.clone(), Some(rebuilt.note(&name, did)))
+        (rebuilt.lines.clone(), Some(rebuilt.note(&name, did, crate::rebuilt::WHAT_TO_DO)))
     };
 
     let mut bodies: Vec<Body> = Vec::new();

@@ -31,6 +31,7 @@ pdm-worker = { path = "crates/pdm-worker" }
 pdm-update = { path = "crates/pdm-update" }
 pdm-mcp = { path = "crates/pdm-mcp" }
 pdm-erp = { path = "crates/pdm-erp" }
+pdm-solidcraft-rebuilt = { path = "crates/pdm-solidcraft-rebuilt" }
 
 # async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "process", "fs", "io-util", "time", "sync"] }

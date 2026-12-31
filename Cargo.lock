@@ -2444,6 +2444,7 @@ version = "0.1.0"
 dependencies = [
  "miniz_oxide 0.8.9",
  "pdm-agent-core",
+ "pdm-solidcraft-rebuilt",
  "serde",
  "serde_json",
  "tempfile",
@@ -2612,6 +2613,13 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "pdm-solidcraft-rebuilt"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
