@@ -6800,22 +6800,58 @@ function ncNoteField(value){
 // with reason needs_acknowledge (the source has a newer version), the dialog shows the server's
 // message and a second dialog offers "Release anyway", which sends acknowledge. Cancel sends
 // nothing. Resolves true when the program was released, false when the user cancelled. The
-// optional program names its failed checks in the second dialog.
-async function releaseNcProgramFlow(send, program){
+// optional program names its failed checks in the second dialog. The optional rebuilt argument
+// (see ncProgramRebuiltParts) shows the parts that SolidCraft rebuilt on the sheet of the program.
+async function releaseNcProgramFlow(send, program, rebuilt = { parts: [] }){
   let note = "";
+  const banner = ncRebuiltReleaseHTML(rebuilt);
   const first = await openModal("Release NC program", [ncNoteField("")], { label:"Release", busyLabel:"Releasing…",
     onSubmit: async v => {
       note = v.note || "";
       try { await send({ note }); return { released:true }; }
       catch(e){ if (e.reason === "needs_acknowledge") return { message: e.message }; throw e; }
-    } });
+    } }, banner);
   if (first === null) return false;
   if (first.released) return true;
   const again = await openModal("Release anyway?", [ncNoteField(note)],
     { label:"Release anyway", busyLabel:"Releasing…",
       onSubmit: async v => { await send({ note: v.note || "", acknowledge: true }); return true; } },
-    "<p>" + esc(first.message) + "</p>" + ncFailedChecksHTML((program || {}).checks));
+    "<p>" + esc(first.message) + "</p>" + ncFailedChecksHTML((program || {}).checks) + banner);
   return again !== null;
+}
+// The parts of a nest that SolidCraft rebuilt, limited to the part versions on the sheet of an NC
+// program. Empty when the program has no router sheet or the nest detail has no rebuilt parts.
+function ncRebuiltOnSheet(program, detail){
+  const sheet = program && program.router_sheet;
+  const rebuilt = detail && Array.isArray(detail.rebuilt_parts) ? detail.rebuilt_parts : [];
+  if (!sheet || !rebuilt.length) return [];
+  const placed = Array.isArray(sheet.source_versions) ? sheet.source_versions : [];
+  return rebuilt.filter(p => placed.some(v => v.item_id === p.item_id && v.file_version_id === p.file_version_id));
+}
+// The rebuilt parts on the sheet of an NC program, read from its nest. A read that fails returns
+// the error text, so the dialog can say why the parts are not shown.
+async function ncProgramRebuiltParts(program){
+  const sheet = program && program.router_sheet;
+  if (!sheet || !sheet.nest_id) return { parts: [] };
+  try {
+    const d = await api("GET", "/laser-nests/" + encodeURIComponent(sheet.nest_id));
+    return { parts: ncRebuiltOnSheet(program, d.detail) };
+  } catch(e){ return { parts: [], error: e.message }; }
+}
+// The banner of the release dialogs for the rebuilt parts on the sheet. "" when there are none
+// and no read failed. Every server text is escaped.
+function ncRebuiltReleaseHTML(rebuilt){
+  const parts = rebuilt && Array.isArray(rebuilt.parts) ? rebuilt.parts : [];
+  if (!parts.length){
+    return rebuilt && rebuilt.error ?
+      "<p class='dim'>The portal could not read the nest of this program, so it cannot show the parts that SolidCraft rebuilt: " +
+      esc(rebuilt.error) + ".</p>" : "";
+  }
+  return "<div class='banner' role='alert'><div><b>Rebuilt by SolidCraft.</b> SolidCraft rebuilt the design of " +
+    (parts.length === 1 ? "this part" : "these parts") + " on the sheet of this program with another shape than the one saved in it. " +
+    "The flat pattern, the nest and this program have the rebuilt shape:" +
+    "<ul>" + parts.map(p => "<li><b>" + esc(p.part_number) + "</b>: " + esc((p.rebuilt_bodies || []).join(" | ")) + "</li>").join("") + "</ul>" +
+    esc(REBUILT_WHAT_TO_DO) + " Then nest the parts again and make the program again. Release this program only if the rebuilt shape is correct.</div></div>";
 }
 // The release log of one NC program. Each event shows the action, the user, the time and the note.
 function ncReleaseHistoryHTML(releases){
@@ -7041,8 +7077,13 @@ async function viewMfg(v){
   v.querySelectorAll("[data-ncr]").forEach(b => b.addEventListener("click", async () => {
     if (b.disabled) return;
     const program = ncs.find(n => n.id === b.dataset.ncr) || {};
-    try { if (await releaseNcProgramFlow(body => api("POST", "/nc-programs/" + b.dataset.ncr + "/release", body), program)) render(false); }
+    b.disabled = true;
+    try {
+      const rebuilt = await ncProgramRebuiltParts(program);
+      if (await releaseNcProgramFlow(body => api("POST", "/nc-programs/" + b.dataset.ncr + "/release", body), program, rebuilt)) render(false);
+    }
     catch(e){ toast("Could not release the NC program: " + e.message, "err"); }
+    finally { b.disabled = false; }
   }));
   v.querySelectorAll("[data-ncw]").forEach(b => b.addEventListener("click", async () => {
     if (b.disabled) return;
