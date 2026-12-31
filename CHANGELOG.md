@@ -5,6 +5,17 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Fixed
+- **The agent never saves a design that SolidCraft rebuilt with another shape.** From SolidCraft
+  0.77.0, `solidcraft-cli` can rebuild a saved design with another shape than the bodies saved in it.
+  It then exits 0, and only its report names the change. The agent writes its design id and the
+  design properties with a save, and that save kept the rebuilt bodies. So a check-out or an add could
+  change the part, with no message. Now a check run without a save comes first. If SolidCraft names
+  a change, the agent leaves the design as it was, does not write the value, and says what to do. The
+  split, the flat STEP copy and the size check of `cam-push` and `cam-refresh` name each changed
+  body. With a changed body, the size check sends CamCraft no box, because CamCraft imports the bodies
+  as they were saved. Before, CamCraft refused such a job with a message about a component. The
+  SolidCraft connector's new setting `rebuilt_bodies` (`warn` by default, or `refuse`) says whether
+  these steps go on or stop.
 - **A nest refuses a layout with one part inside another.** The check of a solved sheet measured the
   distance between the outlines of two parts. A small part in the middle of a large one is far from
   its outline, so the check accepted such a layout from the solver. The check now refuses it, as it

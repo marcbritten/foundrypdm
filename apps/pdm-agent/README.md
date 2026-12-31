@@ -88,6 +88,17 @@ pdm-agent [--config FILE] [--root DIR] [--dev-server DIR] add <file> | checkout 
 # Before the save, the job script checks that the model is where the design puts it: the box around
 # every body, from solidcraft-cli eval, within 0.01 mm. If it is not, the agent refuses the job and
 # saves nothing. cam-refresh checks each new version in the same way.
+# From SolidCraft 0.77.0, solidcraft-cli can rebuild a saved design with another shape than the bodies
+# saved in it, and say so. A save keeps the rebuilt bodies. So before the agent writes its design id or
+# the design properties, a check run without a save reads what SolidCraft rebuilt differently. If it
+# names a change, the agent leaves the design as it was, does not write the value, and says what to do:
+# open the design in SolidCraft, compare it, save it and check it in. The check-out and the check-in go
+# on. An add stops, because it writes the design id.
+# The split, the flat STEP copy and the size check name each body that SolidCraft rebuilt differently.
+# With a changed body, cam-push and cam-refresh send no box: CamCraft imports the bodies as they were
+# saved, and solidcraft-cli measured the rebuilt ones. The SolidCraft connector's rebuilt_bodies setting
+# ("warn" by default, or "refuse") says whether the split, the STEP copy, cam-push and cam-refresh go on
+# with the note or stop. A changed sketch with no changed body never stops them.
 
 # The always-running agent, one per Windows user: it holds the local root, renews check-outs
 # hourly, checks the server every 30 s, watches the local root (edits, files changed without a
@@ -184,6 +195,7 @@ The live tests read their sample files from environment variables. A test whose 
 | `PDM_TEST_SPLIT_BODIES_3` | The third split sample. |
 | `PDM_TEST_SPLIT_BODIES_4` | The fourth split sample. |
 | `PDM_TEST_SC_STAMP_DESIGN` | A small SolidCraft design with no PDM stamp. |
+| `PDM_TEST_SC_REBUILT_DESIGN` | A SolidCraft design that the installed `solidcraft-cli` rebuilds with another shape than the bodies saved in it (it says so in `rebuilt_differently`), such as a design that an older SolidCraft saved. |
 
 ### Router programs from a nest
 
