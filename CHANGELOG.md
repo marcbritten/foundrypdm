@@ -37,6 +37,12 @@ Foundry PDM server. Dates are UTC.
   The headers and the bytes do not change, and a file that is missing in the store still gets
   `502`. If the store fails after the first bytes, the server ends the connection before the
   last byte.
+- **The server log no longer shows the database password.** At each start the server logged the
+  address of the database with its password. It hid only the default password `pdm`. The log now
+  gives the host, the port and the name of the database. The server refuses an address that is not a
+  URL, or that has special characters in the password that are not encoded, because the password then
+  gets into other parts of the address. A log of an earlier version can hold the password, so set a
+  new one if someone else has such a log.
 
 ### Added
 - **Releases: a BOM at each release** (issue #220). Each release records the lines of its version:

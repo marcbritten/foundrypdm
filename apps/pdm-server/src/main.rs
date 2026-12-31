@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use clap::Parser;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tracing::{debug, error, info, warn};
 
 /// Foundry PDM server
@@ -168,12 +168,14 @@ async fn main() -> Result<(), MainError> {
             "postgresql://pdm:pdm@localhost:5432/pdm".to_string()
         });
 
+    let database = database_options(&database_url)?;
+    let place = database_place(&database);
     let pool = PgPoolOptions::new()
         .max_connections(20)
-        .connect(&database_url)
+        .connect_with(database)
         .await
         .map_err(|e| format!("failed to connect to PostgreSQL: {e}"))?;
-    info!(url = %database_url.replace("pdm@", "****@"), "connected to database");
+    info!(database = %place, "connected to database");
 
     pdm_db::migrate(&pool).await?;
     info!("migrations applied");
@@ -536,4 +538,89 @@ async fn main() -> Result<(), MainError> {
         .await
         .map_err(|e| format!("server error: {e}"))?;
     Ok(())
+}
+
+/// The connection options from the database address. The address holds the password, so no error
+/// text shows the address, and two mistakes that move the password to another place are refused:
+/// - an address with no `://`: the parser takes all of it as the name of a database;
+/// - a password with a `/`, `?` or `#` that is not encoded: the parser ends the host part there, and
+///   the rest of the password becomes a database name or a parameter. An `@` after that point shows it.
+fn database_options(address: &str) -> Result<PgConnectOptions, String> {
+    let address = address.trim();
+    let Some((_, rest)) = address.split_once("://") else {
+        return Err(
+            "the database address must have the form postgresql://user:password@host:port/name"
+                .into(),
+        );
+    };
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if rest[host_end..].contains('@') {
+        return Err(
+            "the database address has an @ after the host. Write the special characters of the \
+             password in their encoded form, for example %2F for /, %3F for ? and %23 for #"
+                .into(),
+        );
+    }
+    address
+        .parse()
+        .map_err(|e| format!("the database address is not valid: {e}"))
+}
+
+/// Where the database is, for the log: `host:port/name`, or `socket folder/name`. It reads the parsed
+/// options and never the address itself, because the address holds the password.
+fn database_place(database: &PgConnectOptions) -> String {
+    let server = match database.get_socket() {
+        Some(folder) => folder.display().to_string(),
+        None => format!("{}:{}", database.get_host(), database.get_port()),
+    };
+    match database.get_database() {
+        Some(name) => format!("{server}/{name}"),
+        None => server,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_logged_database_place_has_no_password() {
+        // Each row is the address after "postgresql://pdm", and the place that the log shows.
+        for (rest, want) in [
+            // A random password, "pdm" itself, one that ends in it, one with an "@", one with
+            // encoded special characters, and one in the query.
+            (":9f3c0a7be1@db.example:5433/plm", "db.example:5433/plm"),
+            (":pdm@db.example:5432/plm", "db.example:5432/plm"),
+            (":secretpdm@db.example:5432/plm", "db.example:5432/plm"),
+            (":sec@ret@db.example:5432/plm", "db.example:5432/plm"),
+            (":s%2Fe%40c%3Fret@db.example:5432/plm", "db.example:5432/plm"),
+            ("@db.example:5432/plm?password=secret", "db.example:5432/plm"),
+            // A socket folder.
+            (":secret@%2Fvar%2Frun%2Fpg/plm", "/var/run/pg/plm"),
+        ] {
+            let address = format!(" postgresql://pdm{rest}\n");
+            let database = database_options(&address).expect(&address);
+            assert_eq!(database_place(&database), want, "{address}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_database_address_is_refused_without_its_password() {
+        for address in [
+            // Not a URL.
+            "pdm:secret@db.example/plm",
+            // Special characters in the password that are not encoded.
+            "postgresql://pdm:12/secret@db.example/plm",
+            "postgresql://pdm:12?secret@db.example/plm",
+            "postgresql://pdm:12#secret@db.example/plm",
+            // A wrong port.
+            "postgresql://pdm:secret@db.example:port/plm",
+        ] {
+            let error = database_options(address).expect_err(address);
+            for text in ["secret", "12", "db.example"] {
+                assert!(!error.contains(text), "{address}: {error}");
+            }
+        }
+    }
 }
