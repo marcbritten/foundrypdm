@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+case "${1:-}" in
+    configure) ;;
+    abort-upgrade|abort-remove|abort-deconfigure) exit 0 ;;
+    *) exit 0 ;;
+esac
+
+E=/etc/foundrypdm
+SHARE=/usr/share/foundrypdm
+
+if ! id pdm >/dev/null 2>&1; then
+    adduser --system --group --home /var/lib/pdm --no-create-home --shell /usr/sbin/nologin pdm
+fi
+
+"$SHARE/foundrypdm-env-init"
+
+val() { sed -n "s/^$1=//p" "$E/foundrypdm.env" | tail -n 1; }
+pw=$(val PDM_DB_PASSWORD)
+listen=$(val PDM_LISTEN); listen=${listen:-127.0.0.1:8080}
+
+ensure_locale() {
+    if ! locale -a 2>/dev/null | grep -qix 'en_US.utf8'; then
+        if [ -f /etc/locale.gen ]; then
+            sed -i 's/^# *\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen
+            grep -q '^en_US.UTF-8 UTF-8' /etc/locale.gen || echo 'en_US.UTF-8 UTF-8' >> /etc/locale.gen
+            locale-gen >/dev/null
+        fi
+    fi
+}
+
+setup_db() {
+    ensure_locale
+    for _ in $(seq 1 60); do
+        runuser -u postgres -- pg_isready -q && break
+        sleep 1
+    done
+    runuser -u postgres -- pg_isready -q || {
+        echo "foundrypdm: PostgreSQL did not become ready; check postgresql service logs" >&2
+        return 1
+    }
+    runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d postgres <<SQL
+DO \$\$ BEGIN
+    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'pdm') THEN CREATE ROLE pdm LOGIN; END IF;
+END \$\$;
+ALTER ROLE pdm WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '$pw';
+SQL
+    if [ "$(runuser -u postgres -- psql -X -tAc "SELECT 1 FROM pg_database WHERE datname = 'pdm'")" != 1 ]; then
+        if locale -a 2>/dev/null | grep -qix 'en_US.utf8'; then
+            runuser -u postgres -- createdb --owner pdm --encoding UTF8 --locale en_US.UTF-8 --template template0 pdm
+        else
+            runuser -u postgres -- createdb --owner pdm --encoding UTF8 --template template0 pdm
+        fi
+        echo "foundrypdm: created database pdm (UTF8)"
+    fi
+    enc=$(runuser -u postgres -- psql -X -tAc "SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = 'pdm'")
+    if [ "$enc" != UTF8 ]; then
+        echo "foundrypdm: database pdm uses encoding $enc, not UTF8" >&2
+        return 1
+    fi
+}
+
+if [ -d /run/systemd/system ]; then
+    systemctl enable --quiet --now postgresql
+    if systemctl list-unit-files dbus.service >/dev/null 2>&1; then
+        systemctl enable --quiet --now dbus.socket dbus.service || true
+    fi
+    setup_db
+    systemctl daemon-reload
+    systemctl enable --quiet foundrypdm-server.service foundrypdm-backup.timer
+    systemctl restart foundrypdm-server.service
+    systemctl start foundrypdm-backup.timer
+
+    host=${listen%:*}; port=${listen##*:}
+    [ "$host" = 0.0.0.0 ] && host=127.0.0.1
+    answers() { timeout 5 bash -c "exec 3<>/dev/tcp/$host/$port && printf 'GET /healthz HTTP/1.0\r\n\r\n' >&3 && grep -q ok <&3" 2>/dev/null; }
+    for _ in $(seq 1 90); do
+        if answers; then
+            echo "foundrypdm: server is up on $listen"
+            break
+        fi
+        sleep 2
+    done
+    if ! answers; then
+        echo "foundrypdm: server did not answer on $listen; check: journalctl -u foundrypdm-server -n 40" >&2
+        exit 1
+    fi
+    echo "foundrypdm: open http://$listen/ (or your HTTPS proxy) to complete browser setup."
+    echo "foundrypdm: setup code (first run only): journalctl -u foundrypdm-server | grep 'setup page'"
+else
+    echo "foundrypdm: systemd is not running here; skipped starting PostgreSQL and foundrypdm-server."
+    echo "foundrypdm: config is in $E, vault data in /var/lib/pdm/blobs, backups in /var/backups/foundrypdm."
+fi

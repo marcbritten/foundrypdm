@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Run pdm-cli with the FoundryPDM.app settings and database URL.
+set -euo pipefail
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+APP_MACOS=$(cd "$SCRIPT_DIR/../../MacOS" && pwd)
+DATA_DIR=${PDM_DATA_DIR:-"$HOME/Library/Application Support/FoundryPDM"}
+CONFIG_DIR="$DATA_DIR/config"
+
+val() { sed -n "s/^$1=//p" "$CONFIG_DIR/foundrypdm.env" 2>/dev/null | tail -n 1; }
+[ -f "$CONFIG_DIR/foundrypdm.env" ] || { echo "foundrypdm-cli: not initialized ($CONFIG_DIR/foundrypdm.env missing)" >&2; exit 1; }
+
+set -a
+# shellcheck disable=SC1090
+[ -f "$CONFIG_DIR/pdm.env" ] && source "$CONFIG_DIR/pdm.env"
+set +a
+
+ext=$(val PDM_EXTERNAL_DB); ext=${ext:-0}
+if [ "$ext" = "1" ]; then
+    export PDM_DATABASE_URL="$(val PDM_DATABASE_URL)"
+else
+    pg_port=$(val PDM_PG_PORT); pg_port=${pg_port:-55432}
+    pw=$(val PDM_DB_PASSWORD)
+    export PDM_DATABASE_URL="postgresql://pdm:$pw@127.0.0.1:$pg_port/pdm"
+fi
+export PDM_STORAGE_LOCAL="$DATA_DIR/vault/blobs"
+export PDM_SETTINGS_KEY_FILE="$(val PDM_SETTINGS_KEY_FILE)"
+exec "$APP_MACOS/pdm-cli" "$@"

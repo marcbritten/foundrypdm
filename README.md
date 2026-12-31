@@ -3,7 +3,7 @@
 Self-hosted vault for engineering data: versioned CAD files, check-in/out, BOM
 metadata, a web portal, and CAD connectors (including Onshape → manufacturing).
 
-**Docker setup:** this file. Advanced options: [`docs/docker-server.md`](docs/docker-server.md).
+**Docker setup:** this file. **Windows, macOS, and Linux packages:** [`docs/installation.md`](docs/installation.md). Advanced options: [`docs/docker-server.md`](docs/docker-server.md).
 **What changed:** [`CHANGELOG.md`](CHANGELOG.md).
 
 ---

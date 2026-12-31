@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+case "${1:-}" in
+    remove|deconfigure)
+        if [ -d /run/systemd/system ]; then
+            systemctl stop foundrypdm-backup.timer foundrypdm-server.service >/dev/null 2>&1 || true
+            systemctl disable foundrypdm-backup.timer foundrypdm-server.service >/dev/null 2>&1 || true
+        fi
+        ;;
+    upgrade|failed-upgrade)
+        # Keep config, secrets, database, and vault data intact; postinst restarts the server.
+        ;;
+esac

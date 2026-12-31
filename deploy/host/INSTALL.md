@@ -6,7 +6,8 @@ needs Docker, because the release files come out of the server image.
 
 The result matches the Docker kit in `deploy/DEPLOY.md`. The settings, the backup and the restore
 scripts are the same. Read DEPLOY.md for the details that both kits share: the settings key, the
-reverse proxy, mail and upgrades.
+reverse proxy, mail and upgrades. For native `.deb`/`.rpm` Linux packages, the macOS app, and the
+Windows installer, see [`docs/installation.md`](../../docs/installation.md).
 
 Status: tested in a throwaway Debian 13 container with systemd: make-release.sh, install.sh,
 foundrypdm-cli, a sign-in, the backup unit, install.sh again, and restore.sh --replace.

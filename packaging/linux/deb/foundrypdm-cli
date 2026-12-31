@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Run pdm-cli as user pdm with the package's /etc/foundrypdm settings.
+set -euo pipefail
+[ "$(id -u)" = 0 ] || { echo "foundrypdm-cli: run as root (it reads /etc/foundrypdm)" >&2; exit 1; }
+E=${PDM_ENV_DIR:-/etc/foundrypdm}
+DATA=${PDM_DATA_DIR:-/var/lib/pdm}
+BIN=${PDM_CLI_BIN:-/usr/bin/pdm-cli}
+
+if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
+    # A fixed description keeps --password=... out of systemd unit logs.
+    exec systemd-run --quiet --pipe --wait --collect --service-type=exec \
+        --description="FoundryPDM pdm-cli" \
+        -p User=pdm -p Group=pdm -p "WorkingDirectory=$DATA" \
+        -p "EnvironmentFile=$E/pdm.env" -p "EnvironmentFile=$E/server.env" \
+        "$BIN" "$@"
+fi
+
+# Fallback for containers/chroots without systemd.
+exec env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    bash -c 'set -euo pipefail; set -a; source "$1"; source "$2"; set +a; shift 2; exec runuser -u pdm -- "$@"' \
+    _ "$E/pdm.env" "$E/server.env" "$BIN" "$@"

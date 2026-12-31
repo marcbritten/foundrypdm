@@ -17,13 +17,21 @@ use tracing::{debug, error, info, warn};
 /// Foundry PDM server
 #[derive(Parser)]
 struct Args {
-    /// Listen address (default 0.0.0.0:8080)
-    #[arg(long, default_value = "0.0.0.0:8080")]
-    listen: String,
+    /// Listen address (default from PDM_LISTEN env, else 0.0.0.0:8080)
+    #[arg(long)]
+    listen: Option<String>,
 
     /// PostgreSQL connection string (default from PDM_DATABASE_URL env)
     #[arg(long)]
     database_url: Option<String>,
+}
+
+fn resolve_listen(cli: Option<&str>, env_val: Option<&str>) -> String {
+    cli.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_val.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("0.0.0.0:8080")
+        .to_string()
 }
 
 type MainError = Box<dyn std::error::Error + Send + Sync>;
@@ -530,10 +538,14 @@ async fn main() -> Result<(), MainError> {
         built_at = build["built_at"].as_str().unwrap_or("unknown"),
         "PDM server build"
     );
-    let listener = tokio::net::TcpListener::bind(&args.listen)
+    let listen = resolve_listen(
+        args.listen.as_deref(),
+        std::env::var("PDM_LISTEN").ok().as_deref(),
+    );
+    let listener = tokio::net::TcpListener::bind(&listen)
         .await
-        .map_err(|e| format!("bind {0} failed: {e}", args.listen))?;
-    info!(listen = %args.listen, "PDM server listening");
+        .map_err(|e| format!("bind {listen} failed: {e}"))?;
+    info!(listen = %listen, "PDM server listening");
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .await
         .map_err(|e| format!("server error: {e}"))?;
@@ -622,5 +634,17 @@ mod tests {
                 assert!(!error.contains(text), "{address}: {error}");
             }
         }
+    }
+
+    #[test]
+    fn resolve_listen_prefers_cli_then_env_then_default() {
+        assert_eq!(
+            resolve_listen(Some("127.0.0.1:9000"), Some("0.0.0.0:8081")),
+            "127.0.0.1:9000"
+        );
+        assert_eq!(resolve_listen(None, Some(" 127.0.0.1:8081 ")), "127.0.0.1:8081");
+        assert_eq!(resolve_listen(Some("  "), Some("127.0.0.1:8082")), "127.0.0.1:8082");
+        assert_eq!(resolve_listen(None, Some("")), "0.0.0.0:8080");
+        assert_eq!(resolve_listen(None, None), "0.0.0.0:8080");
     }
 }
