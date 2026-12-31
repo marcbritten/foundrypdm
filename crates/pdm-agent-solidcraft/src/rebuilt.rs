@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 pub const REBUILT_KEY: &str = "rebuilt_differently";
 
 /// What the user does next, at the end of each note.
-pub const WHAT_TO_DO: &str = "Open the design in SolidCraft (the version of the agent's solidcraft-cli), compare it with the bodies saved in it, save it and check it in.";
+pub const WHAT_TO_DO: &str = "Open the design in SolidCraft (the version of the agent's solidcraft-cli), compare it with the bodies saved in it, and save it. Then check it in, or add it if it is not in the PDM yet.";
 
 /// The texts of the `rebuilt_differently` list of a solidcraft-cli report, in order. Empty when the report is
 /// not an object or has no such list. Entries that are not texts are left out.

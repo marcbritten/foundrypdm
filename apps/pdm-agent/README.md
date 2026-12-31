@@ -93,7 +93,7 @@ pdm-agent [--config FILE] [--root DIR] [--dev-server DIR] add <file> | checkout 
 # the design properties, a check run without a save reads what SolidCraft rebuilt differently. If it
 # names a change, the agent leaves the design as it was, does not write the value, and says what to do:
 # open the design in SolidCraft, compare it, save it and check it in. The check-out and the check-in go
-# on. An add stops, because it writes the design id.
+# on with the note. An add with design_stamp_key set stops, because the add must write the design id.
 # The split, the flat STEP copy and the size check name each body that SolidCraft rebuilt differently.
 # With a changed body, cam-push and cam-refresh send no box: CamCraft imports the bodies as they were
 # saved, and solidcraft-cli measured the rebuilt ones. The SolidCraft connector's rebuilt_bodies setting
