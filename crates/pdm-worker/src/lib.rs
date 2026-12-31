@@ -1170,9 +1170,85 @@ async fn sheet_recognize_params(
     Ok(Some((body.to_string(), point)))
 }
 
+/// The `solidcraft-cli run` of a flat-pattern export. With `report`, the run also
+/// writes SolidCraft's JSON report there (`--results --timings --json-out`).
+/// Without it, the run is the old shape of the command.
+fn export_run(
+    cli: &str,
+    cores: u32,
+    script: &std::path::Path,
+    design: &std::path::Path,
+    report: Option<&std::path::Path>,
+) -> tokio::process::Command {
+    let mut run = limited_command(cli, cores);
+    run.arg("run")
+        .arg(script)
+        .arg("--in")
+        .arg(design)
+        .kill_on_drop(true);
+    if let Some(report) = report {
+        run.arg("--results")
+            .arg("--timings")
+            .arg("--json-out")
+            .arg(report);
+    }
+    run
+}
+
+/// True when an older solidcraft-cli refused one of the report options.
+fn refuses_report_options(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    ["doesn't take --results", "doesn't take --timings", "doesn't take --json-out"]
+        .iter()
+        .any(|refusal| text.contains(refusal))
+}
+
+/// The rebuilt texts of one export run. A report that cannot be read counts as
+/// one body line, so the warning fails closed. The DXF is still made.
+fn rebuilt_of_report(
+    report: Result<serde_json::Value, String>,
+    sketches: &std::collections::BTreeSet<String>,
+) -> pdm_solidcraft_rebuilt::Rebuilt {
+    let unread = |why: &str| {
+        pdm_solidcraft_rebuilt::Rebuilt::sort(
+            vec![format!(
+                "The server could not read SolidCraft's report of this run ({why}), so it cannot tell whether SolidCraft rebuilt the design with another shape"
+            )],
+            sketches,
+        )
+    };
+    match report {
+        Ok(value) if value.is_object() => {
+            pdm_solidcraft_rebuilt::Rebuilt::sort(pdm_solidcraft_rebuilt::listed(&value), sketches)
+        }
+        Ok(_) => unread("the report is not a JSON object"),
+        Err(why) => unread(&why),
+    }
+}
+
+/// The sketch names of a `.sc` design: the features of its `document.json`.
+/// Empty when the bytes are not a ZIP archive or have no `document.json`.
+fn design_sketch_names(design: &[u8]) -> std::collections::BTreeSet<String> {
+    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(design)) else {
+        return std::collections::BTreeSet::new();
+    };
+    let Ok(mut entry) = archive.by_name("document.json") else {
+        return std::collections::BTreeSet::new();
+    };
+    let mut bytes = Vec::new();
+    if std::io::Read::read_to_end(&mut entry, &mut bytes).is_err() {
+        return std::collections::BTreeSet::new();
+    }
+    pdm_solidcraft_rebuilt::sketch_names(&bytes)
+}
+
 /// `sheet.flat-pattern`: generate the flat-pattern DXF for a version's design
 /// via `solidcraft-cli run <script> --in <design>` (`sheet.export_dxf`) and
-/// store the result on the item's sheet-metal spec.
+/// store the result on the item's sheet-metal spec. The export run also writes
+/// SolidCraft's JSON report. The output row records its `rebuilt_differently`
+/// texts (all of them, and the ones about a body), so the Outputs tab and the
+/// nests can show them. An old CLI that does not take the report options runs
+/// as before.
 async fn generate_flat_pattern(
     pool: &PgPool,
     store: &Arc<BlobStore>,
@@ -1293,18 +1369,27 @@ async fn generate_flat_pattern(
         .await
         .map_err(|e| PdmError::Storage(e.to_string()))?;
 
-    let mut run = limited_command(cli, cfg.cpu_cores);
-    run.arg("run")
-        .arg(&script)
-        .arg("--in")
-        .arg(&design)
-        .kill_on_drop(true);
-    let cmd = match run_process(&mut run, None, cancel).await? {
+    let report = work.path().join("report.json");
+    let mut run = export_run(cli, cfg.cpu_cores, &script, &design, Some(report.as_path()));
+    let mut cmd = match run_process(&mut run, None, cancel).await? {
         ProcessRun::Output(cmd) => cmd,
         ProcessRun::TimedOut => {
             return Err(PdmError::Internal("solidcraft-cli run timed out".into()));
         }
     };
+    // An older CLI does not know the report options. Run it again without
+    // them: the DXF is made as before, with no report.
+    let mut with_report = true;
+    if !cmd.status.success() && refuses_report_options(&cmd.stderr) {
+        with_report = false;
+        let mut run = export_run(cli, cfg.cpu_cores, &script, &design, None);
+        cmd = match run_process(&mut run, None, cancel).await? {
+            ProcessRun::Output(cmd) => cmd,
+            ProcessRun::TimedOut => {
+                return Err(PdmError::Internal("solidcraft-cli run timed out".into()));
+            }
+        };
+    }
     if !cmd.status.success() {
         let stderr = String::from_utf8_lossy(&cmd.stderr);
         return Err(PdmError::Internal(format!(
@@ -1317,6 +1402,19 @@ async fn generate_flat_pattern(
             stderr.trim()
         )));
     }
+    // What SolidCraft rebuilt differently, from its JSON report. The DXF is
+    // made either way: the texts only warn a nest.
+    let sketches = design_sketch_names(&design_data);
+    let rebuilt = if with_report {
+        let report_read = match tokio::fs::read(&report).await {
+            Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                .map_err(|e| format!("the report is not JSON: {e}")),
+            Err(e) => Err(format!("the report is not readable: {e}")),
+        };
+        rebuilt_of_report(report_read, &sketches)
+    } else {
+        pdm_solidcraft_rebuilt::Rebuilt::sort(Vec::new(), &std::collections::BTreeSet::new())
+    };
     let dxf = tokio::fs::read(&out)
         .await
         .map_err(|e| PdmError::Storage(format!("flat pattern not written: {e}")))?;
@@ -1358,6 +1456,40 @@ async fn generate_flat_pattern(
     } else {
         "generated flat pattern".to_string()
     };
+    // The output row's inputs. The rebuilt keys come only when SolidCraft
+    // named a change, so the inputs of a plain design stay as they were.
+    let mut inputs = serde_json::json!({
+        "router_layers": router_layers,
+        "design_source": if design_native { "native" } else { "converted" },
+        "design_sha256": design_sha,
+    });
+    if let Some(map) = inputs.as_object_mut().filter(|_| !rebuilt.is_empty()) {
+        map.insert(
+            pdm_solidcraft_rebuilt::REBUILT_KEY.to_string(),
+            serde_json::json!(rebuilt.lines),
+        );
+        map.insert(
+            pdm_core::ItemOutput::INPUT_REBUILT_BODIES.to_string(),
+            serde_json::json!(rebuilt.bodies),
+        );
+    }
+    // With SolidCraft's texts, the output row is written before the artifact.
+    // A nest can use the artifact at once, and it must see the warning.
+    if !rebuilt.is_empty() {
+        pdm_db::create_item_output(
+            pool,
+            job.org_id,
+            source.item_id,
+            pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF,
+            &sha,
+            size_i64,
+            version_id,
+            "generated",
+            &generator,
+            &inputs,
+        )
+        .await?;
+    }
     pdm_db::create_flat_pattern_artifact(
         pool,
         job.org_id,
@@ -1392,24 +1524,38 @@ async fn generate_flat_pattern(
     // Record the output in the item's provenance registry (issue #86): the
     // exact version and the inputs the generator saw, so the Outputs tab can
     // show where it came from and mark it stale when they change. Best
-    // effort, like the artifact row above.
-    let _ = pdm_db::create_item_output(
-        pool,
-        job.org_id,
-        source.item_id,
-        pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF,
-        &sha,
-        size_i64,
-        version_id,
-        "generated",
-        &generator,
-        &serde_json::json!({
-            "router_layers": router_layers,
-            "design_source": if design_native { "native" } else { "converted" },
-            "design_sha256": design_sha,
-        }),
-    )
-    .await;
+    // effort, like the artifact row above. With SolidCraft's texts, the row
+    // was written first, above.
+    if rebuilt.is_empty() {
+        let _ = pdm_db::create_item_output(
+            pool,
+            job.org_id,
+            source.item_id,
+            pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF,
+            &sha,
+            size_i64,
+            version_id,
+            "generated",
+            &generator,
+            &inputs,
+        )
+        .await;
+    }
+    if rebuilt.changes_bodies() {
+        warn!(
+            item = %source.item_id,
+            version = %version_id,
+            said = %rebuilt.said(),
+            "SolidCraft rebuilt the design with another shape, so the flat pattern has the rebuilt shape"
+        );
+    } else if !rebuilt.is_empty() {
+        info!(
+            item = %source.item_id,
+            version = %version_id,
+            said = %rebuilt.said(),
+            "SolidCraft rebuilt sketches of the design differently"
+        );
+    }
     info!(item = %source.item_id, version = %version_id, "flat pattern generated");
     Ok(())
 }
@@ -4716,10 +4862,12 @@ printf 'restated-sc-bytes' > "$out"
             r##"#!/bin/sh
 cmd="$1"; shift
 script=""
+report=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --in|--out|--save) shift 2 ;;
-    --quiet|--results) shift ;;
+    --json-out) report="$2"; shift 2 ;;
+    --quiet|--results|--timings) shift ;;
     *) script="$1"; shift ;;
   esac
 done
@@ -4851,6 +4999,9 @@ ENDSEC
 0
 EOF
 DXF
+    if [ -n "$report" ]; then
+      printf '%s' '{"results":[],"timings":[],"total_ms":0}' > "$report"
+    fi
     exit 0
     ;;
 esac
@@ -4920,5 +5071,425 @@ exit 0
             "the generator names what ran: {}",
             art.generator
         );
+        // SolidCraft named no change in this design, so the inputs keep their three keys.
+        let inputs = flat_output_inputs(&pool, item.id).await;
+        assert!(
+            inputs.get(pdm_solidcraft_rebuilt::REBUILT_KEY).is_none(),
+            "a design SolidCraft did not rebuild has no rebuilt key: {inputs}"
+        );
+    }
+
+    /// A `.sc` design: a ZIP archive whose `document.json` holds `doc`.
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn zip_design(doc: &serde_json::Value) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            writer
+                .start_file("document.json", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(doc.to_string().as_bytes()).unwrap();
+            writer.finish().unwrap();
+        }
+        buf
+    }
+
+    #[test]
+    fn rebuilt_of_report_sorts_the_lines_and_fails_closed() {
+        let sketches: std::collections::BTreeSet<String> =
+            ["Loose".to_string()].into_iter().collect();
+        let body = "Panel came out differently when this version of SolidCraft rebuilt the design (its corner at (0.000, 0.000, 0.000) moved or is gone; volume 1.000 mm³ saved, 1.000 mm³ rebuilt): the rebuilt body is used";
+        let sketch = "Loose came out differently when this version of SolidCraft rebuilt the design (moved by up to 0.505 mm): it is shown as rebuilt";
+
+        let report = serde_json::json!({ "rebuilt_differently": [body, sketch] });
+        let got = rebuilt_of_report(Ok(report), &sketches);
+        assert_eq!(got.lines, vec![body.to_string(), sketch.to_string()]);
+        assert_eq!(got.bodies, vec![body.to_string()], "the body line is a body line");
+        assert_eq!(got.sketches, vec![sketch.to_string()], "the sketch line is a sketch line");
+
+        let none = rebuilt_of_report(Ok(serde_json::json!({ "results": [] })), &sketches);
+        assert!(none.is_empty(), "no key gives no lines");
+
+        let array = rebuilt_of_report(Ok(serde_json::json!(["rebuilt_differently"])), &sketches);
+        assert_eq!(array.lines.len(), 1, "an array report gives one line");
+        assert!(array.lines[0].contains("not a JSON object"), "{:?}", array.lines);
+        assert!(array.changes_bodies(), "the unread line counts as a body line");
+
+        let missing = rebuilt_of_report(Err("no file".to_string()), &sketches);
+        assert_eq!(missing.lines.len(), 1);
+        assert!(missing.lines[0].contains("(no file)"), "{:?}", missing.lines);
+        assert!(missing.changes_bodies());
+    }
+
+    #[test]
+    fn design_sketch_names_read_the_document_of_a_design() {
+        let doc = serde_json::json!({
+            "features": [
+                { "type": "sketch", "name": "Loose" },
+                { "type": "extrude", "name": "Extrude1" },
+            ]
+        });
+        let design = zip_design(&doc);
+        let expected: std::collections::BTreeSet<String> =
+            ["Loose".to_string()].into_iter().collect();
+        assert_eq!(design_sketch_names(&design), expected);
+        assert!(design_sketch_names(b"not a zip").is_empty(), "bytes that are not a ZIP");
+    }
+
+    /// The test pool with the schema, or `None` when PDM_TEST_DATABASE_URL is unset or unreachable.
+    async fn flat_test_pool() -> Option<PgPool> {
+        let url = std::env::var("PDM_TEST_DATABASE_URL").ok()?;
+        let pool = PgPoolOptions::new().max_connections(4).connect(&url).await.ok()?;
+        pdm_db::migrate(&pool).await.ok();
+        Some(pool)
+    }
+
+    /// The `inputs` of the flat-pattern output row of an item.
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    async fn flat_output_inputs(pool: &PgPool, item_id: Uuid) -> serde_json::Value {
+        let text: String = sqlx::query_scalar(
+            "SELECT inputs::text FROM item_outputs WHERE item_id = $1 AND kind = $2",
+        )
+        .bind(item_id)
+        .bind(pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// A restated panel with its converted design `design` (the `.sc` bytes): the org, the item and
+    /// the version ids. The version is a STEP file, so the job uses the converted design.
+    async fn flat_fixture(
+        pool: &PgPool,
+        store: &Arc<BlobStore>,
+        design: &[u8],
+    ) -> Option<(Uuid, Uuid, Uuid)> {
+        let stamp = Uuid::new_v4().to_string();
+        let org = pdm_db::create_org(pool, &format!("rebuilt-{stamp}")).await.ok()?;
+        let user = pdm_db::create_user(
+            pool,
+            org.id,
+            &format!("rebuilt-{stamp}@test.dev"),
+            "Rebuilt Test",
+            "editor",
+            None,
+        )
+        .await
+        .ok()?;
+        let project = pdm_db::create_project(pool, org.id, &format!("rebuilt-proj-{stamp}"), "")
+            .await
+            .ok()?;
+        let item = pdm_db::create_item(
+            pool,
+            org.id,
+            project.id,
+            None,
+            &format!("BE-RB-{stamp}"),
+            "",
+            "BE",
+            Some(user.id),
+        )
+        .await
+        .ok()?;
+        let file = pdm_db::ensure_file(pool, item.id, "panel.step", "application/step")
+            .await
+            .ok()?;
+        let step = format!("ISO-10303-21; restated panel {stamp}").into_bytes();
+        let (sha, size) = store.put_content_addressed(&step).await.ok()?;
+        let blob = pdm_db::upload_blob(pool, org.id, &sha, i64::try_from(size).ok()?, &sha)
+            .await
+            .ok()?;
+        let version = pdm_db::create_version(
+            pool,
+            file.id,
+            blob.id,
+            user.id,
+            "Onshape STEP onshape-doc-1/onshape-elem-1",
+            None,
+            "",
+            false,
+        )
+        .await
+        .ok()?;
+        let (design_sha, design_size) = store.put_content_addressed(design).await.ok()?;
+        pdm_db::upload_blob(
+            pool,
+            org.id,
+            &design_sha,
+            i64::try_from(design_size).ok()?,
+            &design_sha,
+        )
+        .await
+        .ok()?;
+        // The claiming job row exists (the FK on derived_solidcraft_job_id), then the
+        // converted design points at it.
+        let claim = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO jobs (id, org_id, kind, payload, status) \
+             VALUES ($1, $2, 'cad.solidcraft', $3, 'done') \
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(claim)
+        .bind(org.id)
+        .bind(serde_json::json!({ "version_id": version.id }))
+        .execute(pool)
+        .await
+        .ok()?;
+        sqlx::query(
+            "UPDATE file_versions SET derived_solidcraft_job_id = $2, \
+             derived_solidcraft_sha256 = $3, derived_solidcraft_size_bytes = $4 WHERE id = $1",
+        )
+        .bind(version.id)
+        .bind(claim)
+        .bind(&design_sha)
+        .bind(i64::try_from(design_size).ok()?)
+        .execute(pool)
+        .await
+        .ok()?;
+        Some((org.id, item.id, version.id))
+    }
+
+    /// Writes a stand-in CLI script to `fake`, makes it executable and returns its path.
+    #[cfg(unix)]
+    fn write_fake_cli(fake: &std::path::Path, script: &str) -> Option<String> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(fake, script).ok()?;
+        std::fs::set_permissions(fake, std::fs::Permissions::from_mode(0o755)).ok()?;
+        fake.to_str().map(str::to_string)
+    }
+
+    /// SolidCraft's export run writes its JSON report. The output row keeps its texts: all of
+    /// them in `rebuilt_differently`, and the body text alone in `rebuilt_bodies`. Needs a live DB
+    /// (PDM_TEST_DATABASE_URL); skipped otherwise.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    async fn flat_pattern_records_what_solidcraft_rebuilt() {
+        let Some(pool) = flat_test_pool().await else {
+            eprintln!("PDM_TEST_DATABASE_URL not set or unreachable; skipping the rebuilt-texts test");
+            return;
+        };
+        let Some(store) = local_store().await else {
+            return;
+        };
+        let body = "Panel came out differently when this version of SolidCraft rebuilt the design (its corner at (0.000, 0.000, 0.000) moved or is gone; volume 1.000 mm³ saved, 1.000 mm³ rebuilt): the rebuilt body is used";
+        let sketch = "Loose came out differently when this version of SolidCraft rebuilt the design (moved by up to 0.505 mm): it is shown as rebuilt";
+        let design = zip_design(&serde_json::json!({
+            "features": [ { "type": "sketch", "name": "Loose" } ]
+        }));
+        let Some((org_id, item_id, version_id)) = flat_fixture(&pool, &store, &design).await
+        else {
+            return;
+        };
+        let Ok(dir) = tempfile::tempdir() else {
+            return;
+        };
+        // The export run writes the DXF and a report with one body text and one sketch text.
+        let script = r##"#!/bin/sh
+cmd="$1"; shift
+script=""
+report=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --in|--out|--save) shift 2 ;;
+    --json-out) report="$2"; shift 2 ;;
+    --quiet|--results|--timings) shift ;;
+    *) script="$1"; shift ;;
+  esac
+done
+target=$(sed -n 's/.*"path":"\([^"]*\)".*/\1/p' "$script")
+[ -n "$target" ] || exit 2
+printf '0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nOUTLINE\n10\n0\n20\n0\n11\n150\n21\n0\n0\nENDSEC\n0\nEOF\n' > "$target"
+[ -n "$report" ] && printf '%s' '__REPORT__' > "$report"
+exit 0
+"##
+        .replace(
+            "__REPORT__",
+            &serde_json::json!({ "rebuilt_differently": [body, sketch] }).to_string(),
+        );
+        let Some(cli) = write_fake_cli(&dir.path().join("solidcraft-cli"), &script) else {
+            return;
+        };
+
+        let cfg = cfg_with_cli(Some(cli.as_str()));
+        let mut job = job_with(
+            "sheet.flat-pattern",
+            serde_json::json!({
+                "version_id": version_id,
+                "item_id": item_id,
+                "filename": "panel.step"
+            }),
+        );
+        job.org_id = org_id;
+        let (_keep, mut cancel) = cancel_idle();
+        let outcome = run_job_kind(&pool, &store, &cfg, &job, &mut cancel).await;
+        assert!(
+            matches!(&outcome, Ok(Outcome::Done)),
+            "the flat pattern should generate: {outcome:?}"
+        );
+
+        let inputs = flat_output_inputs(&pool, item_id).await;
+        assert_eq!(inputs["rebuilt_differently"], serde_json::json!([body, sketch]));
+        assert_eq!(inputs["rebuilt_bodies"], serde_json::json!([body]));
+
+        let spec = pdm_db::get_item_sheet_metal(&pool, org_id, item_id)
+            .await
+            .unwrap();
+        let Some(sha) = spec.and_then(|s| s.flat_pattern_sha) else {
+            panic!("the flat pattern should be attached to the item");
+        };
+        let Ok(dxf) = store.get_by_sha(&sha).await else {
+            panic!("the flat pattern blob should be stored");
+        };
+        assert!(String::from_utf8_lossy(&dxf).contains("OUTLINE"), "the new DXF is stored");
+    }
+
+    /// An older CLI refuses the report options. The job runs it again without them, makes the DXF
+    /// and records no rebuilt texts. Needs a live DB (PDM_TEST_DATABASE_URL); skipped otherwise.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    async fn flat_pattern_runs_an_old_cli_without_the_report() {
+        let Some(pool) = flat_test_pool().await else {
+            eprintln!("PDM_TEST_DATABASE_URL not set or unreachable; skipping the old-CLI test");
+            return;
+        };
+        let Some(store) = local_store().await else {
+            return;
+        };
+        let design = zip_design(&serde_json::json!({ "features": [] }));
+        let Some((org_id, item_id, version_id)) = flat_fixture(&pool, &store, &design).await
+        else {
+            return;
+        };
+        let Ok(dir) = tempfile::tempdir() else {
+            return;
+        };
+        // Any run with --timings is refused the way an old CLI refuses it. The other run
+        // writes the DXF.
+        let script = r##"#!/bin/sh
+cmd="$1"; shift
+script="$1"
+case " $* " in
+  *" --timings "*)
+    echo "error: run doesn't take --timings (it takes --in, --out)" >&2
+    exit 1
+    ;;
+esac
+target=$(sed -n 's/.*"path":"\([^"]*\)".*/\1/p' "$script")
+[ -n "$target" ] || exit 2
+printf '0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nOUTLINE\n10\n0\n20\n0\n11\n150\n21\n0\n0\nENDSEC\n0\nEOF\n' > "$target"
+exit 0
+"##;
+        let Some(cli) = write_fake_cli(&dir.path().join("solidcraft-cli"), script) else {
+            return;
+        };
+
+        let cfg = cfg_with_cli(Some(cli.as_str()));
+        let mut job = job_with(
+            "sheet.flat-pattern",
+            serde_json::json!({
+                "version_id": version_id,
+                "item_id": item_id,
+                "filename": "panel.step"
+            }),
+        );
+        job.org_id = org_id;
+        let (_keep, mut cancel) = cancel_idle();
+        let outcome = run_job_kind(&pool, &store, &cfg, &job, &mut cancel).await;
+        assert!(
+            matches!(&outcome, Ok(Outcome::Done)),
+            "an old CLI should still generate the flat pattern: {outcome:?}"
+        );
+
+        let spec = pdm_db::get_item_sheet_metal(&pool, org_id, item_id)
+            .await
+            .unwrap();
+        let Some(sha) = spec.and_then(|s| s.flat_pattern_sha) else {
+            panic!("the flat pattern should be attached to the item");
+        };
+        let Ok(dxf) = store.get_by_sha(&sha).await else {
+            panic!("the flat pattern blob should be stored");
+        };
+        assert!(String::from_utf8_lossy(&dxf).contains("OUTLINE"), "the DXF is stored");
+        let inputs = flat_output_inputs(&pool, item_id).await;
+        assert!(
+            inputs.get(pdm_solidcraft_rebuilt::REBUILT_KEY).is_none(),
+            "no report, no rebuilt key: {inputs}"
+        );
+    }
+
+    /// Live: the job with a real solidcraft-cli on a sheet metal design that an older SolidCraft
+    /// saved. Set PDM_LIVE_SOLIDCRAFT_CLI (the CLI), PDM_TEST_SC_REBUILT_SHEET_DESIGN (the design)
+    /// and PDM_LIVE_REBUILT_EXPECT: "rebuilt" when this CLI rebuilds a body of the design with
+    /// another shape, "same" when it does not. Needs PDM_TEST_DATABASE_URL. Skipped otherwise.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    async fn live_flat_pattern_of_a_design_that_solidcraft_rebuilt() {
+        let (Ok(cli), Ok(design), Ok(expect)) = (
+            std::env::var("PDM_LIVE_SOLIDCRAFT_CLI"),
+            std::env::var("PDM_TEST_SC_REBUILT_SHEET_DESIGN"),
+            std::env::var("PDM_LIVE_REBUILT_EXPECT"),
+        ) else {
+            eprintln!(
+                "PDM_LIVE_SOLIDCRAFT_CLI, PDM_TEST_SC_REBUILT_SHEET_DESIGN or PDM_LIVE_REBUILT_EXPECT \
+                 not set; skipping the live rebuilt flat pattern test"
+            );
+            return;
+        };
+        let Some(pool) = flat_test_pool().await else {
+            eprintln!("PDM_TEST_DATABASE_URL not set or unreachable; skipping the live test");
+            return;
+        };
+        let Some(store) = local_store().await else {
+            panic!("no local blob store");
+        };
+        let bytes = std::fs::read(&design).unwrap();
+        let Some((org_id, item_id, version_id)) = flat_fixture(&pool, &store, &bytes).await else {
+            panic!("the test item was not made");
+        };
+        let cfg = cfg_with_cli(Some(cli.as_str()));
+        let mut job = job_with(
+            "sheet.flat-pattern",
+            serde_json::json!({
+                "version_id": version_id,
+                "item_id": item_id,
+                "filename": "panel.step"
+            }),
+        );
+        job.org_id = org_id;
+        let (_keep, mut cancel) = cancel_idle();
+        let outcome = run_job_kind(&pool, &store, &cfg, &job, &mut cancel).await;
+        assert!(
+            matches!(&outcome, Ok(Outcome::Done)),
+            "the flat pattern should generate: {outcome:?}"
+        );
+        let spec = pdm_db::get_item_sheet_metal(&pool, org_id, item_id)
+            .await
+            .unwrap();
+        assert!(
+            spec.and_then(|s| s.flat_pattern_sha).is_some(),
+            "the DXF is made either way"
+        );
+        let inputs = flat_output_inputs(&pool, item_id).await;
+        eprintln!("live flat pattern inputs ({expect}): {inputs}");
+        let (all, bodies) = pdm_core::rebuilt_texts(&inputs);
+        match expect.as_str() {
+            "rebuilt" => {
+                assert!(!bodies.is_empty(), "a changed body is named: {inputs}");
+                assert!(
+                    bodies.len() < all.len(),
+                    "the sketch lines are kept apart from the body lines: {inputs}"
+                );
+            }
+            "same" => assert!(
+                inputs.get(pdm_solidcraft_rebuilt::REBUILT_KEY).is_none(),
+                "a CLI that does not rebuild the design adds no key: {inputs}"
+            ),
+            other => panic!("PDM_LIVE_REBUILT_EXPECT must be rebuilt or same, not {other}"),
+        }
     }
 }

@@ -2517,6 +2517,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "pdm-agent-core",
+ "pdm-solidcraft-rebuilt",
  "serde",
  "serde_json",
  "sqlx",
@@ -2689,6 +2690,7 @@ dependencies = [
  "pdm-core",
  "pdm-db",
  "pdm-nesting",
+ "pdm-solidcraft-rebuilt",
  "pdm-storage",
  "pdm-update",
  "serde_json",
