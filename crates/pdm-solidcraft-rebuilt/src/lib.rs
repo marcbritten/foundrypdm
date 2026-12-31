@@ -17,7 +17,13 @@ pub fn listed(report: &Value) -> Vec<String> {
     report
         .get(REBUILT_KEY)
         .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -31,7 +37,11 @@ pub fn warned(stderr: &str) -> Vec<String> {
     stderr
         .lines()
         .filter_map(|line| line.split_once(": warning: ").map(|(_, text)| text))
-        .filter(|text| text.contains(" came out differently when this version of SolidCraft rebuilt the design (") || text.ends_with(": its constraints are not solved in this version of SolidCraft"))
+        .filter(|text| {
+            text.contains(
+                " came out differently when this version of SolidCraft rebuilt the design (",
+            ) || text.ends_with(": its constraints are not solved in this version of SolidCraft")
+        })
         .map(str::to_string)
         .collect()
 }
@@ -83,7 +93,11 @@ impl Rebuilt {
                 bodies.push(line.clone());
             }
         }
-        Rebuilt { lines, bodies, sketches: sketch_lines }
+        Rebuilt {
+            lines,
+            bodies,
+            sketches: sketch_lines,
+        }
     }
 
     /// True when SolidCraft named no change.
@@ -104,8 +118,15 @@ impl Rebuilt {
     /// A note for the user: "SolidCraft rebuilt {design} with another shape than the one saved in it.{did} SolidCraft said: {said}. {what_to_do}".
     /// When `did` is empty, leave it and its space out. When `what_to_do` is empty, the note ends after "SolidCraft said: {said}.".
     pub fn note(&self, design: &str, did: &str, what_to_do: &str) -> String {
-        let did = if did.is_empty() { String::new() } else { format!(" {did}") };
-        let said = format!("SolidCraft rebuilt {design} with another shape than the one saved in it.{did} SolidCraft said: {}.", self.said());
+        let did = if did.is_empty() {
+            String::new()
+        } else {
+            format!(" {did}")
+        };
+        let said = format!(
+            "SolidCraft rebuilt {design} with another shape than the one saved in it.{did} SolidCraft said: {}.",
+            self.said()
+        );
         if what_to_do.is_empty() {
             said
         } else {
@@ -119,7 +140,9 @@ fn is_sketch_line(line: &str, name: &str) -> bool {
     let Some(rest) = line.strip_prefix(name) else {
         return false;
     };
-    if let Some(rest) = rest.strip_prefix(" came out differently when this version of SolidCraft rebuilt the design (") {
+    if let Some(rest) = rest
+        .strip_prefix(" came out differently when this version of SolidCraft rebuilt the design (")
+    {
         let Some(what) = rest.strip_suffix("): it is shown as rebuilt") else {
             return false;
         };
@@ -144,13 +167,19 @@ mod tests {
     #[test]
     fn listed_reads_the_texts_in_order() {
         let report = serde_json::json!({ "rebuilt_differently": ["first", "second"] });
-        assert_eq!(listed(&report), vec!["first".to_string(), "second".to_string()]);
+        assert_eq!(
+            listed(&report),
+            vec!["first".to_string(), "second".to_string()]
+        );
 
         let none = serde_json::json!({ "results": [], "total_ms": 4 });
         assert!(listed(&none).is_empty());
 
         let with_number = serde_json::json!({ "rebuilt_differently": ["first", 3, "second"] });
-        assert_eq!(listed(&with_number), vec!["first".to_string(), "second".to_string()]);
+        assert_eq!(
+            listed(&with_number),
+            vec!["first".to_string(), "second".to_string()]
+        );
 
         let array = serde_json::json!(["rebuilt_differently"]);
         assert!(listed(&array).is_empty());
@@ -161,17 +190,37 @@ mod tests {
         let moved = "Loose came out differently when this version of SolidCraft rebuilt the design (moved by up to 0.505 mm): it is shown as rebuilt";
         let constraints = "Right: its constraints are not solved in this version of SolidCraft";
 
-        assert_eq!(warned(&format!("/path/to/s.sc: warning: {moved}\n")), vec![moved.to_string()]);
-        assert_eq!(warned(&format!("/a/b.sc: warning: {constraints}\n")), vec![constraints.to_string()]);
-        assert!(warned("/a/b.sc: warning: a font is missing\n").is_empty(), "another kind of warning");
-        assert!(warned(&format!("{moved}\n")).is_empty(), "a line with no `: warning: `");
+        assert_eq!(
+            warned(&format!("/path/to/s.sc: warning: {moved}\n")),
+            vec![moved.to_string()]
+        );
+        assert_eq!(
+            warned(&format!("/a/b.sc: warning: {constraints}\n")),
+            vec![constraints.to_string()]
+        );
+        assert!(
+            warned("/a/b.sc: warning: a font is missing\n").is_empty(),
+            "another kind of warning"
+        );
+        assert!(
+            warned(&format!("{moved}\n")).is_empty(),
+            "a line with no `: warning: `"
+        );
         assert!(warned("").is_empty());
 
         let two = format!("/a/b.sc: warning: {moved}\n/a/b.sc: warning: {constraints}\n");
-        assert_eq!(warned(&two), vec![moved.to_string(), constraints.to_string()], "two lines keep their order");
+        assert_eq!(
+            warned(&two),
+            vec![moved.to_string(), constraints.to_string()],
+            "two lines keep their order"
+        );
 
         let colon_path = format!("C:/x: y/b.sc: warning: {moved}");
-        assert_eq!(warned(&colon_path), vec![moved.to_string()], "the split is at the first `: warning: `");
+        assert_eq!(
+            warned(&colon_path),
+            vec![moved.to_string()],
+            "the split is at the first `: warning: `"
+        );
     }
 
     #[test]
@@ -186,8 +235,14 @@ mod tests {
         });
         let expected = set(&["Loose", "Pin Sketch"]);
         assert_eq!(sketch_names(doc.to_string().as_bytes()), expected);
-        assert!(sketch_names(b"\x00\x01 not a design").is_empty(), "bad bytes give an empty set");
-        assert!(sketch_names(br#"{ "features": "none" }"#).is_empty(), "no feature list");
+        assert!(
+            sketch_names(b"\x00\x01 not a design").is_empty(),
+            "bad bytes give an empty set"
+        );
+        assert!(
+            sketch_names(br#"{ "features": "none" }"#).is_empty(),
+            "no feature list"
+        );
     }
 
     #[test]
@@ -255,15 +310,28 @@ mod tests {
 
     #[test]
     fn note_says_the_design_the_lines_and_what_to_do() {
-        let r = Rebuilt::sort(vec!["A changed".into(), "B changed".into()], &BTreeSet::new());
-        let with_did = r.note("Bracket.sc", "So the agent did not write its design id into it.", "Do the next thing.");
+        let r = Rebuilt::sort(
+            vec!["A changed".into(), "B changed".into()],
+            &BTreeSet::new(),
+        );
+        let with_did = r.note(
+            "Bracket.sc",
+            "So the agent did not write its design id into it.",
+            "Do the next thing.",
+        );
         assert_eq!(
             with_did,
             "SolidCraft rebuilt Bracket.sc with another shape than the one saved in it. So the agent did not write its design id into it. SolidCraft said: A changed | B changed. Do the next thing."
         );
         let without = r.note("Bracket.sc", "", "Do the next thing.");
-        assert_eq!(without, "SolidCraft rebuilt Bracket.sc with another shape than the one saved in it. SolidCraft said: A changed | B changed. Do the next thing.");
+        assert_eq!(
+            without,
+            "SolidCraft rebuilt Bracket.sc with another shape than the one saved in it. SolidCraft said: A changed | B changed. Do the next thing."
+        );
         let no_action = r.note("Bracket.sc", "", "");
-        assert_eq!(no_action, "SolidCraft rebuilt Bracket.sc with another shape than the one saved in it. SolidCraft said: A changed | B changed.");
+        assert_eq!(
+            no_action,
+            "SolidCraft rebuilt Bracket.sc with another shape than the one saved in it. SolidCraft said: A changed | B changed."
+        );
     }
 }
