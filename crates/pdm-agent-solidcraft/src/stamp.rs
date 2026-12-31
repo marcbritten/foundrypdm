@@ -11,8 +11,9 @@
 //!   inflated (at most [`MAX_DOCUMENT`] bytes) and parsed. No SolidCraft needed.
 //! - **Writing** runs `solidcraft-cli run` with `document.metadata.set` [run: 0.48.1, 2026-11-24]:
 //!   - first a check run, with an empty script and no save, which reads what SolidCraft rebuilt
-//!     differently ([`crate::rebuilt`]). A save keeps the rebuilt bodies (measured with 0.77.0), so a
-//!     design that SolidCraft rebuilt is not written. This costs one more load of the design.
+//!     differently ([`crate::rebuilt`]). The check also reads SolidCraft's stderr lines when the report
+//!     has no list (a design with no saved model). A save keeps the rebuilt bodies (measured with
+//!     0.77.0), so a design that SolidCraft rebuilt is not written. This costs one more load of the design.
 //!   - then the write, `--save` in place, with its report. If the report lists a change, the design
 //!     goes back from the CLI's `.bak`.
 //!   - only `metadata` changes in `document.json`; features that fail stay as they were
@@ -177,8 +178,18 @@ pub fn read_stamp(bytes: &[u8], key: &str) -> StampRead {
     }
 }
 
+/// The last three lines of `text`, joined with " | ".
+fn tail3(text: &str) -> String {
+    text.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ")
+}
+
 /// Run `cmd` for at most `limit`, its output kept apart; `(exit code, end of stderr, timed out)`.
-pub(crate) fn run_limited(mut cmd: Command, limit: Duration) -> std::io::Result<(Option<i32>, String, bool)> {
+pub(crate) fn run_limited(cmd: Command, limit: Duration) -> std::io::Result<(Option<i32>, String, bool)> {
+    run_limited_text(cmd, limit).map(|(code, text, timed_out)| (code, tail3(&text), timed_out))
+}
+
+/// Run `cmd` for at most `limit`, its output kept apart; `(exit code, whole stderr, timed out)`.
+pub(crate) fn run_limited_text(mut cmd: Command, limit: Duration) -> std::io::Result<(Option<i32>, String, bool)> {
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -209,8 +220,7 @@ pub(crate) fn run_limited(mut cmd: Command, limit: Duration) -> std::io::Result<
         std::thread::sleep(Duration::from_millis(50));
     };
     let text = reader.join().unwrap_or_default();
-    let tail: String = text.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
-    Ok((code, tail, timed_out))
+    Ok((code, text, timed_out))
 }
 
 impl DesignStamp for SolidCraftStamp {
@@ -256,8 +266,9 @@ fn stopped(file: &Path, list: Vec<String>, what: &str) -> String {
 /// `file` in place, as the module documentation says: a check run first, the `.bak` rule, the time
 /// limit, and the error texts. `what` names what is written, for the note.
 ///
-/// The check run saves nothing. Its report names what SolidCraft rebuilt differently. If it names
-/// anything, nothing is written. The write's own report is checked too, and a design that it
+/// The check run saves nothing. Its report names what SolidCraft rebuilt differently, and when the
+/// report has no list, its stderr lines do (a design with no saved model). If it names anything,
+/// nothing is written. The write's own report is checked too, and a design that it
 /// changed goes back from the CLI's `.bak`.
 pub(crate) fn run_metadata_set(cli: &Path, file: &Path, params: Value, what: &str) -> Result<(), String> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -280,8 +291,14 @@ fn set_in(work: &Path, cli: &Path, file: &Path, params: Value, what: &str, nanos
 
     let mut check_cmd = Command::new(cli);
     check_cmd.arg("run").arg(&empty).arg("--in").arg(file).arg("--results").arg("--timings").arg("--json-out").arg(&check).arg("--quiet").arg("--allow-errors");
-    cli_outcome(cli, run_limited(check_cmd, WRITE_LIMIT))?;
-    let list = listed_in(cli, &check)?;
+    let checked = run_limited_text(check_cmd, WRITE_LIMIT);
+    let stderr_text = checked.as_ref().map(|(_, text, _)| text.clone()).unwrap_or_default();
+    cli_outcome(cli, checked.map(|(code, text, timed_out)| (code, tail3(&text), timed_out)))?;
+    let mut list = listed_in(cli, &check)?;
+    if list.is_empty() {
+        // A design with no saved model has no list in the report. Its warnings are on stderr only.
+        list = rebuilt::warned(&stderr_text);
+    }
     if !list.is_empty() {
         return Err(stopped(file, list, what));
     }
@@ -522,6 +539,38 @@ pub(crate) mod tests {
         assert!(err.contains("SolidCraft said:"), "{err}");
         assert_eq!(std::fs::read(&file).unwrap(), before, "the design is as it was");
         assert_eq!(std::fs::read(dir.path().join("rebuilt.sc.bak")).unwrap(), b"the user's own backup");
+        let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(names.len(), 2, "no leftovers: {names:?}");
+    }
+
+    /// A design with a sketch and no body (`PDM_TEST_SC_REBUILT_SKETCH_DESIGN`) that the installed
+    /// SolidCraft rebuilds differently. Its report has no list, so the warning on stderr alone must
+    /// stop the stamp write. The design stays as it was, and the user's `.bak` is kept. Only with
+    /// `PDM_LIVE_SOLIDCRAFT=1`.
+    #[test]
+    fn live_a_sketch_that_solidcraft_moved_in_a_design_with_no_body_is_left_as_it_was() {
+        if std::env::var("PDM_LIVE_SOLIDCRAFT").as_deref() != Ok("1") {
+            eprintln!("skipped: set PDM_LIVE_SOLIDCRAFT=1 to run the installed solidcraft-cli");
+            return;
+        }
+        let Some(sample) = std::env::var_os("PDM_TEST_SC_REBUILT_SKETCH_DESIGN").map(PathBuf::from).filter(|p| p.is_file()) else {
+            eprintln!("skipped: set PDM_TEST_SC_REBUILT_SKETCH_DESIGN to a design with a sketch and no body that the installed solidcraft-cli rebuilds differently");
+            return;
+        };
+        let cli = std::env::var_os("PDM_SOLIDCRAFT_CLI").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("solidcraft-cli"));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sketch.sc");
+        std::fs::copy(&sample, &file).unwrap();
+        std::fs::write(dir.path().join("sketch.sc.bak"), b"the user's own backup").unwrap();
+        let before = std::fs::read(&file).unwrap();
+
+        let stamp = SolidCraftStamp::new(cli, vec!["sc".into()]);
+        let err = stamp.write(&file, KEY, "0123456789abcdef0123456789abcdef").unwrap_err();
+        assert!(err.contains("rebuilt"), "{err}");
+        assert!(err.contains("did not write its design id"), "{err}");
+        assert!(err.contains("SolidCraft said:"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "the design is as it was");
+        assert_eq!(std::fs::read(dir.path().join("sketch.sc.bak")).unwrap(), b"the user's own backup");
         let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         assert_eq!(names.len(), 2, "no leftovers: {names:?}");
     }

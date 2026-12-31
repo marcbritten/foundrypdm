@@ -33,6 +33,21 @@ pub fn listed(report: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The texts of SolidCraft's warnings about a rebuilt sketch or body, from the stderr text of a
+/// `solidcraft-cli` run. A line counts when its text after `: warning: ` holds
+/// ` came out differently when this version of SolidCraft rebuilt the design (` or ends with
+/// `: its constraints are not solved in this version of SolidCraft`. The texts only, in order.
+/// SolidCraft puts these lines on stderr alone when the design has no saved model, so the JSON
+/// report has no list. Lines without `: warning: ` are left out.
+pub fn warned(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter_map(|line| line.split_once(": warning: ").map(|(_, text)| text))
+        .filter(|text| text.contains(" came out differently when this version of SolidCraft rebuilt the design (") || text.ends_with(": its constraints are not solved in this version of SolidCraft"))
+        .map(str::to_string)
+        .collect()
+}
+
 /// The names of the sketch features of the design `bytes`: each entry of `features` in its `document.json`
 /// whose `type` is "sketch" and whose `name` is a text. Empty when the design does not read.
 /// Use `crate::stamp::document_json` to get `document.json` (ZIP or plain JSON).
@@ -150,6 +165,24 @@ mod tests {
 
         let array = serde_json::json!(["rebuilt_differently"]);
         assert!(listed(&array).is_empty());
+    }
+
+    #[test]
+    fn warned_reads_the_rebuilt_lines_of_stderr_in_order() {
+        let moved = "Loose came out differently when this version of SolidCraft rebuilt the design (moved by up to 0.505 mm): it is shown as rebuilt";
+        let constraints = "Right: its constraints are not solved in this version of SolidCraft";
+
+        assert_eq!(warned(&format!("/path/to/s.sc: warning: {moved}\n")), vec![moved.to_string()]);
+        assert_eq!(warned(&format!("/a/b.sc: warning: {constraints}\n")), vec![constraints.to_string()]);
+        assert!(warned("/a/b.sc: warning: a font is missing\n").is_empty(), "another kind of warning");
+        assert!(warned(&format!("{moved}\n")).is_empty(), "a line with no `: warning: `");
+        assert!(warned("").is_empty());
+
+        let two = format!("/a/b.sc: warning: {moved}\n/a/b.sc: warning: {constraints}\n");
+        assert_eq!(warned(&two), vec![moved.to_string(), constraints.to_string()], "two lines keep their order");
+
+        let colon_path = format!("C:/x: y/b.sc: warning: {moved}");
+        assert_eq!(warned(&colon_path), vec![moved.to_string()], "the split is at the first `: warning: `");
     }
 
     #[test]
