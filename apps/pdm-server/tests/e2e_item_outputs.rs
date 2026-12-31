@@ -573,9 +573,10 @@ async fn e2e_item_outputs_rebuilt_design_warns_on_outputs_and_nests() {
 
     // Two items. The first design holds the text that the fake CLI answers with a rebuilt body.
     let mut items: Vec<String> = Vec::new();
-    for (description, bytes) in [
-        ("Rebuilt plate", &b"design v1 REBUILT-TEST plate"[..]),
-        ("Plain plate", &b"design plain plate"[..]),
+    // Each item has its own file name, because a project keeps one item for each file path.
+    for (description, bytes, filename) in [
+        ("Rebuilt plate", &b"design v1 REBUILT-TEST plate"[..], "rebuilt-plate.sc"),
+        ("Plain plate", &b"design plain plate"[..], "plain-plate.sc"),
     ] {
         let (s, v) = send(
             &c,
@@ -587,7 +588,7 @@ async fn e2e_item_outputs_rebuilt_design_warns_on_outputs_and_nests() {
         .await;
         assert!(s.is_success(), "create item: {s} {v}");
         let item = v["item"]["id"].as_str().expect("item").to_string();
-        checkin(&c, &ed, &item, bytes, "plate.sc").await;
+        checkin(&c, &ed, &item, bytes, filename).await;
         items.push(item);
     }
     let first = items[0].clone();
@@ -708,7 +709,7 @@ async fn e2e_item_outputs_rebuilt_design_warns_on_outputs_and_nests() {
     assert_eq!(listed[0]["item_id"], json!(first), "{row}");
 
     // The repair: a new version with the same DXF bytes, so SolidCraft flattens it the same way.
-    checkin(&c, &ed, &first, b"design v1 REPAIRED-ABC plate", "plate.sc").await;
+    checkin(&c, &ed, &first, b"design v1 REPAIRED-ABC plate", "rebuilt-plate.sc").await;
     let (s, v) = send(
         &c,
         Method::POST,
