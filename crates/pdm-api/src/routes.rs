@@ -1259,6 +1259,7 @@ pub struct OnshapeSettingsReq {
     pub secret: Option<String>,
     pub default_project_id: Option<Uuid>,
     pub folder_sync_enabled: Option<bool>,
+    pub folder_sync_router: Option<bool>,
 }
 
 /// GET /settings/onshape — org Onshape API keys (secret never returned).
@@ -1311,6 +1312,9 @@ pub async fn put_onshape_settings(
         folder_sync_enabled: body
             .folder_sync_enabled
             .unwrap_or(current.folder_sync_enabled),
+        folder_sync_router: body
+            .folder_sync_router
+            .unwrap_or(current.folder_sync_router),
     };
     pdm_db::set_onshape_settings(
         &state.pool,
@@ -1321,6 +1325,7 @@ pub async fn put_onshape_settings(
             "secret": saved.secret,
             "default_project_id": saved.default_project_id,
             "folder_sync_enabled": saved.folder_sync_enabled,
+            "folder_sync_router": saved.folder_sync_router,
         }),
     )
     .await?;
@@ -1420,7 +1425,7 @@ pub struct OnshapeImportReq {
 /// `https://cad.onshape.com/documents/<doc>/w/<ws>/e/<element>` or the
 /// immutable `.../v/<version>/e/<element>` variant. Returns
 /// `(document_id, element_id)`.
-fn parse_onshape_part_studio_url(url: &str) -> Result<(String, String), PdmError> {
+fn parse_onshape_part_studio_url(url: &str) -> Result<(String, String, String, String), PdmError> {
     fn is_onshape_id(s: &str) -> bool {
         s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit())
     }
@@ -1428,7 +1433,7 @@ fn parse_onshape_part_studio_url(url: &str) -> Result<(String, String), PdmError
         .trim()
         .strip_prefix("https://")
         .ok_or_else(|| PdmError::BadRequest("Onshape URL must start with https://".into()))?;
-    let seg: Vec<&str> = rest.split('/').collect();
+    let seg: Vec<&str> = rest.split("/").collect();
     let host_ok = seg
         .first()
         .is_some_and(|h| matches!(*h, "cad.onshape.com" | "onshape.com"));
@@ -1436,19 +1441,17 @@ fn parse_onshape_part_studio_url(url: &str) -> Result<(String, String), PdmError
         [_, "documents", doc, "w", ws, "e", el, ..]
             if host_ok && is_onshape_id(doc) && is_onshape_id(ws) && is_onshape_id(el) =>
         {
-            Some((doc.to_string(), el.to_string()))
+            Some((doc.to_string(), "w".to_string(), ws.to_string(), el.to_string()))
         }
         [_, "documents", doc, "v", ver, "e", el, ..]
             if host_ok && is_onshape_id(doc) && is_onshape_id(ver) && is_onshape_id(el) =>
         {
-            Some((doc.to_string(), el.to_string()))
+            Some((doc.to_string(), "v".to_string(), ver.to_string(), el.to_string()))
         }
         _ => None,
     };
     valid.ok_or_else(|| {
-        PdmError::BadRequest(
-            "use a Part Studio link like https://cad.onshape.com/documents/<id>/w/<workspace>/e/<element>".into(),
-        )
+        PdmError::BadRequest("use a Part Studio link like https://cad.onshape.com/documents/<id>/w/<workspace>/e/<element>".into())
     })
 }
 
@@ -1478,7 +1481,7 @@ pub async fn onshape_import_request(
                 .into(),
         )));
     }
-    let (doc, element) = parse_onshape_part_studio_url(&body.url).map_err(AppError)?;
+    let (doc, ws_seg, ws, element) = parse_onshape_part_studio_url(&body.url).map_err(AppError)?;
     let settings = crate::onshape::OnshapeSettings::from_json(
         &pdm_db::get_onshape_settings(&state.pool, org).await?,
     );
@@ -1507,6 +1510,77 @@ pub async fn onshape_import_request(
     pdm_db::get_project(&state.pool, project_id, org)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound(format!("project {project_id}"))))?;
+    // A Part Studio with several parts imports each part as its own item
+    // through the per-part STEP route, not as one bundle item.
+    if ws_seg == "w"
+        && let Ok(picker) = crate::onshape::picker(&state, org, &doc, &ws).await
+        && let Some(parts) = picker
+            .get("elements")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|els| {
+                els.iter()
+                    .find(|el| el.get("id").and_then(serde_json::Value::as_str) == Some(element.as_str()))
+                    .and_then(|el| el.get("parts"))
+                    .and_then(serde_json::Value::as_array)
+            })
+        && parts.len() > 1
+    {
+        let mut imported = Vec::new();
+        let mut errors = Vec::new();
+        for part in parts {
+            let (Some(part_id), Some(part_name)) = (
+                part.get("id").and_then(serde_json::Value::as_str),
+                part.get("name").and_then(serde_json::Value::as_str),
+            ) else {
+                continue;
+            };
+            let existing = pdm_db::find_item_by_onshape(
+                &state.pool,
+                org,
+                &doc,
+                &element,
+                Some(part_id),
+            )
+            .await
+            .ok()
+            .flatten();
+            if existing.as_ref().is_some_and(|e| e.project_id != project_id) {
+                errors.push(format!(
+                    "{part_name}: already in another project"
+                ));
+                continue;
+            }
+            let req = crate::onshape::SendReq {
+                document_id: doc.clone(),
+                workspace_id: ws.clone(),
+                element_id: element.clone(),
+                element_type: "partstudio".into(),
+                project_id: Some(project_id),
+                item_id: existing.map(|i| i.id),
+                part_number: None,
+                description: Some(part_name.to_string()),
+                format: "STEP".into(),
+                part_id: Some(part_id.to_string()),
+                part_name: None,
+                source_element_id: None,
+                source_document_id: None,
+                source_workspace_id: None,
+                source_workspace_type: None,
+                source_configuration: None,
+                router: false,
+            };
+            match crate::onshape::send_to_pdm(&state, org, user.id, &settings, req).await {
+                Ok(_) => imported.push(part_name.to_string()),
+                Err(e) => errors.push(format!("{part_name}: {e}")),
+            }
+        }
+        return Ok(serde_json::json!({
+            "split": true,
+            "imported": imported,
+            "errors": errors,
+        })
+        .into());
+    }
     let name = body
         .name
         .as_deref()
@@ -1834,12 +1908,29 @@ pub async fn save_nest_defaults(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_admin(&authed)?;
     let org = require_org(&authed);
-    // The portal form has no mounting-hole fields: a save without them keeps the saved ones
-    // rather than wiping the shop's values.
+    // Mounting holes: omitted keeps the saved values; an explicit null clears
+    // them; a table must be complete and valid to be saved.
     if body.mount_holes.is_none() {
         body.mount_holes = pdm_db::get_org_nest_defaults(&state.pool, org)
             .await?
             .and_then(|d| d.mount_holes);
+    } else if body.mount_holes == Some(None) {
+        body.mount_holes = None;
+    } else if let Some(v) = body.mount_holes.as_ref().and_then(|inner| inner.as_ref()) {
+        match serde_json::from_value::<pdm_nesting::mount::MountHoleSettings>(v.clone()) {
+            Ok(s) if s.validate().is_empty() => {}
+            Ok(s) => {
+                return Err(AppError(PdmError::Validation(format!(
+                    "mountHoles: {}",
+                    s.validate().join("; ")
+                ))));
+            }
+            Err(e) => {
+                return Err(AppError(PdmError::Validation(format!(
+                    "mountHoles must be a complete mounting-hole settings table: {e}"
+                ))));
+            }
+        }
     }
     pdm_db::set_org_nest_defaults(&state.pool, org, &body).await?;
     Ok(serde_json::json!({ "defaults": body }).into())
@@ -5202,6 +5293,113 @@ pub async fn claim_agent_job_handler(
             .await;
     }
     Ok(Json(serde_json::json!({"job": job})))
+}
+
+/// POST /runners/report: a CAM runner reports its pool and its sheet
+/// template's tools (name and diameter). Refreshes its last-seen time.
+pub async fn report_cam_runner(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let _user = require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    let pool = body
+        .get("pool")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    check_agent_pool(pool)?;
+    let runner_id = body
+        .get("runner_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if runner_id.is_empty() || runner_id.len() > 128 {
+        return Err(AppError(PdmError::Validation(
+            "runner_id must be a non-empty identifier".into(),
+        )));
+    }
+    let tools = body.get("tools");
+    if let Some(tools) = tools {
+        if !matches!(tools, serde_json::Value::Null) {
+            let bad = tools
+                .as_array()
+                .is_none_or(|ts| {
+                    ts.iter().any(|t| {
+                        t.get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .is_none_or(|n| n.is_empty())
+                            || t
+                                .get("diameter")
+                                .and_then(serde_json::Value::as_f64)
+                                .is_none_or(|d| !d.is_finite() || d <= 0.0)
+                    })
+                });
+            if bad {
+                return Err(AppError(PdmError::Validation(
+                    "tools must be a list of {name, diameter} with a diameter above 0".into(),
+                )));
+            }
+        }
+    }
+    pdm_db::upsert_cam_runner_report(
+        &state.pool,
+        org,
+        pool,
+        runner_id,
+        tools.and_then(|t| {
+            if t.is_null() {
+                None
+            } else {
+                Some(t)
+            }
+        }),
+    )
+    .await?;
+    Ok(serde_json::json!({ "ok": true }).into())
+}
+
+/// GET /runners: the CAM pools reported for this org, aggregated: the tools
+/// any reporting runner named, and whether a runner reported recently.
+pub async fn list_cam_runners(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let _user = require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    let reports = pdm_db::list_cam_runner_reports(&state.pool, org).await?;
+    let now = chrono::Utc::now();
+    let mut by_pool: std::collections::BTreeMap<String, serde_json::Value> =
+        std::collections::BTreeMap::new();
+    for r in reports {
+        let entry = by_pool.entry(r.pool.clone()).or_insert_with(|| {
+            serde_json::json!({
+                "pool": r.pool,
+                "tools": [],
+                "online": false,
+                "last_seen": null,
+            })
+        });
+        if now.signed_duration_since(r.last_seen).num_seconds() < 600 {
+            entry["online"] = serde_json::json!(true);
+            entry["last_seen"] = serde_json::json!(r.last_seen.to_rfc3339());
+        }
+        if let Some(tools) = r.tools.as_ref().and_then(serde_json::Value::as_array) {
+            for t in tools {
+                if t.get("name").and_then(serde_json::Value::as_str).is_some()
+                    && t.get("diameter").and_then(serde_json::Value::as_f64).is_some()
+                {
+                    let tools_arr = entry["tools"].as_array_mut().unwrap();
+                    if !tools_arr
+                        .iter()
+                        .any(|x| x.get("name").and_then(serde_json::Value::as_str) == t.get("name").and_then(serde_json::Value::as_str))
+                    {
+                        tools_arr.push(t.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(serde_json::json!({ "runners": by_pool.into_values().collect::<Vec<_>>() }).into())
 }
 
 /// POST /jobs/{id}/progress: an agent reports how far its job is and renews the lease. The answer
@@ -10315,7 +10513,8 @@ async fn owned_item(
         .ok_or_else(|| AppError(PdmError::NotFound(format!("item {item_id}"))))
 }
 
-/// GET /items/{item_id}/sheet-metal — the item's sheet-metal spec, if any.
+/// GET /items/{item_id}/sheet-metal — the item's sheet-metal spec, if any,
+/// plus its router-part state when it is one.
 pub async fn item_sheet_metal(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -10324,7 +10523,67 @@ pub async fn item_sheet_metal(
     let org = require_org(&authed);
     owned_item(&state, org, item_id).await?;
     let spec = pdm_db::get_item_sheet_metal(&state.pool, org, item_id).await?;
-    Ok(serde_json::json!({ "sheet_metal_spec": spec, "item_id": item_id }).into())
+    let router_part = pdm_db::is_onshape_router_part(&state.pool, org, item_id).await?;
+    let onshape_origin = pdm_db::list_properties(&state.pool, item_id)
+        .await
+        .map(|props| {
+            props
+                .iter()
+                .any(|p| {
+                    p.prop_key == "onshape.document_id"
+                        && p.value.as_str().is_some_and(|v| !v.trim().is_empty())
+                })
+        })
+        .unwrap_or(false);
+    let mut out = serde_json::json!({
+        "sheet_metal_spec": spec,
+        "item_id": item_id,
+        "router_part": router_part,
+        "onshape_origin": onshape_origin,
+        "router_status": null,
+        "router_error": null,
+    });
+    if router_part {
+        // Ready when the item carries a flat pattern; generating while a
+        // conversion or flat-pattern job for the head runs; failed with the
+        // job's reason when the last such job died.
+        let file = pdm_db::get_file(&state.pool, item_id).await?;
+        let head = match file {
+            Some(f) => pdm_db::get_head_version(&state.pool, f.id).await?,
+            None => None,
+        };
+        if spec.as_ref().is_some_and(|s| s.flat_pattern_sha.is_some()) {
+            out["router_status"] = serde_json::json!("ready");
+        } else if let Some(head) = head {
+            if pdm_db::active_job_for_version(&state.pool, org, "sheet.flat-pattern", head.id)
+                .await?
+                .is_some()
+                || pdm_db::active_job_for_version(&state.pool, org, "cad.solidcraft", head.id)
+                    .await?
+                    .is_some()
+            {
+                out["router_status"] = serde_json::json!("generating");
+            } else if let Some(err) = sqlx::query_scalar::<_, String>(
+                "SELECT last_error FROM jobs WHERE org_id = $1 \
+                 AND payload->>'version_id' = $2 \
+                 AND kind IN ('sheet.flat-pattern', 'cad.solidcraft') \
+                 AND status IN ('failed', 'dead') \
+                 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(org)
+            .bind(head.id.to_string())
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(PdmError::Db)?
+            {
+                out["router_status"] = serde_json::json!("failed");
+                out["router_error"] = serde_json::json!(err);
+            } else {
+                out["router_status"] = serde_json::json!("none");
+            }
+        }
+    }
+    Ok(out.into())
 }
 
 /// POST /items/{item_id}/sheet-metal — create or update the spec.
@@ -10482,6 +10741,78 @@ pub async fn generate_item_flat_pattern(
     )
     .await?;
     Ok(serde_json::json!({ "job": job, "item_id": item_id }).into())
+}
+
+/// POST /items/{item_id}/router-part — make (or unmake) an existing
+/// Onshape-sourced item a router part. Making it queues the head version's
+/// conversion or flat pattern, as a router send would.
+pub async fn set_item_router_part(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    let make = body.get("make").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    if make {
+        // Only Onshape-sourced items can be made router parts.
+        let origin = pdm_db::list_properties(&state.pool, item_id)
+            .await
+            .map(|props| {
+                props.iter().any(|p| {
+                    p.prop_key == "onshape.document_id"
+                        && p.value.as_str().is_some_and(|v| !v.trim().is_empty())
+                })
+            })
+            .unwrap_or(false);
+        if !origin {
+            return Err(AppError(PdmError::BadRequest(
+                "only items imported from Onshape can be made router parts".into(),
+            )));
+        }
+        if std::env::var("PDM_SOLVECRAFT_CLI").is_ok_and(|p| !p.trim().is_empty())
+            && pdm_db::host_tool_setting(&state.pool, pdm_db::ToolKey::CadCli)
+                .await?
+                .enabled
+        {
+            // fall through
+        } else {
+            return Err(AppError(PdmError::BadRequest(
+                "Making a router part requires the SolidCraft CLI to be configured and enabled in Settings › System".into(),
+            )));
+        }
+        let job_id = pdm_db::set_onshape_router_part(&state.pool, org, item_id).await?;
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(user.id),
+            "",
+            "item.router_part",
+            "item",
+            Some(item_id),
+            None,
+        )
+        .await?;
+        return Ok(serde_json::json!({
+            "router_part": true,
+            "job": job_id.map(|id| serde_json::json!({"id": id})),
+        })
+        .into());
+    }
+    pdm_db::clear_onshape_router_part(&state.pool, org, item_id).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "item.router_part_unmark",
+        "item",
+        Some(item_id),
+        None,
+    )
+    .await?;
+    Ok(serde_json::json!({ "router_part": false }).into())
 }
 
 // ── Export units for flat-pattern DXF (Settings › Units) ─────────────────
@@ -13721,6 +14052,20 @@ pub async fn validate_laser_nest(
         .windows(2)
         .all(|w| w[0].as_deref() == w[1].as_deref());
     let thickness_ok = thickness.windows(2).all(|w| w[0] == w[1]);
+    if body.thickness_mm.is_none()
+        && parts.iter().any(|p| p.thickness_mm.is_none())
+        && !parts.is_empty()
+    {
+        for p in &parts {
+            if pdm_db::is_onshape_router_part(&state.pool, org, p.item_id).await? {
+                problems.push(serde_json::json!({
+                    "item_id": p.item_id,
+                    "problem": "a router nest needs a sheet thickness: enter the thickness, or set it on the part's sheet-metal spec",
+                }));
+                break;
+            }
+        }
+    }
     Ok(serde_json::json!({
         "ok": problems.is_empty() && material_ok && thickness_ok,
         "problems": problems,
@@ -13833,6 +14178,15 @@ pub async fn create_laser_nest(
     let thickness = body
         .thickness_mm
         .or_else(|| resolved.first().and_then(|p| p.thickness_mm));
+    if thickness.is_none() {
+        for p in &resolved {
+            if pdm_db::is_onshape_router_part(&state.pool, org, p.item_id).await? {
+                return Err(AppError(PdmError::Validation(
+                    "a router nest needs a sheet thickness: enter the thickness, or set it on the part's sheet-metal spec".into(),
+                )));
+            }
+        }
+    }
 
     let params = pdm_db::LaserNestParams {
         name: body.name,
@@ -14627,6 +14981,8 @@ pub fn api_router() -> Router<AppState> {
         .route("/jobs/{id}", get(get_job_handler))
         .route("/jobs/{id}/cancel", post(cancel_job_handler))
         .route("/jobs/claim", post(claim_agent_job_handler))
+        .route("/runners/report", post(report_cam_runner))
+        .route("/runners", get(list_cam_runners))
         .route("/jobs/{id}/progress", post(agent_job_progress_handler))
         .route("/jobs/{id}/finish", post(finish_agent_job_handler))
         .route("/search", get(search))
@@ -14783,6 +15139,10 @@ pub fn api_router() -> Router<AppState> {
             get(download_item_flat_pattern).post(upload_item_flat_pattern),
         )
         .route(
+            "/items/{item_id}/router-part",
+            post(set_item_router_part),
+        )
+        .route(
             "/items/{item_id}/flat-pattern/generate",
             post(generate_item_flat_pattern),
         )
@@ -14889,7 +15249,7 @@ mod tests {
             "https://cad.onshape.com/documents/0f3ca7ede7ca9aebc175ccaf/w/857a2d7bfb309c433ed57d15/e/de5d16d475ff6db2d0a55436",
         );
         assert!(
-            matches!(&parsed, Ok((d, e)) if d.as_str() == DOC && e.as_str() == ELEM),
+            matches!(&parsed, Ok((d, seg, _, e)) if d.as_str() == DOC && seg.as_str() == "w" && e.as_str() == ELEM),
             "workspace link: {parsed:?}"
         );
         // The immutable version-pinned variant is accepted too.
@@ -14897,7 +15257,7 @@ mod tests {
             "https://cad.onshape.com/documents/0f3ca7ede7ca9aebc175ccaf/v/abc000000000000000000000/e/de5d16d475ff6db2d0a55436",
         );
         assert!(
-            matches!(&parsed, Ok((d, e)) if d.as_str() == DOC && e.as_str() == ELEM),
+            matches!(&parsed, Ok((d, seg, _, e)) if d.as_str() == DOC && seg.as_str() == "v" && e.as_str() == ELEM),
             "version link: {parsed:?}"
         );
         // Anything that is not a Part Studio link is refused.

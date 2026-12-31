@@ -18,7 +18,7 @@
 
 use crate::cli::{CamCraftPrograms, Version};
 use crate::script::{BuildResult, BuildSpec, ShopFolder, build_script, files_script, job_files, post_script, post_verdict, refresh_model_script, repoint_steps, report_script, with_repoints};
-use crate::sheet::{Features, Sheet, SheetMode, SheetPlan, SheetSettings, features_script, nest_part_gap, plan_steps, resolve_sheet, router_programs};
+use crate::sheet::{Features, Sheet, SheetMode, SheetPlan, SheetSettings, features_script, nest_part_gap, path_js, plan_steps, resolve_sheet, router_programs};
 use crate::window::{WindowRecord, Windows, free_port};
 use pdm_agent_core::config::ConnectorConfig;
 use pdm_agent_core::connector::{Connector, ConnectorError, ConnectorInfo, ConnectorStatus, OpenDocument, Operation, Result, unsupported};
@@ -258,6 +258,50 @@ impl CamCraftConnector {
     /// The template sheet jobs start from: the sheet's own, else the connector's.
     fn sheet_template(&self) -> Option<PathBuf> {
         self.settings.sheet.template.as_ref().map(PathBuf::from).or_else(|| self.settings.template.clone())
+    }
+
+    /// The sheet template's tools (name and diameter), read by loading the
+    /// template only. Nothing is saved.
+    fn template_tools(&mut self) -> Result<Value> {
+        self.ready().map_err(ConnectorError::Off)?;
+        let template = self
+            .sheet_template()
+            .ok_or_else(|| failed("no template: set `sheet.template` or `template` in [connector.settings]"))?;
+        if !template.is_file() {
+            return Err(failed(format!("the template {} isn't there", template.display())));
+        }
+        let script = format!(
+            "cam.load({});\nconst job = cam.call(\"get_job\", {{ summary: true }});\n(job.tools)",
+            path_js(&template)
+        );
+        let run = self.programs.script(&script, &self.scratch(), self.settings.report).map_err(failed)?;
+        if run.timed_out {
+            return Err(failed("reading the template's tools was stopped"));
+        }
+        let Some(answer) = run.json() else {
+            return Err(failed(format!(
+                "CamCraft couldn't read the template (exit {:?}): {}",
+                run.code,
+                run.stderr_tail()
+            )));
+        };
+        let tools = answer
+            .as_array()
+            .map(|ts| {
+                ts.iter()
+                    .filter_map(|t| {
+                        Some(json!({
+                            "name": t.get("name")?.as_str()?.to_owned(),
+                            "diameter": t.pointer("/definition/diameter")?.as_f64()?,
+                        }))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if tools.is_empty() {
+            return Err(failed("the template lists no tools"));
+        }
+        Ok(json!({ "tools": tools }))
     }
 
     /// Read a sheet as a build would place it: its contours and the template's tools.
@@ -722,6 +766,7 @@ impl Connector for CamCraftConnector {
             Operation::CamBuildSheetJob => self.build_sheet_job(args),
             Operation::CamJobFiles => self.read_job_files(args),
             Operation::CamRefreshModel => self.refresh_model(args),
+            Operation::CamTemplateTools => self.template_tools(),
             other => Err(unsupported(other)),
         }
     }

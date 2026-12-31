@@ -2572,6 +2572,8 @@ const EVENT_LABELS = {
   "item.sheet_metal":"changed the sheet-metal settings of {t}",
   "item.flat_pattern":"attached a flat pattern to {t}",
   "item.flat_pattern_generate":"requested a flat pattern for {t}",
+  "item.router_part":"made {t} a router part",
+  "item.router_part_unmark":"removed the router-part flag from {t}",
   "item.output_regenerate":"requested a regenerated output for {t}",
   "package.created":"built a production package",
   "release.drawings_requested":"requested the drawing PDFs of a release",
@@ -4963,24 +4965,111 @@ function sheetCard(nestId, s, size){
       "<div data-router='" + s.sheet_index + "'><button class='small'" +
       (!s.mounts.enough_room || !s.mounts.holes?.length ? " disabled title='This sheet needs a complete mounting-hole layout'" : "") +
       ">Build router programs</button><div data-router-result aria-live='polite'></div></div>" : "") +
+    (s.dxf_sha && s.mounts && (!s.mounts.enough_room || !s.mounts.holes?.length) ?
+      "<div class='dim'>Mounting holes: " + esc(s.mounts.note || "no mounting holes were placed on this sheet.") + " <a href='#' onclick='event.preventDefault();go(\"settings\")'>Settings › Nesting defaults</a></div>" : "") +
     "</div>";
 }
+const CAMCRAFT_MATERIALS = ["mdf", "plywood", "hardwood", "softwood", "acrylic", "hdpe", "plastics_pom", "aluminium_6061", "mild_steel", "stainless_304", "grey_cast_iron", "brass"];
 async function queueRouterPrograms(nest, sheet, box){
-  const fields = [
-    {id:"pool", label:"CAM runner pool", required:true},
-    {id:"mount_tool", label:"Program 1 mounting-hole end mill", required:true},
-    {id:"inside_tool", label:"Program 2 inside-cut tool", required:true},
-    {id:"outside_tool", label:"Program 3 outside-cut tool", required:true},
-  ];
+  let runners = [];
+  try {
+    const r = await api("GET", "/runners");
+    if (Array.isArray(r.runners)) runners = r.runners;
+  } catch(e) { /* fall back to typed tool names */ }
+  const rememberedPool = (() => { try { return localStorage.getItem("router_pool") || ""; } catch(e) { return ""; } })();
+  const rememberedTools = (() => { try { return JSON.parse(localStorage.getItem("router_tools") || "{}"); } catch(e) { return {}; } })();
+  const selectedPool = runners.find(r => r.pool === rememberedPool) || runners[0] || null;
+  const toolOptions = (entry) => (entry && Array.isArray(entry.tools) && entry.tools.length)
+    ? entry.tools.filter(t => typeof t.name === "string" && typeof t.diameter === "number" && t.diameter > 0)
+        .map(t => ({ value: t.name, label: `${t.name} (Ø ${t.diameter} mm)`, diameter: t.diameter }))
+    : null;
+  const fields = [];
+  if (runners.length) {
+    fields.push({
+      id: "pool", label: "CAM runner pool", type: "select",
+      options: runners.map(r => ({ value: r.pool, label: r.online ? r.pool : `${r.pool} (no runner online)` })),
+      value: selectedPool ? selectedPool.pool : undefined,
+      onChange: (value, inputs) => {
+        const entry = runners.find(r => r.pool === value);
+        for (const id of ["mount_tool", "inside_tool", "outside_tool"]) {
+          const el = inputs[id];
+          if (!el) continue;
+          el.innerHTML = "";
+          const opts = toolOptions(entry);
+          if (opts) for (const o of opts) {
+            const op = document.createElement("option"); op.value = o.value; op.textContent = o.label; el.appendChild(op);
+          }
+          el.value = "";
+        }
+      },
+    });
+  } else {
+    fields.push({ id: "pool", label: "CAM runner pool", required: true });
+  }
+  for (const [id, label] of [
+    ["mount_tool", "Program 1 mounting-hole end mill"],
+    ["inside_tool", "Program 2 inside-cut tool"],
+    ["outside_tool", "Program 3 outside-cut tool"],
+  ]) {
+    const opts = toolOptions(selectedPool);
+    if (opts) {
+      fields.push({ id, label, type: "select", options: opts.map(({ value, label }) => ({ value, label })), value: rememberedTools[id] });
+    } else {
+      fields.push({ id, label, required: true });
+    }
+  }
+  if (nest.material && typeof nest.material === "string" && nest.material.trim() !== "") {
+    const match = CAMCRAFT_MATERIALS.find(m => m === nest.material.trim().toLowerCase());
+    fields.push({
+      id: "material", label: "CamCraft material", type: "select", required: true,
+      options: [{ value: "", label: "Select the CamCraft material" }, ...CAMCRAFT_MATERIALS.map(m => ({ value: m, label: m }))],
+      value: match,
+    });
+  }
+  fields.push({
+    id: "inside_hold", label: "Inside cut-out hold", type: "select",
+    options: [
+      { value: "", label: "Shop default" },
+      { value: "vacuum", label: "Vacuum" },
+      { value: "tabs", label: "Tabs" },
+      { value: "onion_skin", label: "Onion skin" },
+    ],
+  });
   const queued = await openModal("Build router programs", fields, {
-    label:"Queue build and post",
-    busyLabel:"Queuing…",
+    label: "Queue build and post",
+    busyLabel: "Queuing…",
     onSubmit: async values => {
-      const {pool, ...tools} = Object.fromEntries(Object.entries(values).map(([key,val]) => [key,val.trim()]));
-      if (![pool, ...Object.values(tools)].every(Boolean)) throw new Error("Enter the CAM pool and all three template tool names.");
-      return api("POST", "/jobs", {kind:"cam.sheet", pool, max_attempts:1, payload:{
-        router:{nest:nest.id, sheet_index:sheet.sheet_index, ...tools},
-      }});
+      const pool = String(values.pool ?? "").trim();
+      const tools = {
+        mount_tool: String(values.mount_tool ?? "").trim(),
+        inside_tool: String(values.inside_tool ?? "").trim(),
+        outside_tool: String(values.outside_tool ?? "").trim(),
+      };
+      if (!pool || !tools.mount_tool || !tools.inside_tool || !tools.outside_tool) {
+        throw new Error("Enter the CAM pool and all three template tool names.");
+      }
+      const entry = runners.find(r => r.pool === pool);
+      if (entry && !entry.online) {
+        throw new Error("No CAM runner is online for this pool. The job would wait unclaimed; pick a pool with a runner, or wait for one to come back.");
+      }
+      if (entry) {
+        const mount = entry.tools?.find(t => t.name === tools.mount_tool);
+        const outside = entry.tools?.find(t => t.name === tools.outside_tool);
+        if (mount && outside && outside.diameter > mount.diameter) {
+          throw new Error("The outside tool is wider than the mounting-hole tool; the nest's mounting holes would not keep the outside cut clear.");
+        }
+      }
+      if (nest.material && typeof nest.material === "string" && nest.material.trim() !== "" && !values.material) {
+        throw new Error("Pick the CamCraft material for this nest's material; without it the tools would run at their default cutting data.");
+      }
+      try {
+        localStorage.setItem("router_pool", pool);
+        localStorage.setItem("router_tools", JSON.stringify(tools));
+      } catch(e) {}
+      const router = { nest: nest.id, sheet_index: sheet.sheet_index, ...tools };
+      if (values.inside_hold) router.inside_hold = values.inside_hold;
+      if (values.material) router.material = values.material;
+      return api("POST", "/jobs", { kind: "cam.sheet", pool, max_attempts: 1, payload: { router } });
     },
   }, "<p>Use the tool names from the CamCraft sheet template. The CAM runner verifies and posts each job in order.</p>");
   if (queued) refreshRouterPrograms(nest.id, box);
@@ -9332,6 +9421,7 @@ function secretHint(isSet){
 // server silently drops any other key, which is how "Part source unit" never saved.
 const NEST_LEN_FIELDS = [["nd-width","width","Sheet width"],["nd-length","length","Sheet length"],
   ["nd-margin","margin","Sheet margin"],["nd-spx","spacingX","Part spacing (H)"],["nd-spy","spacingY","Part spacing (V)"]];
+const MOUNT_HOLE_FIELDS = [["mh-hole","holeDiameter","Mounting hole diameter"],["mh-head","screwHeadDiameter","Screw head diameter"],["mh-tool","outsideToolDiameter","Outside-cut tool diameter"],["mh-safety","safetyMargin","Mounting safety margin"],["mh-edge","edgeMargin","Mounting edge margin"],["mh-spacing","targetSpacing","Mounting hole target spacing"],["mh-min","minHoles","Minimum mounting holes"],["mh-max","maxHoles","Maximum mounting holes"]];
 function nestDefaultsBody(f){
   const body = { units: f.units, partUnit: f.partUnit, grainDirection: f.grainDirection,
     nestingCorner: f.nestingCorner, guillotine: !!f.guillotine, addPartLabels: !!f.addPartLabels,
@@ -9356,6 +9446,14 @@ function lengthToMm(s, unit){
 function mmToText(mm, unit){
   return String(Number((unit === "in" ? mm / 25.4 : mm).toFixed(unit === "in" ? 4 : 3)));
 }
+// A saved mounting-hole value in the unit shown (mm values are stored).
+function mountHoleDisplay(mountHoles, key, unit){
+  const v = mountHoles && mountHoles[key];
+  if (typeof v !== "number" || !isFinite(v)) return "";
+  if (key === "minHoles" || key === "maxHoles") return String(v);
+  return mmToText(v, unit);
+}
+
 // What the New laser nest panel uses for a blank length: its built-in value (ncDefaultState),
 // said in the unit shown, with the built-in figure when that differs. "" when unknown.
 function nestBlankHint(key, unit){
@@ -9474,6 +9572,8 @@ async function viewSettings(v){
       "</select></div>" +
       "<div class='modal-field' style='grid-column:1/-1'><label><input id='os-folder-sync' type='checkbox' style='width:auto'" + (osh.folder_sync_enabled ? " checked" : "") + (canEdit ? "" : " disabled") + "> Enable Onshape folder sync</label>" +
       setHint("os-folder-sync", "Default: off.") + "</div>" +
+      "<div class='modal-field' style='grid-column:1/-1'><label><input id='os-folder-router' type='checkbox' style='width:auto'" + (osh.folder_sync_router ? " checked" : "") + (canEdit ? "" : " disabled") + "> Treat synced parts as router parts</label>" +
+      setHint("os-folder-router", "Folder sync imports parts, not assemblies, as router parts and queues their flat-pattern DXF. Default: off.") + "</div>" +
     "</div>" +
     (canEdit ? "<div class='row' style='margin-top:10px'><button id='os-save'>Save Onshape</button>" +
       "<span class='dim' id='os-stat'>" + (osh.configured ? "Status: configured" : "Status: not configured") + "</span>" + unsavedHTML() + "</div>" : "") +
@@ -9495,6 +9595,9 @@ async function viewSettings(v){
       "<div class='modal-field'><label><input id='nd-labels' type='checkbox' style='width:auto'" + (nd.addPartLabels?" checked":"") + (canEdit?"":" disabled") + "> Add part labels</label>" + setHint("nd-labels", "Default: off.") + "</div>" +
       "<div class='modal-field'><label><input id='nd-cutouts' type='checkbox' style='width:auto'" + (nd.nestInCutouts?" checked":"") + (canEdit?"":" disabled") + "> Nest in cut-outs</label>" + setHint("nd-cutouts", "Seat part copies inside open cut-outs of already-placed parts, so a run finishes on fewer sheets. Default: off.") + "</div>" +
       "<div class='modal-field'><label><input id='nd-router' type='checkbox' style='width:auto'" + (nd.routerLayers?" checked":"") + (canEdit?"":" disabled") + "> Router layers</label>" + setHint("nd-router", "Flat patterns and nests keep the layers a CNC router needs: OUTLINE, THROUGH and DEPTH_&lt;mm&gt;. Off by default.") + "</div>" +
+      "<div class='modal-field' style='grid-column:1/-1'><h3 class='sec'>Mounting holes</h3><p class='dim'>Shop values for the hold-down holes a router nest places on each sheet. Lengths use the unit above and are stored in millimetres. Clearing every field removes the saved values; a router nest then places no mounting holes.</p></div>" +
+      MOUNT_HOLE_FIELDS.map(([id, key, label]) => setInput(id, label + (key === "minHoles" || key === "maxHoles" ? "" : " (<span class='nd-u'>" + ndUnits + "</span>)"), mountHoleDisplay(nd.mountHoles, key, ndUnits),
+        Object.assign({ inputmode:"decimal", hint: "Mounting-hole value, stored in millimetres." }, ro))).join("") +
     "</div>" +
     (canEdit ? "<div class='row' style='margin-top:10px'><button id='nd-save'>Save nesting defaults</button>" + unsavedHTML() + "</div>" : "") +
     "</div>" +
@@ -9593,7 +9696,8 @@ async function viewSettings(v){
       access_key: $("os-key").value.trim(),
       secret: $("os-secret").value,
       default_project_id: $("os-proj").value || null,
-      folder_sync_enabled: $("os-folder-sync").checked
+      folder_sync_enabled: $("os-folder-sync").checked,
+      folder_sync_router: $("os-folder-router").checked
     }));
     if (!d) return;
     if ($("os-secret").value === sentSecret) $("os-secret").value = "";
@@ -9608,9 +9712,18 @@ async function viewSettings(v){
       exact[id] = lengthToMm($(id).value, shown);
       $(id).addEventListener("input", () => { exact[id] = lengthToMm($(id).value, shown); });
     }
+    for (const [id, key] of MOUNT_HOLE_FIELDS){
+      if (key === "minHoles" || key === "maxHoles") continue;
+      exact[id] = lengthToMm($(id).value, shown);
+      $(id).addEventListener("input", () => { exact[id] = lengthToMm($(id).value, shown); });
+    }
     ndUnitSel.addEventListener("change", () => {
       shown = ndUnitSel.value;
       for (const [id] of NEST_LEN_FIELDS) if (exact[id] != null) $(id).value = mmToText(exact[id], shown);
+      for (const [id, key] of MOUNT_HOLE_FIELDS){
+        if (key === "minHoles" || key === "maxHoles") continue;
+        if (exact[id] != null) $(id).value = mmToText(exact[id], shown);
+      }
       v.querySelectorAll(".nd-u").forEach(s => s.textContent = shown);
       for (const [id, key] of NEST_LEN_FIELDS){ const h = $(id + "-hint"); if (h) h.textContent = nestBlankHint(key, shown); }
     });
@@ -9628,6 +9741,41 @@ async function viewSettings(v){
       ids.forEach(id => fieldProblem(id, "Enter a number of 0 or more, or leave it blank."));
       $(ids[0]).focus();
       return;
+    }
+    // Mounting holes: every field blank clears the saved values; a partial
+    // or out-of-range table is flagged field by field, mirroring
+    // MountHoleSettings::validate.
+    const mountVals = MOUNT_HOLE_FIELDS.map(([id, key]) => [id, key, String($(id).value ?? "").trim()]);
+    if (mountVals.every(([, , v]) => v === "")){
+      body.mountHoles = null;
+    } else {
+      const badIds = [];
+      for (const [id, key, raw] of mountVals){
+        if (raw === "" || !isFinite(Number(raw))) { badIds.push(id); continue; }
+        const n = Number(raw);
+        if (key === "minHoles" || key === "maxHoles"){
+          if (!Number.isInteger(n) || n < 1) badIds.push(id);
+        } else if (key === "safetyMargin"){
+          if (n < 0) badIds.push(id);
+        } else if (n <= 0) badIds.push(id);
+      }
+      const minReq = mountVals.find(([id]) => id === "mh-min");
+      const maxReq = mountVals.find(([id]) => id === "mh-max");
+      if (minReq && maxReq && minReq[2] !== "" && maxReq[2] !== "" && Number(maxReq[2]) < Number(minReq[2])) {
+        badIds.push("mh-max");
+      }
+      if (badIds.length){
+        for (const id of badIds) {
+          fieldProblem(id, "Mounting-hole values must be complete and in range: hole, head and tool diameters, edge margin and target spacing above 0; safety margin 0 or more; hole counts whole, at least 1, and maximum at least the minimum.");
+        }
+        return;
+      }
+      const mh = {};
+      for (const [id, key] of MOUNT_HOLE_FIELDS){
+        if (key === "minHoles" || key === "maxHoles") mh[key] = Number($(id).value);
+        else mh[key] = lengthToMm($(id).value, $("nd-units").value);
+      }
+      body.mountHoles = mh;
     }
     await saveSection(ndSave, "Saving…", "Nesting defaults", () => api("PUT", "/settings/nest-defaults", body));
   };
@@ -10533,6 +10681,11 @@ async function projectSettingsTab(box){
       const r = await api("POST", "/projects/" + pid + "/onshape-import", {
         url, name
       });
+      if (r.split) {
+        status.textContent = "This Part Studio has several parts: " + (r.imported?.length ? r.imported.length + " part(s) imported as their own items." : "no part was imported.") + (r.errors?.length ? " Errors: " + r.errors.join("; ") : "");
+        toast("Multi-part Part Studio: parts were imported separately", "err", 10000);
+        return;
+      }
       status.textContent = "Fetching from Onshape. Job: " + r.job.id + " (see Jobs).";
       toast("Getting the Part Studio from Onshape. This can take a while…", "ok", 10000);
       if (!await waitForVersionJob(r.job.id, { isConnected: true })) return;
@@ -11692,6 +11845,13 @@ async function tabSheetMetal(box){
       "</div>" +
       "<div class='card'>" +
         "<h3 class='sec'>Flat pattern (DXF)</h3>" +
+        (d.router_part ? "<p class='dim' style='margin:0 0 8px'>Router part. " +
+          (d.router_status === "generating" ? "Its flat-pattern DXF is being generated." :
+           d.router_status === "failed" ? "Generation failed: " + esc(d.router_error || "the flat-pattern job failed") :
+           d.router_status === "ready" ? "Its flat-pattern DXF is attached below." :
+           "No flat-pattern DXF has been generated for it yet.") + "</p>" : "") +
+        (edit && d.onshape_origin ?
+          "<div class='row' style='margin:0 0 8px'><button class='small danger' id='sm-router-toggle'>" + (d.router_part ? "Not a router part" : "Make router part") + "</button></div>" : "") +
         (spec && spec.flat_pattern_sha
           ? "<p class='dim' style='margin:0 0 8px'>Attached · sha256 " + esc(spec.flat_pattern_sha.slice(0, 16)) + "…</p>" +
             "<div class='row'>" +
@@ -11756,6 +11916,15 @@ async function tabSheetMetal(box){
     } catch(e){ toast("Generate failed: " + e.message, "err"); }
     gen.disabled = false;
     gen.textContent = prev;
+  };
+  const rt = $("sm-router-toggle");
+  if (rt) rt.onclick = async () => {
+    try {
+      await api("POST", "/items/" + it.id + "/router-part", { make: !d.router_part });
+      toast(d.router_part ? "Router-part flag removed" : "Router part: flat-pattern generation queued", "ok");
+      DETAIL.data = null;
+      await render(false);
+    } catch(e){ toast("Router-part change failed: " + e.message, "err"); }
   };
   const pick = () => $("sm-file").click();
   const rep = $("sm-replace"); if (rep) rep.onclick = pick;

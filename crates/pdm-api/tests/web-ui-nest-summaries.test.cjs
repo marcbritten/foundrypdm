@@ -300,7 +300,8 @@ test("router builds queue the selected sheet and show ordered download links", a
   const area = {dataset: {router: "1"}, querySelector: selector => selector === "button" ? button : result};
   const box = {isConnected: true, querySelectorAll: () => [area]};
   await ctx.queueRouterPrograms({id: "nest"}, {sheet_index: 1}, box);
-  assert.deepEqual(calls[0], {method: "POST", url: "/jobs", body: {
+  const queueCall = calls.find(c => c.method === "POST" && c.url === "/jobs");
+  assert.deepEqual(queueCall, {method: "POST", url: "/jobs", body: {
     kind: "cam.sheet", pool: "cam", max_attempts: 1, payload: {
       router: {nest: "nest", sheet_index: 1, mount_tool: "M", inside_tool: "I", outside_tool: "O"},
     },

@@ -4,7 +4,29 @@ Foundry PDM server. Dates are UTC.
 
 ## Unreleased
 
+### Added
+- **Router parts from Onshape, end to end.** Existing Onshape items can be made (or unmade) router
+  parts from the Sheet metal tab, which queues the head version's conversion or flat pattern and
+  shows generating, failed (with the reason), or ready. Folder sync can treat synced parts (not
+  assemblies) as router parts. A Part Studio with several parts imports each part as its own item
+  through the per-part STEP route instead of one bundle item. Router flat-pattern generation now
+  accepts parts modelled on edge or upside down: it takes the face the pockets open from, and
+  records the recognized thickness (and an Onshape material, when named) on the sheet-metal spec
+  only when empty. Router nests without any thickness are refused at creation.
+- **Build router programs from lists.** CAM runners report their pool and sheet-template tools;
+  the dialog offers pools and tools from those reports, remembers the last choices, warns when no
+  runner is online for the pool, refuses an outside tool wider than the mounting-hole tool, asks
+  for the CamCraft material when the nest's material has no match, and offers an inside-cut hold
+  (shop default, vacuum, tabs, onion skin). Mounting-hole values can be set, cleared and unit-
+  converted in the Nesting defaults form; a router nest with no mounting holes now says why.
+
 ### Fixed
+- **SPLINE and ELLIPSE flat patterns nest.** The nest's DXF reader samples splines (control-point
+  and fit-point, closed and rational) and ellipses (whole and partial) into polylines on their
+  layers, within 0.01 mm of the true curve.
+- **The hold-down screw check no longer counts a ring cut as screwed down.** Inside cuts inside
+  another inside cut of the same part, and positions at one centre, no longer count as screw
+  positions; holes drawn as two arcs are still recognized.
 - **The agent never saves a design that SolidCraft rebuilt with another shape.** From SolidCraft
   0.77.0, `solidcraft-cli` can rebuild a saved design with another shape than the bodies saved in it.
   It then exits 0, and only its report names the change. The agent writes its design id and the
