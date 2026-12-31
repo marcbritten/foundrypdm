@@ -8,6 +8,11 @@ Foundry PDM server. Dates are UTC.
 - **A `CONTRIBUTING.md` states that issues and pull requests are welcome**, with how to report a problem and what a pull request must include (issue #276).
 
 ### Fixed
+- **Portal dialogs fit a phone screen.** A dialog window was at least 400 px wide, so on a screen
+  under about 425 px both of its sides were cut, and a long title could push the close button out of
+  view. Now the window keeps 12 px on each side of a narrow screen. A wide table scrolls in the
+  dialog, a long title or file name breaks, and the buttons wrap. From 424 px up, the windows keep
+  their width. The version picker of the quick preview is no wider than the dialog.
 - **The server warns about a flat pattern that SolidCraft made from a design that it rebuilt with
   another shape.** From SolidCraft 0.77.0, `solidcraft-cli` can rebuild a saved design with another
   shape than the bodies saved in it. It then writes the flat pattern of the rebuilt shape and exits 0.
