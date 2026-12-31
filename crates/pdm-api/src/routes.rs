@@ -13,6 +13,7 @@ use tokio::process::Command;
 
 use crate::auth::{Authed, require_user};
 use crate::design_link;
+use crate::erp_writeback;
 use crate::error::AppError;
 use crate::handoff;
 use crate::oidc_routes;
@@ -6341,6 +6342,10 @@ pub async fn get_properties(
 
 /// PUT /items/{item_id}/properties/{key}. A change of the value or its type records
 /// `item.property_set`. A write with the same value and type records nothing.
+///
+/// The `erp.*` keys belong to the ERP (issue #156 part 3): an integration token writes them
+/// only, with the `erp.write` scope; a user token (which carries `full`) writes any key, as
+/// before.
 pub async fn set_property(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -6348,7 +6353,13 @@ pub async fn set_property(
     Json(body): Json<SetPropertyReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
-    let user = require_role(&authed, "editor")?.clone();
+    // An editor user, or an integration token with `erp.write` and no user behind it.
+    let writer = erp_writeback::require_writer(&authed)?;
+    if writer.is_none() && !key.starts_with("erp.") {
+        return Err(AppError(PdmError::Forbidden(
+            "an integration token writes erp.* properties only".into(),
+        )));
+    }
     let value_type = body.value_type.unwrap_or_else(|| "text".to_string());
     let prop = pdm_db::set_property(
         &state.pool,
@@ -6357,24 +6368,32 @@ pub async fn set_property(
         &key,
         &value_type,
         &body.value,
-        Some(user.id),
+        writer,
     )
     .await?;
     Ok(serde_json::json!({ "property": prop }).into())
 }
 
-/// DELETE /items/{item_id}/properties/{key}: removes one property (editor) and answers
+/// DELETE /items/{item_id}/properties/{key}: removes one property and answers
 /// `{ property }`, the removed row. Records `item.property_deleted` with the key and the old
 /// value. 404 when the item is not the organization's or has no such key.
+///
+/// An integration token deletes `erp.*` keys only, with the `erp.write` scope (issue #156
+/// part 3); a user token deletes any key, as before.
 pub async fn delete_property(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
     Path((item_id, key)): Path<(Uuid, String)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
-    let user = require_role(&authed, "editor")?.clone();
+    let writer = erp_writeback::require_writer(&authed)?;
+    if writer.is_none() && !key.starts_with("erp.") {
+        return Err(AppError(PdmError::Forbidden(
+            "an integration token deletes erp.* properties only".into(),
+        )));
+    }
     owned_item(&state, org, item_id).await?;
-    let prop = pdm_db::delete_property(&state.pool, org, item_id, &key, Some(user.id)).await?;
+    let prop = pdm_db::delete_property(&state.pool, org, item_id, &key, writer).await?;
     Ok(serde_json::json!({ "property": prop }).into())
 }
 
@@ -7239,7 +7258,7 @@ fn role_level(role: &str) -> u8 {
         .unwrap_or(0)
 }
 
-fn require_role<'a>(authed: &'a Authed, min_role: &str) -> Result<&'a pdm_core::User, AppError> {
+pub(crate) fn require_role<'a>(authed: &'a Authed, min_role: &str) -> Result<&'a pdm_core::User, AppError> {
     let user = require_user(authed)?;
     let min = role_level(min_role);
     if role_level(&user.role) < min {
@@ -14424,6 +14443,24 @@ pub fn api_router() -> Router<AppState> {
         .route(
             "/releases/{revision_id}/drawings/{output_id}",
             get(releases::download_release_drawing),
+        )
+        // The ERP write-back (issue #156 part 3): the item's external IDs and the sync status
+        // of each release. An editor user or an integration token with `erp.write` writes them.
+        .route(
+            "/items/{item_id}/external-ids",
+            get(erp_writeback::list_item_external_ids),
+        )
+        .route(
+            "/items/{item_id}/external-ids/{system}",
+            put(erp_writeback::set_item_external_id).delete(erp_writeback::remove_item_external_id),
+        )
+        .route(
+            "/releases/{revision_id}/sync",
+            get(erp_writeback::list_release_sync),
+        )
+        .route(
+            "/releases/{revision_id}/sync/{system}",
+            put(erp_writeback::set_release_sync),
         )
         .route(
             "/projects/{project_id}/jobs",

@@ -68,6 +68,15 @@ Foundry PDM server. Dates are UTC.
   new one if someone else has such a log.
 
 ### Added
+- **ERP write-back: an ERP can store its own fields on items and releases** (issue #156 part 3). A
+  service token can now write three things: item properties whose key starts with `erp.`, an external
+  ID per item and outside system, and the sync status of a release (`pending`, `synced` with the ERP
+  reference, or `failed` with the reason). It still cannot write any other property, check out, check
+  in or release. An editor can write the same fields. New routes:
+  `/items/{id}/external-ids[/{system}]` and `/releases/{id}/sync[/{system}]`. The release feed has a
+  new `external_ids` field, and the Revisions tab gets an **ERP sync** column. The new scope is
+  `erp.write`. A service token made before this version does not have it, so issue a new token for
+  write-back. Migration 0076.
 - **Releases: a BOM at each release** (issue #220). Each release records the lines of its version:
   the parts, their counts, and the release, part number and description that each part has at that
   moment. The Revisions tab gets a **BOM** column. The release dialog lists the parts that are

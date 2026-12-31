@@ -548,8 +548,33 @@ pub struct ProjectExternalId {
     pub external_id: String,
 }
 
+/// One external ID of an item: the ID that an outside system (`system`) uses for it (issue #156
+/// part 3). A mapping record never uses a name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, FromRow)]
+pub struct ItemExternalId {
+    pub item_id: Uuid,
+    pub system: String,
+    pub external_id: String,
+}
+
+/// The sync status of one release in one outside system (issue #156 part 3). `status` is
+/// `pending`, `synced` (with `erp_reference`) or `failed` (with `reason`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, FromRow)]
+pub struct ReleaseSyncStatus {
+    pub revision_id: Uuid,
+    pub system: String,
+    pub status: String,
+    pub erp_reference: Option<String>,
+    pub reason: Option<String>,
+    pub updated_by: Option<Uuid>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// The most external IDs one project can hold (at most one per outside system).
 pub const MAX_EXTERNAL_IDS_PER_PROJECT: usize = 20;
+
+/// The most external IDs one item can hold (at most one per outside system).
+pub const MAX_EXTERNAL_IDS_PER_ITEM: usize = 20;
 
 /// The longest system name, in characters.
 const MAX_EXTERNAL_SYSTEM_LEN: usize = 40;

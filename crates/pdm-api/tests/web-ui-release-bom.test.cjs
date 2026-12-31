@@ -181,7 +181,7 @@ test("the portal wires the BOM column, the BOM box and the release dialog", () =
   const start = app.indexOf("function tabRevisions(");
   const end = app.indexOf("// ── comments / activity", start);
   const body = app.slice(start, end);
-  assert.match(body, /<th>Documents<\/th><th>BOM<\/th><th>Drawings<\/th><th>File<\/th>/);
+  assert.match(body, /<th>Documents<\/th><th>BOM<\/th><th>Drawings<\/th><th>ERP sync<\/th><th>File<\/th>/);
   assert.match(body, /r\.bom_recorded_at \? "<button class='small' data-revision-bom='" \+ esc\(r\.id\) \+ "'>View BOM<\/button>" : "—"/);
   assert.match(body, /data-revision-bom/);
   assert.match(body, /showRevisionBom\(box, button\.dataset\.revisionBom\)/);

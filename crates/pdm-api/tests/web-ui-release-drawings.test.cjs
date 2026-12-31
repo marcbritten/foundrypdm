@@ -106,7 +106,7 @@ test("the Settings page shows the Release PDFs card", () => {
 });
 
 test("the Revisions tab has a Drawings column after Documents", () => {
-  assert.match(app, /<th>Documents<\/th><th>BOM<\/th><th>Drawings<\/th><th>File<\/th>/);
+  assert.match(app, /<th>Documents<\/th><th>BOM<\/th><th>Drawings<\/th><th>ERP sync<\/th><th>File<\/th>/);
   assert.match(app, /data-revision-drawings='" \+ esc\(r\.id\) \+ "' class='muted'>/);
 });
 

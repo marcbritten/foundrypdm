@@ -6,12 +6,15 @@
 //!   route cannot skip the check. Reads not in the table need the viewer role.
 //! - Roles: viewer < operator < editor < admin. Upstream's handlers check the same roles with
 //!   `routes::require_role` and `routes::require_admin`.
-//! - A token with no user behind it (a service account) meets the viewer role only.
+//! - A token with no user behind it (a service account) meets the viewer role only, except on the
+//!   write-back routes an integration owns (issue #156 part 3), which the scope gate lists in
+//!   `scopes::SCOPED_ROUTES`: there the role check steps aside and the scope gate decides.
 //! - Requests that the auth middleware lets through without a token (sign-in, health) carry no
 //!   caller, so they pass here.
 
 use crate::auth::Authed;
 use crate::error::AppError;
+use crate::scopes;
 use axum::extract::{MatchedPath, Request};
 use axum::http::Method;
 use axum::middleware::Next;
@@ -152,6 +155,12 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/items/{item_id}/relink", Editor),
     ("PUT", "/items/{item_id}/properties/{key}", Editor),
     ("DELETE", "/items/{item_id}/properties/{key}", Editor),
+    // The ERP write-back (issue #156 part 3): an editor user or an integration token with the
+    // `erp.write` scope writes them. The role middleware steps aside for a scoped token on these
+    // routes and the scope gate decides (see `role_middleware`).
+    ("PUT", "/items/{item_id}/external-ids/{system}", Editor),
+    ("DELETE", "/items/{item_id}/external-ids/{system}", Editor),
+    ("PUT", "/releases/{revision_id}/sync/{system}", Editor),
     ("POST", "/items/{item_id}/release", Editor),
     ("POST", "/items/{item_id}/documents", Editor),
     ("DELETE", "/items/{item_id}/documents/{document_id}", Editor),
@@ -337,6 +346,14 @@ pub async fn role_middleware(req: Request, next: Next) -> Result<Response, AppEr
         )))
     })?;
     let role = authed.user.as_ref().map(|u| u.role.as_str());
+    // A service token (no user behind it) reaches the write-back routes an integration owns
+    // (issue #156 part 3): the scope gate lets it through only the routes in
+    // `scopes::SCOPED_ROUTES` whose scope it carries, so for those routes the role check steps
+    // aside and the scope gate decides. A scoped token on a route the scope gate does not list
+    // is refused above, like every other unlisted write.
+    if role.is_none() && scopes::required(method.as_str(), &path).is_some() {
+        return Ok(next.run(req).await);
+    }
     if !allowed(least, role) {
         return Err(AppError(PdmError::Forbidden(format!(
             "{method} {path} needs the {} role or above",
