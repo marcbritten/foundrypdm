@@ -73,7 +73,7 @@ test("the release warning says file for one unresolved reference", async () => {
 
 test("the release dialog adds the warning above its note, and the release call is unchanged", () => {
   assert.match(app, /const unresolved = await unresolvedWarningHTML\(head\);/);
-  assert.match(app, /const note = unresolved \+ bomWarn \+ docsNote \+ "<div class='modal-note'/,
+  assert.match(app, /const note = unresolved \+ bomWarn \+ reqWarn \+ docsNote \+ "<div class='modal-note'/,
     "the BOM warnings (issue #220) and the documents note (issue #83) sit between the warning and the release note");
   assert.match(app, /api\("POST", "\/items\/" \+ id \+ "\/release",\s*\{ version_id: head\.id, kind: f\.kind \|\| "production", label: f\.label \|\| null, note: f\.note \|\| null \}\)/);
 });

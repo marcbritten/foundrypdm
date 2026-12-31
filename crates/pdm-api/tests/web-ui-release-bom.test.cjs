@@ -192,7 +192,7 @@ test("the portal wires the BOM column, the BOM box and the release dialog", () =
 
   const dialog = app.slice(app.indexOf("async function releaseItemNow("), app.indexOf("async function releaseItemNow(") + 8000);
   assert.match(dialog, /"\/versions\/" \+ head\.id \+ "\/bom\?limit=500"/);
-  assert.match(dialog, /unresolved \+ bomWarn \+ docsNote/);
+  assert.match(dialog, /unresolved \+ bomWarn \+ reqWarn \+ docsNote/);
 });
 
 test("bomBoxHTML gives an Open button only to a line with children, a model line too", () => {
