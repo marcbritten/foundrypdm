@@ -535,6 +535,7 @@ pub fn capability_features(company_sign_in: bool) -> Vec<&'static str> {
         "release_bom_flat",
         "release_drawing_pdf",
         "release_messages",
+        "release_required_properties",
         "restore_as_of_date",
         "unresolved_references",
         "version_compare",
@@ -6625,6 +6626,12 @@ pub async fn delete_item_document(
 /// label and does not mark the item released. A typed label must match its kind (400 with reason
 /// `label_kind` otherwise). A production release may name an older version that has a
 /// preliminary release. It releases that version, also when a newer version exists.
+///
+/// The answer has `required_properties`: the check of the version against the organization's
+/// rules (see `release_properties`). A release made at once checks the values that it stored. A
+/// pending request reports the values now. It is null when the version is gone. A production
+/// release of a strict organization is refused with 409 `properties_missing` when a value is
+/// missing.
 pub async fn release(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -6763,9 +6770,13 @@ pub async fn release(
             }),
         )
         .await?;
+        // The values now. Approving the request checks the values that it stores.
+        let required_properties =
+            crate::release_properties::check_for_answer(&state, org, target_id, None).await?;
         return Ok(serde_json::json!({
             "status": "pending_approval",
             "approval_request": request,
+            "required_properties": required_properties,
         })
         .into());
     }
@@ -6827,7 +6838,21 @@ pub async fn release(
                 "warnings": pdm_core::bom_warnings(&lines, skip_purchased),
             })
         });
-    Ok(serde_json::json!({ "revision": revision, "bom": bom }).into())
+    // The check of the values that the release stored. The release is already made, so this only
+    // reports them. A strict organization would have refused a missing value before this point.
+    let required_properties = crate::release_properties::check_for_answer(
+        &state,
+        org,
+        target_id,
+        revision.snapshot.as_ref(),
+    )
+    .await?;
+    Ok(serde_json::json!({
+        "revision": revision,
+        "bom": bom,
+        "required_properties": required_properties,
+    })
+    .into())
 }
 
 // ── Auth (login / logout) ───────────────────────────────────────────────
@@ -14344,6 +14369,11 @@ pub fn api_router() -> Router<AppState> {
                 .put(crate::release_drawing_pdf::put_release_drawing_pdf),
         )
         .route(
+            "/settings/release-properties",
+            get(crate::release_properties::get_release_properties)
+                .put(crate::release_properties::put_release_properties),
+        )
+        .route(
             "/settings/revision-scheme",
             get(crate::revision_scheme::get_revision_scheme)
                 .put(crate::revision_scheme::put_revision_scheme),
@@ -14561,6 +14591,10 @@ pub fn api_router() -> Router<AppState> {
         .route("/versions/{version_id}", get(get_version))
         .route("/versions/{version_id}/bom", get(get_version_bom))
         .route("/versions/{version_id}/references", get(get_version_references))
+        .route(
+            "/versions/{version_id}/release-properties",
+            get(crate::release_properties::get_version_release_properties),
+        )
         .route("/versions/{version_id}/used-by", get(get_version_used_by))
         .route("/versions/{version_id}/unresolved-references", get(get_version_unresolved_references))
         .route("/versions/{version_id}/blob", get(download_version_blob))
@@ -14939,6 +14973,13 @@ mod tests {
     fn capability_features_lists_release_bom() {
         for company in [false, true] {
             assert!(super::capability_features(company).contains(&"release_bom"));
+        }
+    }
+
+    #[test]
+    fn capability_features_lists_release_required_properties() {
+        for company in [false, true] {
+            assert!(super::capability_features(company).contains(&"release_required_properties"));
         }
     }
 

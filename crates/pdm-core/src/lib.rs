@@ -17,11 +17,16 @@ use uuid::Uuid;
 pub use bom_types::{
     BomEntry, BomTypeCounts, BomType, BomView, UnknownBomType, bom_leads_on, bom_walk,
 };
+pub use release_properties::{
+    DesignKind, KindEvidence, KindFound, KindRule, RequireMode, RequiredProperties,
+    RequiredPropertiesCheck,
+};
 
 pub mod bom_types;
 pub mod branding;
 pub mod gcode;
 pub mod reading_font;
+pub mod release_properties;
 pub mod revision;
 pub mod units;
 

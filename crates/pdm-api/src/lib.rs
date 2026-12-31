@@ -44,6 +44,7 @@ mod reading_font;
 mod release_approval;
 mod release_bom_check;
 mod release_drawing_pdf;
+mod release_properties;
 mod revision_scheme;
 pub mod release_messages;
 mod releases;

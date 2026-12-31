@@ -28,7 +28,7 @@ UUID PKs; `org_id` on every tenant-scoped table. Postgres 13+.
 - **organizations** — top-level tenant. `settings` (JSONB) holds org-wide settings, one top-level
   key each; `settings->'branding'` = `{ display_name, show_name_with_logo, favicon_from_logo,
   colors: { theme: { token: "#rrggbb" } } }` (validated against the allow-lists in
-  `crates/pdm-core/src/branding.rs`).
+  `crates/pdm-core/src/branding.rs`). `settings->'release_required_properties'` holds the rules of the required properties of a production release: an object with `part`, `assembly` and `drawing`, each `{ mode, keys }`. Missing means every rule is off.
 - **org_branding_assets** — branding images, one per `(org_id, kind)`; `kind` `logo` (`icon` is
   reserved), `mime` `image/png` or `image/webp`, `bytes` (≤ 256 KiB), `sha256`, `width`/`height`
   (16–2048), `updated_at`, `updated_by`. Kept in the database rather than the blob store because
