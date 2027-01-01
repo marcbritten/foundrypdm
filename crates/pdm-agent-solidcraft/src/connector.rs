@@ -360,6 +360,7 @@ impl SolidCraftConnector {
             return Err(ConnectorError::Failed(rebuilt.note(
                 &name,
                 "The connector setting rebuilt_bodies is \"refuse\", so the agent made no STEP copy.",
+                crate::rebuilt::WHAT_TO_DO,
             )));
         }
         let names = export_bodies(&listed)

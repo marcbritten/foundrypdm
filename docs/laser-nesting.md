@@ -316,6 +316,48 @@ Two independent unit concerns are handled:
 The portal's **New nest** panel exposes the stock unit, part source unit,
 grain directions, and directional spacing directly.
 
+## Parts that SolidCraft rebuilt differently
+
+SolidCraft can rebuild a design with another body shape than the one saved in it. The flat
+pattern of that design then has the rebuilt shape. The PDM warns about these parts. It never
+refuses a nest for them.
+
+These answers carry `rebuilt_parts`, one entry per part whose flat pattern has a changed body:
+
+- `POST /laser-nests/validate` and `POST /laser-nests` (202): the parts of the request.
+- `POST /laser-nests/{id}/rerun`: the parts of the new run.
+- `GET /laser-nests/{id}`: `detail.rebuilt_parts`.
+- `GET /laser-nests`: each nest has its own `rebuilt_parts`.
+
+Validate and the nest detail also give each entry of `parts` two arrays. `rebuilt_differently`
+holds all of SolidCraft's texts. `rebuilt_bodies` holds the texts about a changed body. Both are
+empty when SolidCraft wrote none.
+
+One `rebuilt_parts` entry has this shape:
+
+```json
+{
+  "item_id": "…",
+  "file_version_id": "…",
+  "part_number": "…",
+  "rebuilt_differently": ["…"],
+  "rebuilt_bodies": ["…"]
+}
+```
+
+The PDM matches the texts to a part with three values: the item, the source version and the DXF
+sha. It reads the newest generated flat-pattern output that matches all three. A hand-attached
+DXF has no texts, so it does not hide them. After the user saves the
+design in the current version of SolidCraft, checks it in and makes the flat pattern again, the
+new version has no warning, also when its DXF has the same bytes. A nest that pinned the old
+version keeps its warning. A text about a sketch only is not in `rebuilt_bodies`, so it does not
+make an entry. A design with no saved bodies gives no texts, because SolidCraft has nothing to
+compare with. A flat pattern made before the server read SolidCraft's texts has none until
+someone makes it again.
+
+A router NC program records its nest sheet in `router_sheet` (`nest_id`, `sheet_index`,
+`source_versions`). A client finds the rebuilt parts of a program from the nest detail.
+
 ## Stock mapping
 
 Given stock `W × H`, edge margin `M`, and directional part spacing
@@ -479,3 +521,11 @@ contract and `docs/sparrow-laser-implementation-plan.md` for the full design.
   pattern's layers listed with their guessed role, a plan pinned on a part
   line, an all-auto line storing no plan, and malformed plans refused.
 - The live PDM API + worker exercise the full create → nest → export path.
+- `apps/pdm-server/tests/e2e_item_outputs.rs` (live, `PDM_E2E=1`):
+  `e2e_item_outputs_rebuilt_design_warns_on_outputs_and_nests`: with the fake CLI
+  (`tests/fixtures/fake-outputs-cli.sh`), the rebuilt texts on the outputs, on validate, create,
+  the detail and the list, and no warning after the repair with a DXF of the same bytes.
+- `crates/pdm-worker`: `live_flat_pattern_of_a_design_that_solidcraft_rebuilt` runs the flat
+  pattern job with a real `solidcraft-cli`. Set `PDM_LIVE_SOLIDCRAFT_CLI`, a design that an older
+  SolidCraft saved as `PDM_TEST_SC_REBUILT_SHEET_DESIGN`, `PDM_LIVE_REBUILT_EXPECT` (`rebuilt` or
+  `same`) and `PDM_TEST_DATABASE_URL`.

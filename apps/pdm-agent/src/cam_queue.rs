@@ -16,6 +16,7 @@ use pdm_agent_core::store::STATE_DIR;
 use pdm_agent_core::workspace::Workspace;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The kind of a build job.
 pub const BUILD: &str = "cam.build";
@@ -96,6 +97,13 @@ pub struct RouterRequest {
     pub mount_tool: String,
     pub inside_tool: String,
     pub outside_tool: String,
+    /// How the inside cut-outs are held: `vacuum`, `tabs` or `onion_skin`.
+    /// Absent, the shop's hold settings decide.
+    #[serde(default)]
+    pub inside_hold: Option<String>,
+    /// The sheet's CamCraft material word, when the queue names one.
+    #[serde(default)]
+    pub material: Option<String>,
 }
 
 fn text_field(v: &Value, key: &str) -> Result<String, String> {
@@ -183,6 +191,12 @@ pub fn sheet_payload(v: &Value) -> Result<SheetPayload, String> {
         if router.nest.len() != 36 || !router.nest.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') || [&router.mount_tool, &router.inside_tool, &router.outside_tool].iter().any(|name| name.trim().is_empty()) {
             return Err("a router request needs a nest id and a tool for each of the three programs".into());
         }
+        if router.inside_hold.as_deref().is_some_and(|h| !matches!(h, "vacuum" | "tabs" | "onion_skin")) {
+            return Err("a router request's inside_hold must be vacuum, tabs or onion_skin".into());
+        }
+        if router.material.as_deref().is_some_and(|m| !pdm_agent_camcraft::sheet::CAMCRAFT_MATERIALS.contains(&m)) {
+            return Err("a router request's material must be a CamCraft material word".into());
+        }
         return Ok(SheetPayload { router: Some(router), out: None, post: true, plan: Value::Null });
     }
     let plan = match v.get("plan") {
@@ -240,7 +254,7 @@ fn save(root: &Path, jobs: &[QueuedJob]) -> Result<(), String> {
     }
     let rows: Vec<Value> = jobs.iter().map(QueuedJob::to_value).collect();
     let bytes = serde_json::to_vec_pretty(&json!({"jobs": rows})).map_err(|e| e.to_string())?;
-    pdm_agent_core::fsutil::write_atomic(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))
+    pdm_agent_core::fsutil::write_atomic(&file, &bytes).map_err(|e| e.to_string())
 }
 
 /// Keep a queued job, and drop the oldest past [`KEEP`].
@@ -413,6 +427,61 @@ impl From<&str> for Stop {
     fn from(why: &str) -> Self {
         Self::Failed(why.into())
     }
+}
+
+/// How often a runner tells the server it is there.
+const REPORT_EVERY: Duration = Duration::from_secs(60);
+/// How long the sheet template's tools are kept. Reading them starts CamCraft, so it isn't done
+/// for each report.
+const TEMPLATE_TOOLS_KEPT: Duration = Duration::from_secs(30 * 60);
+/// How long a runner waits after a failed read before it reads the template again.
+const TEMPLATE_TOOLS_RETRY: Duration = Duration::from_secs(5 * 60);
+
+/// What a runner last reported: who it is, when, and the sheet template's tools as last read.
+#[derive(Default)]
+pub struct RunnerReport {
+    id: Option<String>,
+    sent: Option<Instant>,
+    read: Option<Instant>,
+    tools: Option<Value>,
+}
+
+impl RunnerReport {
+    /// Report this runner's pool and sheet-template tools to the server when a report is due, so
+    /// the Build router programs dialog can offer lists. A template that can't be read leaves the
+    /// report with the pool only.
+    pub fn send_when_due(&mut self, tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig) -> Result<(), String> {
+        if self.sent.is_some_and(|t| t.elapsed() < REPORT_EVERY) {
+            return Ok(());
+        }
+        self.sent = Some(Instant::now());
+        let kept = if self.tools.is_some() { TEMPLATE_TOOLS_KEPT } else { TEMPLATE_TOOLS_RETRY };
+        let mut unread = None;
+        if self.read.is_none_or(|t| t.elapsed() >= kept) {
+            self.read = Some(Instant::now());
+            match tools.read_tool("pdm_cam_template_tools", &Value::Null) {
+                Some(Ok(v)) => self.tools = v.get("tools").filter(|t| t.as_array().is_some_and(|t| !t.is_empty())).cloned(),
+                Some(Err(e)) => {
+                    self.tools = None;
+                    unread = Some(e);
+                }
+                None => unread = Some("the PDM agent has no tool pdm_cam_template_tools".into()),
+            }
+        }
+        let id = self.id.get_or_insert_with(|| run_id(std::process::id()));
+        match tools.workspace.server().report_runner(&cfg.pool, id, self.tools.as_ref()) {
+            // A server from before the reports: the dialog there takes typed names.
+            Ok(()) | Err(ServerError::NoRoute(_)) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        unread.map_or(Ok(()), |e| Err(format!("only the pool was reported, the sheet template's tools couldn't be read: {e}")))
+    }
+}
+
+/// An id for this run of the agent, so two runners of one pool are told apart.
+fn run_id(pid: u32) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("runner-{pid}-{nanos}")
 }
 
 /// Take one job for this runner. `None`: nothing waits in the pool for these kinds.
@@ -716,9 +785,13 @@ fn router_plan(tools: &mut PdmTools<'_, '_>, job: &AgentJob, router: &RouterRequ
     let operations = router_operations(&features, router)?;
     let stem = router_base_name(&name, number, &job.id, tools.program_extension.as_deref())?;
     let base = format!("{folder}/{stem}.camproj");
-    Ok(json!({
+    let mut plan = json!({
         "dxf": dxf.as_str(), "job": base, "mode": "router_3_stage", "operations": operations,
-    }))
+    });
+    if let Some(material) = &router.material {
+        plan["material"] = json!(material);
+    }
+    Ok(plan)
 }
 
 /// The base file stem of a router job: `<nest name> Sheet <number> <job id>`. The stage jobs and
@@ -770,10 +843,11 @@ fn router_operations(features: &Value, router: &RouterRequest) -> Result<Vec<Val
         .map(|((kind, tool, _), chains)| {
             let mut op = json!({"kind": kind, "tool": tool, "chains": chains});
             if kind == "inside_cut_out" {
-                // The web flow has no shop hold settings of its own to fall back on, and the
-                // runner can't read the connector's: the vacuum table alone holds the slugs,
-                // which needs no configuration (sheet.rs: "tabs or onion skin or vacuum").
-                op["hold"] = json!("vacuum");
+                // An explicit hold from the queue stands; without one the shop's
+                // hold settings decide when the plan is built.
+                if let Some(hold) = &router.inside_hold {
+                    op["hold"] = json!(hold);
+                }
             }
             op
         })
@@ -820,7 +894,7 @@ mod tests {
             &self.info
         }
         fn operations(&mut self) -> BTreeSet<Operation> {
-            [Operation::CamBuildJob, Operation::CamPost, Operation::CamJobFiles].into_iter().collect()
+            [Operation::CamBuildJob, Operation::CamPost, Operation::CamJobFiles, Operation::CamTemplateTools].into_iter().collect()
         }
         fn status(&mut self) -> ConnectorStatus {
             ConnectorStatus::Ready
@@ -842,6 +916,7 @@ mod tests {
                     std::fs::write(args["out"].as_str().unwrap(), b"G0 X0").unwrap();
                     Ok(json!({"posted": args["out"]}))
                 }
+                Operation::CamTemplateTools => Ok(json!({"tools": [{"name": "1/4 Compression", "diameter": 6.35}]})),
                 other => panic!("{other} wasn't expected"),
             }
         }
@@ -1351,7 +1426,26 @@ mod tests {
     }
 
     #[test]
-    fn router_operations_group_the_contours_and_hold_inside_cut_outs_by_vacuum() {
+    fn a_runner_report_reads_the_template_tools_once_and_keeps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        bed(&server);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        with_tools_logged(dir.path(), &server, calls.clone(), |tools| {
+            let mut report = RunnerReport::default();
+            let reads = || calls.lock().unwrap().iter().filter(|c| *c == "cam_template_tools").count();
+            report.send_when_due(tools, &runner_cfg()).unwrap();
+            assert_eq!(report.tools, Some(json!([{"name": "1/4 Compression", "diameter": 6.35}])));
+            // Each report after that sends the tools it has: a read starts CamCraft.
+            report.sent = None;
+            report.send_when_due(tools, &runner_cfg()).unwrap();
+            assert!(report.sent.is_some());
+            assert_eq!(reads(), 1);
+        });
+    }
+
+    #[test]
+    fn router_operations_group_the_contours_and_leave_inside_cut_out_hold_to_the_shop() {
         let features = json!({
             "chains": [
                 {"id": "m1", "layer": "MOUNT"},
@@ -1362,19 +1456,26 @@ mod tests {
             ],
             "tools": [{"name": "inside", "diameter": 6.0}],
         });
-        let router = RouterRequest { nest: "n".into(), sheet_index: 0, mount_tool: "mount".into(), inside_tool: "inside".into(), outside_tool: "outside".into() };
+        let router = RouterRequest { nest: "n".into(), sheet_index: 0, mount_tool: "mount".into(), inside_tool: "inside".into(), outside_tool: "outside".into(), inside_hold: None, material: None };
         let ops = router_operations(&features, &router).unwrap();
         let by_kind = |kind| ops.iter().find(|op| op["kind"] == kind).cloned().unwrap_or_else(|| panic!("no {kind} operation in {ops:?}"));
         // The 8 mm THROUGH circle is wider than twice the 6 mm tool, so it is a hole, not a cut-out.
         assert_eq!(by_kind("holes")["chains"], json!(["h1"]));
         assert!(by_kind("holes").get("hold").is_none(), "only a cut-out takes a hold");
-        // The web flow has no shop hold settings to fall back on: inside cut-outs go by vacuum.
+        // No hold is named: the shop's hold settings decide when the plan is built.
         assert_eq!(by_kind("inside_cut_out")["chains"], json!(["s1"]));
-        assert_eq!(by_kind("inside_cut_out")["hold"], json!("vacuum"));
+        assert!(by_kind("inside_cut_out").get("hold").is_none());
         assert_eq!(by_kind("mount_holes")["chains"], json!(["m1"]));
         assert_eq!(by_kind("cut_out")["chains"], json!(["o1"]));
         assert_eq!(by_kind("pocket")["chains"], json!(["d1"]));
         let bad = json!({"chains": [{"id": "x", "layer": "FOO"}], "tools": []});
         assert!(router_operations(&bad, &router).unwrap_err().contains("has no router program"));
+        // An explicit hold stands.
+        let mut held = RouterRequest { nest: "n".into(), sheet_index: 0, mount_tool: "mount".into(), inside_tool: "inside".into(), outside_tool: "outside".into(), inside_hold: Some("vacuum".into()), material: None };
+        let ops = router_operations(&features, &held).unwrap();
+        assert_eq!(ops.iter().find(|op| op["kind"] == "inside_cut_out").map(|op| op["hold"].clone()), Some(json!("vacuum")));
+        held.inside_hold = Some("tabs".into());
+        let ops = router_operations(&features, &held).unwrap();
+        assert_eq!(ops.iter().find(|op| op["kind"] == "inside_cut_out").map(|op| op["hold"].clone()), Some(json!("tabs")));
     }
 }

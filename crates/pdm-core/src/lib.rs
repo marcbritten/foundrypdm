@@ -1208,11 +1208,11 @@ pub struct NestDefaults {
     /// table with camelCase keys (`holeDiameter`, `screwHeadDiameter`, `outsideToolDiameter`,
     /// `safetyMargin`, `edgeMargin`, `targetSpacing`, `minHoles`, `maxHoles`, mm / counts).
     /// When set and the nest keeps router layers, each sheet's DXF gets a `MOUNT` layer of holes
-    /// placed clear of every part's outside cut. Absent: no mounting holes are placed. The
-    /// portal's Nesting defaults form has no field for it, so a save that omits it keeps the
-    /// saved value.
+    /// placed clear of every part's outside cut. Absent: no mounting holes are placed.
+    /// Double-`Option` so a save can say "clear the saved values" (`Some(None)`) apart from
+    /// "leave them alone" (`None`).
     #[serde(default)]
-    pub mount_holes: Option<serde_json::Value>,
+    pub mount_holes: Option<Option<serde_json::Value>>,
 }
 
 /// Parses a boolean environment flag the way PDM reads switches: `1`, `true`,
@@ -2187,6 +2187,9 @@ impl ItemOutput {
     pub const KIND_FLAT_PATTERN_DXF: &'static str = "flat_pattern_dxf";
     pub const KIND_STEP: &'static str = "step";
     pub const KIND_PDF: &'static str = "pdf";
+    /// The `inputs` key that holds the texts about a changed body, a subset of the texts under
+    /// [`pdm_solidcraft_rebuilt::REBUILT_KEY`]. A text about a sketch only is not in this list.
+    pub const INPUT_REBUILT_BODIES: &'static str = "rebuilt_bodies";
 
     /// The kind's human-readable name.
     pub fn kind_label(kind: &str) -> &'static str {
@@ -2244,6 +2247,82 @@ impl ItemOutput {
             name.push_str(&clean(drawing_name));
         }
         format!("{name}.pdf")
+    }
+}
+
+/// The texts that SolidCraft wrote when it rebuilt a design with another body shape, read from
+/// the `inputs` of a flat-pattern output. The first list holds all of SolidCraft's texts, in
+/// order. The second holds only the texts about a changed body. A key that is absent, or not an
+/// array, gives an empty list. Items that are not strings are left out.
+pub fn rebuilt_texts(inputs: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+    let read = |key: &str| -> Vec<String> {
+        inputs
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (
+        read(pdm_solidcraft_rebuilt::REBUILT_KEY),
+        read(ItemOutput::INPUT_REBUILT_BODIES),
+    )
+}
+
+#[cfg(test)]
+mod rebuilt_texts_tests {
+    use super::{ItemOutput, rebuilt_texts};
+    use serde_json::json;
+
+    #[test]
+    fn both_keys_give_their_texts_in_order() {
+        let inputs = json!({
+            "rebuilt_differently": ["Panel came out differently", "Sketch moved"],
+            "rebuilt_bodies": ["Panel came out differently"],
+        });
+        let (all, bodies) = rebuilt_texts(&inputs);
+        assert_eq!(all, vec!["Panel came out differently", "Sketch moved"]);
+        assert_eq!(bodies, vec!["Panel came out differently"]);
+    }
+
+    #[test]
+    fn no_keys_give_empty_lists() {
+        let (all, bodies) = rebuilt_texts(&json!({ "drawing": { "name": "a" } }));
+        assert!(all.is_empty());
+        assert!(bodies.is_empty());
+        let (all, bodies) = rebuilt_texts(&json!({}));
+        assert!(all.is_empty() && bodies.is_empty());
+    }
+
+    #[test]
+    fn a_key_that_is_not_an_array_gives_an_empty_list() {
+        let inputs = json!({
+            "rebuilt_differently": "one text",
+            "rebuilt_bodies": { "0": "x" },
+        });
+        let (all, bodies) = rebuilt_texts(&inputs);
+        assert!(all.is_empty());
+        assert!(bodies.is_empty());
+    }
+
+    #[test]
+    fn items_that_are_not_strings_are_left_out() {
+        let inputs = json!({
+            "rebuilt_differently": ["kept", 3, null, { "x": 1 }, "also kept"],
+            "rebuilt_bodies": [null, "kept"],
+        });
+        let (all, bodies) = rebuilt_texts(&inputs);
+        assert_eq!(all, vec!["kept", "also kept"]);
+        assert_eq!(bodies, vec!["kept"]);
+    }
+
+    #[test]
+    fn the_bodies_key_name_is_fixed() {
+        assert_eq!(ItemOutput::INPUT_REBUILT_BODIES, "rebuilt_bodies");
     }
 }
 
@@ -2456,6 +2535,17 @@ pub struct LaserNestPart {
     pub filler_qty: i32,
     /// A filler part: not demand. `quantity` is the most copies placed in leftover space.
     pub filler: bool,
+}
+
+/// A nest part whose flat pattern SolidCraft made from a design that it rebuilt with another
+/// body shape than the one saved in it. The texts are SolidCraft's.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RebuiltNestPart {
+    pub item_id: Uuid,
+    pub file_version_id: Uuid,
+    pub part_number: String,
+    pub rebuilt_differently: Vec<String>,
+    pub rebuilt_bodies: Vec<String>,
 }
 
 /// A produced sheet and its output blobs.

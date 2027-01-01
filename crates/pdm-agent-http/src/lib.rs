@@ -935,6 +935,19 @@ impl Server for HttpServer {
         if v["job"].is_null() { Ok(None) } else { agent_job_from(&v["job"]).map(Some) }
     }
 
+    fn report_runner(&self, pool: &str, runner_id: &str, tools: Option<&Value>) -> Result<()> {
+        let v = self.cam_call(
+            "POST",
+            "/runners/report",
+            Body::Json(json!({"pool": pool, "runner_id": runner_id, "tools": tools})),
+        )?;
+        if v.get("ok").and_then(Value::as_bool) == Some(true) {
+            Ok(())
+        } else {
+            Err(ServerError::Unavailable("runner report refused".into()))
+        }
+    }
+
     fn job_progress(&self, id: &str, progress: Option<u8>, note: Option<&str>, lease_seconds: u32) -> Result<bool> {
         let mut body = json!({"lease_seconds": lease_seconds});
         if let Some(p) = progress {

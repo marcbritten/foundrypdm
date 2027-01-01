@@ -1079,29 +1079,54 @@ async fn cli_results(
     serde_json::from_str(&stdout).map_err(|e| format!("bad eval output: {e}"))
 }
 
-/// The `sheet.recognize` parameters a design needs before `sheet.export_dxf`,
-/// or `None` when the design already has a sheet-metal body (the probe
-/// `sheet.flat_pattern` succeeds on it).
+/// What `sheet_recognize_params` decides about a design that needs (or does
+/// not need) `sheet.recognize` before `sheet.export_dxf`.
+enum RecognizeDecision {
+    /// The design already has a sheet-metal body: export as-is. The thickness
+    /// is whatever `sheet.measure_body` reported, when it reported one.
+    AlreadySheetMetal { thickness_mm: Option<f64> },
+    /// Recognize the single body as sheet metal, machining from the face at
+    /// `face_point`. `thickness_mm` is the body's thickness from
+    /// `sheet.measure_body`, or the chosen pair of sheet faces' separation.
+    Recognize {
+        body: String,
+        face_point: [f64; 3],
+        thickness_mm: Option<f64>,
+    },
+}
+
+/// The `sheet.recognize` parameters a design needs before `sheet.export_dxf`.
 ///
 /// A design restated from a neutral format has geometry but no sheet metal:
 /// its single body is recognized as sheet metal — the sheet's thickness comes
 /// from the geometry, the pockets and cut-outs from the model. The face is a
-/// point on the body's largest top-facing (+Z) plane, the face the router
-/// machines from; `model.faces` reports a point that lies on the face itself
-/// (a bounding-box centre can fall inside a pocket opening, and the CLI
-/// refuses a point that is not on a face). A design that is not one flat body
-/// is refused with what to fix.
+/// point on one of the body's two large parallel sheet faces, chosen by
+/// [`select_up_face`]: the face the pockets open from, or a positive-axis
+/// sheet face when the part has no pockets. `model.faces` reports a point
+/// that lies on the face itself (a bounding-box centre can fall inside a
+/// pocket opening, and the CLI refuses a point that is not on a face). A
+/// design that is not one flat body, or whose pockets open from both sheet
+/// faces, is refused with what to fix.
 async fn sheet_recognize_params(
     cli: &str,
     design: &std::path::Path,
     cpu_cores: u32,
     cancel: &mut Cancel,
-) -> Result<Option<(String, [f64; 3])>, String> {
+) -> Result<RecognizeDecision, String> {
     let probe =
         serde_json::json!({"commands": [{"command": "sheet.flat_pattern", "params": {}}]});
     match cli_results(cli, design, &probe, cpu_cores, cancel).await {
-        Ok(_) => return Ok(None),
-        // The CLI's words for "this design has no sheet metal body".
+        Ok(_) => {
+            // Already sheet metal: only the thickness is worth asking for, and
+            // only so the flat pattern's generation can record it. Naming the
+            // body needs a measurement first; a refusal there just leaves the
+            // thickness unknown.
+            let thickness_mm = match body_name_from_measure(cli, design, cpu_cores, cancel).await {
+                Some(body) => measure_body_thickness(cli, design, &body, cpu_cores, cancel).await,
+                None => None,
+            };
+            return Ok(RecognizeDecision::AlreadySheetMetal { thickness_mm });
+        }
         Err(text) if text.contains("no sheet metal body") => {}
         Err(text) => return Err(format!("sheet metal probe failed: {text}")),
     }
@@ -1127,13 +1152,14 @@ async fn sheet_recognize_params(
     let Some(body) = bodies[0].get("name").and_then(|v| v.as_str()) else {
         return Err("the design's body has no name".into());
     };
+    let thickness_mm = measure_body_thickness(cli, design, body, cpu_cores, cancel).await;
     let faces = serde_json::json!({
         "commands": [{"command": "model.faces", "params": {"body": body}}]
     });
     let face_report = cli_results(cli, design, &faces, cpu_cores, cancel)
         .await
         .map_err(|e| format!("reading the design's faces failed: {e}"))?;
-    let mut best: Option<(f64, [f64; 3])> = None;
+    let mut faces_info = Vec::new();
     for group in face_report.as_array().into_iter().flatten() {
         for face in group
             .get("faces")
@@ -1144,35 +1170,308 @@ async fn sheet_recognize_params(
             if face.get("surface_type").and_then(|v| v.as_str()) != Some("plane") {
                 continue;
             }
-            let Some(normal) = face.get("plane_normal").and_then(point3) else {
-                continue;
-            };
-            // Up-facing: the normal is +Z within a few degrees.
-            if !(normal[2] > 0.99 && normal[0].abs() < 0.05 && normal[1].abs() < 0.05) {
-                continue;
-            }
-            let Some(point) = face.get("point").and_then(point3) else {
+            let (Some(normal), Some(point)) =
+                (face.get("plane_normal").and_then(point3), face.get("point").and_then(point3))
+            else {
                 continue;
             };
             let area = face.get("area").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            if best.as_ref().is_none_or(|(bigger, _)| area > *bigger) {
-                best = Some((area, point));
+            faces_info.push(FaceInfo { normal, point, area });
+        }
+    }
+    match select_up_face(&faces_info, thickness_mm) {
+        Ok(UpFaceChoice::Face(point, thickness)) => Ok(RecognizeDecision::Recognize {
+            body: body.to_string(),
+            face_point: point,
+            thickness_mm: thickness.or(thickness_mm),
+        }),
+        Ok(UpFaceChoice::BothSides) => Err(
+            "pockets open from both sheet faces of this part: it needs two setups, so a single router flat pattern cannot be made — send the part as two single-sided parts".into(),
+        ),
+        Err(e) => Err(e),
+    }
+}
+
+/// A face as `model.faces` lists it, reduced to what the up-face choice
+/// needs: its outward normal, a point on it, and its area.
+struct FaceInfo {
+    normal: [f64; 3],
+    point: [f64; 3],
+    area: f64,
+}
+
+enum UpFaceChoice {
+    /// A point on the face the router machines from, and the sheet faces'
+    /// separation when a pair was found (the thickness).
+    Face([f64; 3], Option<f64>),
+    /// Pocket floors face both sheet faces.
+    BothSides,
+}
+
+fn select_up_face(
+    faces: &[FaceInfo],
+    thickness_mm: Option<f64>,
+) -> Result<UpFaceChoice, String> {
+    let planar: Vec<&FaceInfo> = faces
+        .iter()
+        .filter(|f| f.normal.iter().all(|v| v.is_finite()) && f.point.iter().all(|v| v.is_finite()))
+        .collect();
+    if planar.is_empty() {
+        return Err(
+            "no flat face on this part: the router machines from a sheet face, so this design cannot be made into a router flat pattern".into(),
+        );
+    }
+    // The sheet faces: the pair of parallel, opposite planar faces with the
+    // largest combined area, thickness apart when the thickness is known.
+    let pair = find_sheet_face_pair(&planar, thickness_mm).or_else(|| find_sheet_face_pair(&planar, None));
+    let Some((f, g)) = pair else {
+        if planar.len() == 1 {
+            // A report naming one planar face only: it is the sheet face the
+            // export was asked about.
+            return Ok(UpFaceChoice::Face(planar[0].point, None));
+        }
+        return Err(
+            "no pair of parallel sheet faces on this part: it is not a flat panel, so a router flat pattern cannot be made".into(),
+        );
+    };
+    let (f_face, g_face) = (f, g);
+    let n_f = unit(f_face.normal);
+    // Pocket floors: planar faces parallel to the sheet faces, strictly
+    // between their planes. A floor's normal points toward the face its
+    // pocket opens from.
+    let mut toward_f = false;
+    let mut toward_g = false;
+    for h in planar.iter().copied() {
+        if std::ptr::eq(h, f_face) || std::ptr::eq(h, g_face) {
+            continue;
+        }
+        let nh = unit(h.normal);
+        if nh.dot(n_f).abs() <= 1.0 - 1e-6 {
+            continue;
+        }
+        let d = nh.dot(n_f);
+        if plane_between(h.point, n_f, f_face.point, g_face.point) {
+            if d > 0.0 {
+                toward_f = true;
+            } else {
+                toward_g = true;
             }
         }
     }
-    let Some((_, point)) = best else {
-        return Err(
-            "no flat top face on this part: the router machines from the top (+Z); orient the \
-             part top-face-up in the model and send it again"
-                .into(),
-        );
+    if toward_f && toward_g {
+        return Ok(UpFaceChoice::BothSides);
+    }
+    let separation = f_face.point.dot(n_f) - g_face.point.dot(n_f);
+    let thickness = Some(separation.abs());
+    if toward_f {
+        return Ok(UpFaceChoice::Face(f_face.point, thickness));
+    }
+    if toward_g {
+        return Ok(UpFaceChoice::Face(g_face.point, thickness));
+    }
+    // No pockets: take the sheet face pointing along a positive axis (+Z,
+    // then +X, then +Y), so the same part gives the same DXF in any pose.
+    let chosen = if n_f[2] > 0.5 || n_f[0] > 0.5 || n_f[1] > 0.5 {
+        f_face
+    } else {
+        g_face
     };
-    Ok(Some((body.to_string(), point)))
+    Ok(UpFaceChoice::Face(chosen.point, thickness))
+}
+
+fn find_sheet_face_pair<'a>(
+    planar: &[&'a FaceInfo],
+    thickness_mm: Option<f64>,
+) -> Option<(&'a FaceInfo, &'a FaceInfo)> {
+    let mut best: Option<(&FaceInfo, &FaceInfo, f64)> = None;
+    for (i, f) in planar.iter().enumerate() {
+        for (j, g) in planar.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let nf = unit(f.normal);
+            let ng = unit(g.normal);
+            if nf.dot(ng) > -1.0 + 1e-6 {
+                continue;
+            }
+            let separation = (f.point.dot(nf) - g.point.dot(nf)).abs();
+            if let Some(t) = thickness_mm
+                && (separation - t).abs() > 0.01
+            {
+                continue;
+            }
+            let area = f.area + g.area;
+            if best.is_none_or(|(_, _, best_area)| area > best_area) {
+                best = Some((f, g, area));
+            }
+        }
+    }
+    best.map(|(f, g, _)| (f, g))
+}
+
+trait Dot3 {
+    fn dot(self, other: [f64; 3]) -> f64;
+}
+
+impl Dot3 for [f64; 3] {
+    fn dot(self, other: [f64; 3]) -> f64 {
+        self[0] * other[0] + self[1] * other[1] + self[2] * other[2]
+    }
+}
+
+fn unit(v: [f64; 3]) -> [f64; 3] {
+    let len = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if len > 0.0 && v.iter().all(|x| x.is_finite()) {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        v
+    }
+}
+
+fn plane_between(p: [f64; 3], n: [f64; 3], a: [f64; 3], b: [f64; 3]) -> bool {
+    let d = p.dot(n);
+    let lo = a.dot(n).min(b.dot(n));
+    let hi = a.dot(n).max(b.dot(n));
+    d > lo + 1e-3 && d < hi - 1e-3
+}
+
+async fn measure_body_thickness(
+    cli: &str,
+    design: &std::path::Path,
+    body: &str,
+    cpu_cores: u32,
+    cancel: &mut Cancel,
+) -> Option<f64> {
+    if body.is_empty() {
+        return None;
+    }
+    let probe = serde_json::json!({
+        "commands": [{"command": "sheet.measure_body", "params": {"body": body}}]
+    });
+    cli_results(cli, design, &probe, cpu_cores, cancel)
+        .await
+        .ok()
+        .and_then(|r| {
+            r.get(0)
+                .and_then(|v| v.get("thickness_mm"))
+                .and_then(serde_json::Value::as_f64)
+                .filter(|t| t.is_finite() && *t > 0.0)
+        })
+}
+
+async fn body_name_from_measure(
+    cli: &str,
+    design: &std::path::Path,
+    cpu_cores: u32,
+    cancel: &mut Cancel,
+) -> Option<String> {
+    let measure = serde_json::json!({
+        "commands": [{"command": "inspect.measure", "params": {"summary": true}}]
+    });
+    cli_results(cli, design, &measure, cpu_cores, cancel)
+        .await
+        .ok()
+        .and_then(|r| {
+            r.get(0)
+                .and_then(|v| v.get("bodies"))
+                .and_then(serde_json::Value::as_array)
+                .filter(|bodies| bodies.len() == 1)
+                .and_then(|bodies| bodies[0].get("name"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+}
+
+/// The `solidcraft-cli run` of a flat-pattern export. With `report`, the run also
+/// writes SolidCraft's JSON report there (`--results --timings --json-out`).
+/// Without it, the run is the old shape of the command.
+fn export_run(
+    cli: &str,
+    cores: u32,
+    script: &std::path::Path,
+    design: &std::path::Path,
+    report: Option<&std::path::Path>,
+) -> tokio::process::Command {
+    let mut run = limited_command(cli, cores);
+    run.arg("run")
+        .arg(script)
+        .arg("--in")
+        .arg(design)
+        .kill_on_drop(true);
+    if let Some(report) = report {
+        run.arg("--results")
+            .arg("--timings")
+            .arg("--json-out")
+            .arg(report);
+    }
+    run
+}
+
+/// True when an older solidcraft-cli refused one of the report options. solidcraft-cli 0.50.0 and
+/// 0.77.0 both say `error: run doesn't take --<option> (...)` for an option they do not know. An
+/// error that only names an option (a report that cannot be written) does not count, so that run
+/// fails as before and is not run again without its report.
+fn refuses_report_options(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    ["doesn't take --results", "doesn't take --timings", "doesn't take --json-out"]
+        .iter()
+        .any(|refusal| text.contains(refusal))
+}
+
+/// The rebuilt texts of one export run. A report that cannot be read counts as
+/// one body line, so the warning fails closed. The DXF is still made.
+fn rebuilt_of_report(
+    report: Result<serde_json::Value, String>,
+    sketches: &std::collections::BTreeSet<String>,
+) -> pdm_solidcraft_rebuilt::Rebuilt {
+    let unread = |why: &str| {
+        pdm_solidcraft_rebuilt::Rebuilt::sort(
+            vec![format!(
+                "The server could not read SolidCraft's report of this run ({why}), so it cannot tell whether SolidCraft rebuilt the design with another shape"
+            )],
+            sketches,
+        )
+    };
+    match report {
+        Ok(value)
+            if value
+                .get(pdm_solidcraft_rebuilt::REBUILT_KEY)
+                .is_some_and(|list| !list.is_array()) =>
+        {
+            unread("its rebuilt_differently value is not a list")
+        }
+        Ok(value) if value.is_object() => {
+            pdm_solidcraft_rebuilt::Rebuilt::sort(pdm_solidcraft_rebuilt::listed(&value), sketches)
+        }
+        Ok(_) => unread("the report is not a JSON object"),
+        Err(why) => unread(&why),
+    }
+}
+
+/// The sketch names of a `.sc` design: the features of its `document.json`. A design that is
+/// not a ZIP archive is read as the JSON of `document.json` itself, as the agent reads it. Empty
+/// when neither reads.
+fn design_sketch_names(design: &[u8]) -> std::collections::BTreeSet<String> {
+    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(design)) else {
+        return pdm_solidcraft_rebuilt::sketch_names(design);
+    };
+    let Ok(mut entry) = archive.by_name("document.json") else {
+        return std::collections::BTreeSet::new();
+    };
+    let mut bytes = Vec::new();
+    if std::io::Read::read_to_end(&mut entry, &mut bytes).is_err() {
+        return std::collections::BTreeSet::new();
+    }
+    pdm_solidcraft_rebuilt::sketch_names(&bytes)
 }
 
 /// `sheet.flat-pattern`: generate the flat-pattern DXF for a version's design
 /// via `solidcraft-cli run <script> --in <design>` (`sheet.export_dxf`) and
-/// store the result on the item's sheet-metal spec.
+/// store the result on the item's sheet-metal spec. The export run also writes
+/// SolidCraft's JSON report. The output row records its `rebuilt_differently`
+/// texts (all of them, and the ones about a body), so the Outputs tab and the
+/// nests can show them. An old CLI that does not take the report options runs
+/// as before.
 async fn generate_flat_pattern(
     pool: &PgPool,
     store: &Arc<BlobStore>,
@@ -1264,26 +1563,31 @@ async fn generate_flat_pattern(
     // first — the sheet's thickness comes from the geometry, the pockets and
     // cut-outs from the model — so the export sees the flat pattern.
     let mut commands = Vec::new();
-    let recognition = if onshape_router {
-        sheet_recognize_params(cli, &design, cfg.cpu_cores, cancel).await
-    } else {
-        Ok(None)
-    };
-    let recognized = match recognition {
-        Ok(Some((body, face))) => {
-            commands.push(serde_json::json!({
-                "command": "sheet.recognize",
-                "params": { "body": body, "face": face, "new_rule": "router-part" }
-            }));
-            true
+    let mut recognized_thickness = None;
+    if onshape_router {
+        match sheet_recognize_params(cli, &design, cfg.cpu_cores, cancel).await {
+            Ok(RecognizeDecision::Recognize {
+                body,
+                face_point,
+                thickness_mm,
+            }) => {
+                commands.push(serde_json::json!({
+                    "command": "sheet.recognize",
+                    "params": { "body": body, "face": face_point, "new_rule": "router-part" }
+                }));
+                recognized_thickness = thickness_mm;
+            }
+            Ok(RecognizeDecision::AlreadySheetMetal { thickness_mm }) => {
+                recognized_thickness = thickness_mm;
+            }
+            Err(e) => {
+                return Err(PdmError::Internal(format!(
+                    "flat pattern: sheet metal probe failed: {e}"
+                )));
+            }
         }
-        Ok(None) => false,
-        Err(e) => {
-            return Err(PdmError::Internal(format!(
-                "flat pattern: sheet metal probe failed: {e}"
-            )));
-        }
-    };
+    }
+    let recognized = !commands.is_empty();
     commands.push(serde_json::json!({
         "command": "sheet.export_dxf",
         "params": { "path": out.to_str().unwrap_or_default() }
@@ -1293,18 +1597,27 @@ async fn generate_flat_pattern(
         .await
         .map_err(|e| PdmError::Storage(e.to_string()))?;
 
-    let mut run = limited_command(cli, cfg.cpu_cores);
-    run.arg("run")
-        .arg(&script)
-        .arg("--in")
-        .arg(&design)
-        .kill_on_drop(true);
-    let cmd = match run_process(&mut run, None, cancel).await? {
+    let report = work.path().join("report.json");
+    let mut run = export_run(cli, cfg.cpu_cores, &script, &design, Some(report.as_path()));
+    let mut cmd = match run_process(&mut run, None, cancel).await? {
         ProcessRun::Output(cmd) => cmd,
         ProcessRun::TimedOut => {
             return Err(PdmError::Internal("solidcraft-cli run timed out".into()));
         }
     };
+    // An older CLI does not know the report options. Run it again without
+    // them: the DXF is made as before, with no report.
+    let mut with_report = true;
+    if !cmd.status.success() && refuses_report_options(&cmd.stderr) {
+        with_report = false;
+        let mut run = export_run(cli, cfg.cpu_cores, &script, &design, None);
+        cmd = match run_process(&mut run, None, cancel).await? {
+            ProcessRun::Output(cmd) => cmd,
+            ProcessRun::TimedOut => {
+                return Err(PdmError::Internal("solidcraft-cli run timed out".into()));
+            }
+        };
+    }
     if !cmd.status.success() {
         let stderr = String::from_utf8_lossy(&cmd.stderr);
         return Err(PdmError::Internal(format!(
@@ -1317,6 +1630,19 @@ async fn generate_flat_pattern(
             stderr.trim()
         )));
     }
+    // What SolidCraft rebuilt differently, from its JSON report. The DXF is
+    // made either way: the texts only warn a nest.
+    let sketches = design_sketch_names(&design_data);
+    let rebuilt = if with_report {
+        let report_read = match tokio::fs::read(&report).await {
+            Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                .map_err(|e| format!("the report is not JSON: {e}")),
+            Err(e) => Err(format!("the report is not readable: {e}")),
+        };
+        rebuilt_of_report(report_read, &sketches)
+    } else {
+        pdm_solidcraft_rebuilt::Rebuilt::sort(Vec::new(), &std::collections::BTreeSet::new())
+    };
     let dxf = tokio::fs::read(&out)
         .await
         .map_err(|e| PdmError::Storage(format!("flat pattern not written: {e}")))?;
@@ -1358,6 +1684,40 @@ async fn generate_flat_pattern(
     } else {
         "generated flat pattern".to_string()
     };
+    // The output row's inputs. The rebuilt keys come only when SolidCraft
+    // named a change, so the inputs of a plain design stay as they were.
+    let mut inputs = serde_json::json!({
+        "router_layers": router_layers,
+        "design_source": if design_native { "native" } else { "converted" },
+        "design_sha256": design_sha,
+    });
+    if let Some(map) = inputs.as_object_mut().filter(|_| !rebuilt.is_empty()) {
+        map.insert(
+            pdm_solidcraft_rebuilt::REBUILT_KEY.to_string(),
+            serde_json::json!(rebuilt.lines),
+        );
+        map.insert(
+            pdm_core::ItemOutput::INPUT_REBUILT_BODIES.to_string(),
+            serde_json::json!(rebuilt.bodies),
+        );
+    }
+    // With SolidCraft's texts, the output row is written before the artifact.
+    // A nest can use the artifact at once, and it must see the warning.
+    if !rebuilt.is_empty() {
+        pdm_db::create_item_output(
+            pool,
+            job.org_id,
+            source.item_id,
+            pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF,
+            &sha,
+            size_i64,
+            version_id,
+            "generated",
+            &generator,
+            &inputs,
+        )
+        .await?;
+    }
     pdm_db::create_flat_pattern_artifact(
         pool,
         job.org_id,
@@ -1371,6 +1731,18 @@ async fn generate_flat_pattern(
         &notes,
     )
     .await?;
+    // The recognized thickness fills the spec only when it is empty; a
+    // hand-entered thickness stands.
+    if let Some(thickness) = recognized_thickness {
+        let _ = pdm_db::fill_sheet_metal_spec_missing(
+            pool,
+            job.org_id,
+            source.item_id,
+            None,
+            Some(thickness),
+        )
+        .await;
+    }
     if router_item {
         pdm_db::attach_onshape_router_pattern(pool, job.org_id, source.item_id, version_id, &sha)
             .await?;
@@ -1392,24 +1764,38 @@ async fn generate_flat_pattern(
     // Record the output in the item's provenance registry (issue #86): the
     // exact version and the inputs the generator saw, so the Outputs tab can
     // show where it came from and mark it stale when they change. Best
-    // effort, like the artifact row above.
-    let _ = pdm_db::create_item_output(
-        pool,
-        job.org_id,
-        source.item_id,
-        pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF,
-        &sha,
-        size_i64,
-        version_id,
-        "generated",
-        &generator,
-        &serde_json::json!({
-            "router_layers": router_layers,
-            "design_source": if design_native { "native" } else { "converted" },
-            "design_sha256": design_sha,
-        }),
-    )
-    .await;
+    // effort, like the artifact row above. With SolidCraft's texts, the row
+    // was written first, above.
+    if rebuilt.is_empty() {
+        let _ = pdm_db::create_item_output(
+            pool,
+            job.org_id,
+            source.item_id,
+            pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF,
+            &sha,
+            size_i64,
+            version_id,
+            "generated",
+            &generator,
+            &inputs,
+        )
+        .await;
+    }
+    if rebuilt.changes_bodies() {
+        warn!(
+            item = %source.item_id,
+            version = %version_id,
+            said = %rebuilt.said(),
+            "SolidCraft rebuilt the design with another shape, so the flat pattern has the rebuilt shape"
+        );
+    } else if !rebuilt.is_empty() {
+        info!(
+            item = %source.item_id,
+            version = %version_id,
+            said = %rebuilt.said(),
+            "SolidCraft rebuilt sketches of the design differently"
+        );
+    }
     info!(item = %source.item_id, version = %version_id, "flat pattern generated");
     Ok(())
 }
@@ -1441,10 +1827,14 @@ async fn run_laser_nest(
     let router_layers = router_layers_on(cfg.router_layers, org_defaults.as_ref())
         || pdm_db::nest_includes_onshape_router_part(pool, org, nest_id).await?;
     // The sheet's mounting (hold-down) holes: the org's shop values, when it set them and the
-    // nest keeps router layers. A nest with no complete set places no holes and says nothing.
+    // nest keeps router layers. A nest with no complete set places no holes; the refusal is
+    // recorded on each sheet's manifest entry so the nest detail can say why.
     let mut mount_settings: Option<pdm_nesting::mount::MountHoleSettings> = None;
     if router_layers
-        && let Some(v) = org_defaults.as_ref().and_then(|d| d.mount_holes.as_ref())
+        && let Some(v) = org_defaults
+            .as_ref()
+            .and_then(|d| d.mount_holes.as_ref())
+            .and_then(|inner| inner.as_ref())
     {
         match serde_json::from_value::<pdm_nesting::mount::MountHoleSettings>(v.clone()) {
             Ok(s) if s.validate().is_empty() => mount_settings = Some(s),
@@ -1817,9 +2207,19 @@ async fn run_laser_nest(
         // that fillers never take the room the hold-down screws need.
         let mut mounts: Vec<Option<pdm_nesting::mount::MountPlacement>> = all_sheets
             .iter()
-            .map(|(sheet, dims)| {
-                let ms = solve_mounts.as_ref()?;
-                Some(pdm_nesting::mount::place_mount_holes(&sheet.layout, &solve_parts, *dims, ms))
+            .map(|(sheet, dims)| match &solve_mounts {
+                Some(ms) => Some(pdm_nesting::mount::place_mount_holes(&sheet.layout, &solve_parts, *dims, ms)),
+                // A router sheet with no usable mounting-hole settings gets a refusal entry, so
+                // the nest detail says why no holes were placed.
+                None if router_layers => Some(pdm_nesting::mount::MountPlacement {
+                    holes: Vec::new(),
+                    achieved_clearance: None,
+                    enough_room: false,
+                    note: Some(
+                        "mounting holes were not placed: no complete mounting-hole settings are set for this organization (Settings › Nesting defaults)".into(),
+                    ),
+                }),
+                None => None,
             })
             .collect();
         // Filler copies take what is left. They are optional: the time limit only ends the fill.
@@ -4761,10 +5161,12 @@ printf 'restated-sc-bytes' > "$out"
             r##"#!/bin/sh
 cmd="$1"; shift
 script=""
+report=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --in|--out|--save) shift 2 ;;
-    --quiet|--results) shift ;;
+    --json-out) report="$2"; shift 2 ;;
+    --quiet|--results|--timings) shift ;;
     *) script="$1"; shift ;;
   esac
 done
@@ -4896,6 +5298,9 @@ ENDSEC
 0
 EOF
 DXF
+    if [ -n "$report" ]; then
+      printf '%s' '{"results":[],"timings":[],"total_ms":0}' > "$report"
+    fi
     exit 0
     ;;
 esac
@@ -4965,5 +5370,547 @@ exit 0
             "the generator names what ran: {}",
             art.generator
         );
+        // SolidCraft named no change in this design, so the inputs keep their three keys.
+        let inputs = flat_output_inputs(&pool, item.id).await;
+        assert!(
+            inputs.get(pdm_solidcraft_rebuilt::REBUILT_KEY).is_none(),
+            "a design SolidCraft did not rebuild has no rebuilt key: {inputs}"
+        );
+    }
+
+    /// A `.sc` design: a ZIP archive whose `document.json` holds `doc`.
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn zip_design(doc: &serde_json::Value) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            writer
+                .start_file("document.json", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(doc.to_string().as_bytes()).unwrap();
+            writer.finish().unwrap();
+        }
+        buf
+    }
+
+    #[test]
+    fn rebuilt_of_report_sorts_the_lines_and_fails_closed() {
+        let sketches: std::collections::BTreeSet<String> =
+            ["Loose".to_string()].into_iter().collect();
+        let body = "Panel came out differently when this version of SolidCraft rebuilt the design (its corner at (0.000, 0.000, 0.000) moved or is gone; volume 1.000 mm³ saved, 1.000 mm³ rebuilt): the rebuilt body is used";
+        let sketch = "Loose came out differently when this version of SolidCraft rebuilt the design (moved by up to 0.505 mm): it is shown as rebuilt";
+
+        let report = serde_json::json!({ "rebuilt_differently": [body, sketch] });
+        let got = rebuilt_of_report(Ok(report), &sketches);
+        assert_eq!(got.lines, vec![body.to_string(), sketch.to_string()]);
+        assert_eq!(got.bodies, vec![body.to_string()], "the body line is a body line");
+        assert_eq!(got.sketches, vec![sketch.to_string()], "the sketch line is a sketch line");
+
+        let none = rebuilt_of_report(Ok(serde_json::json!({ "results": [] })), &sketches);
+        assert!(none.is_empty(), "no key gives no lines");
+
+        let array = rebuilt_of_report(Ok(serde_json::json!(["rebuilt_differently"])), &sketches);
+        assert_eq!(array.lines.len(), 1, "an array report gives one line");
+        assert!(array.lines[0].contains("not a JSON object"), "{:?}", array.lines);
+        assert!(array.changes_bodies(), "the unread line counts as a body line");
+
+        let not_a_list = rebuilt_of_report(
+            Ok(serde_json::json!({ "rebuilt_differently": "Panel moved" })),
+            &sketches,
+        );
+        assert_eq!(not_a_list.lines.len(), 1, "a key that is not a list gives one line");
+        assert!(not_a_list.lines[0].contains("not a list"), "{:?}", not_a_list.lines);
+        assert!(not_a_list.changes_bodies(), "it counts as a body line");
+
+        assert!(refuses_report_options(b"error: run doesn't take --timings (it takes --in)"));
+        assert!(!refuses_report_options(b"error: --json-out /x/report.json: permission denied"));
+        assert!(!refuses_report_options(b"error: there is no sheet metal body"));
+
+        let missing = rebuilt_of_report(Err("no file".to_string()), &sketches);
+        assert_eq!(missing.lines.len(), 1);
+        assert!(missing.lines[0].contains("(no file)"), "{:?}", missing.lines);
+        assert!(missing.changes_bodies());
+    }
+
+    #[test]
+    fn design_sketch_names_read_the_document_of_a_design() {
+        let doc = serde_json::json!({
+            "features": [
+                { "type": "sketch", "name": "Loose" },
+                { "type": "extrude", "name": "Extrude1" },
+            ]
+        });
+        let design = zip_design(&doc);
+        let expected: std::collections::BTreeSet<String> =
+            ["Loose".to_string()].into_iter().collect();
+        assert_eq!(design_sketch_names(&design), expected);
+        assert!(design_sketch_names(b"not a zip").is_empty(), "bytes that are not a ZIP");
+        assert_eq!(
+            design_sketch_names(doc.to_string().as_bytes()),
+            expected,
+            "a design that is plain JSON"
+        );
+    }
+
+    /// The test pool with the schema, or `None` when PDM_TEST_DATABASE_URL is unset or unreachable.
+    async fn flat_test_pool() -> Option<PgPool> {
+        let url = std::env::var("PDM_TEST_DATABASE_URL").ok()?;
+        let pool = PgPoolOptions::new().max_connections(4).connect(&url).await.ok()?;
+        pdm_db::migrate(&pool).await.ok();
+        Some(pool)
+    }
+
+    /// The `inputs` of the flat-pattern output row of an item.
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    async fn flat_output_inputs(pool: &PgPool, item_id: Uuid) -> serde_json::Value {
+        let text: String = sqlx::query_scalar(
+            "SELECT inputs::text FROM item_outputs WHERE item_id = $1 AND kind = $2",
+        )
+        .bind(item_id)
+        .bind(pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// A restated panel with its converted design `design` (the `.sc` bytes): the org, the item and
+    /// the version ids. The version is a STEP file, so the job uses the converted design.
+    async fn flat_fixture(
+        pool: &PgPool,
+        store: &Arc<BlobStore>,
+        design: &[u8],
+    ) -> Option<(Uuid, Uuid, Uuid)> {
+        let stamp = Uuid::new_v4().to_string();
+        let org = pdm_db::create_org(pool, &format!("rebuilt-{stamp}")).await.ok()?;
+        let user = pdm_db::create_user(
+            pool,
+            org.id,
+            &format!("rebuilt-{stamp}@test.dev"),
+            "Rebuilt Test",
+            "editor",
+            None,
+        )
+        .await
+        .ok()?;
+        let project = pdm_db::create_project(pool, org.id, &format!("rebuilt-proj-{stamp}"), "")
+            .await
+            .ok()?;
+        let item = pdm_db::create_item(
+            pool,
+            org.id,
+            project.id,
+            None,
+            &format!("BE-RB-{stamp}"),
+            "",
+            "BE",
+            Some(user.id),
+        )
+        .await
+        .ok()?;
+        let file = pdm_db::ensure_file(pool, item.id, "panel.step", "application/step")
+            .await
+            .ok()?;
+        let step = format!("ISO-10303-21; restated panel {stamp}").into_bytes();
+        let (sha, size) = store.put_content_addressed(&step).await.ok()?;
+        let blob = pdm_db::upload_blob(pool, org.id, &sha, i64::try_from(size).ok()?, &sha)
+            .await
+            .ok()?;
+        let version = pdm_db::create_version(
+            pool,
+            file.id,
+            blob.id,
+            user.id,
+            "Onshape STEP onshape-doc-1/onshape-elem-1",
+            None,
+            "",
+            false,
+        )
+        .await
+        .ok()?;
+        let (design_sha, design_size) = store.put_content_addressed(design).await.ok()?;
+        pdm_db::upload_blob(
+            pool,
+            org.id,
+            &design_sha,
+            i64::try_from(design_size).ok()?,
+            &design_sha,
+        )
+        .await
+        .ok()?;
+        // The claiming job row exists (the FK on derived_solidcraft_job_id), then the
+        // converted design points at it.
+        let claim = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO jobs (id, org_id, kind, payload, status) \
+             VALUES ($1, $2, 'cad.solidcraft', $3, 'done') \
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(claim)
+        .bind(org.id)
+        .bind(serde_json::json!({ "version_id": version.id }))
+        .execute(pool)
+        .await
+        .ok()?;
+        sqlx::query(
+            "UPDATE file_versions SET derived_solidcraft_job_id = $2, \
+             derived_solidcraft_sha256 = $3, derived_solidcraft_size_bytes = $4 WHERE id = $1",
+        )
+        .bind(version.id)
+        .bind(claim)
+        .bind(&design_sha)
+        .bind(i64::try_from(design_size).ok()?)
+        .execute(pool)
+        .await
+        .ok()?;
+        Some((org.id, item.id, version.id))
+    }
+
+    /// Writes a stand-in CLI script to `fake`, makes it executable and returns its path.
+    #[cfg(unix)]
+    fn write_fake_cli(fake: &std::path::Path, script: &str) -> Option<String> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(fake, script).ok()?;
+        std::fs::set_permissions(fake, std::fs::Permissions::from_mode(0o755)).ok()?;
+        fake.to_str().map(str::to_string)
+    }
+
+    /// SolidCraft's export run writes its JSON report. The output row keeps its texts: all of
+    /// them in `rebuilt_differently`, and the body text alone in `rebuilt_bodies`. Needs a live DB
+    /// (PDM_TEST_DATABASE_URL); skipped otherwise.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    async fn flat_pattern_records_what_solidcraft_rebuilt() {
+        let Some(pool) = flat_test_pool().await else {
+            eprintln!("PDM_TEST_DATABASE_URL not set or unreachable; skipping the rebuilt-texts test");
+            return;
+        };
+        let Some(store) = local_store().await else {
+            return;
+        };
+        let body = "Panel came out differently when this version of SolidCraft rebuilt the design (its corner at (0.000, 0.000, 0.000) moved or is gone; volume 1.000 mm³ saved, 1.000 mm³ rebuilt): the rebuilt body is used";
+        let sketch = "Loose came out differently when this version of SolidCraft rebuilt the design (moved by up to 0.505 mm): it is shown as rebuilt";
+        let design = zip_design(&serde_json::json!({
+            "features": [ { "type": "sketch", "name": "Loose" } ]
+        }));
+        let Some((org_id, item_id, version_id)) = flat_fixture(&pool, &store, &design).await
+        else {
+            return;
+        };
+        let Ok(dir) = tempfile::tempdir() else {
+            return;
+        };
+        // The export run writes the DXF and a report with one body text and one sketch text.
+        let script = r##"#!/bin/sh
+cmd="$1"; shift
+script=""
+report=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --in|--out|--save) shift 2 ;;
+    --json-out) report="$2"; shift 2 ;;
+    --quiet|--results|--timings) shift ;;
+    *) script="$1"; shift ;;
+  esac
+done
+target=$(sed -n 's/.*"path":"\([^"]*\)".*/\1/p' "$script")
+[ -n "$target" ] || exit 2
+printf '0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nOUTLINE\n10\n0\n20\n0\n11\n150\n21\n0\n0\nENDSEC\n0\nEOF\n' > "$target"
+[ -n "$report" ] && printf '%s' '__REPORT__' > "$report"
+exit 0
+"##
+        .replace(
+            "__REPORT__",
+            &serde_json::json!({ "rebuilt_differently": [body, sketch] }).to_string(),
+        );
+        let Some(cli) = write_fake_cli(&dir.path().join("solidcraft-cli"), &script) else {
+            return;
+        };
+
+        let cfg = cfg_with_cli(Some(cli.as_str()));
+        let mut job = job_with(
+            "sheet.flat-pattern",
+            serde_json::json!({
+                "version_id": version_id,
+                "item_id": item_id,
+                "filename": "panel.step"
+            }),
+        );
+        job.org_id = org_id;
+        let (_keep, mut cancel) = cancel_idle();
+        let outcome = run_job_kind(&pool, &store, &cfg, &job, &mut cancel).await;
+        assert!(
+            matches!(&outcome, Ok(Outcome::Done)),
+            "the flat pattern should generate: {outcome:?}"
+        );
+
+        let inputs = flat_output_inputs(&pool, item_id).await;
+        assert_eq!(inputs["rebuilt_differently"], serde_json::json!([body, sketch]));
+        assert_eq!(inputs["rebuilt_bodies"], serde_json::json!([body]));
+
+        let spec = pdm_db::get_item_sheet_metal(&pool, org_id, item_id)
+            .await
+            .unwrap();
+        let Some(sha) = spec.and_then(|s| s.flat_pattern_sha) else {
+            panic!("the flat pattern should be attached to the item");
+        };
+        let Ok(dxf) = store.get_by_sha(&sha).await else {
+            panic!("the flat pattern blob should be stored");
+        };
+        assert!(String::from_utf8_lossy(&dxf).contains("OUTLINE"), "the new DXF is stored");
+
+        // A hand-attached DXF with the same bytes for the same version comes later. It has no
+        // texts, and it must not hide the texts of the generated flat pattern.
+        pdm_db::create_item_output(
+            &pool,
+            org_id,
+            item_id,
+            pdm_core::ItemOutput::KIND_FLAT_PATTERN_DXF,
+            &sha,
+            i64::try_from(dxf.len()).unwrap(),
+            version_id,
+            "uploaded",
+            "attached by hand",
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        let key = (item_id, version_id, sha.clone());
+        let texts = pdm_db::flat_pattern_rebuilt_texts(&pool, org_id, std::slice::from_ref(&key))
+            .await
+            .unwrap();
+        assert_eq!(
+            texts.get(&key).map(|(_, bodies)| bodies.clone()),
+            Some(vec![body.to_string()]),
+            "the generated flat pattern keeps its texts after a hand-attached copy"
+        );
+    }
+
+    /// An older CLI refuses the report options. The job runs it again without them, makes the DXF
+    /// and records no rebuilt texts. Needs a live DB (PDM_TEST_DATABASE_URL); skipped otherwise.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    async fn flat_pattern_runs_an_old_cli_without_the_report() {
+        let Some(pool) = flat_test_pool().await else {
+            eprintln!("PDM_TEST_DATABASE_URL not set or unreachable; skipping the old-CLI test");
+            return;
+        };
+        let Some(store) = local_store().await else {
+            return;
+        };
+        let design = zip_design(&serde_json::json!({ "features": [] }));
+        let Some((org_id, item_id, version_id)) = flat_fixture(&pool, &store, &design).await
+        else {
+            return;
+        };
+        let Ok(dir) = tempfile::tempdir() else {
+            return;
+        };
+        // Any run with --timings is refused the way an old CLI refuses it. The other run
+        // writes the DXF.
+        let script = r##"#!/bin/sh
+cmd="$1"; shift
+script="$1"
+case " $* " in
+  *" --timings "*)
+    echo "error: run doesn't take --timings (it takes --in, --out)" >&2
+    exit 1
+    ;;
+esac
+target=$(sed -n 's/.*"path":"\([^"]*\)".*/\1/p' "$script")
+[ -n "$target" ] || exit 2
+printf '0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nOUTLINE\n10\n0\n20\n0\n11\n150\n21\n0\n0\nENDSEC\n0\nEOF\n' > "$target"
+exit 0
+"##;
+        let Some(cli) = write_fake_cli(&dir.path().join("solidcraft-cli"), script) else {
+            return;
+        };
+
+        let cfg = cfg_with_cli(Some(cli.as_str()));
+        let mut job = job_with(
+            "sheet.flat-pattern",
+            serde_json::json!({
+                "version_id": version_id,
+                "item_id": item_id,
+                "filename": "panel.step"
+            }),
+        );
+        job.org_id = org_id;
+        let (_keep, mut cancel) = cancel_idle();
+        let outcome = run_job_kind(&pool, &store, &cfg, &job, &mut cancel).await;
+        assert!(
+            matches!(&outcome, Ok(Outcome::Done)),
+            "an old CLI should still generate the flat pattern: {outcome:?}"
+        );
+
+        let spec = pdm_db::get_item_sheet_metal(&pool, org_id, item_id)
+            .await
+            .unwrap();
+        let Some(sha) = spec.and_then(|s| s.flat_pattern_sha) else {
+            panic!("the flat pattern should be attached to the item");
+        };
+        let Ok(dxf) = store.get_by_sha(&sha).await else {
+            panic!("the flat pattern blob should be stored");
+        };
+        assert!(String::from_utf8_lossy(&dxf).contains("OUTLINE"), "the DXF is stored");
+        let inputs = flat_output_inputs(&pool, item_id).await;
+        assert!(
+            inputs.get(pdm_solidcraft_rebuilt::REBUILT_KEY).is_none(),
+            "no report, no rebuilt key: {inputs}"
+        );
+    }
+
+    /// Live: the job with a real solidcraft-cli on a sheet metal design that an older SolidCraft
+    /// saved. Set PDM_LIVE_SOLIDCRAFT_CLI (the CLI), PDM_TEST_SC_REBUILT_SHEET_DESIGN (the design)
+    /// and PDM_LIVE_REBUILT_EXPECT: "rebuilt" when this CLI rebuilds a body of the design with
+    /// another shape, "same" when it does not. Needs PDM_TEST_DATABASE_URL. Skipped otherwise.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    async fn live_flat_pattern_of_a_design_that_solidcraft_rebuilt() {
+        let (Ok(cli), Ok(design), Ok(expect)) = (
+            std::env::var("PDM_LIVE_SOLIDCRAFT_CLI"),
+            std::env::var("PDM_TEST_SC_REBUILT_SHEET_DESIGN"),
+            std::env::var("PDM_LIVE_REBUILT_EXPECT"),
+        ) else {
+            eprintln!(
+                "PDM_LIVE_SOLIDCRAFT_CLI, PDM_TEST_SC_REBUILT_SHEET_DESIGN or PDM_LIVE_REBUILT_EXPECT \
+                 not set; skipping the live rebuilt flat pattern test"
+            );
+            return;
+        };
+        let Some(pool) = flat_test_pool().await else {
+            eprintln!("PDM_TEST_DATABASE_URL not set or unreachable; skipping the live test");
+            return;
+        };
+        let Some(store) = local_store().await else {
+            panic!("no local blob store");
+        };
+        let bytes = std::fs::read(&design).unwrap();
+        let Some((org_id, item_id, version_id)) = flat_fixture(&pool, &store, &bytes).await else {
+            panic!("the test item was not made");
+        };
+        let cfg = cfg_with_cli(Some(cli.as_str()));
+        let mut job = job_with(
+            "sheet.flat-pattern",
+            serde_json::json!({
+                "version_id": version_id,
+                "item_id": item_id,
+                "filename": "panel.step"
+            }),
+        );
+        job.org_id = org_id;
+        let (_keep, mut cancel) = cancel_idle();
+        let outcome = run_job_kind(&pool, &store, &cfg, &job, &mut cancel).await;
+        assert!(
+            matches!(&outcome, Ok(Outcome::Done)),
+            "the flat pattern should generate: {outcome:?}"
+        );
+        let spec = pdm_db::get_item_sheet_metal(&pool, org_id, item_id)
+            .await
+            .unwrap();
+        assert!(
+            spec.and_then(|s| s.flat_pattern_sha).is_some(),
+            "the DXF is made either way"
+        );
+        let inputs = flat_output_inputs(&pool, item_id).await;
+        eprintln!("live flat pattern inputs ({expect}): {inputs}");
+        let (all, bodies) = pdm_core::rebuilt_texts(&inputs);
+        match expect.as_str() {
+            "rebuilt" => {
+                assert!(!bodies.is_empty(), "a changed body is named: {inputs}");
+                assert!(
+                    bodies.len() < all.len(),
+                    "the sketch lines are kept apart from the body lines: {inputs}"
+                );
+            }
+            "same" => assert!(
+                inputs.get(pdm_solidcraft_rebuilt::REBUILT_KEY).is_none(),
+                "a CLI that does not rebuild the design adds no key: {inputs}"
+            ),
+            other => panic!("PDM_LIVE_REBUILT_EXPECT must be rebuilt or same, not {other}"),
+        }
+    }
+
+    fn face(normal: [f64; 3], point: [f64; 3], area: f64) -> FaceInfo {
+        FaceInfo {
+            normal,
+            point,
+            area,
+        }
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn up_face_is_the_pocket_side_in_every_pose() {
+        // Flat: pockets open from the +Z face.
+        let faces = vec![
+            face([0.0, 0.0, 1.0], [0.0, 0.0, 19.0], 10000.0),
+            face([0.0, 0.0, -1.0], [0.0, 0.0, 0.0], 10000.0),
+            face([0.0, 0.0, 1.0], [0.0, 0.0, 12.65], 100.0),
+        ];
+        match select_up_face(&faces, Some(19.0)) {
+            Ok(UpFaceChoice::Face(p, t)) => {
+                assert_eq!(p, [0.0, 0.0, 19.0]);
+                assert_eq!(t, Some(19.0));
+            }
+            _ => panic!("pocket side up"),
+        }
+        // On edge: the sheet faces point along ±X, pockets open from +X.
+        let faces = vec![
+            face([1.0, 0.0, 0.0], [19.0, 0.0, 0.0], 10000.0),
+            face([-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], 10000.0),
+            face([1.0, 0.0, 0.0], [12.65, 0.0, 0.0], 100.0),
+        ];
+        match select_up_face(&faces, Some(19.0)) {
+            Ok(UpFaceChoice::Face(p, _)) => assert_eq!(p, [19.0, 0.0, 0.0]),
+            _ => panic!("pocket side up on edge"),
+        }
+        // Upside down: pockets open from the -Z face.
+        let faces = vec![
+            face([0.0, 0.0, -1.0], [0.0, 0.0, 0.0], 10000.0),
+            face([0.0, 0.0, 1.0], [0.0, 0.0, 19.0], 10000.0),
+            face([0.0, 0.0, -1.0], [0.0, 0.0, 6.35], 100.0),
+        ];
+        match select_up_face(&faces, Some(19.0)) {
+            Ok(UpFaceChoice::Face(p, _)) => assert_eq!(p, [0.0, 0.0, 0.0]),
+            _ => panic!("pocket side up upside down"),
+        }
+        // Pockets from both sheet faces: two setups.
+        let faces = vec![
+            face([0.0, 0.0, 1.0], [0.0, 0.0, 19.0], 10000.0),
+            face([0.0, 0.0, -1.0], [0.0, 0.0, 0.0], 10000.0),
+            face([0.0, 0.0, 1.0], [0.0, 0.0, 12.65], 100.0),
+            face([0.0, 0.0, -1.0], [0.0, 0.0, 6.35], 100.0),
+        ];
+        assert!(matches!(
+            select_up_face(&faces, Some(19.0)),
+            Ok(UpFaceChoice::BothSides)
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn up_face_without_pockets_is_the_positive_axis_sheet_face() {
+        let faces = vec![
+            face([-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], 10000.0),
+            face([1.0, 0.0, 0.0], [19.0, 0.0, 0.0], 10000.0),
+        ];
+        match select_up_face(&faces, Some(19.0)) {
+            Ok(UpFaceChoice::Face(p, _)) => assert_eq!(p, [19.0, 0.0, 0.0]),
+            _ => panic!("positive-axis sheet face"),
+        }
+    }
+
+    #[test]
+    fn up_face_refuses_a_body_with_no_sheet_face_pair() {
+        let faces = vec![
+            face([1.0, 0.0, 0.0], [10.0, 0.0, 0.0], 100.0),
+            face([0.0, 1.0, 0.0], [0.0, 10.0, 0.0], 100.0),
+        ];
+        assert!(select_up_face(&faces, None).is_err());
     }
 }

@@ -7326,6 +7326,105 @@ pub async fn checkin_onshape_router(
     Ok(version)
 }
 
+/// Mark (or unmark) an existing item as an Onshape router part. Marking
+/// queues the head version's conversion (which chains the flat pattern) or,
+/// when the design is already converted, the flat-pattern job itself.
+/// Returns the flat-pattern job id when one was queued. Unmarking only
+/// clears the flag; the item's flat pattern is left as it is.
+pub async fn set_onshape_router_part(
+    pool: &PgPool,
+    org: Uuid,
+    item_id: Uuid,
+) -> Result<Option<Uuid>, PdmError> {
+    // The head version's source, read before the lock: the conversion
+    // enqueue needs the filename, and a refusal there must not leave the
+    // flag set.
+    let head_id = match get_file(pool, item_id).await? {
+        Some(file) => get_head_version(pool, file.id)
+            .await?
+            .map(|v| v.id),
+        None => None,
+    };
+    let source = match head_id {
+        Some(id) => version_source(pool, org, id).await?,
+        None => None,
+    };
+    let mut tx = pool.begin().await.map_err(PdmError::Db)?;
+    let changed = sqlx::query("UPDATE items SET onshape_router_part = true WHERE id = $1 AND org_id = $2")
+        .bind(item_id)
+        .bind(org)
+        .execute(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+    if changed.rows_affected() == 0 {
+        return Err(PdmError::NotFound(format!("item {item_id}")));
+    }
+    if let Some(source) = source
+        && source.item_id == item_id
+        && let Some(head_id) = head_id
+    {
+        let derived: Option<String> = sqlx::query_scalar(
+            "SELECT derived_solidcraft_sha256 FROM file_versions WHERE id = $1",
+        )
+        .bind(head_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PdmError::Db)?;
+        if derived.is_some() {
+            // The design is converted: queue the flat pattern, unless one
+            // for this version is already under way.
+            let active: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM jobs WHERE org_id = $1 AND kind = 'sheet.flat-pattern' \
+                 AND payload->>'version_id' = $2 AND status IN ('queued', 'running') \
+                 ORDER BY created_at LIMIT 1",
+            )
+            .bind(org)
+            .bind(head_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(PdmError::Db)?;
+            if active.is_none() {
+                let job_id: Uuid = sqlx::query_scalar(
+                    "INSERT INTO jobs (org_id, kind, payload) VALUES ($1, 'sheet.flat-pattern', $2) \
+                     RETURNING id",
+                )
+                .bind(org)
+                .bind(serde_json::json!({
+                    "version_id": head_id,
+                    "item_id": item_id,
+                    "filename": source.filename,
+                    "router": true,
+                }))
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(PdmError::Db)?;
+                tx.commit().await.map_err(PdmError::Db)?;
+                return Ok(Some(job_id));
+            }
+            tx.commit().await.map_err(PdmError::Db)?;
+            return Ok(active);
+        }
+        enqueue_solidcraft_conversion(&mut tx, org, head_id, &source, true).await?;
+    }
+    tx.commit().await.map_err(PdmError::Db)?;
+    Ok(None)
+}
+
+/// Clear the Onshape router-part flag. The item's flat pattern is left as it
+/// is; only the flag goes.
+pub async fn clear_onshape_router_part(pool: &PgPool, org: Uuid, item_id: Uuid) -> Result<(), PdmError> {
+    let changed = sqlx::query("UPDATE items SET onshape_router_part = false WHERE id = $1 AND org_id = $2")
+        .bind(item_id)
+        .bind(org)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    if changed.rows_affected() == 0 {
+        return Err(PdmError::NotFound(format!("item {item_id}")));
+    }
+    Ok(())
+}
+
 /// Router jobs can finish out of order. Keep the item attachment on the head
 /// while each version retains its own artifact.
 pub async fn attach_onshape_router_pattern(
@@ -8610,6 +8709,60 @@ pub async fn enqueue_agent_job(
     .bind(requested_by)
     .bind(max_attempts)
     .fetch_one(pool)
+    .await
+    .map_err(PdmError::Db)
+}
+
+/// A CAM runner's report: its pool, its sheet-template tools (name and
+/// diameter), and when it last reported.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct CamRunnerReport {
+    pub pool: String,
+    pub runner_id: String,
+    pub tools: Option<serde_json::Value>,
+    pub last_seen: chrono::DateTime<chrono::Utc>,
+}
+
+/// Record a CAM runner's report, replacing its tools and refreshing its
+/// last-seen time. Reports of runners gone for 30 days are dropped: each start
+/// of an agent reports under a new id.
+pub async fn upsert_cam_runner_report(
+    pool: &PgPool,
+    org_id: Uuid,
+    pool_name: &str,
+    runner_id: &str,
+    tools: Option<&serde_json::Value>,
+) -> Result<(), PdmError> {
+    sqlx::query(
+        "INSERT INTO cam_runner_reports (org_id, pool, runner_id, tools)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (org_id, pool, runner_id) DO UPDATE SET tools = EXCLUDED.tools, last_seen = now()",
+    )
+    .bind(org_id)
+    .bind(pool_name)
+    .bind(runner_id)
+    .bind(tools)
+    .execute(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    sqlx::query("DELETE FROM cam_runner_reports WHERE org_id = $1 AND last_seen < now() - interval '30 days'")
+        .bind(org_id)
+        .execute(pool)
+        .await
+        .map_err(PdmError::Db)?;
+    Ok(())
+}
+
+/// The org's runner reports, the newest first.
+pub async fn list_cam_runner_reports(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<Vec<CamRunnerReport>, PdmError> {
+    sqlx::query_as::<_, CamRunnerReport>(
+        "SELECT pool, runner_id, tools, last_seen FROM cam_runner_reports WHERE org_id = $1 ORDER BY last_seen DESC",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
     .await
     .map_err(PdmError::Db)
 }
@@ -14294,7 +14447,8 @@ pub async fn check_release_properties(
             &current
         }
     };
-    Ok(Some(pdm_core::release_properties::check_required_properties(&rules, found, snapshot)))
+    let name = pdm_core::version_filename(&filename, &native_format);
+    Ok(Some(pdm_core::release_properties::check_required_properties(&rules, found, &name, snapshot)))
 }
 
 /// The part number of a release snapshot, or an empty text when it has none.
@@ -16097,6 +16251,67 @@ pub async fn upsert_item_sheet_metal(
     }
 }
 
+/// Fill in the item's sheet-metal spec from a source that read the model
+/// (a recognized flat pattern's thickness, an Onshape part's material):
+/// only fields the spec does not already carry are set, so a value a person
+/// entered is never overwritten. Creates the spec row when the item has
+/// none and a value is given.
+pub async fn fill_sheet_metal_spec_missing(
+    pool: &PgPool,
+    org_id: Uuid,
+    item_id: Uuid,
+    material: Option<&str>,
+    thickness_mm: Option<f64>,
+) -> Result<(), PdmError> {
+    let material = material.filter(|m| !m.trim().is_empty());
+    let thickness_mm = thickness_mm.filter(|t| t.is_finite() && *t > 0.0);
+    if material.is_none() && thickness_mm.is_none() {
+        return Ok(());
+    }
+    match get_item_sheet_metal(pool, org_id, item_id).await? {
+        Some(spec) => {
+            let can_fill_material = material.is_some()
+                && (spec.material.is_none()
+                    || spec.material.as_deref().is_some_and(|m| m.trim().is_empty()));
+            let can_fill_thickness = thickness_mm.is_some() && spec.thickness_mm.is_none();
+            if !can_fill_material && !can_fill_thickness {
+                return Ok(());
+            }
+            // Fill only the missing fields, in one conditional update.
+            sqlx::query(
+                "UPDATE sheet_metal_specs
+                  SET material = CASE WHEN material IS NULL OR material = '' THEN $3 ELSE material END,
+                      thickness_mm = CASE WHEN thickness_mm IS NULL THEN $4 ELSE thickness_mm END,
+                      updated_at = now()
+                  WHERE id = $1 AND org_id = $2",
+            )
+            .bind(spec.id)
+            .bind(org_id)
+            .bind(material)
+            .bind(thickness_mm)
+            .execute(pool)
+            .await
+            .map_err(PdmError::Db)?;
+            Ok(())
+        }
+        None => {
+            // No spec row yet: create one carrying only the sourced values.
+            sqlx::query(
+                "INSERT INTO sheet_metal_specs (org_id, item_id, material, thickness_mm)
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(org_id)
+            .bind(item_id)
+            .bind(material)
+            .bind(thickness_mm)
+            .execute(pool)
+            .await
+            .map_err(PdmError::Db)?;
+            Ok(())
+        }
+    }
+}
+
 /// Record a flat-pattern DXF (content-addressed sha) on the item's
 /// sheet-metal spec, creating the spec row when missing.
 pub async fn set_item_flat_pattern(
@@ -16556,6 +16771,116 @@ pub async fn list_laser_nest_parts(
     .fetch_all(pool)
     .await
     .map_err(PdmError::Db)
+}
+
+/// The texts SolidCraft wrote when it rebuilt the design of each flat pattern, keyed by
+/// (item, source version, DXF sha). A key matches only the newest generated flat-pattern output
+/// with the same item, source version and sha, so a later flat pattern of the same bytes is read
+/// on its own. A hand-attached DXF has no texts of SolidCraft, so it is not read. Only keys whose
+/// output has SolidCraft's texts are in the map.
+pub async fn flat_pattern_rebuilt_texts(
+    pool: &PgPool,
+    org_id: Uuid,
+    keys: &[(Uuid, Uuid, String)],
+) -> Result<std::collections::HashMap<(Uuid, Uuid, String), (Vec<String>, Vec<String>)>, PdmError>
+{
+    use sqlx::Row;
+    let mut out = std::collections::HashMap::new();
+    if keys.is_empty() {
+        return Ok(out);
+    }
+    let item_ids: Vec<Uuid> = keys.iter().map(|k| k.0).collect();
+    let version_ids: Vec<Uuid> = keys.iter().map(|k| k.1).collect();
+    let shas: Vec<String> = keys.iter().map(|k| k.2.clone()).collect();
+    let rows = sqlx::query(
+        "SELECT k.item_id, k.version_id, k.sha, o.inputs
+         FROM unnest($2::uuid[], $3::uuid[], $4::text[]) AS k(item_id, version_id, sha)
+         CROSS JOIN LATERAL (
+             SELECT inputs FROM item_outputs o
+             WHERE o.org_id = $1 AND o.kind = 'flat_pattern_dxf' AND o.origin = 'generated'
+               AND o.item_id = k.item_id AND o.source_version_id = k.version_id AND o.sha256 = k.sha
+             ORDER BY o.created_at DESC, o.id DESC LIMIT 1) o",
+    )
+    .bind(org_id)
+    .bind(item_ids)
+    .bind(version_ids)
+    .bind(shas)
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    for row in rows {
+        let item_id: Uuid = row.try_get("item_id").map_err(PdmError::Db)?;
+        let version_id: Uuid = row.try_get("version_id").map_err(PdmError::Db)?;
+        let sha: String = row.try_get("sha").map_err(PdmError::Db)?;
+        let inputs: serde_json::Value = row.try_get("inputs").map_err(PdmError::Db)?;
+        let (all, bodies) = pdm_core::rebuilt_texts(&inputs);
+        if all.is_empty() {
+            continue;
+        }
+        out.insert((item_id, version_id, sha), (all, bodies));
+    }
+    Ok(out)
+}
+
+/// The nest parts whose flat pattern SolidCraft rebuilt with another body shape, by nest id.
+/// A part counts only when the newest generated flat-pattern output of its item, source version
+/// and DXF sha has a changed body. One entry per (item, version) in a nest, in part order.
+pub async fn laser_nest_rebuilt_parts(
+    pool: &PgPool,
+    org_id: Uuid,
+    nest_ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, Vec<pdm_core::RebuiltNestPart>>, PdmError> {
+    use sqlx::Row;
+    let mut out: std::collections::HashMap<Uuid, Vec<pdm_core::RebuiltNestPart>> =
+        std::collections::HashMap::new();
+    if nest_ids.is_empty() {
+        return Ok(out);
+    }
+    let rows = sqlx::query(
+        "SELECT p.nest_id, p.item_id, p.file_version_id, p.part_number, o.inputs
+         FROM laser_nest_parts p
+         CROSS JOIN LATERAL (
+             SELECT inputs FROM item_outputs o
+             WHERE o.org_id = p.org_id AND o.kind = 'flat_pattern_dxf' AND o.origin = 'generated'
+               AND o.item_id = p.item_id AND o.source_version_id = p.file_version_id
+               AND o.sha256 = p.dxf_sha
+             ORDER BY o.created_at DESC, o.id DESC LIMIT 1) o
+         WHERE p.org_id = $1 AND p.nest_id = ANY($2)
+           AND jsonb_typeof(o.inputs->'rebuilt_bodies') = 'array'
+           AND jsonb_array_length(o.inputs->'rebuilt_bodies') > 0
+         ORDER BY p.nest_id, p.ordinal, p.item_id",
+    )
+    .bind(org_id)
+    .bind(nest_ids.to_vec())
+    .fetch_all(pool)
+    .await
+    .map_err(PdmError::Db)?;
+    for row in rows {
+        let nest_id: Uuid = row.try_get("nest_id").map_err(PdmError::Db)?;
+        let item_id: Uuid = row.try_get("item_id").map_err(PdmError::Db)?;
+        let file_version_id: Uuid = row.try_get("file_version_id").map_err(PdmError::Db)?;
+        let part_number: String = row.try_get("part_number").map_err(PdmError::Db)?;
+        let inputs: serde_json::Value = row.try_get("inputs").map_err(PdmError::Db)?;
+        let (all, bodies) = pdm_core::rebuilt_texts(&inputs);
+        if bodies.is_empty() {
+            continue;
+        }
+        let parts = out.entry(nest_id).or_default();
+        if parts
+            .iter()
+            .any(|p| p.item_id == item_id && p.file_version_id == file_version_id)
+        {
+            continue;
+        }
+        parts.push(pdm_core::RebuiltNestPart {
+            item_id,
+            file_version_id,
+            part_number,
+            rebuilt_differently: all,
+            rebuilt_bodies: bodies,
+        });
+    }
+    Ok(out)
 }
 
 pub async fn list_laser_nest_sheets(
@@ -24417,7 +24742,7 @@ mod required_properties_db_tests {
                 assert_eq!(reason, "properties_missing");
                 assert_eq!(
                     message,
-                    "RP-1 was not released. A production release of a part needs a value for: material. Set each value on the item page, or in the design properties and check in the design with the agent. Then release again."
+                    "RP-1 was not released. A production release of a part needs a value for: material. Set each value on the item page. Then release again."
                 );
             }
             other => return Err(format!("not refused: {other:?}").into()),
@@ -24472,6 +24797,37 @@ mod required_properties_db_tests {
         // Another organization cannot read the check.
         let other = create_org(&pool, &format!("rp-warn-other-{stamp}")).await?;
         assert_eq!(check_release_properties(&mut conn, other.id, v1.id, None).await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PDM_TEST_DATABASE_URL pointing to an isolated Postgres database"]
+    async fn the_hint_names_the_design_for_a_design_file_and_a_copied_key_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = pool().await?;
+        let stamp = Uuid::new_v4();
+        let org = create_org(&pool, &format!("rp-hint-{stamp}")).await?;
+        let editor = create_user(&pool, org.id, "rp6@test.invalid", "RP", "editor", None).await?;
+        let project = create_project(&pool, org.id, "RP", "").await?;
+        let mut rules = one(DesignKind::Part, rule(RequireMode::Strict, &["material"]));
+        rules.insert(DesignKind::Drawing, rule(RequireMode::Strict, &["material"]));
+        set_required_properties(&pool, org.id, &rules).await?;
+
+        let (_, sc_v) = version_of(&pool, org.id, project.id, editor.id, stamp, "RH-SC", "panel.sc", 1).await?;
+        let (_, drw_v) = version_of(&pool, org.id, project.id, editor.id, stamp, "RH-DRW", "sheet.scdwg", 2).await?;
+
+        let mut conn = pool.acquire().await?;
+        let sc = check_release_properties(&mut conn, org.id, sc_v.id, None)
+            .await?
+            .ok_or("the version is the organization's")?;
+        assert_eq!(sc.from_design, vec!["material"]);
+        assert!(sc.refusal("RH-SC").ok_or("refused")?.contains("or set material in the design properties"));
+        let drw = check_release_properties(&mut conn, org.id, drw_v.id, None)
+            .await?
+            .ok_or("the version is the organization's")?;
+        assert!(drw.from_design.is_empty());
+        let text = drw.refusal("RH-DRW").ok_or("refused")?;
+        assert!(!text.contains("design properties"), "{text}");
         Ok(())
     }
 

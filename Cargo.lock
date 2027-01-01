@@ -2444,6 +2444,7 @@ version = "0.1.0"
 dependencies = [
  "miniz_oxide 0.8.9",
  "pdm-agent-core",
+ "pdm-solidcraft-rebuilt",
  "serde",
  "serde_json",
  "tempfile",
@@ -2516,6 +2517,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "pdm-agent-core",
+ "pdm-solidcraft-rebuilt",
  "serde",
  "serde_json",
  "sqlx",
@@ -2615,6 +2617,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdm-solidcraft-rebuilt"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "pdm-storage"
 version = "0.1.0"
 dependencies = [
@@ -2681,6 +2690,7 @@ dependencies = [
  "pdm-core",
  "pdm-db",
  "pdm-nesting",
+ "pdm-solidcraft-rebuilt",
  "pdm-storage",
  "pdm-update",
  "serde_json",

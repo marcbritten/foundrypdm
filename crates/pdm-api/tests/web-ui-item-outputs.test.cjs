@@ -42,9 +42,9 @@ function output(o){
 function ctx(){
   const c = loadFunctions(
     ["esc", "fmtDate", "bytes", "outputStatePill", "outputInputsText", "outputDownloadName",
-      "outputRowHtml", "outputsTableHtml"],
+      "outputRebuiltHtml", "outputsRebuiltHtml", "outputRowHtml", "outputsTableHtml"],
     {},
-    ["OUTPUT_KINDS", "OUTPUT_STATES"],
+    ["OUTPUT_KINDS", "OUTPUT_STATES", "REBUILT_WHAT_TO_DO"],
   );
   // fmtTime is relative to now; pin it so the rows are deterministic.
   vm.runInContext("fmtTime = () => '1h ago';", c);
@@ -155,4 +155,83 @@ test("the table renders every row, or the empty state that says where outputs co
   assert(table.includes("never edited in place"), table);
   assert(table.includes("pinned to that release"), table);
   assert(table.includes("in use"), table);
+});
+
+// ── flat patterns SolidCraft rebuilt with another shape ──────────────────
+const WHAT_TO_DO = "Open the design in the current version of SolidCraft, compare it with the bodies saved in it, and save it. Then check it in and make the flat pattern again.";
+
+test("a body change shows the banner above the table with SolidCraft's texts and the next step", () => {
+  const c = ctx();
+  const html = c.outputsRebuiltHtml([output({
+    rebuilt_differently: ["Body 'Plate' has 3 faces less"],
+    rebuilt_bodies: ["Body 'Plate' has 3 faces less"],
+  })]);
+  assert.match(html, /^<div class='banner' role='status'>/);
+  assert.match(html, /<b>Rebuilt by SolidCraft\.<\/b> SolidCraft rebuilt this design with another shape than the one saved in it, so this flat pattern has the rebuilt shape:<ul>/);
+  assert.ok(html.includes("<li><b>Flat pattern (DXF), v3</b>: Body &#39;Plate&#39; has 3 faces less</li>"), html);
+  assert.ok(html.includes("</ul>" + WHAT_TO_DO), html);
+  assert.ok(!html.includes("did not change"), "no sketch line with a body change");
+  const two = c.outputsRebuiltHtml([output({ rebuilt_differently: ["a"], rebuilt_bodies: ["a"] }),
+    output({ id: "o2", source_version_seq: 2, rebuilt_differently: ["b"], rebuilt_bodies: ["b"] })]);
+  assert.ok(two.includes("so these flat patterns have the rebuilt shape:"), two);
+  assert.equal((two.match(/<li>/g) || []).length, 2, two);
+});
+
+test("texts are joined with a bar and stay escaped", () => {
+  const c = ctx();
+  const html = c.outputsRebuiltHtml([output({
+    rebuilt_differently: ["<b>x</b>", "Sketch 2 & 3"],
+    rebuilt_bodies: ["<b>x</b>"],
+  })]);
+  assert.ok(html.includes(": &lt;b&gt;x&lt;/b&gt; | Sketch 2 &amp; 3</li>"), html);
+  assert.ok(!html.includes("<b>x</b>"), "no raw server markup");
+  const mark = c.outputRebuiltHtml(output({ rebuilt_differently: ["<b>x</b>"], rebuilt_bodies: ["<b>x</b>"] }));
+  assert.equal(mark, " <span class='badge' title='&lt;b&gt;x&lt;/b&gt;'>rebuilt by SolidCraft</span>");
+});
+
+test("a sketch-only text gives the quiet line, no banner and no mark", () => {
+  const c = ctx();
+  const o = output({ rebuilt_differently: ["Sketch 'Hole pattern' moved"], rebuilt_bodies: [] });
+  assert.equal(c.outputsRebuiltHtml([o]), "<div class='dim muted' style='font-size:var(--fs-sm)'>Flat pattern (DXF), v3: " +
+    "SolidCraft rebuilt sketches of this design differently. The bodies did not change. SolidCraft said: Sketch &#39;Hole pattern&#39; moved.</div>");
+  assert.equal(c.outputRebuiltHtml(o), "");
+});
+
+test("only current outputs get a note: a superseded flat pattern keeps only its mark", () => {
+  const c = ctx();
+  const old = output({ state: "superseded", rebuilt_differently: ["a"], rebuilt_bodies: ["a"] });
+  assert.equal(c.outputsRebuiltHtml([old]), "");
+  assert.ok(c.outputRowHtml(old, false).includes("rebuilt by SolidCraft</span>"));
+});
+
+test("no SolidCraft text, or missing keys, give no note and no change to the row", () => {
+  const c = ctx();
+  assert.equal(c.outputRebuiltHtml(output({ rebuilt_differently: [], rebuilt_bodies: [] })), "");
+  assert.equal(c.outputRebuiltHtml(output({})), "", "a server without the keys");
+  assert.equal(c.outputsRebuiltHtml([output({})]), "", "a server without the keys");
+  const plain = c.outputRowHtml(output({}), false);
+  assert.ok(!plain.includes("rebuilt by SolidCraft"), plain);
+  assert.equal(c.outputRowHtml(output({ rebuilt_differently: [], rebuilt_bodies: [] }), false), plain);
+  assert.ok(c.outputsTableHtml([output({})], false).startsWith("<table>"), "no note above the table");
+});
+
+test("a row with a body change has the mark in its Output cell, and the banner is above the table", () => {
+  const c = ctx();
+  const o = output({
+    rebuilt_differently: ["Body 'Plate' has 3 faces less"],
+    rebuilt_bodies: ["Body 'Plate' has 3 faces less"],
+  });
+  const row = c.outputRowHtml(o, false);
+  const cell = row.slice(0, row.indexOf("</td>"));
+  assert.ok(cell.includes("<span class='badge' title='Body &#39;Plate&#39; has 3 faces less'>rebuilt by SolidCraft</span>"), cell);
+  assert.ok(!row.includes("role='status'"), "no banner in the row");
+  assert.equal((row.match(/<td/g) || []).length, 8, "row keeps its eight cells");
+  const table = c.outputsTableHtml([o], false);
+  assert.ok(table.indexOf("role='status'") < table.indexOf("<table>"), "the banner comes before the table");
+});
+
+test("the Outputs footer says what the Rebuilt by SolidCraft mark means", () => {
+  const c = ctx();
+  const table = c.outputsTableHtml([output({ rebuilt_differently: ["x"], rebuilt_bodies: ["x"] })], false);
+  assert.ok(table.includes("A flat pattern marked “rebuilt by SolidCraft” has the shape that this version of SolidCraft rebuilt, not the shape saved in the design."), table);
 });

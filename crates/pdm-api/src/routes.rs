@@ -1259,6 +1259,7 @@ pub struct OnshapeSettingsReq {
     pub secret: Option<String>,
     pub default_project_id: Option<Uuid>,
     pub folder_sync_enabled: Option<bool>,
+    pub folder_sync_router: Option<bool>,
 }
 
 /// GET /settings/onshape — org Onshape API keys (secret never returned).
@@ -1311,6 +1312,9 @@ pub async fn put_onshape_settings(
         folder_sync_enabled: body
             .folder_sync_enabled
             .unwrap_or(current.folder_sync_enabled),
+        folder_sync_router: body
+            .folder_sync_router
+            .unwrap_or(current.folder_sync_router),
     };
     pdm_db::set_onshape_settings(
         &state.pool,
@@ -1321,6 +1325,7 @@ pub async fn put_onshape_settings(
             "secret": saved.secret,
             "default_project_id": saved.default_project_id,
             "folder_sync_enabled": saved.folder_sync_enabled,
+            "folder_sync_router": saved.folder_sync_router,
         }),
     )
     .await?;
@@ -1419,8 +1424,8 @@ pub struct OnshapeImportReq {
 /// picker produce:
 /// `https://cad.onshape.com/documents/<doc>/w/<ws>/e/<element>` or the
 /// immutable `.../v/<version>/e/<element>` variant. Returns
-/// `(document_id, element_id)`.
-fn parse_onshape_part_studio_url(url: &str) -> Result<(String, String), PdmError> {
+/// `(document_id, "w" or "v", workspace or version id, element_id)`.
+fn parse_onshape_part_studio_url(url: &str) -> Result<(String, String, String, String), PdmError> {
     fn is_onshape_id(s: &str) -> bool {
         s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit())
     }
@@ -1436,19 +1441,17 @@ fn parse_onshape_part_studio_url(url: &str) -> Result<(String, String), PdmError
         [_, "documents", doc, "w", ws, "e", el, ..]
             if host_ok && is_onshape_id(doc) && is_onshape_id(ws) && is_onshape_id(el) =>
         {
-            Some((doc.to_string(), el.to_string()))
+            Some((doc.to_string(), "w".to_string(), ws.to_string(), el.to_string()))
         }
         [_, "documents", doc, "v", ver, "e", el, ..]
             if host_ok && is_onshape_id(doc) && is_onshape_id(ver) && is_onshape_id(el) =>
         {
-            Some((doc.to_string(), el.to_string()))
+            Some((doc.to_string(), "v".to_string(), ver.to_string(), el.to_string()))
         }
         _ => None,
     };
     valid.ok_or_else(|| {
-        PdmError::BadRequest(
-            "use a Part Studio link like https://cad.onshape.com/documents/<id>/w/<workspace>/e/<element>".into(),
-        )
+        PdmError::BadRequest("use a Part Studio link like https://cad.onshape.com/documents/<id>/w/<workspace>/e/<element>".into())
     })
 }
 
@@ -1478,7 +1481,7 @@ pub async fn onshape_import_request(
                 .into(),
         )));
     }
-    let (doc, element) = parse_onshape_part_studio_url(&body.url).map_err(AppError)?;
+    let (doc, ws_seg, ws, element) = parse_onshape_part_studio_url(&body.url).map_err(AppError)?;
     let settings = crate::onshape::OnshapeSettings::from_json(
         &pdm_db::get_onshape_settings(&state.pool, org).await?,
     );
@@ -1507,6 +1510,77 @@ pub async fn onshape_import_request(
     pdm_db::get_project(&state.pool, project_id, org)
         .await?
         .ok_or_else(|| AppError(PdmError::NotFound(format!("project {project_id}"))))?;
+    // A Part Studio with several parts imports each part as its own item
+    // through the per-part STEP route, not as one bundle item.
+    if ws_seg == "w"
+        && let Ok(picker) = crate::onshape::picker(&state, org, &doc, &ws).await
+        && let Some(parts) = picker
+            .get("elements")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|els| {
+                els.iter()
+                    .find(|el| el.get("id").and_then(serde_json::Value::as_str) == Some(element.as_str()))
+                    .and_then(|el| el.get("parts"))
+                    .and_then(serde_json::Value::as_array)
+            })
+        && parts.len() > 1
+    {
+        let mut imported = Vec::new();
+        let mut errors = Vec::new();
+        for part in parts {
+            let (Some(part_id), Some(part_name)) = (
+                part.get("id").and_then(serde_json::Value::as_str),
+                part.get("name").and_then(serde_json::Value::as_str),
+            ) else {
+                continue;
+            };
+            let existing = pdm_db::find_item_by_onshape(
+                &state.pool,
+                org,
+                &doc,
+                &element,
+                Some(part_id),
+            )
+            .await
+            .ok()
+            .flatten();
+            if existing.as_ref().is_some_and(|e| e.project_id != project_id) {
+                errors.push(format!(
+                    "{part_name}: already in another project"
+                ));
+                continue;
+            }
+            let req = crate::onshape::SendReq {
+                document_id: doc.clone(),
+                workspace_id: ws.clone(),
+                element_id: element.clone(),
+                element_type: "partstudio".into(),
+                project_id: Some(project_id),
+                item_id: existing.map(|i| i.id),
+                part_number: None,
+                description: Some(part_name.to_string()),
+                format: "STEP".into(),
+                part_id: Some(part_id.to_string()),
+                part_name: None,
+                source_element_id: None,
+                source_document_id: None,
+                source_workspace_id: None,
+                source_workspace_type: None,
+                source_configuration: None,
+                router: false,
+            };
+            match crate::onshape::send_to_pdm(&state, org, user.id, &settings, req).await {
+                Ok(_) => imported.push(part_name.to_string()),
+                Err(e) => errors.push(format!("{part_name}: {e}")),
+            }
+        }
+        return Ok(serde_json::json!({
+            "split": true,
+            "imported": imported,
+            "errors": errors,
+        })
+        .into());
+    }
     let name = body
         .name
         .as_deref()
@@ -1827,16 +1901,48 @@ pub async fn get_nest_defaults(
 }
 
 /// PUT /settings/nest-defaults — save the org's laser-nest defaults (admin).
+///
+/// Mounting holes: omitted keeps the saved values; an explicit `null` clears
+/// them; a table must be complete and valid to be saved. The request is read
+/// as raw JSON for this one distinction: `null` deserializes to `None` for
+/// the double-`Option`, the same as an omitted field, so the typed body
+/// cannot tell a clear from an omission.
 pub async fn save_nest_defaults(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
-    Json(mut body): Json<pdm_core::NestDefaults>,
+    Json(raw): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_admin(&authed)?;
     let org = require_org(&authed);
-    // The portal form has no mounting-hole fields: a save without them keeps the saved ones
-    // rather than wiping the shop's values.
-    if body.mount_holes.is_none() {
+    if matches!(raw.get("mountHoles"), Some(v) if !v.is_null()) {
+        // A table (or any other non-null value) must be a complete, valid
+        // mounting-hole settings table.
+        match serde_json::from_value::<pdm_nesting::mount::MountHoleSettings>(
+            raw["mountHoles"].clone(),
+        ) {
+            Ok(s) if s.validate().is_empty() => {}
+            Ok(s) => {
+                return Err(AppError(PdmError::Validation(format!(
+                    "mountHoles: {}",
+                    s.validate().join("; ")
+                ))));
+            }
+            Err(e) => {
+                return Err(AppError(PdmError::Validation(format!(
+                    "mountHoles must be a complete mounting-hole settings table: {e}"
+                ))));
+            }
+        }
+    }
+    let clear_mount_holes = raw.get("mountHoles").is_some_and(|v| v.is_null());
+    let omit_mount_holes = raw.get("mountHoles").is_none();
+    let mut body: pdm_core::NestDefaults =
+        serde_json::from_value(raw).map_err(|e| AppError(PdmError::Validation(e.to_string())))?;
+    if clear_mount_holes {
+        // Explicit clear.
+        body.mount_holes = None;
+    } else if omit_mount_holes {
+        // Omitted: keep the saved values.
         body.mount_holes = pdm_db::get_org_nest_defaults(&state.pool, org)
             .await?
             .and_then(|d| d.mount_holes);
@@ -5202,6 +5308,105 @@ pub async fn claim_agent_job_handler(
             .await;
     }
     Ok(Json(serde_json::json!({"job": job})))
+}
+
+/// POST /runners/report: a CAM runner reports its pool and its sheet
+/// template's tools (name and diameter). Refreshes its last-seen time.
+pub async fn report_cam_runner(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let _user = require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    let pool = body
+        .get("pool")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    check_agent_pool(pool)?;
+    let runner_id = body
+        .get("runner_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if runner_id.is_empty() || runner_id.len() > 128 {
+        return Err(AppError(PdmError::Validation(
+            "runner_id must be a non-empty identifier".into(),
+        )));
+    }
+    let tools = body.get("tools").filter(|t| !t.is_null());
+    let named = |t: &serde_json::Value| {
+        t["name"].as_str().is_some_and(|n| !n.is_empty())
+            && t["diameter"].as_f64().is_some_and(|d| d.is_finite() && d > 0.0)
+    };
+    if tools.is_some_and(|t| !t.as_array().is_some_and(|ts| ts.iter().all(named))) {
+        return Err(AppError(PdmError::Validation(
+            "tools must be a list of {name, diameter} with a diameter above 0".into(),
+        )));
+    }
+    pdm_db::upsert_cam_runner_report(
+        &state.pool,
+        org,
+        pool,
+        runner_id,
+        tools,
+    )
+    .await?;
+    Ok(serde_json::json!({ "ok": true }).into())
+}
+
+/// How long a CAM runner counts as online after its last report. A runner reports each minute
+/// while it waits, and not while it runs a job.
+const CAM_RUNNER_ONLINE_SECONDS: i64 = 600;
+
+/// GET /runners: the CAM pools reported for this org: whether a runner reported recently, and the
+/// tools of its online runners. A pool with none online keeps the tools of its last report.
+pub async fn list_cam_runners(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let _user = require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    let reports = pdm_db::list_cam_runner_reports(&state.pool, org).await?;
+    Ok(serde_json::json!({ "runners": cam_pools(&reports, chrono::Utc::now()) }).into())
+}
+
+/// The pools of these runner reports, by name. `reports` comes newest first, so when two runners
+/// name one tool, the newest diameter stands.
+fn cam_pools(
+    reports: &[pdm_db::CamRunnerReport],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<serde_json::Value> {
+    let mut by_pool: std::collections::BTreeMap<&str, Vec<&pdm_db::CamRunnerReport>> =
+        std::collections::BTreeMap::new();
+    for r in reports {
+        by_pool.entry(&r.pool).or_default().push(r);
+    }
+    by_pool
+        .into_iter()
+        .map(|(pool, reports)| {
+            let online = |r: &pdm_db::CamRunnerReport| {
+                now.signed_duration_since(r.last_seen).num_seconds() < CAM_RUNNER_ONLINE_SECONDS
+            };
+            let any_online = reports.iter().any(|r| online(r));
+            let mut tools: Vec<&serde_json::Value> = Vec::new();
+            for r in &reports {
+                if any_online && !online(r) || !any_online && !tools.is_empty() {
+                    break;
+                }
+                for t in r.tools.as_ref().and_then(|t| t.as_array()).into_iter().flatten() {
+                    if !tools.iter().any(|known| known["name"] == t["name"]) {
+                        tools.push(t);
+                    }
+                }
+            }
+            serde_json::json!({
+                "pool": pool,
+                "tools": tools,
+                "online": any_online,
+                "last_seen": reports.first().map(|r| r.last_seen.to_rfc3339()),
+            })
+        })
+        .collect()
 }
 
 /// POST /jobs/{id}/progress: an agent reports how far its job is and renews the lease. The answer
@@ -10315,7 +10520,8 @@ async fn owned_item(
         .ok_or_else(|| AppError(PdmError::NotFound(format!("item {item_id}"))))
 }
 
-/// GET /items/{item_id}/sheet-metal — the item's sheet-metal spec, if any.
+/// GET /items/{item_id}/sheet-metal — the item's sheet-metal spec, if any,
+/// plus its router-part state when it is one.
 pub async fn item_sheet_metal(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -10324,7 +10530,67 @@ pub async fn item_sheet_metal(
     let org = require_org(&authed);
     owned_item(&state, org, item_id).await?;
     let spec = pdm_db::get_item_sheet_metal(&state.pool, org, item_id).await?;
-    Ok(serde_json::json!({ "sheet_metal_spec": spec, "item_id": item_id }).into())
+    let router_part = pdm_db::is_onshape_router_part(&state.pool, org, item_id).await?;
+    let onshape_origin = pdm_db::list_properties(&state.pool, item_id)
+        .await
+        .map(|props| {
+            props
+                .iter()
+                .any(|p| {
+                    p.prop_key == "onshape.document_id"
+                        && p.value.as_str().is_some_and(|v| !v.trim().is_empty())
+                })
+        })
+        .unwrap_or(false);
+    let mut out = serde_json::json!({
+        "sheet_metal_spec": spec,
+        "item_id": item_id,
+        "router_part": router_part,
+        "onshape_origin": onshape_origin,
+        "router_status": null,
+        "router_error": null,
+    });
+    if router_part {
+        // Ready when the item carries a flat pattern; generating while a
+        // conversion or flat-pattern job for the head runs; failed with the
+        // job's reason when the last such job died.
+        let file = pdm_db::get_file(&state.pool, item_id).await?;
+        let head = match file {
+            Some(f) => pdm_db::get_head_version(&state.pool, f.id).await?,
+            None => None,
+        };
+        if spec.as_ref().is_some_and(|s| s.flat_pattern_sha.is_some()) {
+            out["router_status"] = serde_json::json!("ready");
+        } else if let Some(head) = head {
+            if pdm_db::active_job_for_version(&state.pool, org, "sheet.flat-pattern", head.id)
+                .await?
+                .is_some()
+                || pdm_db::active_job_for_version(&state.pool, org, "cad.solidcraft", head.id)
+                    .await?
+                    .is_some()
+            {
+                out["router_status"] = serde_json::json!("generating");
+            } else if let Some(err) = sqlx::query_scalar::<_, String>(
+                "SELECT last_error FROM jobs WHERE org_id = $1 \
+                 AND payload->>'version_id' = $2 \
+                 AND kind IN ('sheet.flat-pattern', 'cad.solidcraft') \
+                 AND status IN ('failed', 'dead') \
+                 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(org)
+            .bind(head.id.to_string())
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(PdmError::Db)?
+            {
+                out["router_status"] = serde_json::json!("failed");
+                out["router_error"] = serde_json::json!(err);
+            } else {
+                out["router_status"] = serde_json::json!("none");
+            }
+        }
+    }
+    Ok(out.into())
 }
 
 /// POST /items/{item_id}/sheet-metal — create or update the spec.
@@ -10482,6 +10748,80 @@ pub async fn generate_item_flat_pattern(
     )
     .await?;
     Ok(serde_json::json!({ "job": job, "item_id": item_id }).into())
+}
+
+/// POST /items/{item_id}/router-part — make (or unmake) an existing
+/// Onshape-sourced item a router part. Making it queues the head version's
+/// conversion or flat pattern, as a router send would.
+pub async fn set_item_router_part(
+    State(state): State<AppState>,
+    Extension(authed): Extension<Authed>,
+    Path(item_id): Path<Uuid>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let user = require_role(&authed, "editor")?;
+    let org = require_org(&authed);
+    owned_item(&state, org, item_id).await?;
+    let make = body
+        .get("make")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| AppError(PdmError::Validation("make must be true or false".into())))?;
+    if make {
+        // Only Onshape-sourced items can be made router parts.
+        let origin = pdm_db::list_properties(&state.pool, item_id)
+            .await
+            .map(|props| {
+                props.iter().any(|p| {
+                    p.prop_key == "onshape.document_id"
+                        && p.value.as_str().is_some_and(|v| !v.trim().is_empty())
+                })
+            })
+            .unwrap_or(false);
+        if !origin {
+            return Err(AppError(PdmError::BadRequest(
+                "only items imported from Onshape can be made router parts".into(),
+            )));
+        }
+        let cli_ready = std::env::var("PDM_SOLVECRAFT_CLI").is_ok_and(|p| !p.trim().is_empty())
+            && pdm_db::host_tool_setting(&state.pool, pdm_db::ToolKey::CadCli)
+                .await?
+                .enabled;
+        if !cli_ready {
+            return Err(AppError(PdmError::BadRequest(
+                "Making a router part requires the SolidCraft CLI to be configured and enabled in Settings › System".into(),
+            )));
+        }
+        let job_id = pdm_db::set_onshape_router_part(&state.pool, org, item_id).await?;
+        pdm_db::record_audit(
+            &state.pool,
+            org,
+            Some(user.id),
+            "",
+            "item.router_part",
+            "item",
+            Some(item_id),
+            None,
+        )
+        .await?;
+        return Ok(serde_json::json!({
+            "router_part": true,
+            "job": job_id.map(|id| serde_json::json!({"id": id})),
+        })
+        .into());
+    }
+    pdm_db::clear_onshape_router_part(&state.pool, org, item_id).await?;
+    pdm_db::record_audit(
+        &state.pool,
+        org,
+        Some(user.id),
+        "",
+        "item.router_part_unmark",
+        "item",
+        Some(item_id),
+        None,
+    )
+    .await?;
+    Ok(serde_json::json!({ "router_part": false }).into())
 }
 
 // ── Export units for flat-pattern DXF (Settings › Units) ─────────────────
@@ -10834,6 +11174,9 @@ pub async fn list_item_outputs(
             .get("drawing")
             .and_then(|d| d.get("name"))
             .and_then(|n| n.as_str());
+        // SolidCraft rebuilt the design of this flat pattern with another body shape. The PDM
+        // shows its texts and does not refuse anything.
+        let (rebuilt_differently, rebuilt_bodies) = pdm_core::rebuilt_texts(&o.inputs);
         rows.push(serde_json::json!({
             "id": o.id,
             "kind": o.kind,
@@ -10845,6 +11188,8 @@ pub async fn list_item_outputs(
             "origin": o.origin,
             "generator": o.generator,
             "inputs": o.inputs,
+            "rebuilt_differently": rebuilt_differently,
+            "rebuilt_bodies": rebuilt_bodies,
             "state": state,
             "state_reason": reason,
             "release": release,
@@ -13710,6 +14055,70 @@ async fn head_dxf_version(
         .map_err(AppError)
 }
 
+/// One nest part for the rebuilt-design lookup: item, source version, DXF sha, part number.
+type RebuiltPartLine = (Uuid, Uuid, String, String);
+
+/// The rebuilt-design texts by (item, version, DXF sha). See `pdm_db::flat_pattern_rebuilt_texts`.
+type RebuiltTexts =
+    std::collections::HashMap<(Uuid, Uuid, String), (Vec<String>, Vec<String>)>;
+
+/// The texts of one nest part: (all of SolidCraft's texts, the texts about a changed body).
+/// Both lists are empty when SolidCraft rebuilt nothing for this flat pattern.
+fn rebuilt_texts_of(
+    texts: &RebuiltTexts,
+    item_id: Uuid,
+    version_id: Uuid,
+    dxf_sha: &str,
+) -> (Vec<String>, Vec<String>) {
+    texts
+        .get(&(item_id, version_id, dxf_sha.to_string()))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Read the rebuilt-design texts for the nest part lines of one request.
+async fn rebuilt_texts_for_lines(
+    state: &AppState,
+    org: Uuid,
+    lines: &[RebuiltPartLine],
+) -> Result<RebuiltTexts, PdmError> {
+    let keys: Vec<(Uuid, Uuid, String)> = lines
+        .iter()
+        .map(|(item_id, version_id, sha, _)| (*item_id, *version_id, sha.clone()))
+        .collect();
+    pdm_db::flat_pattern_rebuilt_texts(&state.pool, org, &keys).await
+}
+
+/// The parts of a nest that SolidCraft rebuilt with a changed body: one entry per (item,
+/// version), in part order. A part whose texts are about a sketch only is left out.
+fn rebuilt_nest_parts_of(
+    texts: &RebuiltTexts,
+    lines: &[RebuiltPartLine],
+) -> Vec<pdm_core::RebuiltNestPart> {
+    let mut out: Vec<pdm_core::RebuiltNestPart> = Vec::new();
+    for (item_id, version_id, sha, part_number) in lines {
+        if out
+            .iter()
+            .any(|p| p.item_id == *item_id && p.file_version_id == *version_id)
+        {
+            continue;
+        }
+        let (rebuilt_differently, rebuilt_bodies) =
+            rebuilt_texts_of(texts, *item_id, *version_id, sha);
+        if rebuilt_bodies.is_empty() {
+            continue;
+        }
+        out.push(pdm_core::RebuiltNestPart {
+            item_id: *item_id,
+            file_version_id: *version_id,
+            part_number: part_number.clone(),
+            rebuilt_differently,
+            rebuilt_bodies,
+        });
+    }
+    out
+}
+
 /// Preflight: resolve every part and report structured readiness without creating
 /// the run.
 pub async fn validate_laser_nest(
@@ -13737,6 +14146,32 @@ pub async fn validate_laser_nest(
         .windows(2)
         .all(|w| w[0].as_deref() == w[1].as_deref());
     let thickness_ok = thickness.windows(2).all(|w| w[0] == w[1]);
+    // The same rule as the create: the nest's thickness is the entered one, else its first part's.
+    if body.thickness_mm.is_none() && parts.first().is_some_and(|p| p.thickness_mm.is_none()) {
+        for p in &parts {
+            if pdm_db::is_onshape_router_part(&state.pool, org, p.item_id).await? {
+                problems.push(serde_json::json!({
+                    "item_id": p.item_id,
+                    "problem": "a router nest needs a sheet thickness: enter the thickness, or set it on the part's sheet-metal spec",
+                }));
+                break;
+            }
+        }
+    }
+    // SolidCraft rebuilt the design of some parts with another body shape. The PDM warns
+    // about them and does not refuse the nest, so `ok` and `problems` do not change.
+    let lines: Vec<RebuiltPartLine> = parts
+        .iter()
+        .map(|p| {
+            (
+                p.item_id,
+                p.file_version_id,
+                p.dxf_sha.clone(),
+                p.part_number.clone(),
+            )
+        })
+        .collect();
+    let rebuilt = rebuilt_texts_for_lines(&state, org, &lines).await?;
     Ok(serde_json::json!({
         "ok": problems.is_empty() && material_ok && thickness_ok,
         "problems": problems,
@@ -13744,16 +14179,23 @@ pub async fn validate_laser_nest(
         "mixed_thickness": !thickness_ok,
         "material": body.material.clone().or_else(|| parts.first().and_then(|p| p.material.clone())),
         "thickness_mm": body.thickness_mm.or_else(|| parts.first().and_then(|p| p.thickness_mm)),
-        "parts": parts.iter().zip(body.parts.iter()).map(|(p, req)| serde_json::json!({
-            "item_id": p.item_id,
-            "part_number": p.part_number,
-            "revision": p.revision_label,
-            "file_version_id": p.file_version_id,
-            "dxf_sha": p.dxf_sha,
-            "quantity": req.quantity,
-            "filler": req.filler,
-            "unit": p.unit,
-        })).collect::<Vec<_>>(),
+        "parts": parts.iter().zip(body.parts.iter()).map(|(p, req)| {
+            let (rebuilt_differently, rebuilt_bodies) =
+                rebuilt_texts_of(&rebuilt, p.item_id, p.file_version_id, &p.dxf_sha);
+            serde_json::json!({
+                "item_id": p.item_id,
+                "part_number": p.part_number,
+                "revision": p.revision_label,
+                "file_version_id": p.file_version_id,
+                "dxf_sha": p.dxf_sha,
+                "quantity": req.quantity,
+                "filler": req.filler,
+                "unit": p.unit,
+                "rebuilt_differently": rebuilt_differently,
+                "rebuilt_bodies": rebuilt_bodies,
+            })
+        }).collect::<Vec<_>>(),
+        "rebuilt_parts": rebuilt_nest_parts_of(&rebuilt, &lines),
     })
     .into())
 }
@@ -13841,6 +14283,21 @@ pub async fn create_laser_nest(
             }
         }
     }
+    // SolidCraft rebuilt the design of some parts with another body shape. The PDM warns
+    // about them and does not refuse the nest. The read runs before the nest is written.
+    let lines: Vec<RebuiltPartLine> = resolved
+        .iter()
+        .map(|p| {
+            (
+                p.item_id,
+                p.file_version_id,
+                p.dxf_sha.clone(),
+                p.part_number.clone(),
+            )
+        })
+        .collect();
+    let rebuilt = rebuilt_texts_for_lines(&state, org, &lines).await?;
+    let rebuilt_parts = rebuilt_nest_parts_of(&rebuilt, &lines);
     let material = body
         .material
         .clone()
@@ -13848,6 +14305,15 @@ pub async fn create_laser_nest(
     let thickness = body
         .thickness_mm
         .or_else(|| resolved.first().and_then(|p| p.thickness_mm));
+    if thickness.is_none() {
+        for p in &resolved {
+            if pdm_db::is_onshape_router_part(&state.pool, org, p.item_id).await? {
+                return Err(AppError(PdmError::Validation(
+                    "a router nest needs a sheet thickness: enter the thickness, or set it on the part's sheet-metal spec".into(),
+                )));
+            }
+        }
+    }
 
     let params = pdm_db::LaserNestParams {
         name: body.name,
@@ -13943,6 +14409,7 @@ pub async fn create_laser_nest(
             "nest": nest,
             "job": job,
             "sources": sources,
+            "rebuilt_parts": rebuilt_parts,
         })),
     )
         .into_response())
@@ -13956,7 +14423,18 @@ pub async fn list_laser_nests(
     let org = require_org(&authed);
     let nests =
         pdm_db::list_laser_nests(&state.pool, org, q.project_id, q.limit.unwrap_or(50)).await?;
-    Ok(serde_json::json!({ "nests": nests }).into())
+    // Each nest carries its rebuilt parts. SolidCraft rebuilt their designs with another body
+    // shape. The PDM warns and does not refuse.
+    let ids: Vec<Uuid> = nests.iter().map(|n| n.id).collect();
+    let mut rebuilt = pdm_db::laser_nest_rebuilt_parts(&state.pool, org, &ids).await?;
+    let mut rows = Vec::with_capacity(nests.len());
+    for nest in &nests {
+        let mut row = serde_json::to_value(nest)
+            .map_err(|e| AppError(PdmError::Internal(e.to_string())))?;
+        row["rebuilt_parts"] = serde_json::json!(rebuilt.remove(&nest.id).unwrap_or_default());
+        rows.push(row);
+    }
+    Ok(serde_json::json!({ "nests": rows }).into())
 }
 
 pub async fn get_laser_nest(
@@ -13991,6 +14469,30 @@ pub async fn get_laser_nest(
             }
         }
     }
+    // SolidCraft rebuilt the design of some parts with another body shape. The PDM warns
+    // about them and does not refuse. Each part entry carries its own texts.
+    let lines: Vec<RebuiltPartLine> = detail
+        .parts
+        .iter()
+        .map(|p| {
+            (
+                p.item_id,
+                p.file_version_id,
+                p.dxf_sha.clone(),
+                p.part_number.clone(),
+            )
+        })
+        .collect();
+    let rebuilt = rebuilt_texts_for_lines(&state, org, &lines).await?;
+    if let Some(parts) = out["parts"].as_array_mut() {
+        for (entry, p) in parts.iter_mut().zip(detail.parts.iter()) {
+            let (rebuilt_differently, rebuilt_bodies) =
+                rebuilt_texts_of(&rebuilt, p.item_id, p.file_version_id, &p.dxf_sha);
+            entry["rebuilt_differently"] = serde_json::json!(rebuilt_differently);
+            entry["rebuilt_bodies"] = serde_json::json!(rebuilt_bodies);
+        }
+    }
+    out["rebuilt_parts"] = serde_json::json!(rebuilt_nest_parts_of(&rebuilt, &lines));
     Ok(serde_json::json!({ "detail": out }).into())
 }
 
@@ -14131,6 +14633,17 @@ pub async fn rerun_laser_nest(
         })
         .collect();
     let (nest, job) = pdm_db::create_laser_nest_run(&state.pool, org, &params, &inputs).await?;
+    // SolidCraft rebuilt the design of some parts with another body shape. The PDM warns
+    // about them and does not refuse. The rerun exists already, so a failed read gives no
+    // list and the detail still shows the parts.
+    let rebuilt_parts = match pdm_db::laser_nest_rebuilt_parts(&state.pool, org, &[nest.id]).await
+    {
+        Ok(mut map) => map.remove(&nest.id).unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!(nest = %nest.id, error = %e, "rerun: rebuilt parts not read");
+            Vec::new()
+        }
+    };
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -14144,7 +14657,11 @@ pub async fn rerun_laser_nest(
     .await?;
     Ok((
         StatusCode::ACCEPTED,
-        Json(serde_json::json!({ "nest": nest, "job": job })),
+        Json(serde_json::json!({
+            "nest": nest,
+            "job": job,
+            "rebuilt_parts": rebuilt_parts,
+        })),
     )
         .into_response())
 }
@@ -14644,6 +15161,8 @@ pub fn api_router() -> Router<AppState> {
         .route("/jobs/{id}", get(get_job_handler))
         .route("/jobs/{id}/cancel", post(cancel_job_handler))
         .route("/jobs/claim", post(claim_agent_job_handler))
+        .route("/runners/report", post(report_cam_runner))
+        .route("/runners", get(list_cam_runners))
         .route("/jobs/{id}/progress", post(agent_job_progress_handler))
         .route("/jobs/{id}/finish", post(finish_agent_job_handler))
         .route("/search", get(search))
@@ -14800,6 +15319,10 @@ pub fn api_router() -> Router<AppState> {
             get(download_item_flat_pattern).post(upload_item_flat_pattern),
         )
         .route(
+            "/items/{item_id}/router-part",
+            post(set_item_router_part),
+        )
+        .route(
             "/items/{item_id}/flat-pattern/generate",
             post(generate_item_flat_pattern),
         )
@@ -14906,7 +15429,7 @@ mod tests {
             "https://cad.onshape.com/documents/0f3ca7ede7ca9aebc175ccaf/w/857a2d7bfb309c433ed57d15/e/de5d16d475ff6db2d0a55436",
         );
         assert!(
-            matches!(&parsed, Ok((d, e)) if d.as_str() == DOC && e.as_str() == ELEM),
+            matches!(&parsed, Ok((d, seg, _, e)) if d.as_str() == DOC && seg.as_str() == "w" && e.as_str() == ELEM),
             "workspace link: {parsed:?}"
         );
         // The immutable version-pinned variant is accepted too.
@@ -14914,7 +15437,7 @@ mod tests {
             "https://cad.onshape.com/documents/0f3ca7ede7ca9aebc175ccaf/v/abc000000000000000000000/e/de5d16d475ff6db2d0a55436",
         );
         assert!(
-            matches!(&parsed, Ok((d, e)) if d.as_str() == DOC && e.as_str() == ELEM),
+            matches!(&parsed, Ok((d, seg, _, e)) if d.as_str() == DOC && seg.as_str() == "v" && e.as_str() == ELEM),
             "version link: {parsed:?}"
         );
         // Anything that is not a Part Studio link is refused.
@@ -15251,6 +15774,38 @@ mod sso_admin_tests {
         assert_eq!(super::package_released_only(Some("latest")).unwrap(), false);
         assert_eq!(super::package_released_only(Some(" Released ")).unwrap(), true);
         assert!(super::package_released_only(Some("head")).is_err());
+    }
+
+    #[test]
+    fn cam_pools_list_the_tools_of_the_runners_that_are_online() {
+        let now = chrono::Utc::now();
+        let report = |pool: &str, minutes: i64, tools: serde_json::Value| pdm_db::CamRunnerReport {
+            pool: pool.into(),
+            runner_id: format!("{pool}-{minutes}"),
+            tools: (!tools.is_null()).then_some(tools),
+            last_seen: now - chrono::Duration::minutes(minutes),
+        };
+        // Newest first, as the database gives them. The template of "cam" changed since the
+        // agent's earlier start, and nobody has run "old" for two hours.
+        let pools = super::cam_pools(
+            &[
+                report("cam", 1, serde_json::json!([{"name": "A", "diameter": 10.0}])),
+                report("cam", 5, serde_json::json!([{"name": "A", "diameter": 6.0}, {"name": "B", "diameter": 4.0}])),
+                report("cam", 60, serde_json::json!([{"name": "Gone", "diameter": 3.0}])),
+                report("old", 120, serde_json::Value::Null),
+                report("old", 130, serde_json::json!([{"name": "C", "diameter": 8.0}])),
+                report("old", 140, serde_json::json!([{"name": "Gone", "diameter": 3.0}])),
+            ],
+            now,
+        );
+        assert_eq!(pools[0]["pool"], "cam");
+        assert_eq!(pools[0]["online"], true);
+        assert_eq!(
+            pools[0]["tools"],
+            serde_json::json!([{"name": "A", "diameter": 10.0}, {"name": "B", "diameter": 4.0}])
+        );
+        assert_eq!(pools[1]["online"], false);
+        assert_eq!(pools[1]["tools"], serde_json::json!([{"name": "C", "diameter": 8.0}]));
     }
 
     #[test]

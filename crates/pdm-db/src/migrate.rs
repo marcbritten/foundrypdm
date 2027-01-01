@@ -79,7 +79,8 @@ const MIGRATION_0074: &str = include_str!("../migrations/0074_release_drawings.s
 const MIGRATION_0075: &str = include_str!("../migrations/0075_release_drawings_message.sql");
 const MIGRATION_0076: &str = include_str!("../migrations/0076_erp_writeback.sql");
 const MIGRATION_0077: &str = include_str!("../migrations/0077_bom_types.sql");
-const MIGRATION_0078: &str = include_str!("../migrations/0079_nest_filler_parts.sql");
+const MIGRATION_0078: &str = include_str!("../migrations/0078_cam_runner_reports.sql");
+const MIGRATION_0079: &str = include_str!("../migrations/0079_nest_filler_parts.sql");
 
 pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
     let mut tx = pool.begin().await.map_err(PdmError::Db)?;
@@ -182,6 +183,7 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), PdmError> {
         (76, MIGRATION_0076),
         (77, MIGRATION_0077),
         (78, MIGRATION_0078),
+        (79, MIGRATION_0079),
     ];
     for (version, sql) in migrations {
         if !applied.contains(version) {

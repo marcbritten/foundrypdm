@@ -4,7 +4,65 @@ Foundry PDM server. Dates are UTC.
 
 ## Unreleased
 
+### Added
+- **Router parts from Onshape, end to end.** Existing Onshape items can be made (or unmade) router
+  parts from the Sheet metal tab, which queues the head version's conversion or flat pattern and
+  shows generating, failed (with the reason), or ready. Folder sync can treat synced parts (not
+  assemblies) as router parts. A Part Studio with several parts imports each part as its own item
+  through the per-part STEP route instead of one bundle item. Router flat-pattern generation now
+  accepts parts modelled on edge or upside down: it takes the face the pockets open from, and
+  records the recognized thickness (and an Onshape material, when named) on the sheet-metal spec
+  only when empty. Router nests without any thickness are refused at creation.
+- **Build router programs from lists.** CAM runners report their pool and sheet-template tools;
+  the dialog offers pools and tools from those reports, remembers the last choices, warns when no
+  runner is online for the pool, refuses an outside tool wider than the one the nest placed its
+  mounting holes for, asks for the CamCraft material when the nest's material has no match, and
+  offers an inside-cut hold (shop default, vacuum, tabs, onion skin). Inside cut-outs no longer go
+  by vacuum when nothing is said: without a `sheet.hold` default in the agent's settings, pick one
+  in the dialog. Update the agents of the CAM PCs together with the server: an older agent refuses
+  a job that names a material or a hold. Mounting-hole values can be set, cleared and unit-
+  converted in the Nesting defaults form; a router nest with no mounting holes now says why.
+- **Router runbook.** `docs/router-onshape-runbook.md` writes down the end-to-end
+  Onshape → nest → CamCraft run: prerequisites, setup (CLI enablement, Onshape
+  keys, mounting-hole values, thickness hand-entry, runner reporting), the
+  eight run steps with their checks, and what to record. The fake-Onshape /
+  real-SolidCraft / real-sparrow e2e run is recorded as verified.
+- **A `CONTRIBUTING.md` states that issues and pull requests are welcome**, with how to report a problem and what a pull request must include (issue #276).
+
 ### Fixed
+- **Clearing mounting-hole values now works.** `PUT /settings/nest-defaults`
+  with `mountHoles: null` was read as an omission (JSON `null` deserializes to
+  `None` for the double-`Option`), so the Nesting defaults form's clear and
+  any API clear silently kept the saved table. The handler now keys the clear
+  off the raw request body; a regression e2e test covers set, clear, omission
+  and incomplete tables.
+- **SPLINE and ELLIPSE flat patterns nest.** The nest's DXF reader samples splines (by their
+  control points, closed and rational ones too) and ellipses (whole and partial) into polylines on their
+  layers, within 0.01 mm of the true curve. A spline with fit points only is still refused: the file does
+  not say which curve goes through them.
+- **The hold-down screw check no longer counts a ring cut as screwed down.** Inside cuts inside
+  another inside cut of the same part, and positions at one centre, no longer count as screw
+  positions; holes drawn as two arcs are still recognized.
+- **The server warns about a flat pattern that SolidCraft made from a design that it rebuilt with
+  another shape.** From SolidCraft 0.77.0, `solidcraft-cli` can rebuild a saved design with another
+  shape than the bodies saved in it. It then writes the flat pattern of the rebuilt shape and exits 0.
+  The job `sheet.flat-pattern` stored that DXF with no message, and a nest took it. Now the export run
+  also writes SolidCraft's JSON report. The flat pattern's output row keeps SolidCraft's texts in
+  `inputs.rebuilt_differently`, and the texts about a changed body in `inputs.rebuilt_bodies`. The DXF
+  is still made, and nothing is refused.
+  - The Outputs tab shows the texts of the current flat pattern above the table, and the row of each
+    such flat pattern has the mark "rebuilt by SolidCraft".
+  - Before a nest with such a part is queued, the nest panel names the part and asks.
+  - The nest list, the nest detail and the release dialog of a router NC program from that nest name
+    each such part with SolidCraft's texts.
+  - The API gives the texts: `rebuilt_differently` and `rebuilt_bodies` on each output and nest part,
+    and `rebuilt_parts` on the nest answers (validate, create, rerun, detail and list).
+  - A nest finds the texts by the part's item, version and DXF hash together. So after the user saves
+    the design in the new SolidCraft, checks it in and makes the flat pattern again, the part has no
+    warning, also when the new DXF has the same bytes.
+  - A text about a sketch only gives no warning on a nest.
+  - The agent and the server read SolidCraft's texts with the same rules, now in the crate
+    `pdm-solidcraft-rebuilt`.
 - **The agent never saves a design that SolidCraft rebuilt with another shape.** From SolidCraft
   0.77.0, `solidcraft-cli` can rebuild a saved design with another shape than the bodies saved in it.
   It then exits 0, and only its report names the change. The agent writes its design id and the
@@ -41,6 +99,14 @@ Foundry PDM server. Dates are UTC.
   read-only while it is not checked out, and it clears that mark to replace the file. When the write
   failed, the mark stayed cleared, so the old file could be edited without a check-out. This applied to
   designs, and to the programs and setup sheets on the shop floor. The agent now sets the mark again.
+- **Agent: the message of a failed file step names the file.** When the agent could not read or write a
+  local file, the message was only the text of the system, for example `Permission denied (os error 13)`.
+  It now names the file and says what the agent tried to do. For a file that is open in another program,
+  a full disk, a read-only disk and a name that is too long, it also says what to do.
+  When a new check-out could not make the file writable, the lock stayed on the server. The agent now
+  gives it back. A file that is already checked out keeps its lock when a second check-out fails. After an
+  add or a check-in that cannot set the read-only mark, the agent now saves its record first, and the
+  message says that the version is in the PDM.
 - **The Dutchman repository can be changed again in images built from `docker/Dockerfile.dev`.**
   The dev image baked `PDM_DUTCHMAN_REPO=ocpistol-bec/dutchman` (an old fork stuck at v0.4.0)
   into its environment, and a set `PDM_DUTCHMAN_REPO` locks Settings › System › Dutchman
@@ -92,7 +158,9 @@ Foundry PDM server. Dates are UTC.
   keys in the answer. `strict` refuses the release with `409` and reason `properties_missing`, and a
   request for approval gets the same check. The rule is set with `GET` and `PUT /settings/release-properties`,
   and `GET /versions/{id}/release-properties` checks one version. The capability is
-  `release_required_properties`. The default is off.
+  `release_required_properties`. The default is off. The refusal and the release dialog say where to
+  set each value. They name the design properties only for a file type and a key that the agent copies
+  by default.
 - **Releases: a BOM at each release** (issue #220). Each release records the lines of its version:
   the parts, their counts, and the release, part number and description that each part has at that
   moment. The Revisions tab gets a **BOM** column. The release dialog lists the parts that are

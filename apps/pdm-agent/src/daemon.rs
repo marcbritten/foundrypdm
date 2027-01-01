@@ -1566,6 +1566,7 @@ fn send_waiting_properties(ws: &mut Workspace, log: &Log) {
 struct CamAsks {
     last: Option<Instant>,
     no_route_logged: bool,
+    report: cam_queue::RunnerReport,
 }
 
 /// The CAM duties on a tick with the server answering: queued jobs that finished get a note, and
@@ -1587,6 +1588,9 @@ fn cam_duties(tools: &mut PdmTools<'_, '_>, runner: Option<&RunnerConfig>, asks:
         return;
     }
     asks.last = Some(Instant::now());
+    if let Err(e) = asks.report.send_when_due(tools, cfg) {
+        log.line(&format!("the runner report: {e}"));
+    }
     let job = match cam_queue::claim(tools.workspace.server(), cfg) {
         Ok(job) => job,
         Err(ServerError::NoRoute(_)) => {
