@@ -508,7 +508,7 @@ pub(crate) fn min_ring_distance(a: &[Point], b: &[Point]) -> f64 {
 }
 
 /// Minimum distance between segments p1-p2 and q1-q2.
-fn seg_seg_dist(p1: Point, p2: Point, q1: Point, q2: Point) -> f64 {
+pub(crate) fn seg_seg_dist(p1: Point, p2: Point, q1: Point, q2: Point) -> f64 {
     // If the segments intersect, distance is 0. Otherwise min of the 4
     // point-to-segment distances.
     if segments_intersect(p1, p2, q1, q2) {

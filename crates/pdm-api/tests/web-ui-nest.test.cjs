@@ -347,14 +347,38 @@ test("Edit and re-run fills the panel from the run, in the organization's nestin
   assert.deepEqual(routes, ["laser-nests"]);
 });
 
-test("exactly the nine recorded-only options sit under 'Saved with the run, not applied yet'", () => {
+test("exactly the eight recorded-only options sit under 'Saved with the run, not applied yet'", () => {
   const ctx = loadNest();
   const NC = ctx.nc(); NC.cands = cands; NC.lines = [ctx.ncDefaultLine("a")];
   const html = ctx.ncSheetsHtml() + ctx.ncPartParamsHtml();
   assert.equal((html.match(/Saved with the run, not applied yet/g) || []).length, 3);
   const advisory = [...html.matchAll(/id='(nc_\w+)'[^>]*aria-describedby='(?:nc_\w+_err )?ncAdv/g)].map(m => m[1]).sort();
-  assert.deepEqual(advisory, ["nc_autoorig", "nc_commedge", "nc_fill", "nc_fillall", "nc_fillqty",
+  assert.deepEqual(advisory, ["nc_autoorig", "nc_commedge", "nc_fill", "nc_fillall",
     "nc_gull", "nc_minqty", "nc_optpairs", "nc_ssd"]);
+});
+
+test("a filler part has a most-copies field and goes to the API as filler", async () => {
+  const toasts = [], calls = [];
+  const ctx = loadNest({ toast: (m) => toasts.push(m), api: async (m, url, body) => {
+    calls.push([url, body]);
+    return url === "/laser-nests/validate" ? { ok: true } : { nest: { status: "queued" } };
+  } });
+  const NC = ctx.nc(); NC.cands = cands;
+  NC.lines = [{ ...ctx.ncDefaultLine("a"), quantity: 40, filler: true, filler_qty: 3 }];
+  const html = ctx.ncPartParamsHtml();
+  assert.match(html, /Most copies<input id='nc_qty'/);
+  assert.match(html, /id='nc_filler' type='checkbox'[^>]* checked/);
+  assert.doesNotMatch(html, /nc_fillqty/);
+  assert.match(ctx.ncPartListHtml(), /filler, up to 40/);
+  ctx.dom.$("nc_name").value = "N";
+  await ctx.queueLaserNest();
+  assert.equal(calls.length, 0, "a nest of only filler parts is not sent");
+  assert.match(toasts[0], /not a filler part/);
+  NC.lines.push({ ...ctx.ncDefaultLine("b"), filler_qty: 2 });
+  await ctx.queueLaserNest();
+  const parts = calls.find(c => c[0] === "/laser-nests")[1].parts;
+  assert.deepEqual(JSON.parse(JSON.stringify(parts.map(p => [p.quantity, p.filler, p.filler_qty]))),
+    [[40, true, 0], [1, false, 2]]);
 });
 
 test("preflight problems show on their part line, not in a passing toast", async () => {

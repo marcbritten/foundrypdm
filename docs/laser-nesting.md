@@ -110,7 +110,7 @@ Defaults. `"mixed_ok": true` admits parts that do not all share the same
 material or thickness into one run. Per-part overrides: `file_version_id`,
 `layers_mark`, `layer_roles`, `unit`, `mirror`, `allow_mirror`, `grain`,
 `step_angle`, `priority`, `label`, `use_bounding_box`, `common_edge`,
-`min_qty`, `filler_qty`. The same `item_id` may appear on multiple part lines
+`min_qty`, `filler_qty`, `filler`. The same `item_id` may appear on multiple part lines
 with different options. `layer_roles` pins what each layer of the part's
 flat pattern does on the nest (see *Layer roles* below); omit it (or send an
 empty array) and the name-based detection applies, as before.
@@ -219,13 +219,14 @@ Beyond stock, spacing, grain, and mirrors:
 - **Per part**: *step angle* (rotation increment: 90°/45°/30°/180° — combined
   with grain), *priority* (nesting order, lower first), *label* (drawn when
   *add part labels* is on), *use bounding box* (nest by the part's bounding box
-  instead of its outline), *common edge*, *minimum qty*, and *filler qty*.
+  instead of its outline), *filler part* and *extra filler copies* (see below), *common edge*,
+  and *minimum qty*.
 - **All parts**: *add part labels* (draw P# / the part label on the sheet DXF +
   preview), *optimized pairs*, *fill all sheets*, and *nest in cut-outs*.
 
 Grain, spacing, mirrors, step angle, priority, bounding-box, origin, nesting
-corner, and nest-in-cut-outs are enforced by the engine. Guillotine, common
-edge, fill direction, fill-all-sheets, optimized pairs, minimum/filler qty,
+corner, nest-in-cut-outs and the filler options are enforced by the engine. Guillotine, common
+edge, fill direction, fill-all-sheets, optimized pairs, minimum qty,
 sheet-sheet distance, and automatic sheet origins are stored on the run and
 surfaced in the manifest and preview (the layout preferences are recorded even
 where the engine treats them as advisory).
@@ -270,6 +271,25 @@ fit any hole stays in the queue for the next sheet. Seated placements are
 recorded with their host — the host part, copy, and hole index — in the
 database and in the manifest (`nested_in` on the placement,
 `nest_in_cutouts` on the run).
+
+**Filler parts.** Tick *Filler part* on a part line (`"filler": true`) and its copies are no
+longer demand: they only take the space that the other parts leave. `quantity` is then the most
+copies to place. A normal line can also have *extra filler copies* (`filler_qty`) on top of its
+quantity. After every normal copy has its place, `pdm_nesting::filler` adds the filler copies:
+
+- The through cut-outs of all sheets fill first, smallest first. This does not need *nest in
+  cut-outs*, which is for the normal copies. A blind router pocket takes no filler.
+- Then the open stock fills, starting at the nesting corner. The gaps between the parts fill before
+  the off-cut, but the off-cut is used too when there are copies left. To keep the off-cut, set a
+  lower quantity.
+- A filler copy keeps the part spacing, the sheet margin and the line's rotations, grain and mirror
+  setting. It also keeps clear of the mounting holes, which are placed before the filler copies.
+- Filler copies never add a sheet and never move a part. A copy that fits nowhere is left out, and
+  the nest still completes. The fill stops after 60 seconds.
+- A nest needs at least one part that is not a filler part (HTTP 422 without one).
+
+The nest shows how many copies were placed. The copies of a line with `filler_qty` that have a
+`copy_index` of `quantity` or more are its filler copies.
 
 ### Units (inches → millimetres)
 

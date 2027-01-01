@@ -556,10 +556,10 @@ test("nest create panel carries per-line + sheet options into the body", async (
     JSON.stringify([
       { item_id: "a", quantity: 7, mirror: true,  allow_mirror: false, grain: "along_width",
         step_angle: 45, priority: 2, label: "P1", use_bounding_box: true,
-        common_edge: false, min_qty: 1, filler_qty: 0 },
+        common_edge: false, min_qty: 1, filler_qty: 0, filler: false },
       { item_id: "a", quantity: 3, mirror: false, allow_mirror: false, grain: "any",
         step_angle: 90, priority: 1, label: "", use_bounding_box: false,
-        common_edge: true, min_qty: 0, filler_qty: 2 },
+        common_edge: true, min_qty: 0, filler_qty: 2, filler: false },
     ])
   );
   // Sheet options: directional spacing, grain, corner, origin, guillotine, labels.

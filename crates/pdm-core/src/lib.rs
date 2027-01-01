@@ -2452,7 +2452,10 @@ pub struct LaserNestPart {
     /// Request common-edge alignment.
     pub common_edge: bool,
     pub min_qty: i32,
+    /// Filler copies on top of `quantity`, placed only where the sheets have space left.
     pub filler_qty: i32,
+    /// A filler part: not demand. `quantity` is the most copies placed in leftover space.
+    pub filler: bool,
 }
 
 /// A produced sheet and its output blobs.

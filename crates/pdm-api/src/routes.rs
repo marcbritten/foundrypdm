@@ -10599,6 +10599,7 @@ async fn flat_pattern_text(state: &AppState, org: Uuid, item_id: Uuid) -> Result
         common_edge: false,
         min_qty: 0,
         filler_qty: 0,
+        filler: false,
     };
     let src = resolve_part_source(state, org, &req).await?;
     let blob = pdm_db::get_blob_by_sha(&state.pool, org, &src.dxf_sha)
@@ -12457,9 +12458,26 @@ pub struct NestPartReq {
     /// Minimum placed quantity (preference; quantity is the primary demand).
     #[serde(default)]
     pub min_qty: i32,
-    /// Extra filler copies beyond quantity (preference).
+    /// Filler copies on top of `quantity`, placed only where the sheets have space left.
     #[serde(default)]
     pub filler_qty: i32,
+    /// A filler part: its copies only take the cut-outs and gaps the other parts leave, and
+    /// `quantity` is the most copies placed. It never adds a sheet.
+    #[serde(default)]
+    pub filler: bool,
+}
+
+/// Filler parts only use leftover space, so a nest needs at least one ordinary part.
+fn require_ordinary_part(parts: &[NestPartReq]) -> Result<(), AppError> {
+    if parts.is_empty() {
+        return Err(AppError(PdmError::BadRequest("no parts".into())));
+    }
+    if parts.iter().all(|p| p.filler) {
+        return Err(AppError(PdmError::Validation(
+            "a nest needs at least one part that is not a filler part".into(),
+        )));
+    }
+    Ok(())
 }
 
 fn default_step_angle() -> f64 {
@@ -13591,7 +13609,7 @@ async fn resolve_part_source(
         use_bounding_box: req.use_bounding_box,
         common_edge: req.common_edge,
         min_qty: req.min_qty,
-        filler_qty: req.filler_qty,
+        filler_qty: req.filler_qty.max(0),
         material: spec.as_ref().and_then(|s| s.material.clone()),
         thickness_mm: spec.as_ref().and_then(|s| s.thickness_mm),
     })
@@ -13700,9 +13718,7 @@ pub async fn validate_laser_nest(
     Json(body): Json<CreateLaserNestReq>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let org = require_org(&authed);
-    if body.parts.is_empty() {
-        return Err(AppError(PdmError::BadRequest("no parts".into())));
-    }
+    require_ordinary_part(&body.parts)?;
     let mut problems: Vec<serde_json::Value> = Vec::new();
     let mut parts = Vec::new();
     for p in &body.parts {
@@ -13735,6 +13751,7 @@ pub async fn validate_laser_nest(
             "file_version_id": p.file_version_id,
             "dxf_sha": p.dxf_sha,
             "quantity": req.quantity,
+            "filler": req.filler,
             "unit": p.unit,
         })).collect::<Vec<_>>(),
     })
@@ -13748,9 +13765,7 @@ pub async fn create_laser_nest(
 ) -> Result<Response, AppError> {
     let user = require_role(&authed, "editor")?;
     let org = require_org(&authed);
-    if body.parts.is_empty() {
-        return Err(AppError(PdmError::BadRequest("no parts".into())));
-    }
+    require_ordinary_part(&body.parts)?;
     // Interpret the dimensional inputs in the user's chosen unit; store mm.
     let um = stock_unit_factor(&body.units);
     let org_defaults = pdm_db::get_org_nest_defaults(&state.pool, org).await?;
@@ -13904,6 +13919,7 @@ pub async fn create_laser_nest(
             common_edge: src.common_edge,
             min_qty: src.min_qty,
             filler_qty: src.filler_qty,
+            filler: req.filler,
             ordinal: ordinal as i32,
         })
         .collect();
@@ -14110,6 +14126,7 @@ pub async fn rerun_laser_nest(
             common_edge: p.common_edge,
             min_qty: p.min_qty,
             filler_qty: p.filler_qty,
+            filler: p.filler,
             ordinal: p.ordinal,
         })
         .collect();

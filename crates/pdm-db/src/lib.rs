@@ -12184,8 +12184,13 @@ pub async fn where_used(pool: &PgPool, org_id: Uuid, item_id: Uuid) -> Result<Wh
     .await
     .map_err(PdmError::Db)?;
     // One row for each nest and version: a nest can hold two versions of the same item.
+    // Filler copies count when they were placed: a filler line's quantity is only a limit.
     let nests = sqlx::query_as::<_, WhereUsedNest>(
-        "SELECT n.id, n.name, n.status, n.stale, SUM(np.quantity)::BIGINT AS quantity, n.created_at,
+        "SELECT n.id, n.name, n.status, n.stale,
+                SUM(GREATEST(CASE WHEN np.filler THEN 0 ELSE np.quantity END,
+                    (SELECT COUNT(*) FROM laser_nest_placements pl
+                      WHERE pl.nest_id = np.nest_id AND pl.part_index = np.ordinal)))::BIGINT AS quantity,
+                n.created_at,
                 fv.seq AS version_seq, fv.version, fv.revision
            FROM laser_nest_parts np
            JOIN laser_nests n ON n.id = np.nest_id AND n.org_id = np.org_id
@@ -16266,6 +16271,8 @@ pub struct LaserNestPartInput {
     pub common_edge: bool,
     pub min_qty: i32,
     pub filler_qty: i32,
+    /// Not demand: `quantity` is the most copies placed in leftover space.
+    pub filler: bool,
 }
 
 /// Create a nesting run: the nest row, its part snapshots, and the queued
@@ -16353,9 +16360,10 @@ pub async fn create_laser_nest_run(
                  dxf_sha, dxf_size, part_number, revision_label, quantity,
                  layer_cut, layers_mark, layer_roles, unit, mirror, allow_mirror,
                  part_grain, ordinal,
-                 step_angle, priority, label, use_bounding_box, common_edge, min_qty, filler_qty)
+                 step_angle, priority, label, use_bounding_box, common_edge, min_qty, filler_qty,
+                 filler)
               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
-                      $18,$19,$20,$21,$22,$23,$24,$25)"#,
+                      $18,$19,$20,$21,$22,$23,$24,$25,$26)"#,
         )
         .bind(nest.id)
         .bind(org_id)
@@ -16382,6 +16390,7 @@ pub async fn create_laser_nest_run(
         .bind(p.common_edge)
         .bind(p.min_qty)
         .bind(p.filler_qty)
+        .bind(p.filler)
         .execute(&mut *tx)
         .await
         .map_err(PdmError::Db)?;
