@@ -3824,8 +3824,9 @@ function ncDefaultState(){
     // leaving the view and coming back keeps the user's edits.
     name: "", defaultsApplied: false, defaultsNote: "", unitNote: "", touched: {},
     preflight: {}, preflightMsg: "", busy: false,
-    // Parts SolidCraft rebuilt with another shape: item_id → line text.
-    rebuilt: {},
+    // Parts SolidCraft rebuilt with another shape: item_id → line text, and the message above the
+    // part list, in the warning color.
+    rebuilt: {}, rebuiltMsg: "",
     // Per-item flat-pattern layer lists, fetched on demand for the line's
     // "what each layer is" controls: item_id → {status, layers?} | {status, err?}.
     layerInfo: {},
@@ -4420,9 +4421,10 @@ function ncPartListHtml(){
       "</div>";
   }).join("");
 }
-// What to tell the user about a part SolidCraft rebuilt with another shape.
+// The mark on a part line that SolidCraft rebuilt with another shape. It is short, because the
+// part list is small. The message above the list says what to do.
 function ncRebuiltLineText(part){
-  return "SolidCraft rebuilt this part with another shape. " + REBUILT_WHAT_TO_DO;
+  return "Rebuilt by SolidCraft: the flat pattern has the rebuilt shape.";
 }
 // The body of the dialog before a nest is queued with rebuilt parts. The texts are escaped.
 function ncRebuiltConfirmHTML(parts){
@@ -4483,6 +4485,7 @@ function ncPartsHtml(){
       ncPickerHtml() +
       "<div class='nc-boxhead'>Part list <span class='dim'>" + NC.lines.length + " line(s)</span></div>" +
       (NC.preflightMsg ? "<div class='nc-err' role='alert'>" + esc(NC.preflightMsg) + "</div>" : "") +
+      (NC.rebuiltMsg ? "<div class='nc-warnmsg' role='alert'>" + esc(NC.rebuiltMsg) + "</div>" : "") +
       "<div class='nc-partlist' id='ncPartList'>" + (NC.lines.length ? ncPartListHtml()
         : "<div class='dim'>No parts yet. Tick parts above and choose Add selected.</div>") + "</div>" +
       ncPartPreview() +
@@ -4506,7 +4509,7 @@ function ncRebindParts(){
     if (!picked.length) return toast("Tick one or more parts first", "err");
     picked.forEach(id => NC.lines.push(ncDefaultLine(id)));
     NC.selPart = NC.lines.length - 1;
-    NC.preflight = {}; NC.preflightMsg = ""; NC.rebuilt = {};
+    NC.preflight = {}; NC.preflightMsg = ""; NC.rebuilt = {}; NC.rebuiltMsg = "";
     ncRerenderParts();
   };
   const list = $("ncPartList");
@@ -4524,7 +4527,7 @@ function ncRebindParts(){
         e.stopPropagation();
         NC.lines.splice(+btn.dataset.i, 1);
         NC.selPart = Math.max(0, Math.min(NC.selPart, NC.lines.length - 1));
-        NC.preflight = {}; NC.preflightMsg = ""; NC.rebuilt = {};
+        NC.preflight = {}; NC.preflightMsg = ""; NC.rebuilt = {}; NC.rebuiltMsg = "";
         ncRerenderParts();
       };
     });
@@ -4699,7 +4702,7 @@ async function queueLaserNest(){
   try {
     NC.busy = true; q.disabled = true; q.textContent = "Queueing…";
     const pre = await api("POST", "/laser-nests/validate", body);
-    NC.rebuilt = {};
+    NC.rebuilt = {}; NC.rebuiltMsg = "";
     ((pre && pre.rebuilt_parts) || []).forEach(p => { NC.rebuilt[p.item_id] = ncRebuiltLineText(p); });
     if (pre && pre.ok === false){
       const n = (pre.problems || []).length, msgs = [];
@@ -4738,10 +4741,13 @@ async function queueLaserNest(){
     if (rebuilt.length && (await openModal("Queue the nest with rebuilt parts?", [],
         { label: "Queue nest" }, ncRebuiltConfirmHTML(rebuilt))) === null){
       NC.preflight = {};
-      NC.preflightMsg = "SolidCraft rebuilt parts of this nest with another shape (marked below).";
+      NC.preflightMsg = "";
+      NC.rebuiltMsg = "SolidCraft rebuilt parts of this nest with another shape (marked below). " + REBUILT_WHAT_TO_DO;
       NC.busy = false; q.textContent = "Queue nest";
       ncSwitchTab("parts");
       ncRerenderParts();
+      // The dialog gives the focus back while the button is still disabled, so give it again.
+      q.focus();
       return;
     }
     const r = await api("POST", "/laser-nests", body);
@@ -4878,8 +4884,9 @@ function nestErrorText(err){
 function nestRebuiltHtml(parts){
   if (!Array.isArray(parts) || !parts.length) return "";
   return "<div class='banner' role='alert'><div><b>Rebuilt by SolidCraft.</b> SolidCraft rebuilt the design of " +
-    "these parts with another shape than the one saved in it, so their flat patterns in this nest " +
-    "have the rebuilt shape:<ul>" +
+    (parts.length === 1 ? "this part with another shape than the one saved in it, so its flat pattern in this nest has"
+      : "these parts with another shape than the one saved in it, so their flat patterns in this nest have") +
+    " the rebuilt shape:<ul>" +
     parts.map(p => "<li><b>" + esc(p.part_number) + "</b>: " + esc((p.rebuilt_bodies || []).join(" | ")) + "</li>").join("") +
     "</ul>" + esc(REBUILT_WHAT_TO_DO) + " Then nest the parts again.</div></div>";
 }
@@ -12089,16 +12096,30 @@ function outputDownloadName(partNumber, kind){
   return clean + suffix;
 }
 
-// The note under a flat pattern that SolidCraft rebuilt. "" when it said nothing.
+// The mark in the row of a flat pattern that SolidCraft rebuilt with another body shape. "" when
+// SolidCraft named no changed body. The texts are in the notes above the table.
 function outputRebuiltHtml(o){
   const bodies = (o && o.rebuilt_bodies) || [];
-  const texts = (o && o.rebuilt_differently) || [];
-  if (bodies.length) return "<div class='banner' role='status'><div><b>Rebuilt by SolidCraft.</b> SolidCraft rebuilt " +
-    "this design with another shape than the one saved in it, so this flat pattern has the rebuilt shape. " +
-    "SolidCraft said: " + esc(texts.join(" | ")) + ". " + esc(REBUILT_WHAT_TO_DO) + "</div></div>";
-  if (texts.length) return "<div class='dim muted' style='font-size:var(--fs-sm)'>SolidCraft rebuilt sketches of " +
-    "this design differently. The bodies did not change. SolidCraft said: " + esc(texts.join(" | ")) + ".</div>";
-  return "";
+  return bodies.length
+    ? " <span class='badge' title='" + esc(bodies.join(" | ")) + "'>rebuilt by SolidCraft</span>" : "";
+}
+// The notes above the outputs table for the current outputs that SolidCraft rebuilt: a banner for
+// those with a changed body, and a quiet line for each one with changed sketches only. They are
+// outside the table, so that they keep the full width on a narrow screen. "" when there are none.
+function outputsRebuiltHtml(rows){
+  const current = (rows || []).filter(o => o.state === "current");
+  const name = o => (OUTPUT_KINDS[o.kind] || { label: o.kind }).label +
+    (o.source_version_seq != null ? ", v" + o.source_version_seq : "");
+  const bodies = current.filter(o => (o.rebuilt_bodies || []).length);
+  const sketches = current.filter(o => !(o.rebuilt_bodies || []).length && (o.rebuilt_differently || []).length);
+  return (bodies.length ? "<div class='banner' role='status'><div><b>Rebuilt by SolidCraft.</b> SolidCraft rebuilt " +
+    "this design with another shape than the one saved in it, so " +
+    (bodies.length === 1 ? "this flat pattern has" : "these flat patterns have") + " the rebuilt shape:<ul>" +
+    bodies.map(o => "<li><b>" + esc(name(o)) + "</b>: " + esc((o.rebuilt_differently || []).join(" | ")) + "</li>").join("") +
+    "</ul>" + esc(REBUILT_WHAT_TO_DO) + "</div></div>" : "") +
+    sketches.map(o => "<div class='dim muted' style='font-size:var(--fs-sm)'>" + esc(name(o)) +
+      ": SolidCraft rebuilt sketches of this design differently. The bodies did not change. SolidCraft said: " +
+      esc(o.rebuilt_differently.join(" | ")) + ".</div>").join("");
 }
 // One row. The regenerate button is the supported way to refresh an output;
 // there is no edit or replace for a recorded output (a hand-attached DXF goes
@@ -12129,7 +12150,7 @@ function outputRowHtml(o, canEdit){
   return "<tr>" +
     "<td><span class='badge " + kind.badge + "'>" + esc(kind.tag) + "</span> " + esc(kind.label) +
       (o.origin === "uploaded" ? " <span class='badge' title='attached by hand, not generated'>hand-attached</span>" : "") +
-      inUse + rel + drawing + rebuilt + "</td>" +
+      inUse + rebuilt + rel + drawing + "</td>" +
     "<td>" + outputStatePill(o) +
       (o.state_reason && o.state !== "current"
         ? "<div class='dim muted' style='font-size:var(--fs-sm)'>" + esc(o.state_reason) + "</div>" : "") + "</td>" +
@@ -12150,7 +12171,8 @@ function outputsTableHtml(rows, canEdit){
       "Sheet metal tab (Generate from 3D model, or attach one from your CAD system). " +
       "A STEP model is made automatically when a convertible CAD file is checked in.</div>";
   }
-  return "<table><thead><tr><th>Output</th><th>State</th><th>Source</th><th>Generator</th>" +
+  return outputsRebuiltHtml(rows) +
+    "<table><thead><tr><th>Output</th><th>State</th><th>Source</th><th>Generator</th>" +
     "<th>Inputs</th><th>Size</th><th>Generated</th><th></th></tr></thead><tbody>" +
     rows.map(o => outputRowHtml(o, canEdit)).join("") + "</tbody></table>" +
     "<div class='dim' style='font-size:var(--fs-sm);margin-top:8px'>Each output records the exact " +
@@ -12158,7 +12180,7 @@ function outputsTableHtml(rows, canEdit){
     "a new one, and an output whose source version was released stays pinned to that release " +
     "(shown as its label). The flat pattern marked “in use” is the item's current one. An output " +
     "marked “Modified outside the PDM” no longer matches its recorded SHA-256 — regenerate it. " +
-    "A flat pattern marked “Rebuilt by SolidCraft” has the shape that this version of SolidCraft rebuilt, " +
+    "A flat pattern marked “rebuilt by SolidCraft” has the shape that this version of SolidCraft rebuilt, " +
     "not the shape saved in the design.</div>";
 }
 

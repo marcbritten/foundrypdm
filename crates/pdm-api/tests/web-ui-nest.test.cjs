@@ -536,7 +536,9 @@ test("the rebuilt banner is empty for no parts and lists each part with escaped 
   assert.equal(ctx.nestRebuiltHtml([]), "");
   const html = ctx.nestRebuiltHtml([{ part_number: "<BR>", rebuilt_bodies: ["<b>Plate</b>", "Tab"] }]);
   assert.match(html, /^<div class='banner' role='alert'>/);
-  assert.match(html, /<b>Rebuilt by SolidCraft\.<\/b> SolidCraft rebuilt the design of these parts/);
+  assert.match(html, /<b>Rebuilt by SolidCraft\.<\/b> SolidCraft rebuilt the design of this part with another shape than the one saved in it, so its flat pattern in this nest has the rebuilt shape:<ul>/);
+  const two = ctx.nestRebuiltHtml([{ part_number: "A", rebuilt_bodies: ["x"] }, { part_number: "B", rebuilt_bodies: ["y"] }]);
+  assert.match(two, /SolidCraft rebuilt the design of these parts with another shape than the one saved in it, so their flat patterns in this nest have the rebuilt shape:<ul>/);
   assert.ok(html.includes("<li><b>&lt;BR&gt;</b>: &lt;b&gt;Plate&lt;/b&gt; | Tab</li>"), html);
   assert.ok(html.includes(WHAT_TO_DO + " Then nest the parts again."), html);
   assert.ok(!html.includes("<b>Plate</b>"), "no raw server markup");
@@ -605,13 +607,18 @@ test("declining the rebuilt prompt keeps the panel open, marks the part line, an
   } });
   const NC = ctx.nc(); NC.cands = cands; NC.lines = [ctx.ncDefaultLine("a"), ctx.ncDefaultLine("b")];
   ctx.dom.$("nc_name").value = "N";
+  let focused = 0;
+  ctx.dom.$("ncQueue").focus = () => { focused++; };
   await ctx.queueLaserNest();
   assert.equal(created.length, 0, "declining does not queue a run");
   assert.equal(ctx.nc().tab, "parts", "stays on the parts tab");
-  assert.equal(ctx.nc().preflightMsg, "SolidCraft rebuilt parts of this nest with another shape (marked below).");
+  assert.equal(ctx.nc().preflightMsg, "", "no error message");
+  assert.equal(ctx.nc().rebuiltMsg, "SolidCraft rebuilt parts of this nest with another shape (marked below). " + WHAT_TO_DO);
+  assert.ok(ctx.ncPartsHtml().includes("<div class='nc-warnmsg' role='alert'>SolidCraft rebuilt parts of this nest"), "the message has the warning color");
+  assert.equal(focused, 1, "the Queue nest button gets the focus back");
   assert.equal(ctx.dom.$("ncQueue").textContent, "Queue nest");
   const list = ctx.ncPartListHtml();
-  assert.match(list, /<span class='nc-linewarn nc-lineerr'>SolidCraft rebuilt this part with another shape\. /);
+  assert.ok(list.includes("<span class='nc-linewarn nc-lineerr'>Rebuilt by SolidCraft: the flat pattern has the rebuilt shape.</span>"), list);
   assert.equal((list.match(/nc-linewarn/g) || []).length, 1, "only the rebuilt part line is marked");
 });
 
