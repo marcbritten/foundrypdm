@@ -81,8 +81,8 @@ below with a simple flat panel only.
 2. **Check the DXF against the model.** Download the flat pattern
    (`GET /items/{id}/flat-pattern`). It must carry `OUTLINE`, `THROUGH`
    and `DEPTH_<mm>` layers, with pocket depths matching the model
-   (a pocket's `DEPTH_<mm>` is the remaining material depth, e.g. a
-   12.65 mm pocket in a 19 mm panel is `DEPTH_6.35`). No `POCKET_*`
+   (a pocket's `DEPTH_<mm>` is how deep it goes from the top face, e.g. a
+   pocket that leaves 12.65 mm of a 19 mm panel is `DEPTH_6.35`). No `POCKET_*`
    SolidCraft layer may survive. Refuse the run if size, layers or depths
    do not match.
 3. **Nest it.** Create the nest (`POST /laser-nests`) with the part and
@@ -93,7 +93,7 @@ below with a simple flat panel only.
    programs queues a `cam.sheet` job. Pick the runner pool and the
    mounting, inside and outside tools from the lists (they come from the
    runner's report); the dialog refuses an outside tool wider than the
-   mounting-hole tool and asks for the CamCraft material when the nest's
+   `outsideToolDiameter` the nest placed its mounting holes for and asks for the CamCraft material when the nest's
    material has no match. The runner posts up to three programs in run
    order — mounting holes, inside cuts, outside cuts — and the nest page
    lists the NC downloads alongside the Markdown setup sheet. A stage

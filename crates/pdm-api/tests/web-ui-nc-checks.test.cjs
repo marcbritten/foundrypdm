@@ -80,8 +80,8 @@ test("the release dialog names the failed checks as a cause", async () => {
     }
     return { nc_program: {} };
   };
-  const dctx = loadFunctions(["ncNoteField", "releaseNcProgramFlow", "ncFailedChecksHTML"],
-    { esc, openModal });
+  const dctx = loadFunctions(["ncNoteField", "releaseNcProgramFlow", "ncFailedChecksHTML", "ncRebuiltReleaseHTML"],
+    { esc, openModal, REBUILT_WHAT_TO_DO: "" });
   const program = { id: "p1", checks: [{ name: "bore_depth", passed: false, detail: "too deep" }] };
   assert.equal(await dctx.releaseNcProgramFlow(send, program), true);
   assert.equal(dialogs[1].title, "Release anyway?");

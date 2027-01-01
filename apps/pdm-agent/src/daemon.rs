@@ -1566,15 +1566,7 @@ fn send_waiting_properties(ws: &mut Workspace, log: &Log) {
 struct CamAsks {
     last: Option<Instant>,
     no_route_logged: bool,
-    runner_id: Option<String>,
-}
-
-fn runner_id() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("runner-{}-{}", std::process::id(), nanos)
+    report: cam_queue::RunnerReport,
 }
 
 /// The CAM duties on a tick with the server answering: queued jobs that finished get a note, and
@@ -1596,13 +1588,8 @@ fn cam_duties(tools: &mut PdmTools<'_, '_>, runner: Option<&RunnerConfig>, asks:
         return;
     }
     asks.last = Some(Instant::now());
-    if asks.runner_id.is_none() {
-        asks.runner_id = Some(runner_id());
-    }
-    if let Some(runner_id) = &asks.runner_id {
-        if let Err(e) = cam_queue::report_runner(tools, cfg, runner_id) {
-            log.line(&format!("the runner report was not sent: {e}"));
-        }
+    if let Err(e) = asks.report.send_when_due(tools, cfg) {
+        log.line(&format!("the runner report: {e}"));
     }
     let job = match cam_queue::claim(tools.workspace.server(), cfg) {
         Ok(job) => job,

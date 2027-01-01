@@ -17,7 +17,7 @@
 
 use crate::connector::{OpenDocument, Operation};
 use crate::export::{SidecarRead, SidecarSpec, property_key, property_text, property_value};
-use crate::fsutil::{replace_file, replace_file_keeping_old, set_read_only};
+use crate::fsutil::{file_error, make_folder, read_file, replace_file, replace_file_keeping_old, set_read_only};
 use crate::links::{DesignLinks, RealPath, real_path, shown_path};
 use crate::hash::{sha256_bytes, sha256_file};
 use crate::lock::{LockConvention, LockState, now_secs};
@@ -503,12 +503,13 @@ impl<'s> Workspace<'s> {
     /// the other's); a second one is refused with [`WorkspaceError::Busy`].
     pub fn open(root: &Path, server: &'s dyn Server, holder: Holder) -> Result<Workspace<'s>> {
         let dir = root.join(crate::store::STATE_DIR);
-        std::fs::create_dir_all(&dir)?;
-        let guard = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("agent.lock"))?;
+        make_folder(&dir)?;
+        let lock_file = dir.join("agent.lock");
+        let guard = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_file).map_err(|e| file_error(e, "open", &lock_file))?;
         match guard.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => return Err(WorkspaceError::Busy(root.to_path_buf())),
-            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(file_error(e, "lock", &lock_file).into()),
         }
         let mut state = State::load(root)?;
         // The records' check-outs are their account's leases: another account would see them all
@@ -781,7 +782,7 @@ impl<'s> Workspace<'s> {
         let local = self.local_path(path);
         let err = |why: String| WorkspaceError::Stamp { path: path.clone(), why };
         stamp.write(&local, key, id).map_err(err)?;
-        match stamp.read(&std::fs::read(&local)?, key) {
+        match stamp.read(&read_file(&local)?, key) {
             StampRead::Stamped(s) if s == id => Ok(()),
             other => Err(err(format!("it didn't read back after writing ({other:?})"))),
         }
@@ -1115,7 +1116,7 @@ impl<'s> Workspace<'s> {
         if !local.is_file() {
             return Ok(None);
         }
-        Ok(Some(sha256_file(&local)?.0))
+        Ok(Some(sha256_file(&local).map_err(|e| file_error(e, "read", &local))?.0))
     }
 
     fn save_state(&self) -> Result<()> {
@@ -1198,7 +1199,7 @@ impl<'s> Workspace<'s> {
             return Err(WorkspaceError::Missing(path.clone()));
         }
         self.refuse_link(path)?;
-        let bytes = std::fs::read(&local)?;
+        let bytes = read_file(&local)?;
         self.refuse_before_change(path, &bytes)?;
         let link_plan = self.plan_ready(path, &bytes, adding)?;
         adding.insert(path.key());
@@ -1230,7 +1231,7 @@ impl<'s> Workspace<'s> {
         let mut note = PropertyNote::default();
         if let Some(p) = self.props_for(path) {
             // A design whose properties don't read is added as before, without them.
-            let bytes = std::fs::read(self.local_path(path))?;
+            let bytes = read_file(&self.local_path(path))?;
             match p.read(&bytes) {
                 Ok(_) => return self.add_copying(path, p, uses, mode),
                 Err(why) => note.notes.push(format!("The design properties don't read ({why}). The design was added without them.")),
@@ -1242,13 +1243,16 @@ impl<'s> Workspace<'s> {
             self.stamp_local(path, &key, &stamp, &crate::stamp::new_design_id())?;
         }
         let local = self.local_path(path);
-        let bytes = std::fs::read(&local)?;
+        let bytes = read_file(&local)?;
         let uses = &Uses { own_bodies: self.own_bodies_of(path, &bytes), ..uses.clone() };
         let item = self.server.add_numbered(path, &self.holder, uses, &ItemFields::default(), &mut |_: &str| Ok::<Vec<u8>, String>(bytes.clone()))?;
         self.record(path, &item.current, false);
         self.write_export_properties(path, &item.id, item.current.number, &bytes);
-        set_read_only(&local, true)?;
+        let mark = set_read_only(&local, true);
         self.save_state()?;
+        if let Err(e) = mark {
+            return Err(WorkspaceError::Io(format!("{path} is in the PDM as version {}, but {e}", item.current.number)));
+        }
         Ok((item, note))
     }
 
@@ -1417,6 +1421,16 @@ impl<'s> Workspace<'s> {
         self.server.check_out(&item.id, &self.holder)?;
 
         let local = self.local_path(path);
+        // A step on the local file that fails gives back only a lease that this call took. A file that
+        // was checked out before keeps its lease: the record still has the check-out, and the file can
+        // hold changes that are not checked in.
+        let had_lease = existing.as_ref().is_some_and(|lf| lf.checked_out);
+        let give_back = || {
+            if !had_lease {
+                let _ = self.server.release(&item.id, &self.holder);
+            }
+        };
+        let make_writable = || set_read_only(&local, false).inspect_err(|_| give_back());
         let mut kept_changes_from = None;
         match &existing {
             // Changes on an older version stay; check-in will say the base is stale.
@@ -1424,26 +1438,26 @@ impl<'s> Workspace<'s> {
                 if lf.version != item.current.id {
                     kept_changes_from = Some(lf.number);
                 }
-                set_read_only(&local, false)?;
+                make_writable()?;
                 self.state.put(LocalFile { checked_out: true, ..lf.clone() });
             }
             Some(lf) if local_sha.is_some() && lf.version == item.current.id => {
-                set_read_only(&local, false)?;
+                make_writable()?;
                 self.record(path, &item.current, true);
             }
             None if adopt => {
-                set_read_only(&local, false)?;
+                make_writable()?;
                 self.record(path, &item.current, true);
             }
             _ => {
                 if let Err(e) = self.download_to(path, &item.current, false) {
-                    let _ = self.server.release(&item.id, &self.holder);
+                    give_back();
                     return Err(e);
                 }
                 self.record(path, &item.current, true);
             }
         }
-        let mut properties = self.after_check_out(path, existing.as_ref().is_some_and(|lf| lf.checked_out));
+        let mut properties = self.after_check_out(path, had_lease);
         self.number_at_check_out(path, &mut properties);
         self.stamp_at_check_out(path, &mut properties);
         self.save_state()?;
@@ -1495,7 +1509,7 @@ impl<'s> Workspace<'s> {
                 }
             }
         }
-        let mut bytes = std::fs::read(&local)?;
+        let mut bytes = read_file(&local)?;
         // Another design copied over the file is refused before the agent asks about its
         // properties or writes into it. A changed file's links are read and checked here too,
         // before any question or write.
@@ -1511,14 +1525,18 @@ impl<'s> Workspace<'s> {
         // The plan can change the record, so it is read again.
         let lf = self.state.get(path).cloned().ok_or_else(|| WorkspaceError::NotInPdm(path.clone()))?;
         if sha256_bytes(&bytes) == lf.sha256 {
+            let mut mark: std::io::Result<()> = Ok(());
             if !keep {
                 self.server.release(&lf.item, &self.holder)?;
-                set_read_only(&local, true)?;
+                mark = set_read_only(&local, true);
             }
             let number = lf.number;
             self.state.put(LocalFile { checked_out: keep, ..lf });
             let properties = self.finish_check_in(path, plan, number);
             self.save_state()?;
+            if let Err(e) = mark {
+                return Err(WorkspaceError::Io(format!("the check-out of {path} is given back, but {e}")));
+            }
             return Ok(CheckedIn { result: CheckIn::Unchanged, properties, references: ReferenceNote::default() });
         }
         self.check_design(path, &lf, &bytes)?;
@@ -1555,11 +1573,15 @@ impl<'s> Workspace<'s> {
         references.sent = version.links.len();
         self.record(path, &version, keep);
         self.write_export_properties(path, &lf.item, version.number, bytes);
+        let mut mark: std::io::Result<()> = Ok(());
         if !keep {
-            set_read_only(&self.local_path(path), true)?;
+            mark = set_read_only(&self.local_path(path), true);
         }
         let properties = self.finish_check_in(path, plan, version.number);
         self.save_state()?;
+        if let Err(e) = mark {
+            return Err(WorkspaceError::Io(format!("{path} is checked in as version {}, but {e}", version.number)));
+        }
         Ok((version, properties))
     }
 

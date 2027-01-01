@@ -81,7 +81,7 @@ pub fn rebuilt_of(eval: &Value, sketches: &BTreeSet<String>, rebuilt_bodies: Reb
         (true, RebuiltBodies::Refuse) => (true, REFUSE_DID),
         (true, RebuiltBodies::Warn) => (false, WARN_DID),
     };
-    Some(Rebuilt { note: sorted.note(name, did), bodies, refuse })
+    Some(Rebuilt { note: sorted.note(name, did, rebuilt::WHAT_TO_DO), bodies, refuse })
 }
 
 /// The last `n` characters of `text`, trimmed.

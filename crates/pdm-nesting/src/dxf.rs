@@ -263,10 +263,9 @@ struct Raw {
     strs: HashMap<i32, String>,
     // LWPOLYLINE vertices in order as (x, y, bulge); bulge is per-vertex.
     verts: Vec<(f64, f64, Option<f64>)>,
-    // SPLINE control points and fit points in file order as (x, y); a point
-    // whose y has not arrived yet carries NaN and is dropped at expansion.
+    // SPLINE control points in file order as (x, y); a point whose y has not
+    // arrived carries NaN, and the spline is then refused at expansion.
     spline_control: Vec<(f64, f64)>,
-    spline_fit: Vec<(f64, f64)>,
     // SPLINE knot values and control-point weights, in file order.
     spline_knots: Vec<f64>,
     spline_weights: Vec<f64>,
@@ -385,9 +384,9 @@ pub fn parse(input: &str) -> Result<Dxf> {
         }
 
         match *code {
-            // SPLINE geometry: control points (10/20), fit points (11/21),
-            // knots (40), weights (41) and degree (71). Tangents (12/13) and
-            // the tolerance codes (42/43/44) carry nothing the sampler needs.
+            // SPLINE geometry: control points (10/20), knots (40), weights (41)
+            // and degree (71). Fit points (11/21), tangents (12/13) and the
+            // tolerance codes (42/43/44) carry nothing the sampler needs.
             10 | 11 | 12 | 13 | 20 | 21 | 22 | 23 | 30 | 31 | 32 | 33 | 40 | 41 | 42 | 43 | 44
             | 71 | 72 | 73 | 74
                 if raw.as_ref().is_some_and(|r| r.kind == "SPLINE") =>
@@ -397,16 +396,8 @@ pub fn parse(input: &str) -> Result<Dxf> {
                 {
                     match *code {
                         10 => r.spline_control.push((n, f64::NAN)),
-                        11 => r.spline_fit.push((n, f64::NAN)),
                         20 => {
                             if let Some(last) = r.spline_control.last_mut()
-                                && last.1.is_nan()
-                            {
-                                last.1 = n;
-                            }
-                        }
-                        21 => {
-                            if let Some(last) = r.spline_fit.last_mut()
                                 && last.1.is_nan()
                             {
                                 last.1 = n;
@@ -479,7 +470,8 @@ pub fn parse(input: &str) -> Result<Dxf> {
                     }
                 }
             }
-            30 | 11 | 21 | 31 | 12 | 22 | 32 | 13 | 23 | 33 => {
+            // 230 is the extrusion direction's z: -1 mirrors an ELLIPSE's sweep.
+            30 | 11 | 21 | 31 | 12 | 22 | 32 | 13 | 23 | 33 | 230 => {
                 if let Some(r) = raw.as_mut()
                     && let Ok(n) = value.parse::<f64>()
                 {
@@ -734,34 +726,44 @@ fn expand(
     Ok(())
 }
 
-/// Sample a curve into a polyline within `tol` of the true curve. The first
-/// chunk's start is always emitted; interior chunk ends are emitted as the
-/// next chunk's start. An open curve's final endpoint is appended; a closed
-/// curve's final point (its start again) is not.
-fn sample_curve<F: Fn(f64) -> Point>(f: &F, t0: f64, t1: f64, closed: bool, tol: f64) -> Vec<Point> {
+/// Sample a curve into a polyline within `tol` of the true curve. `breaks` are
+/// the parameters where the curve's formula may change (a spline's knots), in
+/// rising order from its start to its end; each stretch between two is sampled
+/// on its own. A closed curve's last point is left out when it is its first
+/// again.
+fn sample_curve<F: Fn(f64) -> Option<Point>>(f: &F, breaks: &[f64], closed: bool, tol: f64) -> Option<Vec<Point>> {
     let mut pts = Vec::new();
-    let chunks = 8;
-    for c in 0..chunks {
-        let a = t0 + (t1 - t0) * c as f64 / chunks as f64;
-        let b = t0 + (t1 - t0) * (c + 1) as f64 / chunks as f64;
-        sample_chunk(f, a, b, 0, tol, &mut pts);
+    for w in breaks.windows(2) {
+        for c in 0..4 {
+            let at = |i: i32| w[0] + (w[1] - w[0]) * f64::from(i) / 4.0;
+            sample_chunk(f, at(c), at(c + 1), 0, tol, &mut pts)?;
+        }
     }
-    if !closed {
-        pts.push(f(t1));
+    let end = f(*breaks.last()?)?;
+    let start = *pts.first()?;
+    if !closed || end.minus(start).len() > tol {
+        pts.push(end);
     }
-    pts
+    Some(pts)
 }
 
-fn sample_chunk<F: Fn(f64) -> Point>(f: &F, a: f64, b: f64, depth: u32, tol: f64, out: &mut Vec<Point>) {
-    let pa = f(a);
-    let pb = f(b);
-    if depth >= 24 || point_seg_dist(f((a + b) / 2.0), pa, pb) <= tol {
+fn sample_chunk<F: Fn(f64) -> Option<Point>>(f: &F, a: f64, b: f64, depth: u32, tol: f64, out: &mut Vec<Point>) -> Option<()> {
+    let pa = f(a)?;
+    let pb = f(b)?;
+    // Three points inside the stretch, not only its middle: an S-shaped stretch
+    // crosses its own chord in the middle.
+    let mut flat = true;
+    for i in 1..4 {
+        let p = f(a + (b - a) * f64::from(i) / 4.0)?;
+        flat &= point_seg_dist(p, pa, pb) <= tol / 2.0;
+    }
+    if depth >= 16 || flat {
         out.push(pa);
-        return;
+        return Some(());
     }
     let mid = (a + b) / 2.0;
-    sample_chunk(f, a, mid, depth + 1, tol, out);
-    sample_chunk(f, mid, b, depth + 1, tol, out);
+    sample_chunk(f, a, mid, depth + 1, tol, out)?;
+    sample_chunk(f, mid, b, depth + 1, tol, out)
 }
 
 fn point_seg_dist(p: Point, a: Point, b: Point) -> f64 {
@@ -773,20 +775,14 @@ fn point_seg_dist(p: Point, a: Point, b: Point) -> f64 {
     }
     let t = ((p.x - a.x) * abx + (p.y - a.y) * aby) / len2;
     let t = t.clamp(0.0, 1.0);
-    Point::new(a.x + t * abx, a.y + t * aby)
-        .minus(p)
-        .len()
+    Point::new(a.x + t * abx, a.y + t * aby).minus(p).len()
 }
 
 /// An ELLIPSE sampled into a polyline on its layer, closed when the ellipse
 /// is whole. `None` when the entity lacks a usable major axis or ratio.
 fn ellipse_polyline(ent: &Raw, tol: f64) -> Option<Primitive> {
     let center = point2(ent, 10, 20, 30, &ent.layer).ok()?;
-    let axis = (ent.n(11), ent.n(21));
-    let (ax, ay) = match axis {
-        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => (x, y),
-        _ => return None,
-    };
+    let (ax, ay) = (ent.n(11)?, ent.n(21)?);
     let a_len = ax.hypot(ay);
     if !a_len.is_finite() || a_len <= 0.0 {
         return None;
@@ -797,33 +793,31 @@ fn ellipse_polyline(ent: &Raw, tol: f64) -> Option<Primitive> {
     }
     let start = ent.n_def(41, 0.0);
     let end = ent.n_def(42, std::f64::consts::TAU);
-    let mut sweep = end - start;
-    if sweep >= std::f64::consts::TAU - 1e-9 {
-        sweep = std::f64::consts::TAU;
-    } else if sweep <= 0.0 {
-        sweep += std::f64::consts::TAU;
-        if sweep > std::f64::consts::TAU - 1e-9 {
-            sweep = std::f64::consts::TAU;
-        }
-    }
-    let closed = sweep >= std::f64::consts::TAU - 1e-9;
-    let u = Point::new(ax / a_len, ay / a_len);
-    let v = Point::new(-u.y, u.x);
-    let b_len = a_len * ratio;
-    let f = |theta: f64| {
-        Point::new(
-            center.x + a_len * theta.cos() * u.x + b_len * theta.sin() * v.x,
-            center.y + a_len * theta.cos() * u.y + b_len * theta.sin() * v.y,
-        )
-    };
-    let points = if closed {
-        sample_curve(&f, start, start + std::f64::consts::TAU, true, tol)
-    } else {
-        sample_curve(&f, start, start + sweep, false, tol)
-    };
-    if points.len() < 2 {
+    if !start.is_finite() || !end.is_finite() {
         return None;
     }
+    let mut sweep = end - start;
+    if sweep <= 0.0 {
+        sweep += std::f64::consts::TAU;
+    }
+    let closed = sweep >= std::f64::consts::TAU - 1e-9;
+    if closed {
+        sweep = std::f64::consts::TAU;
+    }
+    let u = Point::new(ax / a_len, ay / a_len);
+    // The minor axis is the extrusion direction crossed with the major axis: an
+    // entity drawn from below (extrusion -Z) sweeps the other way.
+    let side = if ent.n_def(230, 1.0) < 0.0 { -1.0 } else { 1.0 };
+    let v = Point::new(-u.y * side, u.x * side);
+    let b_len = a_len * ratio;
+    let f = |theta: f64| {
+        Some(Point::new(
+            center.x + a_len * theta.cos() * u.x + b_len * theta.sin() * v.x,
+            center.y + a_len * theta.cos() * u.y + b_len * theta.sin() * v.y,
+        ))
+    };
+    let breaks: Vec<f64> = (0..=4).map(|i| start + sweep * f64::from(i) / 4.0).collect();
+    let points = sample_curve(&f, &breaks, closed, tol)?;
     let bulges = vec![None; points.len()];
     Some(Primitive::Polyline {
         layer: ent.layer.clone(),
@@ -834,161 +828,90 @@ fn ellipse_polyline(ent: &Raw, tol: f64) -> Option<Primitive> {
 }
 
 /// A SPLINE sampled into a polyline on its layer, closed when the spline is
-/// closed or periodic. `None` when the entity carries neither usable control
-/// points nor fit points.
+/// flagged closed or periodic, or ends where it starts. `None` when the entity
+/// doesn't give the whole curve: one with fit points only (each program draws
+/// its own curve through them), or with a degree, knots or weights that don't
+/// match its control points. Such a spline is refused, never cut as a guess.
 fn spline_polyline(ent: &Raw, tol: f64) -> Option<Primitive> {
-    let closed = ent
-        .n(70)
-        .is_some_and(|f| f as i64 & 0b11 != 0);
-    let control: Vec<Point> = ent
-        .spline_control
-        .iter()
-        .filter(|(x, y)| x.is_finite() && y.is_finite())
-        .map(|(x, y)| Point::new(*x, *y))
-        .collect();
-    if control.len() >= 2 {
-        let degree = ent
-            .n(71)
-            .map(|d| d as i64)
-            .unwrap_or(3)
-            .clamp(1, control.len() as i64 - 1) as usize;
-        if let Some(knots) = spline_knots(ent, degree, control.len()) {
-            let t0 = knots[degree];
-            let t1 = knots[knots.len() - degree - 1];
-            if t1 > t0 {
-                let weights = if ent.spline_weights.len() == control.len()
-                    && ent
-                        .spline_weights
-                        .iter()
-                        .all(|w| w.is_finite() && *w > 0.0)
-                {
-                    Some(ent.spline_weights.clone())
-                } else {
-                    None
-                };
-                let points = sample_curve(
-                    &|t| {
-                        nurbs_point(&control, weights.as_deref(), &knots, degree, t)
-                            .unwrap_or(Point::new(0.0, 0.0))
-                    },
-                    t0,
-                    t1,
-                    closed,
-                    tol,
-                );
-                if points.len() >= 2 {
-                    let bulges = vec![None; points.len()];
-                    return Some(Primitive::Polyline {
-                        layer: ent.layer.clone(),
-                        points,
-                        bulges,
-                        closed,
-                    });
-                }
-            }
-        }
+    let control: Vec<Point> = ent.spline_control.iter().map(|(x, y)| Point::new(*x, *y)).collect();
+    if control.len() < 2 || control.iter().any(|p| !p.is_finite()) {
+        return None;
     }
-    // No usable control representation: a fit-point spline is drawn through
-    // its fit points, which the file gives as the curve's own points.
-    let fit: Vec<Point> = ent
-        .spline_fit
-        .iter()
-        .filter(|(x, y)| x.is_finite() && y.is_finite())
-        .map(|(x, y)| Point::new(*x, *y))
-        .collect();
-    if fit.len() >= 2 {
-        return Some(Primitive::Polyline {
-            layer: ent.layer.clone(),
-            points: fit,
-            bulges: vec![],
-            closed,
-        });
+    let degree = ent.n_def(71, 3.0);
+    if degree.fract() != 0.0 || !(1.0..=15.0).contains(&degree) || degree as usize >= control.len() {
+        return None;
     }
-    None
+    let degree = degree as usize;
+    let weights = &ent.spline_weights;
+    if !weights.is_empty() && (weights.len() != control.len() || weights.iter().any(|w| !w.is_finite() || *w <= 0.0)) {
+        return None;
+    }
+    let knots = spline_knots(&ent.spline_knots, degree, control.len())?;
+    // The knots that bound the curve and its spans, each once.
+    let mut breaks: Vec<f64> = knots[degree..=control.len()].to_vec();
+    breaks.dedup();
+    if breaks.len() < 2 {
+        return None;
+    }
+    let f = |t: f64| nurbs_point(&control, weights, &knots, degree, t);
+    let flagged = ent.n(70).is_some_and(|f| f as i64 & 0b11 != 0);
+    let closed = flagged || f(breaks[0])?.minus(f(*breaks.last()?)?).len() <= 1e-9;
+    let points = sample_curve(&f, &breaks, closed, tol)?;
+    let bulges = vec![None; points.len()];
+    Some(Primitive::Polyline {
+        layer: ent.layer.clone(),
+        points,
+        bulges,
+        closed,
+    })
 }
 
-/// The knot vector to evaluate a control-point spline with: the file's when
-/// it is complete, else a clamped uniform one. `None` when neither is usable.
-fn spline_knots(ent: &Raw, degree: usize, control_len: usize) -> Option<Vec<f64>> {
+/// The knot vector to evaluate a spline with: the file's, or a clamped uniform
+/// one when the file gives none. `None` when the file's doesn't fit the spline.
+fn spline_knots(file: &[f64], degree: usize, control_len: usize) -> Option<Vec<f64>> {
     let required = control_len + degree + 1;
-    if ent.spline_knots.len() >= required
-        && ent
-            .spline_knots
-            .iter()
-            .all(|k| k.is_finite())
-        && ent.spline_knots[degree..].iter().any(|k| *k > ent.spline_knots[0])
-    {
-        return Some(ent.spline_knots[..required].to_vec());
-    }
-    if control_len < 2 || degree == 0 {
-        return None;
+    if !file.is_empty() {
+        let usable = file.len() == required && file.iter().all(|k| k.is_finite()) && file.windows(2).all(|w| w[0] <= w[1]);
+        return usable.then(|| file.to_vec());
     }
     // Clamped uniform: `degree + 1` copies of each end knot, evenly spaced
     // interior knots between them.
-    let internal = control_len.saturating_sub(degree + 1);
+    let internal = control_len - degree - 1;
     let mut knots = vec![0.0f64; degree + 1];
-    for i in 1..=internal {
-        knots.push(i as f64 / (internal + 1) as f64);
-    }
+    knots.extend((1..=internal).map(|i| i as f64 / (internal + 1) as f64));
     knots.extend(vec![1.0f64; degree + 1]);
-    if knots.len() != required {
-        return None;
-    }
     Some(knots)
 }
 
-/// A point on a (possibly rational) B-spline curve, by Cox–de Boor recursion
-/// over the weighted control points. `None` when the weights cancel out.
-fn nurbs_point(
-    control: &[Point],
-    weights: Option<&[f64]>,
-    knots: &[f64],
-    degree: usize,
-    t: f64,
-) -> Option<Point> {
-    if t <= knots[degree] {
-        return Some(control[0]);
+/// The point at `t` of a (possibly rational) B-spline, by de Boor's algorithm.
+/// Works for clamped and unclamped (periodic) knots alike. `weights` is empty
+/// for a spline that isn't rational.
+fn nurbs_point(control: &[Point], weights: &[f64], knots: &[f64], degree: usize, t: f64) -> Option<Point> {
+    // The span `t` falls in; the curve's end belongs to its last real span.
+    let mut span = (degree..control.len()).rev().find(|i| knots[*i] <= t && knots[*i] < knots[*i + 1]);
+    if span.is_none() {
+        span = (degree..control.len()).find(|i| knots[*i] < knots[*i + 1]);
     }
-    if t >= knots[knots.len() - degree - 1] {
-        return Some(*control.last().unwrap());
-    }
-    let w = |i: usize| weights.map(|ws| ws[i]).unwrap_or(1.0);
-    let mut num_x = 0.0;
-    let mut num_y = 0.0;
-    let mut den = 0.0;
-    for i in 0..control.len() {
-        let basis = bspline_basis(i, degree, t, knots);
-        if basis == 0.0 {
-            continue;
+    let k = span?;
+    let mut d: Vec<[f64; 3]> = (0..=degree)
+        .map(|j| {
+            let i = k - degree + j;
+            let w = weights.get(i).copied().unwrap_or(1.0);
+            [control[i].x * w, control[i].y * w, w]
+        })
+        .collect();
+    for r in 1..=degree {
+        for j in (r..=degree).rev() {
+            let i = k - degree + j;
+            let a = (t - knots[i]) / (knots[i + degree + 1 - r] - knots[i]);
+            for c in 0..3 {
+                d[j][c] = (1.0 - a) * d[j - 1][c] + a * d[j][c];
+            }
         }
-        num_x += basis * w(i) * control[i].x;
-        num_y += basis * w(i) * control[i].y;
-        den += basis * w(i);
     }
-    if den == 0.0 || !den.is_finite() {
-        return None;
-    }
-    Some(Point::new(num_x / den, num_y / den))
-}
-
-fn bspline_basis(i: usize, degree: usize, t: f64, knots: &[f64]) -> f64 {
-    if degree == 0 {
-        return if t >= knots[i] && t < knots[i + 1] {
-            1.0
-        } else {
-            0.0
-        };
-    }
-    let mut v = 0.0;
-    let d1 = knots[i + degree] - knots[i];
-    if d1 > 0.0 {
-        v += (t - knots[i]) / d1 * bspline_basis(i, degree - 1, t, knots);
-    }
-    let d2 = knots[i + degree + 1] - knots[i + 1];
-    if d2 > 0.0 {
-        v += (knots[i + degree + 1] - t) / d2 * bspline_basis(i + 1, degree - 1, t, knots);
-    }
-    v
+    let [x, y, w] = d[degree];
+    let p = Point::new(x / w, y / w);
+    p.is_finite().then_some(p)
 }
 
 fn point2(ent: &Raw, cx: i32, cy: i32, cz: i32, layer: &str) -> Result<Point> {
@@ -1638,24 +1561,122 @@ mod tests {
         assert_eq!(a.parts[0].holes.len(), 1);
     }
 
+    /// The points of the one spline in a file with these codes after its layer.
+    fn spline(codes: &str) -> Result<(Vec<Point>, bool)> {
+        let d = parse(&format!("0\nSECTION\n2\nENTITIES\n0\nSPLINE\n8\nOUTLINE\n{codes}0\nENDSEC\n0\nEOF\n"))?;
+        match &d.primitives[0] {
+            Primitive::Polyline { points, closed, .. } => Ok((points.clone(), *closed)),
+            other => panic!("expected a sampled spline, got {other:?}"),
+        }
+    }
+
+    fn codes(code: i32, values: &[f64]) -> String {
+        values.iter().map(|v| format!("{code}\n{v}\n")).collect()
+    }
+
+    fn controls(pts: &[(f64, f64)]) -> String {
+        pts.iter().map(|(x, y)| format!("10\n{x}\n20\n{y}\n")).collect()
+    }
+
+    /// The largest distance of a sampled segment's points to `true_dist`'s curve.
+    fn worst(points: &[Point], closed: bool, true_dist: impl Fn(Point) -> f64) -> f64 {
+        let n = points.len();
+        let segments = if closed { n } else { n - 1 };
+        let mut worst: f64 = 0.0;
+        for i in 0..segments {
+            let (a, b) = (points[i], points[(i + 1) % n]);
+            for s in 0..=8 {
+                let t = f64::from(s) / 8.0;
+                worst = worst.max(true_dist(Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)));
+            }
+        }
+        worst
+    }
+
     #[test]
-    fn spline_fit_points_only_are_drawn_through_the_fit_points() {
+    fn a_rational_spline_keeps_the_true_circle_within_the_tolerance() {
+        // A whole circle of radius 50 as the usual nine-point rational quadratic.
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let (points, closed) = spline(&format!(
+            "70\n1\n71\n2\n{}{}{}",
+            codes(40, &[0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0]),
+            codes(41, &[1.0, h, 1.0, h, 1.0, h, 1.0, h, 1.0]),
+            controls(&[(50.0, 0.0), (50.0, 50.0), (0.0, 50.0), (-50.0, 50.0), (-50.0, 0.0), (-50.0, -50.0), (0.0, -50.0), (50.0, -50.0), (50.0, 0.0)]),
+        ))
+        .unwrap();
+        assert!(closed);
+        let off = worst(&points, closed, |p| (p.x.hypot(p.y) - 50.0).abs());
+        assert!(off <= 0.01, "{off} mm off the circle");
+        assert!(points.len() < 400, "{} points", points.len());
+    }
+
+    #[test]
+    fn an_s_shaped_span_is_not_flattened_to_its_chord() {
+        // One cubic span symmetric about its middle, which lies on the chord.
+        let (points, _) = spline(&format!(
+            "71\n3\n{}{}",
+            codes(40, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+            controls(&[(0.0, 0.0), (10.0, 40.0), (20.0, -40.0), (30.0, 0.0)]),
+        ))
+        .unwrap();
+        // x = 30 t, so the true y follows from x.
+        let off = worst(&points, false, |p| {
+            let t = p.x / 30.0;
+            (p.y - (120.0 * t * (1.0 - t) * (1.0 - t) - 120.0 * t * t * (1.0 - t))).abs()
+        });
+        assert!(off <= 0.05, "{off} mm off in y");
+        // Many wiggles: each knot span is sampled on its own.
+        let wave: Vec<(f64, f64)> = (0..40).map(|i| (f64::from(i) * 5.0, if i % 2 == 0 { 0.0 } else { 10.0 })).collect();
+        let (points, _) = spline(&format!("71\n2\n{}", controls(&wave))).unwrap();
+        assert!(points.len() > 38 * 4, "{} points", points.len());
+    }
+
+    #[test]
+    fn a_periodic_spline_with_unclamped_knots_starts_on_its_curve() {
+        // A uniform closed cubic: four controls wrapped by three. It never
+        // touches its control points, the first one included.
+        let c = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0), (100.0, 0.0), (100.0, 100.0)];
+        let knots: Vec<f64> = (0..11).map(f64::from).collect();
+        let (points, closed) = spline(&format!("70\n3\n71\n3\n{}{}", codes(40, &knots), controls(&c))).unwrap();
+        assert!(closed);
+        // At its first knot: (P0 + 4 P1 + P2) / 6.
+        assert!(points[0].minus(Point::new(500.0 / 6.0, 100.0 / 6.0)).len() < 1e-9, "{:?}", points[0]);
+        assert!(points.iter().all(|p| p.x > 4.0 && p.x < 96.0 && p.y > 4.0 && p.y < 96.0), "off the curve");
+    }
+
+    #[test]
+    fn a_spline_that_ends_at_its_start_is_closed_without_the_flag() {
+        let (points, closed) = spline(&format!(
+            "70\n0\n71\n2\n{}",
+            controls(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 0.0)])
+        ))
+        .unwrap();
+        assert!(closed);
+        assert!(points.last().unwrap().minus(points[0]).len() > 1e-6);
+    }
+
+    #[test]
+    fn a_spline_that_does_not_give_its_curve_is_refused() {
+        let square = controls(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
+        for (why, entity) in [
+            ("fit points only", "74\n3\n11\n0.0\n21\n0.0\n11\n10.0\n21\n10.0\n11\n20.0\n21\n0.0\n".to_string()),
+            ("too few knots", format!("71\n3\n{}{square}", codes(40, &[0.0, 0.0, 1.0, 1.0]))),
+            ("falling knots", format!("71\n2\n{}{square}", codes(40, &[0.0, 0.0, 0.0, 2.0, 1.0, 1.0, 1.0]))),
+            ("too few weights", format!("71\n3\n{}{square}", codes(41, &[1.0, 2.0]))),
+            ("too few control points", format!("71\n5\n{square}")),
+        ] {
+            assert!(matches!(spline(&entity), Err(DxfError::UnsupportedEntity { .. })), "{why}");
+        }
+    }
+
+    #[test]
+    fn an_ellipse_arc_drawn_from_below_sweeps_the_other_way() {
         let d = parse(
-            "0\nSECTION\n2\nENTITIES\n\
-             0\nSPLINE\n8\ncut\n74\n3\n\
-             11\n0.0\n21\n0.0\n31\n0.0\n11\n10.0\n21\n10.0\n31\n0.0\n11\n20.0\n21\n0.0\n31\n0.0\n\
-             0\nENDSEC\n0\nEOF\n",
+            "0\nSECTION\n2\nENTITIES\n0\nELLIPSE\n8\ncut\n10\n100.0\n20\n100.0\n11\n30.0\n21\n0.0\n210\n0.0\n220\n0.0\n230\n-1.0\n40\n0.5\n41\n0.0\n42\n1.5707963267948966\n0\nENDSEC\n0\nEOF\n",
         )
         .unwrap();
-        match &d.primitives[0] {
-            Primitive::Polyline { points, closed, .. } => {
-                assert!(!*closed);
-                assert_eq!(points.len(), 3);
-                assert_eq!(points[1].x, 10.0);
-                assert_eq!(points[1].y, 10.0);
-            }
-            other => panic!("expected fit-point polyline, got {other:?}"),
-        }
+        let Primitive::Polyline { points, .. } = &d.primitives[0] else { panic!("{:?}", d.primitives) };
+        assert!(points.last().unwrap().minus(Point::new(100.0, 85.0)).len() < 1e-6, "{points:?}");
     }
 
     #[test]

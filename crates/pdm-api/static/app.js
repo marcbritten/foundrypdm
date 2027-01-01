@@ -3824,6 +3824,8 @@ function ncDefaultState(){
     // leaving the view and coming back keeps the user's edits.
     name: "", defaultsApplied: false, defaultsNote: "", unitNote: "", touched: {},
     preflight: {}, preflightMsg: "", busy: false,
+    // Parts SolidCraft rebuilt with another shape: item_id → line text.
+    rebuilt: {},
     // Per-item flat-pattern layer lists, fetched on demand for the line's
     // "what each layer is" controls: item_id → {status, layers?} | {status, err?}.
     layerInfo: {},
@@ -4407,14 +4409,30 @@ function ncPartListHtml(){
   return NC.lines.map((l, i) => {
     const name = ncPartName(l.item_id);
     const pf = (NC.preflight[l.item_id] || "").replace(/^validation error:\s*/i, "");
+    const rb = (NC.rebuilt || {})[l.item_id] || "";
     return "<div class='nc-partrow" + (i===NC.selPart?" sel":"") + "' data-i='"+i+"'>" +
       "<b>" + esc(name) + "</b> ×" + l.quantity +
       (l.mirror_mode && l.mirror_mode!=="original" ? " · " + ({both:"flips allowed",mirror:"mirror-only"}[l.mirror_mode]) : "") +
       " <button type='button' class='nc-rmline' data-i='"+i+"' title='Remove this line' aria-label='Remove " + esc(name) + "'>×</button>" +
       (pf ? "<span class='nc-err nc-lineerr'>" + esc(pf) +
         (/flat.?pattern/i.test(pf) ? ". Open the item's Sheet metal tab." : "") + "</span>" : "") +
+      (rb ? "<span class='nc-linewarn nc-lineerr'>" + esc(rb) + "</span>" : "") +
       "</div>";
   }).join("");
+}
+// What to tell the user about a part SolidCraft rebuilt with another shape.
+function ncRebuiltLineText(part){
+  return "SolidCraft rebuilt this part with another shape. " + REBUILT_WHAT_TO_DO;
+}
+// The body of the dialog before a nest is queued with rebuilt parts. The texts are escaped.
+function ncRebuiltConfirmHTML(parts){
+  const list = parts || [];
+  const n = list.length;
+  return "<p>SolidCraft rebuilt the design of " + (n === 1 ? "1 part" : n + " parts") +
+    " with another shape than the one saved in it, so " +
+    (n === 1 ? "the flat pattern has" : "their flat patterns have") + " the rebuilt shape:</p><ul>" +
+    list.map(p => "<li><b>" + esc(p.part_number) + "</b>: " + esc((p.rebuilt_bodies || []).join(" | ")) + "</li>").join("") +
+    "</ul><p>" + esc(REBUILT_WHAT_TO_DO) + "</p>";
 }
 function ncPartParamsHtml(){
   const i = NC.selPart; const l = NC.lines[i];
@@ -4488,7 +4506,7 @@ function ncRebindParts(){
     if (!picked.length) return toast("Tick one or more parts first", "err");
     picked.forEach(id => NC.lines.push(ncDefaultLine(id)));
     NC.selPart = NC.lines.length - 1;
-    NC.preflight = {}; NC.preflightMsg = "";
+    NC.preflight = {}; NC.preflightMsg = ""; NC.rebuilt = {};
     ncRerenderParts();
   };
   const list = $("ncPartList");
@@ -4506,7 +4524,7 @@ function ncRebindParts(){
         e.stopPropagation();
         NC.lines.splice(+btn.dataset.i, 1);
         NC.selPart = Math.max(0, Math.min(NC.selPart, NC.lines.length - 1));
-        NC.preflight = {}; NC.preflightMsg = "";
+        NC.preflight = {}; NC.preflightMsg = ""; NC.rebuilt = {};
         ncRerenderParts();
       };
     });
@@ -4681,6 +4699,8 @@ async function queueLaserNest(){
   try {
     NC.busy = true; q.disabled = true; q.textContent = "Queueing…";
     const pre = await api("POST", "/laser-nests/validate", body);
+    NC.rebuilt = {};
+    ((pre && pre.rebuilt_parts) || []).forEach(p => { NC.rebuilt[p.item_id] = ncRebuiltLineText(p); });
     if (pre && pre.ok === false){
       const n = (pre.problems || []).length, msgs = [];
       if (n) msgs.push(n === 1 ? "One part line needs attention (marked below)." : n + " part lines need attention (marked below).");
@@ -4713,6 +4733,16 @@ async function queueLaserNest(){
         ncRerenderParts();
         return;
       }
+    }
+    const rebuilt = (pre && pre.rebuilt_parts) || [];
+    if (rebuilt.length && (await openModal("Queue the nest with rebuilt parts?", [],
+        { label: "Queue nest" }, ncRebuiltConfirmHTML(rebuilt))) === null){
+      NC.preflight = {};
+      NC.preflightMsg = "SolidCraft rebuilt parts of this nest with another shape (marked below).";
+      NC.busy = false; q.textContent = "Queue nest";
+      ncSwitchTab("parts");
+      ncRerenderParts();
+      return;
     }
     const r = await api("POST", "/laser-nests", body);
     NC = ncDefaultState();
@@ -4844,6 +4874,15 @@ function nestErrorText(err){
   return (k === 1 ? "1 copy" : k + " copies") + " did not fit. Add a sheet size, allow more sheets or " +
     "reduce quantities, then use Edit and re-run. Details: " + esc(err);
 }
+// The banner at the top of a finished nest that has rebuilt parts. "" when there are none.
+function nestRebuiltHtml(parts){
+  if (!Array.isArray(parts) || !parts.length) return "";
+  return "<div class='banner' role='alert'><div><b>Rebuilt by SolidCraft.</b> SolidCraft rebuilt the design of " +
+    "these parts with another shape than the one saved in it, so their flat patterns in this nest " +
+    "have the rebuilt shape:<ul>" +
+    parts.map(p => "<li><b>" + esc(p.part_number) + "</b>: " + esc((p.rebuilt_bodies || []).join(" | ")) + "</li>").join("") +
+    "</ul>" + esc(REBUILT_WHAT_TO_DO) + " Then nest the parts again.</div></div>";
+}
 function nestRow(n, jobs){
   const u = smDisp();
   const grain = (n.grain_direction && n.grain_direction !== "any")
@@ -4853,6 +4892,10 @@ function nestRow(n, jobs){
     "<div class='ln-top'><b>" + esc(n.name) + "</b> " + statusPill(n.status) +
     " <span class='ln-prog'>" + prog + "</span>" +
     (n.stale ? " <span class='badge'>stale</span>" : "") +
+    // The parts that SolidCraft rebuilt. A server that does not send the key gives none.
+    (Array.isArray(n.rebuilt_parts) && n.rebuilt_parts.length
+      ? " <span class='badge' title='" + esc(n.rebuilt_parts.map(p => p.part_number).join(", ")) +
+        "'>rebuilt parts: " + n.rebuilt_parts.length + "</span>" : "") +
     " <span class='dim'>" + fmtSize(n.stock_width_mm, n.stock_height_mm, u) +
     grain +
     (n.material ? " · " + esc(n.material) : "") + " · " + fmtTime(n.created_at) + "</span></div>" +
@@ -4887,19 +4930,21 @@ async function toggleNestDetail(row, force){
           (d2.quantity == null ? " (as needed)" : " ×" + d2.quantity)).join(", ") : "";
     const partLines = (det.parts||[]).map(p => {
       const tags = [];
+      const rebuiltBadge = (p.rebuilt_bodies && p.rebuilt_bodies.length)
+        ? " <span class='badge' title='" + esc(p.rebuilt_bodies.join(" | ")) + "'>rebuilt by SolidCraft</span>" : "";
       if (p.mirror) tags.push("mirrored");
       if (p.allow_mirror) tags.push("flips allowed");
       if (p.part_grain && p.part_grain !== "any") tags.push(p.part_grain.replace("along_","") + " grain");
       if (p.step_angle && p.step_angle !== 90) tags.push(p.step_angle + "° steps");
       if (p.use_bounding_box) tags.push("bounding box");
       if (p.label) tags.push("“" + p.label + "”");
-      return "<div class='ln-partline'><b>" + esc(p.part_number) + "</b> ×" + p.quantity +
+      return "<div class='ln-partline'><b>" + esc(p.part_number) + "</b> ×" + p.quantity + rebuiltBadge +
         (tags.length ? " <span class='dim'>(" + esc(tags.join(", ")) + ")</span>" : "") + "</div>";
     }).join("");
     const noSheets = { failed: "No sheets: the run failed.", cancelled: "No sheets: the run was cancelled.",
       completed: "No sheets were produced." }[n.status] || "No sheets yet (still " + esc(n.status) + ").";
     const finished = ["completed", "failed", "cancelled"].includes(n.status);
-    box.innerHTML =
+    box.innerHTML = nestRebuiltHtml(det.rebuilt_parts) +
       "<div class='ln-meta dim'>" + (det.parts||[]).reduce((a,p)=>a+p.quantity,0) +
       " part(s) across " + det.parts.length + " line item(s) · " + sheets.length + " sheet(s)" +
       spacing + margin + esc(grain) + esc(corner) + defs + "</div>" +
@@ -4979,10 +5024,13 @@ async function queueRouterPrograms(nest, sheet, box){
   const rememberedPool = (() => { try { return localStorage.getItem("router_pool") || ""; } catch(e) { return ""; } })();
   const rememberedTools = (() => { try { return JSON.parse(localStorage.getItem("router_tools") || "{}"); } catch(e) { return {}; } })();
   const selectedPool = runners.find(r => r.pool === rememberedPool) || runners[0] || null;
+  // The outside tool the nest kept its mounting holes clear of, as its manifest records it.
+  const widestOutside = sheet.mounts?.outside_tool_diameter_mm;
   const toolOptions = (entry) => (entry && Array.isArray(entry.tools) && entry.tools.length)
     ? entry.tools.filter(t => typeof t.name === "string" && typeof t.diameter === "number" && t.diameter > 0)
         .map(t => ({ value: t.name, label: `${t.name} (Ø ${t.diameter} mm)`, diameter: t.diameter }))
     : null;
+  const pickTool = { value: "", label: "Select a tool" };
   const fields = [];
   if (runners.length) {
     fields.push({
@@ -4992,14 +5040,15 @@ async function queueRouterPrograms(nest, sheet, box){
       onChange: (value, inputs) => {
         const entry = runners.find(r => r.pool === value);
         for (const id of ["mount_tool", "inside_tool", "outside_tool"]) {
-          const el = inputs[id];
-          if (!el) continue;
-          el.innerHTML = "";
+          // A pool whose runner couldn't read its template lists no tools: they are typed then.
           const opts = toolOptions(entry);
-          if (opts) for (const o of opts) {
+          const el = document.createElement(opts ? "select" : "input");
+          el.id = inputs[id].id; el.required = true;
+          for (const o of opts ? [pickTool, ...opts] : []) {
             const op = document.createElement("option"); op.value = o.value; op.textContent = o.label; el.appendChild(op);
           }
-          el.value = "";
+          inputs[id].replaceWith(el);
+          inputs[id] = el;
         }
       },
     });
@@ -5013,7 +5062,8 @@ async function queueRouterPrograms(nest, sheet, box){
   ]) {
     const opts = toolOptions(selectedPool);
     if (opts) {
-      fields.push({ id, label, type: "select", options: opts.map(({ value, label }) => ({ value, label })), value: rememberedTools[id] });
+      fields.push({ id, label, type: "select", required: true, options: [pickTool, ...opts],
+        value: opts.some(o => o.value === rememberedTools[id]) ? rememberedTools[id] : "" });
     } else {
       fields.push({ id, label, required: true });
     }
@@ -5023,7 +5073,7 @@ async function queueRouterPrograms(nest, sheet, box){
     fields.push({
       id: "material", label: "CamCraft material", type: "select", required: true,
       options: [{ value: "", label: "Select the CamCraft material" }, ...CAMCRAFT_MATERIALS.map(m => ({ value: m, label: m }))],
-      value: match,
+      value: match || "",
     });
   }
   fields.push({
@@ -5049,15 +5099,9 @@ async function queueRouterPrograms(nest, sheet, box){
         throw new Error("Enter the CAM pool and all three template tool names.");
       }
       const entry = runners.find(r => r.pool === pool);
-      if (entry && !entry.online) {
-        throw new Error("No CAM runner is online for this pool. The job would wait unclaimed; pick a pool with a runner, or wait for one to come back.");
-      }
-      if (entry) {
-        const mount = entry.tools?.find(t => t.name === tools.mount_tool);
-        const outside = entry.tools?.find(t => t.name === tools.outside_tool);
-        if (mount && outside && outside.diameter > mount.diameter) {
-          throw new Error("The outside tool is wider than the mounting-hole tool; the nest's mounting holes would not keep the outside cut clear.");
-        }
+      const outside = entry?.tools?.find(t => t.name === tools.outside_tool);
+      if (outside && widestOutside > 0 && outside.diameter > widestOutside + 0.001) {
+        throw new Error("The outside tool is " + outside.diameter + " mm wide. This nest placed its mounting holes for one of up to " + widestOutside + " mm, so the cut could run into them. Pick a narrower tool, or set the outside-cut tool diameter in Nesting defaults and nest again.");
       }
       if (nest.material && typeof nest.material === "string" && nest.material.trim() !== "" && !values.material) {
         throw new Error("Pick the CamCraft material for this nest's material; without it the tools would run at their default cutting data.");
@@ -5069,7 +5113,9 @@ async function queueRouterPrograms(nest, sheet, box){
       const router = { nest: nest.id, sheet_index: sheet.sheet_index, ...tools };
       if (values.inside_hold) router.inside_hold = values.inside_hold;
       if (values.material) router.material = values.material;
-      return api("POST", "/jobs", { kind: "cam.sheet", pool, max_attempts: 1, payload: { router } });
+      const job = await api("POST", "/jobs", { kind: "cam.sheet", pool, max_attempts: 1, payload: { router } });
+      if (entry && !entry.online) toast("Queued, but no CAM runner has reported from " + pool + " in the last 10 minutes. The job waits until one asks for work.", "err", 10000);
+      return job;
     },
   }, "<p>Use the tool names from the CamCraft sheet template. The CAM runner verifies and posts each job in order.</p>");
   if (queued) refreshRouterPrograms(nest.id, box);
@@ -5873,7 +5919,7 @@ function nestProgressInner(n, jobs){
 function nestListSignature(n, jobs){
   const job = (jobs || []).find(j => j && j.payload && String(j.payload.nest_id) === String(n.id) &&
     (j.status === "running" || j.status === "queued"));
-  return [n.status, n.error || "", n.stale ? "1" : "0", n.stale_reason || "",
+  return [n.status, n.error || "", n.stale ? "1" : "0", n.stale_reason || "", String(Array.isArray(n.rebuilt_parts) ? n.rebuilt_parts.length : 0),
     job ? [job.status, typeof job.progress === "number" ? job.progress : "", job.progress_note || ""].join(":") : ""
   ].join("|");
 }
@@ -6845,22 +6891,58 @@ function ncNoteField(value){
 // with reason needs_acknowledge (the source has a newer version), the dialog shows the server's
 // message and a second dialog offers "Release anyway", which sends acknowledge. Cancel sends
 // nothing. Resolves true when the program was released, false when the user cancelled. The
-// optional program names its failed checks in the second dialog.
-async function releaseNcProgramFlow(send, program){
+// optional program names its failed checks in the second dialog. The optional rebuilt argument
+// (see ncProgramRebuiltParts) shows the parts that SolidCraft rebuilt on the sheet of the program.
+async function releaseNcProgramFlow(send, program, rebuilt = { parts: [] }){
   let note = "";
+  const banner = ncRebuiltReleaseHTML(rebuilt);
   const first = await openModal("Release NC program", [ncNoteField("")], { label:"Release", busyLabel:"Releasing…",
     onSubmit: async v => {
       note = v.note || "";
       try { await send({ note }); return { released:true }; }
       catch(e){ if (e.reason === "needs_acknowledge") return { message: e.message }; throw e; }
-    } });
+    } }, banner);
   if (first === null) return false;
   if (first.released) return true;
   const again = await openModal("Release anyway?", [ncNoteField(note)],
     { label:"Release anyway", busyLabel:"Releasing…",
       onSubmit: async v => { await send({ note: v.note || "", acknowledge: true }); return true; } },
-    "<p>" + esc(first.message) + "</p>" + ncFailedChecksHTML((program || {}).checks));
+    "<p>" + esc(first.message) + "</p>" + ncFailedChecksHTML((program || {}).checks) + banner);
   return again !== null;
+}
+// The parts of a nest that SolidCraft rebuilt, limited to the part versions on the sheet of an NC
+// program. Empty when the program has no router sheet or the nest detail has no rebuilt parts.
+function ncRebuiltOnSheet(program, detail){
+  const sheet = program && program.router_sheet;
+  const rebuilt = detail && Array.isArray(detail.rebuilt_parts) ? detail.rebuilt_parts : [];
+  if (!sheet || !rebuilt.length) return [];
+  const placed = Array.isArray(sheet.source_versions) ? sheet.source_versions : [];
+  return rebuilt.filter(p => placed.some(v => v.item_id === p.item_id && v.file_version_id === p.file_version_id));
+}
+// The rebuilt parts on the sheet of an NC program, read from its nest. A read that fails returns
+// the error text, so the dialog can say why the parts are not shown.
+async function ncProgramRebuiltParts(program){
+  const sheet = program && program.router_sheet;
+  if (!sheet || !sheet.nest_id) return { parts: [] };
+  try {
+    const d = await api("GET", "/laser-nests/" + encodeURIComponent(sheet.nest_id));
+    return { parts: ncRebuiltOnSheet(program, d.detail) };
+  } catch(e){ return { parts: [], error: e.message }; }
+}
+// The banner of the release dialogs for the rebuilt parts on the sheet. "" when there are none
+// and no read failed. Every server text is escaped.
+function ncRebuiltReleaseHTML(rebuilt){
+  const parts = rebuilt && Array.isArray(rebuilt.parts) ? rebuilt.parts : [];
+  if (!parts.length){
+    return rebuilt && rebuilt.error ?
+      "<p class='dim'>The portal could not read the nest of this program, so it cannot show the parts that SolidCraft rebuilt: " +
+      esc(rebuilt.error) + ".</p>" : "";
+  }
+  return "<div class='banner' role='alert'><div><b>Rebuilt by SolidCraft.</b> SolidCraft rebuilt the design of " +
+    (parts.length === 1 ? "this part" : "these parts") + " on the sheet of this program with another shape than the one saved in it. " +
+    "The flat pattern, the nest and this program have the rebuilt shape:" +
+    "<ul>" + parts.map(p => "<li><b>" + esc(p.part_number) + "</b>: " + esc((p.rebuilt_bodies || []).join(" | ")) + "</li>").join("") + "</ul>" +
+    esc(REBUILT_WHAT_TO_DO) + " Then nest the parts again and make the program again. Release this program only if the rebuilt shape is correct.</div></div>";
 }
 // The release log of one NC program. Each event shows the action, the user, the time and the note.
 function ncReleaseHistoryHTML(releases){
@@ -7086,8 +7168,13 @@ async function viewMfg(v){
   v.querySelectorAll("[data-ncr]").forEach(b => b.addEventListener("click", async () => {
     if (b.disabled) return;
     const program = ncs.find(n => n.id === b.dataset.ncr) || {};
-    try { if (await releaseNcProgramFlow(body => api("POST", "/nc-programs/" + b.dataset.ncr + "/release", body), program)) render(false); }
+    b.disabled = true;
+    try {
+      const rebuilt = await ncProgramRebuiltParts(program);
+      if (await releaseNcProgramFlow(body => api("POST", "/nc-programs/" + b.dataset.ncr + "/release", body), program, rebuilt)) render(false);
+    }
     catch(e){ toast("Could not release the NC program: " + e.message, "err"); }
+    finally { b.disabled = false; }
   }));
   v.querySelectorAll("[data-ncw]").forEach(b => b.addEventListener("click", async () => {
     if (b.disabled) return;
@@ -9704,17 +9791,19 @@ async function viewSettings(v){
     if ($("os-secret-hint")) $("os-secret-hint").textContent = secretHint(d.secret_set);
     if ($("os-stat")) $("os-stat").textContent = d.configured ? "Status: configured" : "Status: not configured";
   };
+  // The lengths typed or saved, in mm: the text shown is rounded, more so after a unit change.
+  const exactLengths = {};
   const ndUnitSel = $("nd-units");
   if (ndUnitSel){
     let shown = ndUnitSel.value;
-    const exact = {};
+    const exact = exactLengths;
     for (const [id] of NEST_LEN_FIELDS){
       exact[id] = lengthToMm($(id).value, shown);
       $(id).addEventListener("input", () => { exact[id] = lengthToMm($(id).value, shown); });
     }
     for (const [id, key] of MOUNT_HOLE_FIELDS){
       if (key === "minHoles" || key === "maxHoles") continue;
-      exact[id] = lengthToMm($(id).value, shown);
+      exact[id] = typeof nd.mountHoles?.[key] === "number" ? nd.mountHoles[key] : lengthToMm($(id).value, shown);
       $(id).addEventListener("input", () => { exact[id] = lengthToMm($(id).value, shown); });
     }
     ndUnitSel.addEventListener("change", () => {
@@ -9773,7 +9862,7 @@ async function viewSettings(v){
       const mh = {};
       for (const [id, key] of MOUNT_HOLE_FIELDS){
         if (key === "minHoles" || key === "maxHoles") mh[key] = Number($(id).value);
-        else mh[key] = lengthToMm($(id).value, $("nd-units").value);
+        else mh[key] = exactLengths[id] ?? lengthToMm($(id).value, $("nd-units").value);
       }
       body.mountHoles = mh;
     }
@@ -10683,7 +10772,7 @@ async function projectSettingsTab(box){
       });
       if (r.split) {
         status.textContent = "This Part Studio has several parts: " + (r.imported?.length ? r.imported.length + " part(s) imported as their own items." : "no part was imported.") + (r.errors?.length ? " Errors: " + r.errors.join("; ") : "");
-        toast("Multi-part Part Studio: parts were imported separately", "err", 10000);
+        toast("Multi-part Part Studio: parts were imported separately", r.errors?.length ? "err" : "ok", 10000);
         return;
       }
       status.textContent = "Fetching from Onshape. Job: " + r.job.id + " (see Jobs).";
@@ -11950,6 +12039,9 @@ async function tabSheetMetal(box){
 // regenerating appends a new recorded output, so one pinned to a release keeps
 // its own. The server computes each state; these helpers only present it.
 
+// What to do when SolidCraft rebuilt a design with another shape than the one saved in it.
+const REBUILT_WHAT_TO_DO = "Open the design in the current version of SolidCraft, compare it with the bodies saved in it, and save it. Then check it in and make the flat pattern again.";
+
 // The kinds with a regenerate action on the server (a PDF generator does not
 // exist yet). Kept next to the badge mapping so both stay in step.
 const OUTPUT_KINDS = {
@@ -11997,6 +12089,17 @@ function outputDownloadName(partNumber, kind){
   return clean + suffix;
 }
 
+// The note under a flat pattern that SolidCraft rebuilt. "" when it said nothing.
+function outputRebuiltHtml(o){
+  const bodies = (o && o.rebuilt_bodies) || [];
+  const texts = (o && o.rebuilt_differently) || [];
+  if (bodies.length) return "<div class='banner' role='status'><div><b>Rebuilt by SolidCraft.</b> SolidCraft rebuilt " +
+    "this design with another shape than the one saved in it, so this flat pattern has the rebuilt shape. " +
+    "SolidCraft said: " + esc(texts.join(" | ")) + ". " + esc(REBUILT_WHAT_TO_DO) + "</div></div>";
+  if (texts.length) return "<div class='dim muted' style='font-size:var(--fs-sm)'>SolidCraft rebuilt sketches of " +
+    "this design differently. The bodies did not change. SolidCraft said: " + esc(texts.join(" | ")) + ".</div>";
+  return "";
+}
 // One row. The regenerate button is the supported way to refresh an output;
 // there is no edit or replace for a recorded output (a hand-attached DXF goes
 // through the Sheet metal tab and is labelled as such here).
@@ -12022,10 +12125,11 @@ function outputRowHtml(o, canEdit){
     : "";
   const drawing = o.drawing_name
     ? "<div class='dim muted' style='font-size:var(--fs-sm)'>" + esc(o.drawing_name) + "</div>" : "";
+  const rebuilt = outputRebuiltHtml(o);
   return "<tr>" +
     "<td><span class='badge " + kind.badge + "'>" + esc(kind.tag) + "</span> " + esc(kind.label) +
       (o.origin === "uploaded" ? " <span class='badge' title='attached by hand, not generated'>hand-attached</span>" : "") +
-      inUse + rel + drawing + "</td>" +
+      inUse + rel + drawing + rebuilt + "</td>" +
     "<td>" + outputStatePill(o) +
       (o.state_reason && o.state !== "current"
         ? "<div class='dim muted' style='font-size:var(--fs-sm)'>" + esc(o.state_reason) + "</div>" : "") + "</td>" +
@@ -12053,7 +12157,9 @@ function outputsTableHtml(rows, canEdit){
     "version and inputs it was generated from. Outputs are never edited in place: regenerating adds " +
     "a new one, and an output whose source version was released stays pinned to that release " +
     "(shown as its label). The flat pattern marked “in use” is the item's current one. An output " +
-    "marked “Modified outside the PDM” no longer matches its recorded SHA-256 — regenerate it.</div>";
+    "marked “Modified outside the PDM” no longer matches its recorded SHA-256 — regenerate it. " +
+    "A flat pattern marked “Rebuilt by SolidCraft” has the shape that this version of SolidCraft rebuilt, " +
+    "not the shape saved in the design.</div>";
 }
 
 async function tabOutputs(box){
@@ -13302,7 +13408,9 @@ async function releaseItemNow(){
   // The required properties of the version (Settings, Release checks). A failed read shows nothing, and the release goes ahead.
   const reqProps = await api("GET", "/versions/" + head.id + "/release-properties").catch(() => null);
   const reqMissing = reqProps && Array.isArray(reqProps.missing) ? reqProps.missing : [];
-  const reqStrictNote = reqMissing.length && reqProps.mode === "strict" ? "<div id='rp-strict-note'>This organization refuses a production release until each one has a value. Set the values on the item page, or in the design properties and check in the design again.</div>" : "";
+  const reqFromDesign = reqProps && Array.isArray(reqProps.from_design) ? reqProps.from_design : [];
+  const reqHint = reqFromDesign.length ? ", or set " + esc(reqFromDesign.join(", ")) + " in the design properties and check in the design with the agent." : ".";
+  const reqStrictNote = reqMissing.length && reqProps.mode === "strict" ? "<div id='rp-strict-note'>This organization refuses a production release until each one has a value. Set the values on the item page" + reqHint + "</div>" : "";
   const reqWarn = (reqMissing.length ? "<div class='modal-note' style='margin-bottom:10px;color:var(--warn)'>" +
     "No value for these required properties: " + esc(reqMissing.join(", ")) + "." + reqStrictNote + "</div>" : "") +
     (reqProps && reqProps.kind_assumed ? "<div class='modal-note' style='margin-bottom:10px'>The PDM cannot tell if this design is a part or an assembly, " +

@@ -259,7 +259,7 @@ fn listed_in(cli: &Path, report: &Path) -> Result<Vec<String>, String> {
 fn stopped(file: &Path, list: Vec<String>, what: &str) -> String {
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.display().to_string());
     let sketches = rebuilt::sketch_names(&std::fs::read(file).unwrap_or_default());
-    Rebuilt::sort(list, &sketches).note(&name, &format!("So the agent did not write {what} into it, and left the design as it was."))
+    Rebuilt::sort(list, &sketches).note(&name, &format!("So the agent did not write {what} into it, and left the design as it was."), rebuilt::WHAT_TO_DO)
 }
 
 /// Run `solidcraft-cli run` with one `document.metadata.set` call whose params are `params`, on

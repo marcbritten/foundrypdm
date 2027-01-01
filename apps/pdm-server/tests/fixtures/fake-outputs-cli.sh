@@ -10,8 +10,13 @@
 #   eval <file>                                  -> measurements JSON on stdout
 #   snapshot|render <in> ... --out <png> ...     -> a placeholder "PNG" at --out
 #   run <in> --out <file> [--quiet]              -> STEP or OBJ bytes at --out
-#   run <script.json> --in <design>              -> sheet.export_dxf: the DXF
-#                                                   at the path the script names
+#   run <script.json> --in <design> [--results --timings --json-out <f>]
+#                                                -> sheet.export_dxf: the DXF
+#                                                   at the path the script names,
+#                                                   and with --json-out the JSON
+#                                                   report (a design holding the
+#                                                   text REBUILT-TEST reports one
+#                                                   rebuilt body)
 #   run <script.json> --results --json-out <f>   -> drawing.pdf (drawing_pdf.rs):
 #                                                   an export script (it holds
 #                                                   "drawing.export") writes a fake
@@ -52,7 +57,7 @@ case "$cmd" in
         --in) design="${2:-}"; shift 2 ;;
         --results) results=1; shift ;;
         --json-out) json_out="${2:-}"; shift 2 ;;
-        --quiet) shift ;;
+        --timings|--quiet) shift ;;
         *) if [ -z "$in" ]; then in="$1"; fi; shift ;;
       esac
     done
@@ -67,7 +72,7 @@ case "$cmd" in
         *.obj|*.OBJ) printf '# fake obj\n# %s bytes\n' "$n" > "$out" ;;
         *) echo "fake-cli: unknown output $out" >&2; exit 1 ;;
       esac
-    elif [ -n "$results" ] && [ -n "$json_out" ] && [ -n "$in" ]; then
+    elif [ -n "$results" ] && [ -n "$json_out" ] && [ -n "$in" ] && [ -z "$design" ]; then
       # `run <script.json> --results --json-out <file>`: the drawing.pdf job.
       # An export script names its PDF path in drawing.export; the last
       # "path" in the file is that path. Any other script is the read: the
@@ -104,6 +109,15 @@ case "$cmd" in
       y=$(( x + 100 ))
       printf '0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n%s\n20\n0\n11\n%s\n21\n0\n0\nENDSEC\n0\nEOF\n' \
         "$x" "$y" > "$path"
+      # With --json-out, the export also writes SolidCraft's JSON report. A
+      # design that holds REBUILT-TEST reports one rebuilt body.
+      if [ -n "$json_out" ]; then
+        if grep -q REBUILT-TEST "$design" 2>/dev/null; then
+          printf '%s' '{"results":[],"timings":[],"total_ms":0,"rebuilt_differently":["Panel came out differently when this version of SolidCraft rebuilt the design (its corner at (0.000, 0.000, 0.000) moved or is gone; volume 1.000 mm³ saved, 1.000 mm³ rebuilt): the rebuilt body is used"]}' > "$json_out"
+        else
+          printf '%s' '{"results":[],"timings":[],"total_ms":0}' > "$json_out"
+        fi
+      fi
     else
       echo "fake-cli: unsupported run shape" >&2
       exit 1

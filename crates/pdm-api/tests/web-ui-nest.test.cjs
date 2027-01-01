@@ -49,6 +49,10 @@ function loadNest(globals = {}){
   const end = app.indexOf("async function downloadLatest(");
   assert(start >= 0 && end > start, "nest block found");
   vm.runInContext(app.slice(start, end), ctx);
+  // The SolidCraft rebuild text, a const outside this block.
+  const constStart = app.indexOf("const REBUILT_WHAT_TO_DO = ");
+  assert(constStart >= 0, "REBUILT_WHAT_TO_DO found");
+  vm.runInContext(app.slice(constStart, app.indexOf(";\n", constStart) + 2).replace(/^const /, "var "), ctx);
   ctx.dom = dom;
   ctx.nc = () => vm.runInContext("NC", ctx);
   ctx.setNC = obj => { ctx.__nc = obj; vm.runInContext("NC = __nc", ctx); };
@@ -502,4 +506,126 @@ test("queueing sends only the pinned layer roles, and edit-as-new restores them"
   ctx.editNestAsNew({ name: "Old" }, parts);
   assert.deepEqual(plain(ctx.nc().lines[0].layerDepths), { P1: 4 });
   assert.equal(ctx.nc().lines[0].layers["P1"], "blind");
+});
+
+// ── parts SolidCraft rebuilt with another shape ─────────────────────────
+const WHAT_TO_DO = "Open the design in the current version of SolidCraft, compare it with the bodies saved in it, and save it. Then check it in and make the flat pattern again.";
+const rebuiltOne = { item_id: "a", file_version_id: "v1", part_number: "BR-100",
+  rebuilt_differently: ["Body 'Plate' has 3 faces less"], rebuilt_bodies: ["Body 'Plate' has 3 faces less"] };
+const rebuiltTwo = { item_id: "b", file_version_id: "v2", part_number: "BR-200",
+  rebuilt_differently: ["Body 'Tab' is new", "Body 'Ear' is new"], rebuilt_bodies: ["Body 'Tab' is new", "Body 'Ear' is new"] };
+
+test("the dialog before a nest is queued names one part or several, with escaped texts and the next step", () => {
+  const ctx = loadNest();
+  const one = ctx.ncRebuiltConfirmHTML([rebuiltOne]);
+  assert.equal(one, "<p>SolidCraft rebuilt the design of 1 part with another shape than the one saved in it, " +
+    "so the flat pattern has the rebuilt shape:</p><ul><li><b>BR-100</b>: Body &#39;Plate&#39; has 3 faces less</li></ul><p>" +
+    WHAT_TO_DO + "</p>");
+  const two = ctx.ncRebuiltConfirmHTML([rebuiltOne, rebuiltTwo]);
+  assert.match(two, /^<p>SolidCraft rebuilt the design of 2 parts with another shape than the one saved in it, so their flat patterns have the rebuilt shape:<\/p><ul>/);
+  assert.ok(two.includes("<li><b>BR-200</b>: Body &#39;Tab&#39; is new | Body &#39;Ear&#39; is new</li>"), two);
+  assert.ok(two.endsWith("</ul><p>" + WHAT_TO_DO + "</p>"), two);
+  assert.ok(!two.includes("—") && !two.includes("–"), "no dashes");
+  const raw = ctx.ncRebuiltConfirmHTML([{ part_number: "<BR>", rebuilt_bodies: ["<b>Plate</b>"] }]);
+  assert.ok(raw.includes("<li><b>&lt;BR&gt;</b>: &lt;b&gt;Plate&lt;/b&gt;</li>"), raw);
+});
+
+test("the rebuilt banner is empty for no parts and lists each part with escaped texts", () => {
+  const ctx = loadNest();
+  assert.equal(ctx.nestRebuiltHtml(undefined), "");
+  assert.equal(ctx.nestRebuiltHtml([]), "");
+  const html = ctx.nestRebuiltHtml([{ part_number: "<BR>", rebuilt_bodies: ["<b>Plate</b>", "Tab"] }]);
+  assert.match(html, /^<div class='banner' role='alert'>/);
+  assert.match(html, /<b>Rebuilt by SolidCraft\.<\/b> SolidCraft rebuilt the design of these parts/);
+  assert.ok(html.includes("<li><b>&lt;BR&gt;</b>: &lt;b&gt;Plate&lt;/b&gt; | Tab</li>"), html);
+  assert.ok(html.includes(WHAT_TO_DO + " Then nest the parts again."), html);
+  assert.ok(!html.includes("<b>Plate</b>"), "no raw server markup");
+});
+
+test("a nest row shows the rebuilt count and the part numbers, and none without the key", () => {
+  const ctx = loadNest();
+  const base = { id: "n", name: "N", status: "completed", stock_width_mm: 100, stock_height_mm: 100,
+    grain_direction: "any", created_at: "" };
+  const plain = ctx.nestRow(base);
+  assert.ok(!plain.includes("rebuilt parts"), plain);
+  assert.equal(ctx.nestRow(Object.assign({}, base, { rebuilt_parts: [] })), plain);
+  const row = ctx.nestRow(Object.assign({}, base, { rebuilt_parts: [rebuiltOne, rebuiltTwo] }));
+  assert.match(row, /<span class='badge' title='BR-100, BR-200'>rebuilt parts: 2<\/span>/);
+  loadFunctions(["nestListSignature"], ctx);
+  assert.notEqual(ctx.nestListSignature(Object.assign({}, base, { rebuilt_parts: [rebuiltOne] }), []),
+    ctx.nestListSignature(base, []), "the list repaints when the count changes");
+});
+
+test("a finished nest with rebuilt parts shows the banner and a badge on each rebuilt part line", async () => {
+  const box = { dataset: {}, style: {}, innerHTML: "", querySelectorAll: () => [],
+    querySelector: () => null };
+  const nest = { id: "n1", name: "Nest R", status: "completed", stock_width_mm: 100, stock_height_mm: 100,
+    spacing_x_mm: 0, spacing_y_mm: 0, edge_margin_mm: 10, grain_direction: "any", sheet_defs: [] };
+  const ctx = loadNest({ api: async () => ({ detail: { nest, sheets: [],
+    parts: [{ item_id: "a", part_number: "BR-100", quantity: 2, rebuilt_differently: rebuiltOne.rebuilt_differently,
+      rebuilt_bodies: rebuiltOne.rebuilt_bodies }, { item_id: "c", part_number: "BR-300", quantity: 1,
+      rebuilt_differently: [], rebuilt_bodies: [] }],
+    rebuilt_parts: [rebuiltOne] } }) });
+  ctx.dom.els.set("ln-n1", box);
+  await ctx.toggleNestDetail({ dataset: { id: "n1" } });
+  assert.ok(box.innerHTML.startsWith("<div class='banner' role='alert'>"), "banner first");
+  assert.match(box.innerHTML, /<li><b>BR-100<\/b>: Body &#39;Plate&#39; has 3 faces less<\/li>/);
+  assert.match(box.innerHTML, /<b>BR-100<\/b> ×2 <span class='badge' title='Body &#39;Plate&#39; has 3 faces less'>rebuilt by SolidCraft<\/span>/);
+  assert.equal((box.innerHTML.match(/rebuilt by SolidCraft/g) || []).length, 1, "only the rebuilt line has the badge");
+  assert.ok(!box.innerHTML.includes("BR-300</b> ×1 <span class='badge'"), "no badge on the other line");
+});
+
+test("a nest with rebuilt parts asks in the portal dialog before it is queued, and creates when confirmed", async () => {
+  const created = [], asked = [];
+  const ctx = loadNest({ confirm: () => { throw new Error("no browser dialog"); },
+    openModal: async (title, fields, submit, html) => { asked.push({ title, fields, submit, html }); return {}; },
+    api: async (m, url, body) => {
+    if (url === "/laser-nests/validate") return { ok: true, problems: [], rebuilt_parts: [rebuiltOne] };
+    if (url === "/laser-nests") created.push(body);
+    return url === "/laser-nests" ? { nest: { status: "queued" } } : { layers: [] };
+  } });
+  const NC = ctx.nc(); NC.cands = cands; NC.lines = [ctx.ncDefaultLine("a"), ctx.ncDefaultLine("b")];
+  ctx.dom.$("nc_name").value = "N";
+  await ctx.queueLaserNest();
+  assert.equal(asked.length, 1, "asks once");
+  assert.equal(asked[0].title, "Queue the nest with rebuilt parts?");
+  assert.equal(asked[0].fields.length, 0, "no fields");
+  assert.equal(asked[0].submit.label, "Queue nest");
+  assert.equal(asked[0].html, ctx.ncRebuiltConfirmHTML([rebuiltOne]));
+  assert.equal(created.length, 1, "creates the nest when confirmed");
+});
+
+test("declining the rebuilt prompt keeps the panel open, marks the part line, and does not create", async () => {
+  const created = [];
+  const ctx = loadNest({ confirm: () => { throw new Error("no browser dialog"); }, openModal: async () => null,
+    api: async (m, url, body) => {
+    if (url === "/laser-nests/validate") return { ok: true, problems: [], rebuilt_parts: [rebuiltOne] };
+    if (url === "/laser-nests") created.push(body);
+    return url === "/laser-nests" ? { nest: { status: "queued" } } : { layers: [] };
+  } });
+  const NC = ctx.nc(); NC.cands = cands; NC.lines = [ctx.ncDefaultLine("a"), ctx.ncDefaultLine("b")];
+  ctx.dom.$("nc_name").value = "N";
+  await ctx.queueLaserNest();
+  assert.equal(created.length, 0, "declining does not queue a run");
+  assert.equal(ctx.nc().tab, "parts", "stays on the parts tab");
+  assert.equal(ctx.nc().preflightMsg, "SolidCraft rebuilt parts of this nest with another shape (marked below).");
+  assert.equal(ctx.dom.$("ncQueue").textContent, "Queue nest");
+  const list = ctx.ncPartListHtml();
+  assert.match(list, /<span class='nc-linewarn nc-lineerr'>SolidCraft rebuilt this part with another shape\. /);
+  assert.equal((list.match(/nc-linewarn/g) || []).length, 1, "only the rebuilt part line is marked");
+});
+
+test("a server without rebuilt_parts queues without a prompt", async () => {
+  const created = [];
+  const ctx = loadNest({ confirm: () => { throw new Error("no prompt"); },
+    openModal: async () => { throw new Error("no prompt"); }, api: async (m, url, body) => {
+    if (url === "/laser-nests/validate") return { ok: true, problems: [] };
+    if (url === "/laser-nests") created.push(body);
+    return url === "/laser-nests" ? { nest: { status: "queued" } } : { layers: [] };
+  } });
+  const NC = ctx.nc(); NC.cands = cands; NC.lines = [ctx.ncDefaultLine("a")];
+  ctx.dom.$("nc_name").value = "N";
+  await ctx.queueLaserNest();
+  assert.equal(created.length, 1);
+  assert.equal(ctx.ncPartListHtml().includes("nc-linewarn"), false);
 });

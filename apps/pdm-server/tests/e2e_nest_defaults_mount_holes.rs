@@ -173,3 +173,35 @@ async fn e2e_nest_defaults_mount_holes_set_clear_and_preserve() {
     .await;
     assert!(s.is_success(), "final clear: {s}");
 }
+
+#[tokio::test]
+#[ignore]
+async fn e2e_cam_runner_reports_reach_the_pool_list() {
+    if std::env::var("PDM_E2E").ok().as_deref() != Some("1") {
+        eprintln!("PDM_E2E not set; skipping");
+        return;
+    }
+    let c = client();
+    let key = uuid::Uuid::new_v4().to_string();
+    let editor = user_with_role(&c, &key, "editor").await;
+    let pool = format!("cam-{}", &key[..8]);
+    let report = |tools: Value| json!({ "pool": pool, "runner_id": "runner-1", "tools": tools });
+
+    let good = report(json!([{ "name": "1/4 Compression", "diameter": 6.35 }]));
+    let (s, v) = send(&c, Method::POST, "/runners/report", &editor, Some(good)).await;
+    assert!(s.is_success(), "report: {s} {v}");
+    let bad = report(json!([{ "name": "No size" }]));
+    let (s, _) = send(&c, Method::POST, "/runners/report", &editor, Some(bad)).await;
+    assert!(s.is_client_error(), "a tool with no diameter is refused: {s}");
+
+    let (s, v) = send(&c, Method::GET, "/runners", &editor, None).await;
+    assert!(s.is_success(), "list: {s}");
+    let row = v["runners"]
+        .as_array()
+        .expect("runners")
+        .iter()
+        .find(|r| r["pool"] == json!(pool))
+        .expect("the reported pool");
+    assert_eq!(row["online"], json!(true));
+    assert_eq!(row["tools"], json!([{ "name": "1/4 Compression", "diameter": 6.35 }]));
+}

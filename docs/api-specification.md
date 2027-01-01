@@ -823,6 +823,17 @@ own row. `flat_pattern_artifacts` (migration 0021) remains the nesting resolutio
   the item resolves to. `pinned_release` is the label of the release whose version is this
   output's source version (null when it was never released). Every output is verified against
   the blob store on read, so a changed file is caught here, not only at download.
+
+  `rebuilt_differently` and `rebuilt_bodies` are arrays of strings. Every row has them, and they
+  are empty when none apply. They hold the texts that SolidCraft wrote when it rebuilt the design
+  with another body shape. `rebuilt_differently` holds all of the texts, in order. `rebuilt_bodies`
+  holds only the texts about a changed body. A text about a sketch only is in `rebuilt_differently`
+  and not in `rebuilt_bodies`. A flat pattern from before this change, an uploaded one, and one
+  made by a SolidCraft CLI older than 0.77.0 have empty arrays. A design with no saved bodies gives
+  no texts, because SolidCraft has nothing to compare with. The PDM warns and does not refuse. To
+  clear the warning, the user opens the design in the current version of SolidCraft, compares it
+  with the bodies saved in it, saves it, checks it in, and makes the flat pattern again. The nest answers
+  carry `rebuilt_parts`. See `docs/laser-nesting.md`.
 - `GET /items/{id}/outputs/{output_id}` — the recorded output's bytes, with
   `Content-Digest: sha-256=…` and a `Content-Disposition` name of the part number plus the
   kind's suffix (`<part>-flat.dxf`, `<part>.step`, `<part>.pdf`). The stored bytes are checked
@@ -1039,11 +1050,11 @@ children), with a `manifest.json` naming every file's part number, revision, ver
 - `GET /settings/release-properties` → `{ part, assembly, drawing, used_keys }` (any member). Each kind is `{ mode, keys }`, where `mode` is `off`, `warn` or `strict`. Default `off`, with no keys. `used_keys` lists the property keys of the organization's items, sorted, at most 500.
   `PUT /settings/release-properties` `{ part?, assembly?, drawing? }` (admin) changes each kind that it names, each as `{ mode, keys }`, and answers as GET does. An absent kind keeps its rule. A body with no kind, a kind other than `part`, `assembly` or `drawing`, or a mode other than `off`, `warn` or `strict` gives `422`. A key that is empty after trimming, a key given twice, more than 50 keys or a key longer than 200 characters also gives `422`. A refused request stores nothing.
   A key is missing when the snapshot gives no value for it, or the value is null, or the value is text that is empty or only white space. The values 0, false, an empty list and an empty object count as values. The key `description` means the item's description, not a property. Keys compare exactly. A property that a service token wrote (an `erp.` key) counts in the same way.
-  `GET /versions/{id}/release-properties` → `{ version_id, kind, kind_assumed, mode, required, missing }` (any member) checks the version against the rules, with the item's values now. `kind` is `part`, `assembly`, `drawing`, or null for a file that is never checked. `missing` lists the keys of `required` that have no value, in order. `404` for an unknown version and for one of another organization.
+  `GET /versions/{id}/release-properties` → `{ version_id, kind, kind_assumed, mode, required, missing, from_design }` (any member) checks the version against the rules, with the item's values now. `kind` is `part`, `assembly`, `drawing`, or null for a file that is never checked. `missing` lists the keys of `required` that have no value, in order. `from_design` lists the keys of `missing` that the design can also give. An agent with the default settings copies them from the design properties at a check-in. It is empty for a file type whose design properties such an agent does not copy, for example a drawing file or a STEP file. `404` for an unknown version and for one of another organization.
   The kind comes from the file type first. Drawing files are `scdwg`, `slddrw`, `idw` and `catdrawing`. Assembly files are `scasm`, `sldasm`, `iam` and `catproduct`. Part files are `scprt`, `sldprt`, `ipt` and `catpart`. For another design file, the uses that the client reported decide. A version that uses another design is an assembly. A `reference` use does not count. A version with a `drawing` use is a drawing, unless the client said that it has bodies of its own (`own_bodies` true). Any other design is a part. Other files, such as PDF, DXF and images, are never checked.
   `kind_assumed` is true when the kind is a part, the client did not report its uses, and an assembly would be checked in another way. A check-in never asks for a value.
   With `warn`, a production release works. Its answer lists the check in `required_properties`.
-  With `strict`, a production release is refused with `409` and `reason` `properties_missing`. The message names the part, the kind and the missing keys. The release is not made. The check runs after the BOM check, on the snapshot that the release stores, in the same transaction. A preliminary release is never refused.
+  With `strict`, a production release is refused with `409` and `reason` `properties_missing`. The message names the part, the kind and the missing keys. It also says where to set each value. The release is not made. The check runs after the BOM check, on the snapshot that the release stores, in the same transaction. A preliminary release is never refused.
   With release approval on, a production request is checked when it is made, on the values that it stores. Approving it checks those values again. A request of `POST /approvals` names no release, so only its approval is checked. A refused approval gives `409` with reason `properties_missing`, and the request stays pending. Its message ends with `Reject this request first, because it keeps the values that the approver saw.`
 - `GET /settings/release-approval` → `{ require_approval_on_release }` (any member; default `false`).
   `PUT /settings/release-approval` `{ require_approval_on_release: bool }` (admin) — when `true`,

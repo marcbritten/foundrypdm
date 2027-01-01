@@ -3,7 +3,7 @@
 -- typed tool names. One row per runner; last_seen is the report time.
 CREATE TABLE cam_runner_reports (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    org_id uuid NOT NULL,
+    org_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
     pool text NOT NULL,
     runner_id text NOT NULL,
     tools jsonb,

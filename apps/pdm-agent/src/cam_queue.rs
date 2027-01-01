@@ -16,6 +16,7 @@ use pdm_agent_core::store::STATE_DIR;
 use pdm_agent_core::workspace::Workspace;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The kind of a build job.
 pub const BUILD: &str = "cam.build";
@@ -24,7 +25,7 @@ pub const SHEET: &str = "cam.sheet";
 /// The server feature that says it runs agent jobs.
 pub const FEATURE: &str = "agent_jobs";
 /// The only tools a runner runs for a job. The payload never names one.
-pub const RUNNER_TOOLS: [&str; 6] = ["pdm_cam_push", "pdm_cam_refresh", "pdm_cam_sheet_job", "pdm_cam_post", "pdm_get_latest", "pdm_cam_template_tools"];
+pub const RUNNER_TOOLS: [&str; 5] = ["pdm_cam_push", "pdm_cam_refresh", "pdm_cam_sheet_job", "pdm_cam_post", "pdm_get_latest"];
 /// Queued jobs kept in the state folder, newest last.
 const KEEP: usize = 100;
 /// The file in the state folder that keeps the queued jobs.
@@ -253,7 +254,7 @@ fn save(root: &Path, jobs: &[QueuedJob]) -> Result<(), String> {
     }
     let rows: Vec<Value> = jobs.iter().map(QueuedJob::to_value).collect();
     let bytes = serde_json::to_vec_pretty(&json!({"jobs": rows})).map_err(|e| e.to_string())?;
-    pdm_agent_core::fsutil::write_atomic(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))
+    pdm_agent_core::fsutil::write_atomic(&file, &bytes).map_err(|e| e.to_string())
 }
 
 /// Keep a queued job, and drop the oldest past [`KEEP`].
@@ -428,24 +429,59 @@ impl From<&str> for Stop {
     }
 }
 
-/// Report this runner's pool and sheet-template tools to the server, so the
-/// Build router programs dialog can offer lists. The template tools are read
-/// only; a failure leaves the report pool-only.
-pub fn report_runner(tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig, runner_id: &str) -> Result<(), String> {
-    let template_tools = tools
-        .change_tool("pdm_cam_template_tools", &Value::Null, Caller::User)
-        .and_then(|r| r.ok())
-        .and_then(|v| {
-            v.get("tools")
-                .and_then(Value::as_array)
-                .filter(|ts| !ts.is_empty())
-                .map(|ts| Value::Array(ts.clone()))
-        });
-    tools
-        .workspace
-        .server()
-        .report_runner(&cfg.pool, runner_id, template_tools.as_ref())
-        .map_err(|e| e.to_string())
+/// How often a runner tells the server it is there.
+const REPORT_EVERY: Duration = Duration::from_secs(60);
+/// How long the sheet template's tools are kept. Reading them starts CamCraft, so it isn't done
+/// for each report.
+const TEMPLATE_TOOLS_KEPT: Duration = Duration::from_secs(30 * 60);
+/// How long a runner waits after a failed read before it reads the template again.
+const TEMPLATE_TOOLS_RETRY: Duration = Duration::from_secs(5 * 60);
+
+/// What a runner last reported: who it is, when, and the sheet template's tools as last read.
+#[derive(Default)]
+pub struct RunnerReport {
+    id: Option<String>,
+    sent: Option<Instant>,
+    read: Option<Instant>,
+    tools: Option<Value>,
+}
+
+impl RunnerReport {
+    /// Report this runner's pool and sheet-template tools to the server when a report is due, so
+    /// the Build router programs dialog can offer lists. A template that can't be read leaves the
+    /// report with the pool only.
+    pub fn send_when_due(&mut self, tools: &mut PdmTools<'_, '_>, cfg: &RunnerConfig) -> Result<(), String> {
+        if self.sent.is_some_and(|t| t.elapsed() < REPORT_EVERY) {
+            return Ok(());
+        }
+        self.sent = Some(Instant::now());
+        let kept = if self.tools.is_some() { TEMPLATE_TOOLS_KEPT } else { TEMPLATE_TOOLS_RETRY };
+        let mut unread = None;
+        if self.read.is_none_or(|t| t.elapsed() >= kept) {
+            self.read = Some(Instant::now());
+            match tools.read_tool("pdm_cam_template_tools", &Value::Null) {
+                Some(Ok(v)) => self.tools = v.get("tools").filter(|t| t.as_array().is_some_and(|t| !t.is_empty())).cloned(),
+                Some(Err(e)) => {
+                    self.tools = None;
+                    unread = Some(e);
+                }
+                None => unread = Some("the PDM agent has no tool pdm_cam_template_tools".into()),
+            }
+        }
+        let id = self.id.get_or_insert_with(|| run_id(std::process::id()));
+        match tools.workspace.server().report_runner(&cfg.pool, id, self.tools.as_ref()) {
+            // A server from before the reports: the dialog there takes typed names.
+            Ok(()) | Err(ServerError::NoRoute(_)) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        unread.map_or(Ok(()), |e| Err(format!("only the pool was reported, the sheet template's tools couldn't be read: {e}")))
+    }
+}
+
+/// An id for this run of the agent, so two runners of one pool are told apart.
+fn run_id(pid: u32) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("runner-{pid}-{nanos}")
 }
 
 /// Take one job for this runner. `None`: nothing waits in the pool for these kinds.
@@ -858,7 +894,7 @@ mod tests {
             &self.info
         }
         fn operations(&mut self) -> BTreeSet<Operation> {
-            [Operation::CamBuildJob, Operation::CamPost, Operation::CamJobFiles].into_iter().collect()
+            [Operation::CamBuildJob, Operation::CamPost, Operation::CamJobFiles, Operation::CamTemplateTools].into_iter().collect()
         }
         fn status(&mut self) -> ConnectorStatus {
             ConnectorStatus::Ready
@@ -880,6 +916,7 @@ mod tests {
                     std::fs::write(args["out"].as_str().unwrap(), b"G0 X0").unwrap();
                     Ok(json!({"posted": args["out"]}))
                 }
+                Operation::CamTemplateTools => Ok(json!({"tools": [{"name": "1/4 Compression", "diameter": 6.35}]})),
                 other => panic!("{other} wasn't expected"),
             }
         }
@@ -1385,6 +1422,25 @@ mod tests {
                 "{}",
                 done.last_error
             );
+        });
+    }
+
+    #[test]
+    fn a_runner_report_reads_the_template_tools_once_and_keeps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MemoryServer::new();
+        bed(&server);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        with_tools_logged(dir.path(), &server, calls.clone(), |tools| {
+            let mut report = RunnerReport::default();
+            let reads = || calls.lock().unwrap().iter().filter(|c| *c == "cam_template_tools").count();
+            report.send_when_due(tools, &runner_cfg()).unwrap();
+            assert_eq!(report.tools, Some(json!([{"name": "1/4 Compression", "diameter": 6.35}])));
+            // Each report after that sends the tools it has: a read starts CamCraft.
+            report.sent = None;
+            report.send_when_due(tools, &runner_cfg()).unwrap();
+            assert!(report.sent.is_some());
+            assert_eq!(reads(), 1);
         });
     }
 

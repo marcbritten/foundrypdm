@@ -687,6 +687,7 @@ impl Connector for CamCraftConnector {
         }
         if self.sheet_template().is_some() {
             ops.insert(Operation::CamSheetFeatures);
+            ops.insert(Operation::CamTemplateTools);
             if self.settings.sheet.missing().is_empty() {
                 ops.insert(Operation::CamBuildSheetJob);
             }

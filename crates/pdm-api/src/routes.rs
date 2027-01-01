@@ -1424,7 +1424,7 @@ pub struct OnshapeImportReq {
 /// picker produce:
 /// `https://cad.onshape.com/documents/<doc>/w/<ws>/e/<element>` or the
 /// immutable `.../v/<version>/e/<element>` variant. Returns
-/// `(document_id, element_id)`.
+/// `(document_id, "w" or "v", workspace or version id, element_id)`.
 fn parse_onshape_part_studio_url(url: &str) -> Result<(String, String, String, String), PdmError> {
     fn is_onshape_id(s: &str) -> bool {
         s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -1433,7 +1433,7 @@ fn parse_onshape_part_studio_url(url: &str) -> Result<(String, String, String, S
         .trim()
         .strip_prefix("https://")
         .ok_or_else(|| PdmError::BadRequest("Onshape URL must start with https://".into()))?;
-    let seg: Vec<&str> = rest.split("/").collect();
+    let seg: Vec<&str> = rest.split('/').collect();
     let host_ok = seg
         .first()
         .is_some_and(|h| matches!(*h, "cad.onshape.com" | "onshape.com"));
@@ -5333,48 +5333,33 @@ pub async fn report_cam_runner(
             "runner_id must be a non-empty identifier".into(),
         )));
     }
-    let tools = body.get("tools");
-    if let Some(tools) = tools {
-        if !matches!(tools, serde_json::Value::Null) {
-            let bad = tools
-                .as_array()
-                .is_none_or(|ts| {
-                    ts.iter().any(|t| {
-                        t.get("name")
-                            .and_then(serde_json::Value::as_str)
-                            .is_none_or(|n| n.is_empty())
-                            || t
-                                .get("diameter")
-                                .and_then(serde_json::Value::as_f64)
-                                .is_none_or(|d| !d.is_finite() || d <= 0.0)
-                    })
-                });
-            if bad {
-                return Err(AppError(PdmError::Validation(
-                    "tools must be a list of {name, diameter} with a diameter above 0".into(),
-                )));
-            }
-        }
+    let tools = body.get("tools").filter(|t| !t.is_null());
+    let named = |t: &serde_json::Value| {
+        t["name"].as_str().is_some_and(|n| !n.is_empty())
+            && t["diameter"].as_f64().is_some_and(|d| d.is_finite() && d > 0.0)
+    };
+    if tools.is_some_and(|t| !t.as_array().is_some_and(|ts| ts.iter().all(named))) {
+        return Err(AppError(PdmError::Validation(
+            "tools must be a list of {name, diameter} with a diameter above 0".into(),
+        )));
     }
     pdm_db::upsert_cam_runner_report(
         &state.pool,
         org,
         pool,
         runner_id,
-        tools.and_then(|t| {
-            if t.is_null() {
-                None
-            } else {
-                Some(t)
-            }
-        }),
+        tools,
     )
     .await?;
     Ok(serde_json::json!({ "ok": true }).into())
 }
 
-/// GET /runners: the CAM pools reported for this org, aggregated: the tools
-/// any reporting runner named, and whether a runner reported recently.
+/// How long a CAM runner counts as online after its last report. A runner reports each minute
+/// while it waits, and not while it runs a job.
+const CAM_RUNNER_ONLINE_SECONDS: i64 = 600;
+
+/// GET /runners: the CAM pools reported for this org: whether a runner reported recently, and the
+/// tools of its online runners. A pool with none online keeps the tools of its last report.
 pub async fn list_cam_runners(
     State(state): State<AppState>,
     Extension(authed): Extension<Authed>,
@@ -5382,39 +5367,46 @@ pub async fn list_cam_runners(
     let _user = require_role(&authed, "editor")?;
     let org = require_org(&authed);
     let reports = pdm_db::list_cam_runner_reports(&state.pool, org).await?;
-    let now = chrono::Utc::now();
-    let mut by_pool: std::collections::BTreeMap<String, serde_json::Value> =
+    Ok(serde_json::json!({ "runners": cam_pools(&reports, chrono::Utc::now()) }).into())
+}
+
+/// The pools of these runner reports, by name. `reports` comes newest first, so when two runners
+/// name one tool, the newest diameter stands.
+fn cam_pools(
+    reports: &[pdm_db::CamRunnerReport],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<serde_json::Value> {
+    let mut by_pool: std::collections::BTreeMap<&str, Vec<&pdm_db::CamRunnerReport>> =
         std::collections::BTreeMap::new();
     for r in reports {
-        let entry = by_pool.entry(r.pool.clone()).or_insert_with(|| {
-            serde_json::json!({
-                "pool": r.pool,
-                "tools": [],
-                "online": false,
-                "last_seen": null,
-            })
-        });
-        if now.signed_duration_since(r.last_seen).num_seconds() < 600 {
-            entry["online"] = serde_json::json!(true);
-            entry["last_seen"] = serde_json::json!(r.last_seen.to_rfc3339());
-        }
-        if let Some(tools) = r.tools.as_ref().and_then(serde_json::Value::as_array) {
-            for t in tools {
-                if t.get("name").and_then(serde_json::Value::as_str).is_some()
-                    && t.get("diameter").and_then(serde_json::Value::as_f64).is_some()
-                {
-                    let tools_arr = entry["tools"].as_array_mut().unwrap();
-                    if !tools_arr
-                        .iter()
-                        .any(|x| x.get("name").and_then(serde_json::Value::as_str) == t.get("name").and_then(serde_json::Value::as_str))
-                    {
-                        tools_arr.push(t.clone());
+        by_pool.entry(&r.pool).or_default().push(r);
+    }
+    by_pool
+        .into_iter()
+        .map(|(pool, reports)| {
+            let online = |r: &pdm_db::CamRunnerReport| {
+                now.signed_duration_since(r.last_seen).num_seconds() < CAM_RUNNER_ONLINE_SECONDS
+            };
+            let any_online = reports.iter().any(|r| online(r));
+            let mut tools: Vec<&serde_json::Value> = Vec::new();
+            for r in &reports {
+                if any_online && !online(r) || !any_online && !tools.is_empty() {
+                    break;
+                }
+                for t in r.tools.as_ref().and_then(|t| t.as_array()).into_iter().flatten() {
+                    if !tools.iter().any(|known| known["name"] == t["name"]) {
+                        tools.push(t);
                     }
                 }
             }
-        }
-    }
-    Ok(serde_json::json!({ "runners": by_pool.into_values().collect::<Vec<_>>() }).into())
+            serde_json::json!({
+                "pool": pool,
+                "tools": tools,
+                "online": any_online,
+                "last_seen": reports.first().map(|r| r.last_seen.to_rfc3339()),
+            })
+        })
+        .collect()
 }
 
 /// POST /jobs/{id}/progress: an agent reports how far its job is and renews the lease. The answer
@@ -10769,7 +10761,11 @@ pub async fn set_item_router_part(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let user = require_role(&authed, "editor")?;
     let org = require_org(&authed);
-    let make = body.get("make").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    owned_item(&state, org, item_id).await?;
+    let make = body
+        .get("make")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| AppError(PdmError::Validation("make must be true or false".into())))?;
     if make {
         // Only Onshape-sourced items can be made router parts.
         let origin = pdm_db::list_properties(&state.pool, item_id)
@@ -10786,13 +10782,11 @@ pub async fn set_item_router_part(
                 "only items imported from Onshape can be made router parts".into(),
             )));
         }
-        if std::env::var("PDM_SOLVECRAFT_CLI").is_ok_and(|p| !p.trim().is_empty())
+        let cli_ready = std::env::var("PDM_SOLVECRAFT_CLI").is_ok_and(|p| !p.trim().is_empty())
             && pdm_db::host_tool_setting(&state.pool, pdm_db::ToolKey::CadCli)
                 .await?
-                .enabled
-        {
-            // fall through
-        } else {
+                .enabled;
+        if !cli_ready {
             return Err(AppError(PdmError::BadRequest(
                 "Making a router part requires the SolidCraft CLI to be configured and enabled in Settings › System".into(),
             )));
@@ -11179,6 +11173,9 @@ pub async fn list_item_outputs(
             .get("drawing")
             .and_then(|d| d.get("name"))
             .and_then(|n| n.as_str());
+        // SolidCraft rebuilt the design of this flat pattern with another body shape. The PDM
+        // shows its texts and does not refuse anything.
+        let (rebuilt_differently, rebuilt_bodies) = pdm_core::rebuilt_texts(&o.inputs);
         rows.push(serde_json::json!({
             "id": o.id,
             "kind": o.kind,
@@ -11190,6 +11187,8 @@ pub async fn list_item_outputs(
             "origin": o.origin,
             "generator": o.generator,
             "inputs": o.inputs,
+            "rebuilt_differently": rebuilt_differently,
+            "rebuilt_bodies": rebuilt_bodies,
             "state": state,
             "state_reason": reason,
             "release": release,
@@ -14038,6 +14037,70 @@ async fn head_dxf_version(
         .map_err(AppError)
 }
 
+/// One nest part for the rebuilt-design lookup: item, source version, DXF sha, part number.
+type RebuiltPartLine = (Uuid, Uuid, String, String);
+
+/// The rebuilt-design texts by (item, version, DXF sha). See `pdm_db::flat_pattern_rebuilt_texts`.
+type RebuiltTexts =
+    std::collections::HashMap<(Uuid, Uuid, String), (Vec<String>, Vec<String>)>;
+
+/// The texts of one nest part: (all of SolidCraft's texts, the texts about a changed body).
+/// Both lists are empty when SolidCraft rebuilt nothing for this flat pattern.
+fn rebuilt_texts_of(
+    texts: &RebuiltTexts,
+    item_id: Uuid,
+    version_id: Uuid,
+    dxf_sha: &str,
+) -> (Vec<String>, Vec<String>) {
+    texts
+        .get(&(item_id, version_id, dxf_sha.to_string()))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Read the rebuilt-design texts for the nest part lines of one request.
+async fn rebuilt_texts_for_lines(
+    state: &AppState,
+    org: Uuid,
+    lines: &[RebuiltPartLine],
+) -> Result<RebuiltTexts, PdmError> {
+    let keys: Vec<(Uuid, Uuid, String)> = lines
+        .iter()
+        .map(|(item_id, version_id, sha, _)| (*item_id, *version_id, sha.clone()))
+        .collect();
+    pdm_db::flat_pattern_rebuilt_texts(&state.pool, org, &keys).await
+}
+
+/// The parts of a nest that SolidCraft rebuilt with a changed body: one entry per (item,
+/// version), in part order. A part whose texts are about a sketch only is left out.
+fn rebuilt_nest_parts_of(
+    texts: &RebuiltTexts,
+    lines: &[RebuiltPartLine],
+) -> Vec<pdm_core::RebuiltNestPart> {
+    let mut out: Vec<pdm_core::RebuiltNestPart> = Vec::new();
+    for (item_id, version_id, sha, part_number) in lines {
+        if out
+            .iter()
+            .any(|p| p.item_id == *item_id && p.file_version_id == *version_id)
+        {
+            continue;
+        }
+        let (rebuilt_differently, rebuilt_bodies) =
+            rebuilt_texts_of(texts, *item_id, *version_id, sha);
+        if rebuilt_bodies.is_empty() {
+            continue;
+        }
+        out.push(pdm_core::RebuiltNestPart {
+            item_id: *item_id,
+            file_version_id: *version_id,
+            part_number: part_number.clone(),
+            rebuilt_differently,
+            rebuilt_bodies,
+        });
+    }
+    out
+}
+
 /// Preflight: resolve every part and report structured readiness without creating
 /// the run.
 pub async fn validate_laser_nest(
@@ -14067,10 +14130,8 @@ pub async fn validate_laser_nest(
         .windows(2)
         .all(|w| w[0].as_deref() == w[1].as_deref());
     let thickness_ok = thickness.windows(2).all(|w| w[0] == w[1]);
-    if body.thickness_mm.is_none()
-        && parts.iter().any(|p| p.thickness_mm.is_none())
-        && !parts.is_empty()
-    {
+    // The same rule as the create: the nest's thickness is the entered one, else its first part's.
+    if body.thickness_mm.is_none() && parts.first().is_some_and(|p| p.thickness_mm.is_none()) {
         for p in &parts {
             if pdm_db::is_onshape_router_part(&state.pool, org, p.item_id).await? {
                 problems.push(serde_json::json!({
@@ -14081,6 +14142,20 @@ pub async fn validate_laser_nest(
             }
         }
     }
+    // SolidCraft rebuilt the design of some parts with another body shape. The PDM warns
+    // about them and does not refuse the nest, so `ok` and `problems` do not change.
+    let lines: Vec<RebuiltPartLine> = parts
+        .iter()
+        .map(|p| {
+            (
+                p.item_id,
+                p.file_version_id,
+                p.dxf_sha.clone(),
+                p.part_number.clone(),
+            )
+        })
+        .collect();
+    let rebuilt = rebuilt_texts_for_lines(&state, org, &lines).await?;
     Ok(serde_json::json!({
         "ok": problems.is_empty() && material_ok && thickness_ok,
         "problems": problems,
@@ -14088,15 +14163,22 @@ pub async fn validate_laser_nest(
         "mixed_thickness": !thickness_ok,
         "material": body.material.clone().or_else(|| parts.first().and_then(|p| p.material.clone())),
         "thickness_mm": body.thickness_mm.or_else(|| parts.first().and_then(|p| p.thickness_mm)),
-        "parts": parts.iter().zip(body.parts.iter()).map(|(p, req)| serde_json::json!({
-            "item_id": p.item_id,
-            "part_number": p.part_number,
-            "revision": p.revision_label,
-            "file_version_id": p.file_version_id,
-            "dxf_sha": p.dxf_sha,
-            "quantity": req.quantity,
-            "unit": p.unit,
-        })).collect::<Vec<_>>(),
+        "parts": parts.iter().zip(body.parts.iter()).map(|(p, req)| {
+            let (rebuilt_differently, rebuilt_bodies) =
+                rebuilt_texts_of(&rebuilt, p.item_id, p.file_version_id, &p.dxf_sha);
+            serde_json::json!({
+                "item_id": p.item_id,
+                "part_number": p.part_number,
+                "revision": p.revision_label,
+                "file_version_id": p.file_version_id,
+                "dxf_sha": p.dxf_sha,
+                "quantity": req.quantity,
+                "unit": p.unit,
+                "rebuilt_differently": rebuilt_differently,
+                "rebuilt_bodies": rebuilt_bodies,
+            })
+        }).collect::<Vec<_>>(),
+        "rebuilt_parts": rebuilt_nest_parts_of(&rebuilt, &lines),
     })
     .into())
 }
@@ -14186,6 +14268,21 @@ pub async fn create_laser_nest(
             }
         }
     }
+    // SolidCraft rebuilt the design of some parts with another body shape. The PDM warns
+    // about them and does not refuse the nest. The read runs before the nest is written.
+    let lines: Vec<RebuiltPartLine> = resolved
+        .iter()
+        .map(|p| {
+            (
+                p.item_id,
+                p.file_version_id,
+                p.dxf_sha.clone(),
+                p.part_number.clone(),
+            )
+        })
+        .collect();
+    let rebuilt = rebuilt_texts_for_lines(&state, org, &lines).await?;
+    let rebuilt_parts = rebuilt_nest_parts_of(&rebuilt, &lines);
     let material = body
         .material
         .clone()
@@ -14296,6 +14393,7 @@ pub async fn create_laser_nest(
             "nest": nest,
             "job": job,
             "sources": sources,
+            "rebuilt_parts": rebuilt_parts,
         })),
     )
         .into_response())
@@ -14309,7 +14407,18 @@ pub async fn list_laser_nests(
     let org = require_org(&authed);
     let nests =
         pdm_db::list_laser_nests(&state.pool, org, q.project_id, q.limit.unwrap_or(50)).await?;
-    Ok(serde_json::json!({ "nests": nests }).into())
+    // Each nest carries its rebuilt parts. SolidCraft rebuilt their designs with another body
+    // shape. The PDM warns and does not refuse.
+    let ids: Vec<Uuid> = nests.iter().map(|n| n.id).collect();
+    let mut rebuilt = pdm_db::laser_nest_rebuilt_parts(&state.pool, org, &ids).await?;
+    let mut rows = Vec::with_capacity(nests.len());
+    for nest in &nests {
+        let mut row = serde_json::to_value(nest)
+            .map_err(|e| AppError(PdmError::Internal(e.to_string())))?;
+        row["rebuilt_parts"] = serde_json::json!(rebuilt.remove(&nest.id).unwrap_or_default());
+        rows.push(row);
+    }
+    Ok(serde_json::json!({ "nests": rows }).into())
 }
 
 pub async fn get_laser_nest(
@@ -14344,6 +14453,30 @@ pub async fn get_laser_nest(
             }
         }
     }
+    // SolidCraft rebuilt the design of some parts with another body shape. The PDM warns
+    // about them and does not refuse. Each part entry carries its own texts.
+    let lines: Vec<RebuiltPartLine> = detail
+        .parts
+        .iter()
+        .map(|p| {
+            (
+                p.item_id,
+                p.file_version_id,
+                p.dxf_sha.clone(),
+                p.part_number.clone(),
+            )
+        })
+        .collect();
+    let rebuilt = rebuilt_texts_for_lines(&state, org, &lines).await?;
+    if let Some(parts) = out["parts"].as_array_mut() {
+        for (entry, p) in parts.iter_mut().zip(detail.parts.iter()) {
+            let (rebuilt_differently, rebuilt_bodies) =
+                rebuilt_texts_of(&rebuilt, p.item_id, p.file_version_id, &p.dxf_sha);
+            entry["rebuilt_differently"] = serde_json::json!(rebuilt_differently);
+            entry["rebuilt_bodies"] = serde_json::json!(rebuilt_bodies);
+        }
+    }
+    out["rebuilt_parts"] = serde_json::json!(rebuilt_nest_parts_of(&rebuilt, &lines));
     Ok(serde_json::json!({ "detail": out }).into())
 }
 
@@ -14483,6 +14616,17 @@ pub async fn rerun_laser_nest(
         })
         .collect();
     let (nest, job) = pdm_db::create_laser_nest_run(&state.pool, org, &params, &inputs).await?;
+    // SolidCraft rebuilt the design of some parts with another body shape. The PDM warns
+    // about them and does not refuse. The rerun exists already, so a failed read gives no
+    // list and the detail still shows the parts.
+    let rebuilt_parts = match pdm_db::laser_nest_rebuilt_parts(&state.pool, org, &[nest.id]).await
+    {
+        Ok(mut map) => map.remove(&nest.id).unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!(nest = %nest.id, error = %e, "rerun: rebuilt parts not read");
+            Vec::new()
+        }
+    };
     pdm_db::record_audit(
         &state.pool,
         org,
@@ -14496,7 +14640,11 @@ pub async fn rerun_laser_nest(
     .await?;
     Ok((
         StatusCode::ACCEPTED,
-        Json(serde_json::json!({ "nest": nest, "job": job })),
+        Json(serde_json::json!({
+            "nest": nest,
+            "job": job,
+            "rebuilt_parts": rebuilt_parts,
+        })),
     )
         .into_response())
 }
@@ -15609,6 +15757,38 @@ mod sso_admin_tests {
         assert_eq!(super::package_released_only(Some("latest")).unwrap(), false);
         assert_eq!(super::package_released_only(Some(" Released ")).unwrap(), true);
         assert!(super::package_released_only(Some("head")).is_err());
+    }
+
+    #[test]
+    fn cam_pools_list_the_tools_of_the_runners_that_are_online() {
+        let now = chrono::Utc::now();
+        let report = |pool: &str, minutes: i64, tools: serde_json::Value| pdm_db::CamRunnerReport {
+            pool: pool.into(),
+            runner_id: format!("{pool}-{minutes}"),
+            tools: (!tools.is_null()).then_some(tools),
+            last_seen: now - chrono::Duration::minutes(minutes),
+        };
+        // Newest first, as the database gives them. The template of "cam" changed since the
+        // agent's earlier start, and nobody has run "old" for two hours.
+        let pools = super::cam_pools(
+            &[
+                report("cam", 1, serde_json::json!([{"name": "A", "diameter": 10.0}])),
+                report("cam", 5, serde_json::json!([{"name": "A", "diameter": 6.0}, {"name": "B", "diameter": 4.0}])),
+                report("cam", 60, serde_json::json!([{"name": "Gone", "diameter": 3.0}])),
+                report("old", 120, serde_json::Value::Null),
+                report("old", 130, serde_json::json!([{"name": "C", "diameter": 8.0}])),
+                report("old", 140, serde_json::json!([{"name": "Gone", "diameter": 3.0}])),
+            ],
+            now,
+        );
+        assert_eq!(pools[0]["pool"], "cam");
+        assert_eq!(pools[0]["online"], true);
+        assert_eq!(
+            pools[0]["tools"],
+            serde_json::json!([{"name": "A", "diameter": 10.0}, {"name": "B", "diameter": 4.0}])
+        );
+        assert_eq!(pools[1]["online"], false);
+        assert_eq!(pools[1]["tools"], serde_json::json!([{"name": "C", "diameter": 8.0}]));
     }
 
     #[test]
