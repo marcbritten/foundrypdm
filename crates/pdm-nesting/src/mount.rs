@@ -314,6 +314,21 @@ pub fn place_mount_holes(
     }
 }
 
+/// Measure the clearance again after parts were added around the holes (filler copies).
+pub fn remeasure_clearance(mounts: &mut MountPlacement, layout: &SheetLayout, parts: &[Part]) {
+    let nearest = layout
+        .placements
+        .iter()
+        .filter_map(|pl| Some((pl, parts.get(pl.part_index)?)))
+        .flat_map(|(pl, part)| {
+            let ring: Vec<Point> = part.outer.points.iter().map(|p| pl.transform.apply(*p)).collect();
+            let near = |h: &MountHole| point_ring_dist(Point::new(h.x, h.y), &ring);
+            mounts.holes.iter().map(near).collect::<Vec<_>>()
+        })
+        .fold(f64::INFINITY, f64::min);
+    mounts.achieved_clearance = nearest.is_finite().then_some(nearest);
+}
+
 /// The least distance (mm) of a point to a closed ring (its segments).
 fn point_ring_dist(p: Point, ring: &[Point]) -> f64 {
     let n = ring.len();

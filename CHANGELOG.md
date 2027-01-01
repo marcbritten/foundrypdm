@@ -134,6 +134,11 @@ Foundry PDM server. Dates are UTC.
   new one if someone else has such a log.
 
 ### Added
+- **Filler parts in a nest.** Tick **Filler part** on a part line, and its copies only go in the
+  cut-outs and gaps that the other parts leave, up to the number you set. They never add a sheet,
+  and copies that do not fit are left out. **Extra filler copies** (`filler_qty`) now works too: it
+  was saved with the run but did nothing, so a re-run of an old nest that has it can place more
+  copies. See `docs/laser-nesting.md`. Migration `0079_nest_filler_parts.sql` adds the column.
 - **Packages for Linux, macOS and Windows** (issue #80). `packaging/` builds a `.deb`, an `.rpm`, a
   macOS app and a Windows installer. `docs/installation.md` says where each one keeps its settings
   and data, and which of them are tested: the macOS app and the Windows installer are not yet tested

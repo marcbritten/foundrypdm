@@ -1800,6 +1800,9 @@ async fn generate_flat_pattern(
     Ok(())
 }
 
+/// The most time the filler copies of a nest may take, after its last solve.
+const FILLER_TIME_LIMIT: Duration = Duration::from_secs(60);
+
 /// `laser.nest`: run the pinned Sparrow engine to nest a stored laser nest,
 /// validate the layout, and persist per-sheet DXF + preview + manifest blobs and
 /// the placement rows. Idempotent: a terminal nest is not re-run.
@@ -1853,6 +1856,7 @@ async fn run_laser_nest(
     let part_rows = pdm_db::list_laser_nest_parts(pool, nest_id, org).await?;
     let mut geom_parts: Vec<pdm_nesting::part::Part> = Vec::new();
     let mut lines: Vec<pdm_nesting::batch::NestLine> = Vec::new();
+    let mut fillers: Vec<pdm_nesting::filler::FillerDemand> = Vec::new();
     let mut item_by_index: Vec<(Uuid, Uuid)> = Vec::new();
     let mut resolved_layers: Vec<(String, Vec<String>, Vec<String>, Vec<String>)> = Vec::new();
     for row in &part_rows {
@@ -2002,9 +2006,20 @@ async fn run_laser_nest(
             "along_width" => pdm_nesting::GrainDir::AlongWidth,
             _ => pdm_nesting::GrainDir::Any,
         };
+        // A filler part is no demand: all its copies are filler copies.
+        let (quantity, filler) = if row.filler {
+            (0, row.quantity)
+        } else {
+            (row.quantity.max(1), row.filler_qty)
+        };
+        fillers.push(pdm_nesting::filler::FillerDemand {
+            line: lines.len(),
+            most: filler.max(0) as usize,
+            first_copy: quantity as usize,
+        });
         lines.push(pdm_nesting::batch::NestLine {
             part: geom_parts.len(),
-            quantity: row.quantity.max(1) as u64,
+            quantity: quantity as u64,
             allow_mirror: row.allow_mirror && !blind,
             grain,
             step_angle: row.step_angle,
@@ -2103,10 +2118,11 @@ async fn run_laser_nest(
     // The end flag, so the blocking solver can stop between sheet sizes and
     // kill its sparrow process mid-solve.
     let solve_cancel = cancel.flag.clone();
+    let solve_mounts = mount_settings.clone();
     let solve = tokio::task::spawn_blocking(move || {
         // Every log line of the solve names the nest.
         let _nest_span = tracing::info_span!("laser.nest", nest = %nest_id).entered();
-        let mut remaining: Vec<u64> = solve_lines0.iter().map(|l| l.quantity.max(1)).collect();
+        let mut remaining: Vec<u64> = solve_lines0.iter().map(|l| l.quantity).collect();
         // (sheet, its stock width/length) — sheets may come from different
         // definitions.
         let mut all_sheets: Vec<(pdm_nesting::batch::BatchSheet, (f64, f64))> = Vec::new();
@@ -2187,54 +2203,82 @@ async fn run_laser_nest(
                 placed,
             });
         }
-        Ok(all_sheets)
+        // Mounting holes: placed clear of every part's outside cut, before the filler copies, so
+        // that fillers never take the room the hold-down screws need.
+        let mut mounts: Vec<Option<pdm_nesting::mount::MountPlacement>> = all_sheets
+            .iter()
+            .map(|(sheet, dims)| match &solve_mounts {
+                Some(ms) => Some(pdm_nesting::mount::place_mount_holes(&sheet.layout, &solve_parts, *dims, ms)),
+                // A router sheet with no usable mounting-hole settings gets a refusal entry, so
+                // the nest detail says why no holes were placed.
+                None if router_layers => Some(pdm_nesting::mount::MountPlacement {
+                    holes: Vec::new(),
+                    achieved_clearance: None,
+                    enough_room: false,
+                    note: Some(
+                        "mounting holes were not placed: no complete mounting-hole settings are set for this organization (Settings › Nesting defaults)".into(),
+                    ),
+                }),
+                None => None,
+            })
+            .collect();
+        // Filler copies take what is left. They are optional: the time limit only ends the fill.
+        let deadline = std::time::Instant::now() + FILLER_TIME_LIMIT;
+        let clearance = solve_mounts.as_ref().map_or(0.0, |ms| ms.clearance());
+        let mut fill: Vec<pdm_nesting::filler::FillSheet<'_>> = all_sheets
+            .iter_mut()
+            .zip(&mounts)
+            .map(|((sheet, dims), m)| pdm_nesting::filler::FillSheet {
+                sheet,
+                stock: *dims,
+                mounts: m.as_ref().map(|m| (m, clearance)),
+            })
+            .collect();
+        let filled = pdm_nesting::filler::fill_sheets(
+            &mut fill,
+            &fillers,
+            &solve_lines0,
+            &solve_parts,
+            &base_cfg,
+            &|| solve_cancel.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline,
+        )?;
+        if filled > 0 {
+            info!(copies = filled, "filler copies placed");
+            for ((sheet, _), m) in all_sheets.iter().zip(mounts.iter_mut()) {
+                if let Some(m) = m {
+                    pdm_nesting::mount::remeasure_clearance(m, &sheet.layout, &solve_parts);
+                }
+            }
+        }
+        Ok((all_sheets, mounts))
     })
     .await
     .map_err(|e| PdmError::Internal(format!("nest spawn_blocking: {e}")))?;
     if cancel.is_set() {
         return Err(PdmError::Cancelled);
     }
-    let solve = solve.map_err(|e| PdmError::Internal(e.to_string()))?;
+    let (solve, sheet_mounts) = solve.map_err(|e| PdmError::Internal(e.to_string()))?;
     let _ = pdm_db::set_job_progress(pool, job.id, 75, "Writing sheets").await;
 
     // Per-line labels (part_index = line order = part_rows order).
     let labels: Vec<String> = part_rows.iter().map(|r| r.label.clone()).collect();
     let mut sheet_rows = Vec::new();
-    let mut sheet_mounts: Vec<Option<pdm_nesting::mount::MountPlacement>> = Vec::new();
     for (idx, (sheet, (sw, sh))) in solve.iter().enumerate() {
         let nsheet = pdm_db::create_laser_nest_sheet(pool, org, nest_id, idx as i32).await?;
         // Export with this sheet's own stock size (definitions may differ).
         let mut sheet_cfg = ncfg.clone();
         sheet_cfg.stock_width = *sw;
         sheet_cfg.stock_height = *sh;
-        // Mounting holes: placed clear of every part's outside cut, written on the MOUNT layer.
-        // A router sheet with no usable mounting-hole settings gets a refusal
-        // entry, so the nest detail says why no holes were placed.
-        let mounts = match &mount_settings {
-            Some(ms) => {
-                let mounts = pdm_nesting::mount::place_mount_holes(&sheet.layout, &parts, (*sw, *sh), ms);
-                if !mounts.enough_room {
-                    debug!(nest = %nest_id, sheet = idx, "mounting holes: {}", mounts.note.as_deref().unwrap_or("no room"));
-                }
-                Some(mounts)
-            }
-            None if router_layers => Some(pdm_nesting::mount::MountPlacement {
-                holes: Vec::new(),
-                achieved_clearance: None,
-                enough_room: false,
-                note: Some(
-                    "mounting holes were not placed: no complete mounting-hole settings are set for this organization (Settings › Nesting defaults)".into(),
-                ),
-            }),
-            None => None,
-        };
-        let dxf_text = match &mounts {
+        // The mounting holes go on the MOUNT layer.
+        let dxf_text = match &sheet_mounts[idx] {
             Some(m) => {
+                if !m.enough_room {
+                    debug!(nest = %nest_id, sheet = idx, "mounting holes: {}", m.note.as_deref().unwrap_or("no room"));
+                }
                 pdm_nesting::sheet::export_sheet_dxf_mounted(&sheet.layout, &parts, &labels, &sheet_cfg, Some(m))
             }
             None => pdm_nesting::sheet::export_sheet_dxf(&sheet.layout, &parts, &labels, &sheet_cfg),
         };
-        sheet_mounts.push(mounts.clone());
         let (dxf_sha, dxf_size) = put_bytes(store, pool, org, dxf_text.as_bytes()).await?;
         let svg_text =
             pdm_nesting::sheet::export_sheet_svg(&sheet.layout, &parts, &labels, &sheet_cfg);
@@ -2545,6 +2589,7 @@ fn nest_manifest(
                 "common_edge": p.common_edge,
                 "min_qty": p.min_qty,
                 "filler_qty": p.filler_qty,
+                "filler": p.filler,
             })
         }).collect::<Vec<_>>(),
         "sheet_defs": nest.sheet_defs,

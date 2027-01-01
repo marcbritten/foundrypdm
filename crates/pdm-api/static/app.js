@@ -3857,7 +3857,7 @@ function ncApplyDefaults(d){
 function ncDefaultLine(itemId){
   return { item_id: itemId, quantity:1, mirror_mode:"original",
     grain:"any", step_angle:90, priority:1, label:"", use_bounding_box:false,
-    common_edge:false, min_qty:0, filler_qty:0 };
+    common_edge:false, min_qty:0, filler_qty:0, filler:false };
 }
 
 // ── What each layer is on the nest ──────────────────────────────────────
@@ -4412,7 +4412,7 @@ function ncPartListHtml(){
     const pf = (NC.preflight[l.item_id] || "").replace(/^validation error:\s*/i, "");
     const rb = (NC.rebuilt || {})[l.item_id] || "";
     return "<div class='nc-partrow" + (i===NC.selPart?" sel":"") + "' data-i='"+i+"'>" +
-      "<b>" + esc(name) + "</b> ×" + l.quantity +
+      "<b>" + esc(name) + "</b> " + (l.filler ? "filler, up to " + l.quantity : "×" + l.quantity) +
       (l.mirror_mode && l.mirror_mode!=="original" ? " · " + ({both:"flips allowed",mirror:"mirror-only"}[l.mirror_mode]) : "") +
       " <button type='button' class='nc-rmline' data-i='"+i+"' title='Remove this line' aria-label='Remove " + esc(name) + "'>×</button>" +
       (pf ? "<span class='nc-err nc-lineerr'>" + esc(pf) +
@@ -4444,9 +4444,13 @@ function ncPartParamsHtml(){
     : "<div class='nc-group'>" +
       "<div class='nc-grouptitle'>Parameters: " + esc(ncPartName(l.item_id)) + "</div>" +
       "<div class='nc-row2'>" +
-        "<label>Quantity<input id='nc_qty' type='number' min='1' value='"+l.quantity+"'></label>" +
+        "<label>" + (l.filler ? "Most copies" : "Quantity") + "<input id='nc_qty' type='number' min='1' value='"+l.quantity+"'></label>" +
         "<label>Priority<input id='nc_prio' type='number' min='1' value='"+l.priority+"'><span class='dim'>Lower numbers are placed first</span></label>" +
       "</div>" +
+      "<div class='nc-row'><label class='nc-check'><input id='nc_filler' type='checkbox' aria-describedby='ncFillerNote'" + (l.filler?" checked":"") + "> Filler part</label>" +
+        "<span class='dim' id='ncFillerNote'>Copies only go in cut-outs and gaps the other parts leave. They never add a sheet.</span></div>" +
+      (l.filler ? "" : "<div class='nc-row'><label>Extra filler copies<input id='nc_fillqty' type='number' min='0' value='"+l.filler_qty+"'>" +
+        "<span class='dim'>On top of the quantity, only where there is space left</span></label></div>") +
       "<div class='nc-row2'>" +
         "<label>Step angle<select id='nc_step'>" + ncOpt(NC_STEP, l.step_angle) + "</select><span class='dim'>Rotation steps, combined with the grain</span></label>" +
         "<label>Label<input id='nc_label' value='"+esc(l.label)+"' placeholder='P"+(i+1)+"'><span class='dim'>Drawn when Add part labels is on</span></label>" +
@@ -4458,7 +4462,6 @@ function ncPartParamsHtml(){
       ncAdvisory("ncAdvPart",
         "<div class='nc-row2'>" +
           "<label>Minimum qty<input id='nc_minqty' type='number' min='0' value='"+l.min_qty+"' aria-describedby='ncAdvPart'></label>" +
-          "<label>Filler qty<input id='nc_fillqty' type='number' min='0' value='"+l.filler_qty+"' aria-describedby='ncAdvPart'></label>" +
         "</div>" +
         "<div class='nc-row'><label class='nc-check'><input id='nc_commedge' type='checkbox' aria-describedby='ncAdvPart'" + (l.common_edge?" checked":"") + "> Common edge</label></div>") +
       "</div>";
@@ -4561,7 +4564,14 @@ function ncBindParams(){
   if (!l) return;
   ncBind("nc_qty", t => l.quantity = Math.max(1, parseInt(t.value,10)||1));
   ncBind("nc_minqty", t => l.min_qty = parseInt(t.value,10)||0);
-  ncBind("nc_fillqty", t => l.filler_qty = parseInt(t.value,10)||0);
+  ncBind("nc_fillqty", t => l.filler_qty = Math.max(0, parseInt(t.value,10)||0));
+  ncBind("nc_filler", t => {
+    // A checkbox fires both input and change: render once.
+    if (l.filler === t.checked) return;
+    l.filler = t.checked;
+    ncRerenderParts();
+    const box = $("nc_filler"); if (box) box.focus();
+  });
   ncBind("nc_step", t => l.step_angle = parseFloat(t.value)||90);
   ncBind("nc_prio", t => l.priority = parseInt(t.value,10)||1);
   ncBind("nc_label", t => l.label = t.value);
@@ -4634,6 +4644,7 @@ function ncSwitchTab(tab){
 
 async function queueLaserNest(){
   if (!NC.lines.length) return toast("Add at least one part", "err");
+  if (NC.lines.every(l => l.filler)) return toast("Add at least one part that is not a filler part", "err");
   if (NC.sheets.some(sh => !isFinite(num(sh.width)) || num(sh.width) <= 0 ||
       !isFinite(num(sh.length)) || num(sh.length) <= 0))
     return toast("Sheet width and length must be positive numbers", "err");
@@ -4658,7 +4669,8 @@ async function queueLaserNest(){
       use_bounding_box: !!l.use_bounding_box,
       common_edge: !!l.common_edge,
       min_qty: l.min_qty | 0,
-      filler_qty: l.filler_qty | 0,
+      filler_qty: l.filler ? 0 : l.filler_qty | 0,
+      filler: !!l.filler,
     };
     // Only when the line pins at least one layer's role; all-auto sends
     // nothing and the nest keeps the name-based detection.
@@ -4767,7 +4779,7 @@ function openLaserNestDialog(itemIds){
   NC = ncDefaultState();
   NC.lines = itemIds.map(id => ({ item_id: id, quantity: 1, mirror_mode: "original",
     grain: "any", step_angle: 90, priority: 1, label: "", use_bounding_box: false,
-    common_edge: false, min_qty: 0, filler_qty: 0 }));
+    common_edge: false, min_qty: 0, filler_qty: 0, filler: false }));
   NC.active = true; NC.tab = "parts"; NC.selPart = 0;
   go("laser-nests");
 }
@@ -4801,7 +4813,7 @@ function editNestAsNew(n, parts){
       mirror_mode: p.mirror ? "mirror" : (p.allow_mirror ? "both" : "original"),
       grain: p.part_grain || "any", step_angle: p.step_angle || 90, priority: p.priority || 1,
       label: p.label || "", use_bounding_box: !!p.use_bounding_box, common_edge: !!p.common_edge,
-      min_qty: p.min_qty || 0, filler_qty: p.filler_qty || 0, pn: p.part_number,
+      min_qty: p.min_qty || 0, filler_qty: p.filler_qty || 0, filler: !!p.filler, pn: p.part_number,
       layers: {}, layerDepths: {} };
     (p.layer_roles || []).forEach(r => {
       l.layers[r.layer] = r.role;
@@ -4935,24 +4947,31 @@ async function toggleNestDetail(row, force){
     const defs = (n.sheet_defs && n.sheet_defs.length > 1)
       ? " · sizes: " + n.sheet_defs.map(d2 => fmtSize(d2.widthMm, d2.lengthMm, u) +
           (d2.quantity == null ? " (as needed)" : " ×" + d2.quantity)).join(", ") : "";
+    // Copies placed for each line (a filler line's quantity is only the most it may get).
+    const placed = {};
+    (det.placements||[]).forEach(pl => { placed[pl.part_index] = (placed[pl.part_index] || 0) + 1; });
+    const copies = p => n.status !== "completed" ? (p.filler ? 0 : p.quantity)
+      : p.filler || p.filler_qty ? placed[p.ordinal] || 0 : p.quantity;
     const partLines = (det.parts||[]).map(p => {
       const tags = [];
       const rebuiltBadge = (p.rebuilt_bodies && p.rebuilt_bodies.length)
         ? " <span class='badge' title='" + esc(p.rebuilt_bodies.join(" | ")) + "'>rebuilt by SolidCraft</span>" : "";
+      if (p.filler) tags.push("filler, up to " + p.quantity);
+      else if (p.filler_qty) tags.push("up to " + p.filler_qty + " extra as filler");
       if (p.mirror) tags.push("mirrored");
       if (p.allow_mirror) tags.push("flips allowed");
       if (p.part_grain && p.part_grain !== "any") tags.push(p.part_grain.replace("along_","") + " grain");
       if (p.step_angle && p.step_angle !== 90) tags.push(p.step_angle + "° steps");
       if (p.use_bounding_box) tags.push("bounding box");
       if (p.label) tags.push("“" + p.label + "”");
-      return "<div class='ln-partline'><b>" + esc(p.part_number) + "</b> ×" + p.quantity + rebuiltBadge +
+      return "<div class='ln-partline'><b>" + esc(p.part_number) + "</b> ×" + copies(p) + rebuiltBadge +
         (tags.length ? " <span class='dim'>(" + esc(tags.join(", ")) + ")</span>" : "") + "</div>";
     }).join("");
     const noSheets = { failed: "No sheets: the run failed.", cancelled: "No sheets: the run was cancelled.",
       completed: "No sheets were produced." }[n.status] || "No sheets yet (still " + esc(n.status) + ").";
     const finished = ["completed", "failed", "cancelled"].includes(n.status);
     box.innerHTML = nestRebuiltHtml(det.rebuilt_parts) +
-      "<div class='ln-meta dim'>" + (det.parts||[]).reduce((a,p)=>a+p.quantity,0) +
+      "<div class='ln-meta dim'>" + (det.parts||[]).reduce((a,p)=>a+copies(p),0) +
       " part(s) across " + det.parts.length + " line item(s) · " + sheets.length + " sheet(s)" +
       spacing + margin + esc(grain) + esc(corner) + defs + "</div>" +
       (partLines ? "<div class='ln-partlines dim'>" + partLines + "</div>" : "") +
