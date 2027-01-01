@@ -12880,7 +12880,7 @@ async function quickPreview(itemId){
   if (vs.length){
     const lab = document.createElement("label"); lab.className = "dim"; lab.textContent = "Version";
     lab.htmlFor = uid + "-ver";
-    sel = document.createElement("select"); sel.id = uid + "-ver"; sel.style.maxWidth = "380px";
+    sel = document.createElement("select"); sel.id = uid + "-ver"; sel.style.maxWidth = "min(380px, 100%)";
     fillVersionOptions();
     metaRow.appendChild(lab); metaRow.appendChild(sel);
   }
