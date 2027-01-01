@@ -36,13 +36,16 @@ pub enum NestingError {
     TooFewPoints,
 }
 
-/// An oriented edge: a straight segment or a counter-clockwise arc.
+/// An oriented edge: a straight segment or an arc.
 #[derive(Debug, Clone)]
 pub enum Edge {
     Line {
         a: Point,
         b: Point,
     },
+    /// An arc about `center`. `start` is the angle (degrees, counter-clockwise from +x) of the
+    /// first point, and `end` the angle of the last point. `end - start` is the SIGNED sweep:
+    /// above 0 is counter-clockwise, below 0 is clockwise. A full turn is +360 or -360.
     Arc {
         center: Point,
         radius: f64,
@@ -90,8 +93,8 @@ impl Edge {
             } => Edge::Arc {
                 center: *center,
                 radius: *radius,
-                start: norm_deg(*end),
-                end: norm_deg(*start - 360.0),
+                start: *end,
+                end: *start,
             },
         }
     }
@@ -108,12 +111,12 @@ impl Edge {
                 start,
                 end,
             } => {
-                let total = ccw_sweep(*start, *end);
-                if total <= 1e-9 {
+                let total = *end - *start;
+                if total.abs() <= 1e-9 {
                     out.push(arc_point(*center, *radius, *start));
                     return;
                 }
-                let n = arc_segments(*radius, total, chord_tol);
+                let n = arc_segments(*radius, total.abs(), chord_tol);
                 let step = total / n as f64;
                 let mut ang = *start;
                 for _ in 0..n {
@@ -788,13 +791,13 @@ pub fn mirror_edge(e: &Edge) -> Edge {
             start,
             end,
         } => {
-            // Reflection negates angles; keep the CCW sweep.
-            let sweep = ccw_sweep(*start, *end);
+            // A reflection negates the angles. The signed sweep changes sign, and the
+            // first and last points keep their order.
             Edge::Arc {
                 center: flip(*center),
                 radius: *radius,
-                start: -end,
-                end: -end + sweep,
+                start: -*start,
+                end: -*end,
             }
         }
     }
@@ -882,11 +885,12 @@ fn primitive_to_edges(p: &Primitive) -> (Vec<Edge>, bool) {
             end_deg,
             ..
         } => (
+            // The DXF arc runs counter-clockwise from its start to its end.
             vec![Edge::Arc {
                 center: *center,
                 radius: *radius,
                 start: *start_deg,
-                end: *end_deg,
+                end: *start_deg + ccw_sweep(*start_deg, *end_deg),
             }],
             false,
         ),
@@ -927,32 +931,34 @@ fn primitive_to_edges(p: &Primitive) -> (Vec<Edge>, bool) {
 
 /// Convert a bulge (tangent ratio) between two points into an arc.
 /// `bulge = tan(theta/4)` where theta is the included angle (positive CCW).
+///
+/// Returns the centre, the radius, the angle of `a` about the centre, and that angle plus the
+/// signed included angle `theta = 4 atan(bulge)` (degrees). A positive bulge runs counter-clockwise
+/// from `a` to `b`, a negative one clockwise. The offset of the centre along the left normal of `a`
+/// to `b` is `(chord / 2) cot(theta / 2)`. So the centre of a counter-clockwise arc is on the left,
+/// and that of a clockwise arc is on the right. For an arc of more than 180 degrees it is on the
+/// other side.
 fn bulge_to_arc(a: Point, b: Point, bulge: f64) -> (Point, f64, f64, f64) {
     let chord = (b.x - a.x).hypot(b.y - a.y);
-    // Included angle.
+    // Signed included angle, in radians. primitive_to_edges never passes a bulge near 0, so the
+    // guard only keeps cot finite.
     let theta = 4.0 * bulge.atan();
-    // Radius = chord / (2 sin(theta/2)).
-    let r = if theta.abs() < 1e-9 {
-        chord / 2.0 * 1e6 // near-straight; approximate with a large-radius arc
+    let theta = if theta.abs() < 1e-9 {
+        1e-9_f64.copysign(theta)
     } else {
-        chord / (2.0 * (theta / 2.0).sin()).abs()
+        theta
     };
-    // Midpoint of chord and the arc center offset.
-    let mx = (a.x + b.x) / 2.0;
-    let my = (a.y + b.y) / 2.0;
-    let dist = (chord / 2.0).powi(2);
-    let h = (r * r - dist).max(0.0).sqrt();
-    // Unit vector from a to b.
+    // r = (chord / 2) / |sin(theta / 2)|
+    let r = (chord / 2.0) / (theta / 2.0).sin().abs();
+    // Offset of the centre from the chord midpoint, along the left normal (-uy, ux).
+    let offset = (chord / 2.0) / (theta / 2.0).tan();
     let ux = (b.x - a.x) / chord;
     let uy = (b.y - a.y) / chord;
-    // Perpendicular (left normal for CCW theta>0).
-    let side = if theta > 0.0 { 1.0 } else { -1.0 };
-    let cx = mx + side * (-uy) * h;
-    let cy = my + side * ux * h;
-    let center = Point::new(cx, cy);
-    let sa = ((a.y - cy).atan2(a.x - cx)).to_degrees();
-    let sb = ((b.y - cy).atan2(b.x - cx)).to_degrees();
-    (center, r, sa, sb)
+    let mx = (a.x + b.x) / 2.0;
+    let my = (a.y + b.y) / 2.0;
+    let center = Point::new(mx - offset * uy, my + offset * ux);
+    let sa = (a.y - center.y).atan2(a.x - center.x).to_degrees();
+    (center, r, sa, sa + theta.to_degrees())
 }
 
 /// Chain open edges into closed/open contour edge lists. Returns

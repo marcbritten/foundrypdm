@@ -30,6 +30,13 @@ Foundry PDM server. Dates are UTC.
 - **A `CONTRIBUTING.md` states that issues and pull requests are welcome**, with how to report a problem and what a pull request must include (issue #276).
 
 ### Fixed
+- **The nest keeps the shape of each arc.** The sheet DXF had a wrong centre and radius for each arc
+  that is not a full circle, such as a round corner or the round end of a slot. Programs made from
+  such a sheet cut a wrong shape. Lines and full circles were right. An arc that runs clockwise in
+  an outline (an inner fillet, or a polyline arc with a negative bulge) and a polyline arc of more
+  than 180 degrees were also read wrong. The nest then placed the part, and checked its spacing,
+  with a wrong outline, so parts could be too close. The fault is in each version since the first
+  nest. Run each nest again that has a part with such arcs, and build its programs again.
 - **Portal dialogs fit a phone screen.** A dialog window was at least 400 px wide, so on a screen
   under about 425 px both of its sides were cut, and a long title could push the close button out of
   view. Now the window keeps 12 px on each side of a narrow screen. A wide table scrolls in the
