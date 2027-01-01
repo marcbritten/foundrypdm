@@ -782,7 +782,7 @@ fn js(v: impl Into<Value>) -> String {
     v.to_string()
 }
 
-fn path_js(p: &Path) -> String {
+pub(crate) fn path_js(p: &Path) -> String {
     js(p.to_string_lossy().replace('\\', "/"))
 }
 
@@ -889,10 +889,11 @@ impl Chain {
         [self.max[0] - self.min[0], self.max[1] - self.min[1]]
     }
 
-    /// The diameter when the contour is one full circle.
+    /// The diameter when the contour is one full circle, including one drawn
+    /// as two arcs.
     pub fn circle(&self) -> Option<f64> {
         let [w, h] = self.size();
-        let round = self.closed && self.primitives == 1 && (w - h).abs() <= TOL && w > 0.0;
+        let round = self.closed && self.primitives <= 2 && (w - h).abs() <= TOL && w > 0.0;
         (round && (self.length - std::f64::consts::PI * w).abs() <= 0.001 * self.length.max(1.0)).then_some(w)
     }
 }
@@ -1879,6 +1880,42 @@ fn part_screw(part: &Chain, features: &Features, screw: &ScrewSettings, outside_
             holds_part += 1;
             continue;
         }
+        // A cut-out inside another inside cut of the same part takes no
+        // screw: it is the loose piece of a ring cut, or a hole in a
+        // cut-out, and a screw there holds nothing. A cut-out whose head
+        // would overlap another inside cut inside it takes none either.
+        // (A nested part's hole lies in the host's cut-out geometrically,
+        // but its owner is the nested part, not this one.)
+        if throughs
+            .iter()
+            .filter(|o| o.id != c.id)
+            .filter(|o| {
+                contour_owner(o, &features.contour_rings, &outlines)
+                    .is_some_and(|owner| owner.id == part.id)
+            })
+            .any(|o| features.contour_rings.get(&o.id).is_some_and(|or| or.contains_ring(cr)))
+        {
+            continue;
+        }
+        if throughs
+            .iter()
+            .filter(|o| o.id != c.id)
+            .filter(|o| {
+                contour_owner(o, &features.contour_rings, &outlines)
+                    .is_some_and(|owner| owner.id == part.id)
+            })
+            .any(|o| {
+                features.contour_rings.get(&o.id).is_some_and(|or| {
+                    // A contour inside this cut-out whose wall the head at
+                    // the candidate's centre would overlap.
+                    cr.contains_ring(or)
+                        && or.distance(((c.min[0] + c.max[0]) / 2.0, (c.min[1] + c.max[1]) / 2.0))
+                            < screw.head_diameter / 2.0
+                })
+            })
+        {
+            continue;
+        }
         // A round hole within the screw system's sizes takes the screw with the head bearing on
         // the material around it; wider than the head plus clearance it is a cut-out, not a
         // screw hole. A non-round cut-out takes the screw only when the whole head fits in it at
@@ -1888,9 +1925,12 @@ fn part_screw(part: &Chain, features: &Features, screw: &ScrewSettings, outside_
             Some(d) => d + TOL >= screw.screw_diameter && d <= screw.head_diameter + TOL,
             None => {
                 let centre = ((c.min[0] + c.max[0]) / 2.0, (c.min[1] + c.max[1]) / 2.0);
+                // A cut-out exactly the head's size keeps the head at its
+                // centre: the TOL slack covers both that and the FLAT_SAG the
+                // flattened ring understates the wall by.
                 shorter_side(c) + TOL >= screw.head_diameter
                     && cr.contains_point(centre)
-                    && cr.distance(centre) >= screw.head_diameter / 2.0
+                    && cr.distance(centre) >= screw.head_diameter / 2.0 - TOL
             }
         };
         if takes_screw {
@@ -1899,14 +1939,21 @@ fn part_screw(part: &Chain, features: &Features, screw: &ScrewSettings, outside_
     }
     // The clearance to the part's real outline, read from the DXF: a position keeps the shop's
     // clearance plus the flattening tolerance the ring is read with.
-    let positions: Vec<&Chain> = sized
-        .iter()
-        .copied()
-        .filter(|c| {
-            let centre = ((c.min[0] + c.max[0]) / 2.0, (c.min[1] + c.max[1]) / 2.0);
-            part_ring.distance(centre) >= keep + FLAT_SAG
-        })
-        .collect();
+    let mut positions: Vec<&Chain> = Vec::new();
+    for c in sized.iter().copied() {
+        let centre = ((c.min[0] + c.max[0]) / 2.0, (c.min[1] + c.max[1]) / 2.0);
+        if part_ring.distance(centre) >= keep + FLAT_SAG {
+            // Two contours at one centre (a ring cut's outer and inner) are
+            // one screw position, not two.
+            if positions
+                .iter()
+                .any(|p| point_dist(centre, ((p.min[0] + p.max[0]) / 2.0, (p.min[1] + p.max[1]) / 2.0)) <= TOL)
+            {
+                continue;
+            }
+            positions.push(c);
+        }
+    }
     let large = screw.large_when.is_some_and(|(l, w)| longest_side(part) > l + TOL && shorter_side(part) > w + TOL);
     // `hold` and `tabs` are set by [`part_hold`], which knows the part's hold.
     if positions.len() as u32 >= screw.min_positions || large && !positions.is_empty() {
@@ -4977,6 +5024,107 @@ mod tests {
             "{:?}",
             ps.positions
         );
+    }
+
+    #[test]
+    fn a_ring_cut_is_not_screwed_down_through_its_loose_middle() {
+        // A ring cut: an outer circle at the head's size and an inner hole at
+        // the screw's size, at one centre. Neither is a screw position: the
+        // inner lies inside the outer, and the outer's head would overlap the
+        // inner's wall.
+        let answer = json!({
+            "tools": [],
+            "chains": [
+                chain("sketch_chain:stock", "STOCK", [-1219.2, -609.6], [1219.2, 609.6], 4, 7315.2),
+                chain("sketch_chain:outline", "OUTLINE", [-300.0, -200.0], [300.0, 200.0], 4, 2000.0),
+                circle("sketch_chain:ring_outer", "THROUGH", -150.0, 0.0, 20.0),
+                circle("sketch_chain:ring_inner", "THROUGH", -150.0, 0.0, 8.0),
+            ],
+        });
+        let mut f = Features::from_answer(&answer, &SHEET).unwrap();
+        f.match_dxf_contours(&dxf_doc(&[
+            dxf_lwpolyline("OUTLINE", &[(-300.0, -200.0), (300.0, -200.0), (300.0, 200.0), (-300.0, 200.0)]),
+            dxf_circle("THROUGH", -150.0, 0.0, 10.0),
+            dxf_circle("THROUGH", -150.0, 0.0, 4.0),
+        ]));
+        let outline = f.chains.iter().find(|c| c.id == "sketch_chain:outline").unwrap();
+        let ps = part_screw(outline, &f, &screw_settings(), Some(9.525));
+        assert!(!ps.screwed, "{:?}", ps.why);
+        assert!(ps.positions.is_empty());
+    }
+
+    #[test]
+    fn concentric_holes_count_as_one_centre() {
+        let answer = json!({
+            "tools": [],
+            "chains": [
+                chain("sketch_chain:stock", "STOCK", [-1219.2, -609.6], [1219.2, 609.6], 4, 7315.2),
+                chain("sketch_chain:outline", "OUTLINE", [-300.0, -200.0], [300.0, 200.0], 4, 2000.0),
+                circle("sketch_chain:h1", "THROUGH", -150.0, 0.0, 8.0),
+                circle("sketch_chain:h2", "THROUGH", -150.0, 0.0, 8.0),
+            ],
+        });
+        let mut f = Features::from_answer(&answer, &SHEET).unwrap();
+        f.match_dxf_contours(&dxf_doc(&[
+            dxf_lwpolyline("OUTLINE", &[(-300.0, -200.0), (300.0, -200.0), (300.0, 200.0), (-300.0, 200.0)]),
+            dxf_circle("THROUGH", -150.0, 0.0, 4.0),
+            dxf_circle("THROUGH", -150.0, 0.0, 4.0),
+        ]));
+        let outline = f.chains.iter().find(|c| c.id == "sketch_chain:outline").unwrap();
+        let ps = part_screw(outline, &f, &screw_settings(), Some(9.525));
+        assert!(!ps.screwed, "{:?}", ps.why);
+        assert!(ps.positions.is_empty());
+    }
+
+    #[test]
+    fn a_hole_drawn_as_two_arcs_still_takes_a_screw() {
+        // One hole is a full circle split into two arcs; the other is a plain
+        // circle. Both are screw positions, so the part is screwed.
+        let answer = json!({
+            "tools": [],
+            "chains": [
+                chain("sketch_chain:stock", "STOCK", [-1219.2, -609.6], [1219.2, 609.6], 4, 7315.2),
+                chain("sketch_chain:outline", "OUTLINE", [-300.0, -200.0], [300.0, 200.0], 4, 2000.0),
+                chain("sketch_chain:h1", "THROUGH", [-154.0, -4.0], [-146.0, 4.0], 2, std::f64::consts::PI * 8.0),
+                circle("sketch_chain:h2", "THROUGH", 150.0, 0.0, 8.0),
+            ],
+        });
+        let mut f = Features::from_answer(&answer, &SHEET).unwrap();
+        f.match_dxf_contours(&dxf_doc(&[
+            dxf_lwpolyline("OUTLINE", &[(-300.0, -200.0), (300.0, -200.0), (300.0, 200.0), (-300.0, 200.0)]),
+            dxf_arc("THROUGH", -150.0, 0.0, 4.0, 0.0, 180.0),
+            dxf_arc("THROUGH", -150.0, 0.0, 4.0, 180.0, 360.0),
+            dxf_circle("THROUGH", 150.0, 0.0, 4.0),
+        ]));
+        let outline = f.chains.iter().find(|c| c.id == "sketch_chain:outline").unwrap();
+        let ps = part_screw(outline, &f, &screw_settings(), Some(9.525));
+        assert!(ps.screwed, "{:?}", ps.why);
+        assert_eq!(ps.positions.len(), 2);
+    }
+
+    #[test]
+    fn a_cut_out_exactly_the_head_size_still_takes_a_screw() {
+        // A square cut-out exactly the screw head across, plus a plain screw
+        // hole: the square is a screw position at its box centre.
+        let answer = json!({
+            "tools": [],
+            "chains": [
+                chain("sketch_chain:stock", "STOCK", [-1219.2, -609.6], [1219.2, 609.6], 4, 7315.2),
+                chain("sketch_chain:outline", "OUTLINE", [-300.0, -200.0], [300.0, 200.0], 4, 2000.0),
+                chain("sketch_chain:slot", "THROUGH", [-160.0, -10.0], [-140.0, 10.0], 4, 80.0),
+                circle("sketch_chain:h2", "THROUGH", 150.0, 0.0, 8.0),
+            ],
+        });
+        let mut f = Features::from_answer(&answer, &SHEET).unwrap();
+        f.match_dxf_contours(&dxf_doc(&[
+            dxf_lwpolyline("OUTLINE", &[(-300.0, -200.0), (300.0, -200.0), (300.0, 200.0), (-300.0, 200.0)]),
+            dxf_lwpolyline("THROUGH", &[(-160.0, -10.0), (-140.0, -10.0), (-140.0, 10.0), (-160.0, 10.0)]),
+            dxf_circle("THROUGH", 150.0, 0.0, 4.0),
+        ]));
+        let outline = f.chains.iter().find(|c| c.id == "sketch_chain:outline").unwrap();
+        let ps = part_screw(outline, &f, &screw_settings(), Some(9.525));
+        assert!(ps.screwed, "{:?}", ps.why);
+        assert_eq!(ps.positions.len(), 2);
     }
 
     #[test]

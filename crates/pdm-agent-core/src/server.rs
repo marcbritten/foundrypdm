@@ -807,6 +807,16 @@ pub trait Server: Send + Sync {
     fn claim_job(&self, _pool: &str, _kinds: &[String], _lease_seconds: u32) -> Result<Option<AgentJob>> {
         Err(ServerError::NoRoute("agent jobs".into()))
     }
+    /// Report this runner's pool and sheet-template tools (name and diameter),
+    /// refreshing its last-seen time.
+    fn report_runner(
+        &self,
+        _pool: &str,
+        _runner_id: &str,
+        _tools: Option<&serde_json::Value>,
+    ) -> Result<()> {
+        Err(ServerError::NoRoute("runner reports".into()))
+    }
     /// Report progress on a job this account runs. Returns whether an end was asked
     /// (`cancel_requested`).
     fn job_progress(&self, _id: &str, _progress: Option<u8>, _note: Option<&str>, _lease_seconds: u32) -> Result<bool> {

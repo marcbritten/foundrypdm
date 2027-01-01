@@ -51,12 +51,14 @@ pub enum Operation {
     CamSheetFeatures,
     /// CAM: build a sheet job (holes, pockets, cut-outs) from a checked plan, from a template.
     CamBuildSheetJob,
+    /// CAM: list the sheet template's tools (name and diameter), without a sheet.
+    CamTemplateTools,
     /// CAM: import a job's pinned model again when the job holds another version of it, and save the job.
     CamRefreshModel,
 }
 
 impl Operation {
-    pub const ALL: [Operation; 16] = [
+    pub const ALL: [Operation; 17] = [
         Operation::OpenDocuments,
         Operation::Open,
         Operation::OpenReadOnly,
@@ -73,6 +75,7 @@ impl Operation {
         Operation::CamSheetFeatures,
         Operation::CamBuildSheetJob,
         Operation::CamRefreshModel,
+        Operation::CamTemplateTools,
     ];
 
     /// The configuration and tool-name form, `open_read_only`.
@@ -94,6 +97,7 @@ impl Operation {
             Operation::CamSheetFeatures => "cam_sheet_features",
             Operation::CamBuildSheetJob => "cam_build_sheet_job",
             Operation::CamRefreshModel => "cam_refresh_model",
+            Operation::CamTemplateTools => "cam_template_tools",
         }
     }
 }

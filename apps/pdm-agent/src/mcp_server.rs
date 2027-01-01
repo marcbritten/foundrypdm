@@ -486,6 +486,9 @@ impl PdmTools<'_, '_> {
                 let sheet = args.get("sheet").cloned().unwrap_or(Value::Null);
                 self.connector_call(Operation::CamSheetFeatures, &json!({"dxf": dxf.display().to_string(), "sheet": sheet}))
             })(),
+            "pdm_cam_template_tools" => self
+                .connector_call(Operation::CamTemplateTools, &Value::Null)
+                .map_err(|e| e.to_string()),
             _ => return None,
         })
     }
@@ -972,6 +975,12 @@ pub fn tool_list() -> Vec<Tool> {
                 }),
                 &["dxf"],
             ),
+            true,
+        ),
+        tool(
+            "pdm_cam_template_tools",
+            "List the sheet template's tools (name and diameter), without a sheet. Changes nothing.",
+            schema(json!({}), &[]),
             true,
         ),
         tool(

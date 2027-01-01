@@ -300,7 +300,8 @@ test("router builds queue the selected sheet and show ordered download links", a
   const area = {dataset: {router: "1"}, querySelector: selector => selector === "button" ? button : result};
   const box = {isConnected: true, querySelectorAll: () => [area]};
   await ctx.queueRouterPrograms({id: "nest"}, {sheet_index: 1}, box);
-  assert.deepEqual(calls[0], {method: "POST", url: "/jobs", body: {
+  const queueCall = calls.find(c => c.method === "POST" && c.url === "/jobs");
+  assert.deepEqual(queueCall, {method: "POST", url: "/jobs", body: {
     kind: "cam.sheet", pool: "cam", max_attempts: 1, payload: {
       router: {nest: "nest", sheet_index: 1, mount_tool: "M", inside_tool: "I", outside_tool: "O"},
     },
@@ -311,6 +312,60 @@ test("router builds queue the selected sheet and show ordered download links", a
   nc.onclick();
   setup.onclick();
   assert.deepEqual(downloads, [["/nc-programs/a/file", "mount.nc"], ["/versions/setup/blob", "setup.md"]]);
+});
+
+// Opens the Build router programs dialog on these runners and submits `values` over its defaults.
+async function buildPrograms(runners, values, {nest = {}, sheet = {}} = {}){
+  const out = {jobs: [], toasts: [], fields: {}};
+  const ctx = loadNest({
+    isRole: () => true, clearTimeout(){},
+    toast: (text, kind) => out.toasts.push([kind, text]),
+    localStorage: {getItem: () => null, setItem(){}},
+    openModal: async (title, fields, opt) => {
+      for (const f of fields) out.fields[f.id] = f;
+      const defaults = Object.fromEntries(fields.map(f => [f.id, f.value ?? f.options?.[0]?.value ?? ""]));
+      try { return await opt.onSubmit({...defaults, ...values}); } catch(e) { out.error = e.message; return null; }
+    },
+    api: async (method, url, body) => {
+      if (url === "/runners") return {runners};
+      if (method === "POST") { out.jobs.push(body); return {job: {id: "j"}}; }
+      return {jobs: []};
+    },
+  });
+  await ctx.queueRouterPrograms({id: "nest", ...nest}, {sheet_index: 1, mounts: {outside_tool_diameter_mm: 10}, ...sheet},
+    {isConnected: false, querySelectorAll: () => []});
+  return out;
+}
+const SHOP_TOOLS = [{name: "Drill 5", diameter: 5}, {name: "Comp 10", diameter: 10}, {name: "Comp 12", diameter: 12}];
+const SHOP_PICKS = {mount_tool: "Drill 5", inside_tool: "Comp 10", outside_tool: "Comp 10"};
+
+test("router programs: the outside tool is checked against the one the nest placed its holes for", async () => {
+  const runners = [{pool: "cam", online: true, tools: SHOP_TOOLS}];
+  // Wider than the mounting-hole end mill, as usual, and no wider than the nest's: queued.
+  const fits = await buildPrograms(runners, SHOP_PICKS);
+  assert.equal(fits.error, undefined);
+  assert.equal(fits.jobs[0].payload.router.outside_tool, "Comp 10");
+  const wide = await buildPrograms(runners, {...SHOP_PICKS, outside_tool: "Comp 12"});
+  assert.match(wide.error, /12 mm wide.*up to 10 mm/);
+  assert.equal(wide.jobs.length, 0);
+  // Nothing is picked for the user: the first tool of the list is no default for all three.
+  const none = await buildPrograms(runners, {});
+  assert.match(none.error, /all three template tool names/);
+});
+
+test("router programs: a pool with no runner online is queued with a warning", async () => {
+  const out = await buildPrograms([{pool: "cam", online: false, tools: SHOP_TOOLS}], SHOP_PICKS);
+  assert.equal(out.jobs.length, 1);
+  assert.match(out.fields.pool.options[0].label, /no runner online/);
+  assert.match(out.toasts[0][1], /no CAM runner has reported from cam/);
+});
+
+test("router programs: a material CamCraft doesn't know is asked for", async () => {
+  const runners = [{pool: "cam", online: true, tools: SHOP_TOOLS}];
+  const asked = await buildPrograms(runners, SHOP_PICKS, {nest: {material: "Birch ply"}});
+  assert.match(asked.error, /Pick the CamCraft material/);
+  const known = await buildPrograms(runners, SHOP_PICKS, {nest: {material: "Plywood"}});
+  assert.equal(known.jobs[0].payload.router.material, "plywood");
 });
 
 test("a router build with a skipped stage still shows its programs in run order", async () => {

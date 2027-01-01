@@ -5,9 +5,44 @@ Foundry PDM server. Dates are UTC.
 ## Unreleased
 
 ### Added
+- **Router parts from Onshape, end to end.** Existing Onshape items can be made (or unmade) router
+  parts from the Sheet metal tab, which queues the head version's conversion or flat pattern and
+  shows generating, failed (with the reason), or ready. Folder sync can treat synced parts (not
+  assemblies) as router parts. A Part Studio with several parts imports each part as its own item
+  through the per-part STEP route instead of one bundle item. Router flat-pattern generation now
+  accepts parts modelled on edge or upside down: it takes the face the pockets open from, and
+  records the recognized thickness (and an Onshape material, when named) on the sheet-metal spec
+  only when empty. Router nests without any thickness are refused at creation.
+- **Build router programs from lists.** CAM runners report their pool and sheet-template tools;
+  the dialog offers pools and tools from those reports, remembers the last choices, warns when no
+  runner is online for the pool, refuses an outside tool wider than the one the nest placed its
+  mounting holes for, asks for the CamCraft material when the nest's material has no match, and
+  offers an inside-cut hold (shop default, vacuum, tabs, onion skin). Inside cut-outs no longer go
+  by vacuum when nothing is said: without a `sheet.hold` default in the agent's settings, pick one
+  in the dialog. Update the agents of the CAM PCs together with the server: an older agent refuses
+  a job that names a material or a hold. Mounting-hole values can be set, cleared and unit-
+  converted in the Nesting defaults form; a router nest with no mounting holes now says why.
+- **Router runbook.** `docs/router-onshape-runbook.md` writes down the end-to-end
+  Onshape → nest → CamCraft run: prerequisites, setup (CLI enablement, Onshape
+  keys, mounting-hole values, thickness hand-entry, runner reporting), the
+  eight run steps with their checks, and what to record. The fake-Onshape /
+  real-SolidCraft / real-sparrow e2e run is recorded as verified.
 - **A `CONTRIBUTING.md` states that issues and pull requests are welcome**, with how to report a problem and what a pull request must include (issue #276).
 
 ### Fixed
+- **Clearing mounting-hole values now works.** `PUT /settings/nest-defaults`
+  with `mountHoles: null` was read as an omission (JSON `null` deserializes to
+  `None` for the double-`Option`), so the Nesting defaults form's clear and
+  any API clear silently kept the saved table. The handler now keys the clear
+  off the raw request body; a regression e2e test covers set, clear, omission
+  and incomplete tables.
+- **SPLINE and ELLIPSE flat patterns nest.** The nest's DXF reader samples splines (by their
+  control points, closed and rational ones too) and ellipses (whole and partial) into polylines on their
+  layers, within 0.01 mm of the true curve. A spline with fit points only is still refused: the file does
+  not say which curve goes through them.
+- **The hold-down screw check no longer counts a ring cut as screwed down.** Inside cuts inside
+  another inside cut of the same part, and positions at one centre, no longer count as screw
+  positions; holes drawn as two arcs are still recognized.
 - **The server warns about a flat pattern that SolidCraft made from a design that it rebuilt with
   another shape.** From SolidCraft 0.77.0, `solidcraft-cli` can rebuild a saved design with another
   shape than the bodies saved in it. It then writes the flat pattern of the rebuilt shape and exits 0.

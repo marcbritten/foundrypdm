@@ -174,7 +174,7 @@ const CARD_FNS = ["viewSettings", "setSectionState", "wireDirty", "unsavedEdits"
   "markPicked", "wireThemePicker", "gpuPickerHTML", "wireGpuPicker", "mailWarning", "mailWarnHTML", "myPasswordAllowed",
   "mailSettingsRead", "mailCardHTML", "wireMail", "mailNeedsConnection", "mailOAuthStatus", "mailOAuthStatusHTML",
   "mailOAuthHTML", "syncMailMode", "mailFormBody", "mailOrigin", "mailRefusedText", "takeMailFragment",
-  "mailConnectErrorText", "mailTakeSecret",
+  "mailConnectErrorText", "mailTakeSecret", "mountHoleDisplay",
   // The units helpers the card's save handlers call.
   "unitsState", "displayUnit", "unitsPrecision", "unitsApply", "unitsRemember"];
 
@@ -195,7 +195,7 @@ async function settingsWith(unitsAnswer){
     location:{ origin:"http://pdm.test" }, localStorage:{ getItem: () => null, setItem(){} },
     esc: s => String(s ?? ""), isRole: () => true, myName: () => "Admin", currentTheme: () => "dark",
     THEMES: constValue("THEMES"), GPU_POLICIES: constValue("GPU_POLICIES"),
-    NEST_LEN_FIELDS: constValue("NEST_LEN_FIELDS"),
+    NEST_LEN_FIELDS: constValue("NEST_LEN_FIELDS"), MOUNT_HOLE_FIELDS: constValue("MOUNT_HOLE_FIELDS"),
     toast(){}, render(){},
     addPrefix(){}, changePassword(){}, editPrefix(){}, deletePrefix(){}, applyTheme(){},
     releaseApprovalCard(){}, releaseDrawingPdfCard(){}, revisionSchemeCard(){}, retentionCard(){}, mountBrandingCard(){},

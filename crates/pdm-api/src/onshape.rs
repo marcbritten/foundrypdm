@@ -15,6 +15,8 @@ pub struct OnshapeSettings {
     pub secret: String,
     pub default_project_id: Option<Uuid>,
     pub folder_sync_enabled: bool,
+    /// Folder sync imports parts (not assemblies) as router parts.
+    pub folder_sync_router: bool,
 }
 
 impl OnshapeSettings {
@@ -47,6 +49,10 @@ impl OnshapeSettings {
                 .get("folder_sync_enabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            folder_sync_router: v
+                .get("folder_sync_router")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }
     }
 
@@ -62,6 +68,7 @@ impl OnshapeSettings {
             "configured": self.configured(),
             "default_project_id": self.default_project_id,
             "folder_sync_enabled": self.folder_sync_enabled,
+            "folder_sync_router": self.folder_sync_router,
         })
     }
 }
@@ -461,6 +468,47 @@ async fn export_bytes(
     })
 }
 
+/// The material a `/api/parts` entry names for `part_id`, when the entry
+/// names one. Only the entry for the requested part is read.
+fn extract_part_material(v: &Value, part_id: Option<&str>) -> Option<String> {
+    let parts = v.as_array()?;
+    let entry = parts
+        .iter()
+        .find(|p| {
+            part_id.is_some_and(|id| {
+                p.get("partId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|pid| pid == id)
+            })
+        })
+        .or_else(|| {
+            // No part id was requested: a single-entry answer is unambiguous.
+            if part_id.is_none() && parts.len() == 1 {
+                parts.first()
+            } else {
+                None
+            }
+        })?;
+    let material = match entry.get("material") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Object(o)) => o
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| o.get("material").and_then(Value::as_str).map(str::to_string)),
+        _ => None,
+    }
+    .or_else(|| {
+        entry
+            .get("materialName")
+            .or_else(|| entry.get("material_name"))
+            .or_else(|| entry.get("materialDescription"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    material.filter(|m| !m.trim().is_empty())
+}
+
 /// Picker payload: the document's tabs plus each Part Studio's bodies and each
 /// Assembly's top-level BOM entries, so the panel can offer a full picker.
 pub async fn picker(
@@ -853,7 +901,9 @@ pub(crate) async fn sync_folder(
                     source_workspace_id: None,
                     source_workspace_type: None,
                     source_configuration: None,
-                    router: false,
+                    // Parts (not assemblies) go in as router parts when the
+                    // org turned that on for folder sync.
+                    router: part.is_some() && current.folder_sync_router,
                 };
                 let kind = if part.is_some() { "part" } else { "assembly" };
                 folder_sync_progress(
@@ -1155,6 +1205,37 @@ async fn import_to_pdm(
         let _ = pdm_db::upsert_property(&state.pool, org, item_id, k, "string", &v).await;
     }
 
+    // A router part's material, when Onshape names one for this part, fills
+    // the sheet-metal spec only when it is empty. A failed lookup or a part
+    // with no material in Onshape leaves the spec as it was.
+    if router && req.part_id.as_deref().is_some_and(|p| !p.is_empty()) {
+        let part_detail = onshape_json(
+            client,
+            settings,
+            reqwest::Method::GET,
+            &format!(
+                "{}/api/parts/d/{}/{}/{}/e/{}",
+                settings.base_url, lookup_doc, lookup_ws_seg, lookup_ws, lookup_element
+            ),
+            None,
+        )
+        .await
+        .ok();
+        if let Some(material) = part_detail
+            .as_ref()
+            .and_then(|v| extract_part_material(v, req.part_id.as_deref()))
+        {
+            let _ = pdm_db::fill_sheet_metal_spec_missing(
+                &state.pool,
+                org,
+                item_id,
+                Some(&material),
+                None,
+            )
+            .await;
+        }
+    }
+
     let _ = pdm_db::delete_lock(&state.pool, lease.id).await;
 
     Ok(json!({
@@ -1172,8 +1253,8 @@ async fn import_to_pdm(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{
-        OnshapeClient, OnshapeSettings, SendReq, export_bytes, is_direct_folder_document,
-        translation_url,
+        OnshapeClient, OnshapeSettings, SendReq, export_bytes, extract_part_material,
+        is_direct_folder_document, translation_url,
     };
     use serde_json::{Value, json};
 
@@ -1240,6 +1321,26 @@ mod tests {
             &json!({"jsonType":"document-summary"}),
             "folder"
         ));
+    }
+
+    #[test]
+    fn part_material_reads_only_the_requested_part() {
+        let parts = json!([
+            {"partId": "p1", "name": "Panel", "material": {"name": "Birch plywood"}},
+            {"partId": "p2", "name": "Bracket", "material": "Steel"},
+            {"partId": "p3", "name": "Spacer"}
+        ]);
+        assert_eq!(
+            extract_part_material(&parts, Some("p1")).as_deref(),
+            Some("Birch plywood")
+        );
+        assert_eq!(
+            extract_part_material(&parts, Some("p2")).as_deref(),
+            Some("Steel")
+        );
+        assert_eq!(extract_part_material(&parts, Some("p3")), None);
+        assert_eq!(extract_part_material(&parts, Some("nope")), None);
+        assert_eq!(extract_part_material(&parts, None), None);
     }
 
     #[test]
@@ -1355,6 +1456,7 @@ mod tests {
             secret: "secret".into(),
             default_project_id: None,
             folder_sync_enabled: false,
+            folder_sync_router: false,
         };
         let req = SendReq {
             document_id: "panel-doc".into(),

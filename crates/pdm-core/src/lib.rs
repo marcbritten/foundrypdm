@@ -1208,11 +1208,11 @@ pub struct NestDefaults {
     /// table with camelCase keys (`holeDiameter`, `screwHeadDiameter`, `outsideToolDiameter`,
     /// `safetyMargin`, `edgeMargin`, `targetSpacing`, `minHoles`, `maxHoles`, mm / counts).
     /// When set and the nest keeps router layers, each sheet's DXF gets a `MOUNT` layer of holes
-    /// placed clear of every part's outside cut. Absent: no mounting holes are placed. The
-    /// portal's Nesting defaults form has no field for it, so a save that omits it keeps the
-    /// saved value.
+    /// placed clear of every part's outside cut. Absent: no mounting holes are placed.
+    /// Double-`Option` so a save can say "clear the saved values" (`Some(None)`) apart from
+    /// "leave them alone" (`None`).
     #[serde(default)]
-    pub mount_holes: Option<serde_json::Value>,
+    pub mount_holes: Option<Option<serde_json::Value>>,
 }
 
 /// Parses a boolean environment flag the way PDM reads switches: `1`, `true`,
