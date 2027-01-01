@@ -893,6 +893,63 @@ fn a_three_dimensional_polyline_has_no_bulges() {
 }
 
 #[test]
+fn a_three_dimensional_polyline_is_not_mirrored_by_its_extrusion() {
+    // Its points are in drawing coordinates. So 0,0,-1 mirrors nothing, and a tilted one is fine.
+    let plain = polyline_e("cut", &poly_verts(), 9, false);
+    let want = dxf::parse(&file("", &plain)).unwrap().primitives;
+    for ext in [EXT, "210\n0.6\n220\n0\n230\n0.8\n"] {
+        let text = plain.replacen("70\n9\n", &format!("70\n9\n{ext}"), 1);
+        assert!(text.contains(ext));
+        let got = dxf::parse(&file("", &text)).unwrap().primitives;
+        assert_eq!(got, want);
+    }
+}
+
+#[test]
+fn an_entity_on_layer_0_of_a_block_takes_the_layer_of_the_insert() {
+    let on = |layer: &str, ins: &str| ins.replacen("8\n0\n", &format!("8\n{layer}\n"), 1);
+    let pocket = rect_e("0", 0.0, 0.0, 60.0, 40.0);
+    let hole = circle_e("THROUGH", (90.0, 20.0), 4.0, false);
+    let place = |name: &str| insert(name, (100.0, 50.0), 0.0, 1.0, 1.0, "");
+    let layers = |blocks: &str, ents: &str| -> Vec<String> {
+        let d = dxf::parse(&file(blocks, ents)).unwrap();
+        d.primitives.iter().map(Primitive::layer).collect()
+    };
+    let depth = "DEPTH_6.35";
+    // The pocket takes the layer of the INSERT. The hole has its own layer and keeps it.
+    let b = block_def("B", (0.0, 0.0), &(pocket.clone() + &hole));
+    let want = [depth, depth, depth, depth, "THROUGH"];
+    assert_eq!(layers(&b, &on(depth, &place("B"))), want);
+    // Through a block in a block: an inner INSERT on layer 0 hands on the outer layer.
+    let outer = block_def("A", (0.0, 0.0), &place("B"));
+    assert_eq!(layers(&(b.clone() + &outer), &on(depth, &place("A"))), want);
+    // An inner INSERT on a layer of its own gives that one.
+    let outer = block_def("A", (0.0, 0.0), &on("DEPTH_3", &place("B")));
+    let inner = ["DEPTH_3", "DEPTH_3", "DEPTH_3", "DEPTH_3", "THROUGH"];
+    assert_eq!(
+        layers(&(b.clone() + &outer), &on(depth, &place("A"))),
+        inner
+    );
+    // With the INSERT on layer 0, and outside of a block, layer 0 stays.
+    assert_eq!(layers(&b, &place("B"))[0], "0");
+    assert_eq!(layers("", &pocket), ["0"; 4]);
+
+    // The nest keeps the depth: the pocket is a blind contour of the part on its router layer.
+    let plate = rect_e(OUTLINE, 0.0, 0.0, 300.0, 200.0);
+    let d = dxf::parse(&file(&b, &(plate + &on(depth, &place("B"))))).unwrap();
+    let cut = [OUTLINE, THROUGH, depth].map(String::from);
+    let part = part::assemble_keeping_layers(&d.primitives, &cut, &[], 0.01, 0.01)
+        .unwrap()
+        .parts
+        .pop()
+        .unwrap();
+    assert!(part.has_blind_features(), "the pocket is blind");
+    let mut on_part: Vec<&str> = part.holes.iter().map(|h| h.layer.as_str()).collect();
+    on_part.sort_unstable();
+    assert_eq!(on_part, [depth, THROUGH]);
+}
+
+#[test]
 fn a_mirrored_arc_in_a_turned_block_has_a_sweep_in_zero_to_360() {
     // The arc from 350 to 20 degrees is a 30 degree sweep, whatever the placement.
     let blocks = block_def(

@@ -41,6 +41,8 @@ Foundry PDM server. Dates are UTC.
   forms gave a wrong shape with no message:
   - The turn and the base point of a block (`INSERT`) were ignored, and an arc in a block was turned
     by 90 degrees. A mirrored block was wrong too.
+  - An entity on layer 0 of a block did not take the layer of the `INSERT`, so a pocket could lose
+    its depth.
   - Mirrored geometry with the extrusion 0,0,-1 was read without the mirror, so a hole could be on
     the wrong side.
   - The older `POLYLINE` (DXF R12) lost its arcs and was always closed.

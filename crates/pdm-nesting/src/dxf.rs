@@ -218,6 +218,17 @@ impl Primitive {
             | Self::Text { layer, .. } => layer.clone(),
         }
     }
+
+    fn layer_mut(&mut self) -> &mut String {
+        match self {
+            Self::Line { layer, .. }
+            | Self::Circle { layer, .. }
+            | Self::Arc { layer, .. }
+            | Self::Polyline { layer, .. }
+            | Self::Point { layer, .. }
+            | Self::Text { layer, .. } => layer,
+        }
+    }
 }
 
 /// A parsed DXF document.
@@ -612,7 +623,13 @@ fn expand(
                     return Err(DxfError::PolylineTooShort { layer });
                 }
                 let closed = flags & 1 != 0;
-                let flip = flat_sign(ent, "POLYLINE", stack.last().map(String::as_str))?;
+                // The points of a three-dimensional polyline are in drawing coordinates, so an
+                // extrusion does not move them.
+                let flip = if flags & 8 != 0 {
+                    1.0
+                } else {
+                    flat_sign(ent, "POLYLINE", stack.last().map(String::as_str))?
+                };
                 let prim = Primitive::Polyline {
                     layer,
                     points: pts,
@@ -768,7 +785,13 @@ fn expand(
                 );
                 stack.pop();
                 expanded?;
-                for p in member_prims {
+                for mut p in member_prims {
+                    // An entity on layer 0 of a block takes the layer of the INSERT. In a block in
+                    // a block, an inner INSERT on layer 0 hands on the layer of the outer one.
+                    let layer = p.layer_mut();
+                    if matches!(layer.as_str(), "0" | "") && !ent.layer.is_empty() {
+                        layer.clone_from(&ent.layer);
+                    }
                     out.push(place(p, &pl, &block)?);
                 }
             }
