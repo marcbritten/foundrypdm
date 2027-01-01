@@ -1312,8 +1312,9 @@ fn polygon_area(ring: &[(f64, f64)]) -> f64 {
     (sum / 2.0).abs()
 }
 
-/// One contour segment as the DXF gives it: a line, or an arc (centre, radius, start angle and
-/// CCW sweep in radians).
+/// One contour segment as the DXF gives it: a line, or an arc (centre, radius, start angle in
+/// radians, and sweep in radians). A positive sweep runs counter-clockwise from the start angle,
+/// a negative one clockwise. The arc's points run from its start to its end in walk order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Seg {
     Line { a: (f64, f64), b: (f64, f64) },
@@ -1321,16 +1322,18 @@ enum Seg {
 }
 
 impl Seg {
-    /// The segment walked the other way (an arc's points don't care which way it is walked).
+    /// The segment walked the other way: a line runs from its other end; an arc starts at its
+    /// old end and sweeps back through the same points with the opposite sign.
     fn reversed(self) -> Seg {
         match self {
             Seg::Line { a, b } => Seg::Line { a: b, b: a },
-            seg => seg,
+            Seg::Arc { c, r, a0, sweep } => Seg::Arc { c, r, a0: a0 + sweep, sweep: -sweep },
         }
     }
 
     /// The segment from `a` to `b` with the polyline vertex's bulge: a line when the bulge is
-    /// (nearly) zero, else the arc it names (a positive bulge: CCW from `a` to `b`).
+    /// (nearly) zero, else the arc it names, starting at `a` (a positive bulge: CCW from `a` to
+    /// `b`; a negative one: CW from `a` to `b`).
     fn from_bulge(a: (f64, f64), b: (f64, f64), bulge: f64) -> Option<Seg> {
         let l = point_dist(a, b);
         if l <= 1e-9 || bulge.abs() <= 1e-9 {
@@ -1350,12 +1353,14 @@ impl Seg {
             let a1 = (b.1 - c.1).atan2(b.0 - c.0);
             (a0, (a1 - a0).rem_euclid(std::f64::consts::TAU))
         } else {
-            // A negative bulge runs CW from `a` to `b`: the same points CCW from `b` to `a`.
-            let a0 = (b.1 - c.1).atan2(b.0 - c.0);
-            let a1 = (a.1 - c.1).atan2(a.0 - c.0);
-            (a0, (a1 - a0).rem_euclid(std::f64::consts::TAU))
+            // A negative bulge runs CW from `a` to `b`: it starts at `a`, and its sweep is the
+            // CCW sweep from `b` to `a`, negated.
+            let a0 = (a.1 - c.1).atan2(a.0 - c.0);
+            let b0 = (b.1 - c.1).atan2(b.0 - c.0);
+            (a0, -(a0 - b0).rem_euclid(std::f64::consts::TAU))
         };
-        let sweep = if sweep < 1e-9 { std::f64::consts::TAU } else { sweep };
+        // A full turn (the ends meet) keeps the direction of its sweep.
+        let sweep = if sweep.abs() < 1e-9 { std::f64::consts::TAU.copysign(sweep) } else { sweep };
         Some(Seg::Arc { c, r, a0, sweep })
     }
 }
@@ -1536,10 +1541,10 @@ fn dxf_curves(text: &str) -> Vec<(String, Curve)> {
 }
 
 /// The arc's points, flattened to segments whose sagitta is at most [`FLAT_SAG`]: the first
-/// point is the arc's start, the last its end.
+/// point is the arc's start, the last its end. A negative `sweep` runs the points clockwise.
 fn flatten_arc(c: (f64, f64), r: f64, a0: f64, sweep: f64, out: &mut Vec<(f64, f64)>) {
     let theta_max = 2.0 * (1.0 - FLAT_SAG / r).clamp(-1.0, 1.0).acos();
-    let n = ((sweep / theta_max).ceil() as usize).clamp(1, 8192);
+    let n = ((sweep.abs() / theta_max).ceil() as usize).clamp(1, 8192);
     for i in 0..=n {
         let a = a0 + sweep * (i as f64) / (n as f64);
         out.push((c.0 + r * a.cos(), c.1 + r * a.sin()));
@@ -1572,10 +1577,12 @@ fn ring_from_segs(layer: &str, segs: &[Seg]) -> Option<Ring> {
                 let end = (c.0 + r * (a0 + sweep).cos(), c.1 + r * (a0 + sweep).sin());
                 grow(start);
                 grow(end);
-                // The box extremes the arc reaches: where it crosses each axis direction.
+                // The box extremes the arc reaches: where it crosses each axis direction. The
+                // arc covers the counter-clockwise span from `lo`, whichever way it is walked.
+                let (lo, span) = if sweep < 0.0 { (a0 + sweep, -sweep) } else { (a0, sweep) };
                 for k in 0..4 {
                     let axis = k as f64 * std::f64::consts::FRAC_PI_2;
-                    if (axis - a0).rem_euclid(std::f64::consts::TAU) <= sweep + 1e-9 {
+                    if (axis - lo).rem_euclid(std::f64::consts::TAU) <= span + 1e-9 {
                         grow((c.0 + r * axis.cos(), c.1 + r * axis.sin()));
                     }
                 }
@@ -4759,6 +4766,15 @@ mod tests {
         s
     }
 
+    /// One closed LWPOLYLINE entity on `layer`, with the bulge (42) of each vertex.
+    fn dxf_bulged(layer: &str, pts: &[((f64, f64), f64)]) -> String {
+        let mut s = format!("0\nLWPOLYLINE\n8\n{layer}\n90\n{}\n70\n1\n", pts.len());
+        for ((x, y), bulge) in pts {
+            s.push_str(&format!("10\n{x}\n20\n{y}\n42\n{bulge}\n"));
+        }
+        s
+    }
+
     /// One LINE entity on `layer`, from `a` to `b` (group codes 10/20 and 11/21).
     fn dxf_line(layer: &str, a: (f64, f64), b: (f64, f64)) -> String {
         format!("0\nLINE\n8\n{layer}\n10\n{}\n20\n{}\n11\n{}\n21\n{}\n", a.0, a.1, b.0, b.1)
@@ -5355,5 +5371,207 @@ mod tests {
         // corner, so a reader of 10/20 alone would see a border 0 mm wide.
         let text = dxf_doc(&[dxf_line("STOCK", (0.0, 0.0), (2438.4, 0.0)), dxf_line("STOCK", (2438.4, 0.0), (2438.4, 1219.2))]);
         assert_size(stock_size_from_dxf(&text), (2438.4, 1219.2));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Arcs walked backwards: the same ring whichever way the contour is drawn
+    // -----------------------------------------------------------------------------------------
+
+    /// One piece of a contour in walk order: a line from `a` to `b`, or an ARC entity (centre,
+    /// radius, CCW start and end in degrees; an ARC is always drawn CCW).
+    #[derive(Clone, Copy)]
+    enum Walk {
+        Line((f64, f64), (f64, f64)),
+        Arc((f64, f64), f64, f64, f64),
+    }
+
+    /// The pieces as DXF entities, walked forwards (each as it is drawn).
+    fn walk_fwd(items: &[Walk]) -> Vec<String> {
+        items
+            .iter()
+            .map(|it| match *it {
+                Walk::Line(a, b) => dxf_line("OUTLINE", a, b),
+                Walk::Arc(c, r, from, to) => dxf_arc("OUTLINE", c.0, c.1, r, from, to),
+            })
+            .collect()
+    }
+
+    /// The same pieces walked backwards: the reverse order, each line from its other end.
+    fn walk_back(items: &[Walk]) -> Vec<String> {
+        items
+            .iter()
+            .rev()
+            .map(|it| match *it {
+                Walk::Line(a, b) => dxf_line("OUTLINE", b, a),
+                Walk::Arc(c, r, from, to) => dxf_arc("OUTLINE", c.0, c.1, r, from, to),
+            })
+            .collect()
+    }
+
+    /// The pieces, rotated so that piece `k` is the last entity of the file (the one a chain
+    /// starts from).
+    fn starting_at(items: &[Walk], k: usize) -> Vec<Walk> {
+        items[k + 1..].iter().chain(items[..=k].iter()).copied().collect()
+    }
+
+    /// A 400 x 300 plate: R30 corners at three corners, a sharp corner at (400, 0).
+    /// In walk order counter-clockwise.
+    fn plate_items() -> Vec<Walk> {
+        vec![
+            Walk::Line((400.0, 0.0), (400.0, 270.0)),
+            Walk::Arc((370.0, 270.0), 30.0, 0.0, 90.0),
+            Walk::Line((370.0, 300.0), (30.0, 300.0)),
+            Walk::Arc((30.0, 270.0), 30.0, 90.0, 180.0),
+            Walk::Line((0.0, 270.0), (0.0, 30.0)),
+            Walk::Arc((30.0, 30.0), 30.0, 180.0, 270.0),
+            Walk::Line((30.0, 0.0), (400.0, 0.0)),
+        ]
+    }
+
+    /// The plate's two 8 mm holes, each 15 mm inside a round corner on its diagonal.
+    fn plate_holes() -> (f64, Vec<String>) {
+        let k = 15.0 / 2f64.sqrt();
+        (k, vec![dxf_circle("THROUGH", 30.0 - k, 30.0 - k, 4.0), dxf_circle("THROUGH", 370.0 + k, 270.0 + k, 4.0)])
+    }
+
+    /// The OUTLINE ring of a DXF made of `entities`: exactly one.
+    fn outline_ring(entities: &[String]) -> Ring {
+        let mut rings = rings_by_layer(&dxf_doc(entities)).remove("OUTLINE").unwrap_or_default();
+        assert_eq!(rings.len(), 1, "one outline ring");
+        rings.remove(0)
+    }
+
+    /// True when two segments cross at a point that is not an end of either.
+    fn segments_cross(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+        let side = |p: (f64, f64), q: (f64, f64), r: (f64, f64)| (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0);
+        side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0
+    }
+
+    /// True when the ring's flattened polygon crosses itself.
+    fn crosses_itself(ring: &Ring) -> bool {
+        let p = &ring.flat;
+        let n = p.len();
+        (0..n).any(|i| (i + 2..n).any(|j| !(i == 0 && j == n - 1) && segments_cross(p[i], p[(i + 1) % n], p[j], p[(j + 1) % n])))
+    }
+
+    /// The 400 x 300 plate's exact area, mm²: the box less three R30 corners.
+    fn plate_area() -> f64 {
+        120000.0 - 3.0 * 900.0 * (1.0 - std::f64::consts::FRAC_PI_4)
+    }
+
+    fn assert_plate_ring(ring: &Ring, how: &str) {
+        let area = plate_area();
+        assert!((ring.area - area).abs() <= area * 0.001, "{how}: area {} mm2, want {area} mm2", ring.area);
+        assert!(
+            (ring.min[0] - 0.0).abs() < 1e-6 && (ring.min[1] - 0.0).abs() < 1e-6 && (ring.max[0] - 400.0).abs() < 1e-6 && (ring.max[1] - 300.0).abs() < 1e-6,
+            "{how}: box {:?} to {:?}, want 0,0 to 400,300",
+            ring.min,
+            ring.max
+        );
+        assert!(!crosses_itself(ring), "{how}: the ring crosses itself");
+    }
+
+    #[test]
+    fn a_ring_with_round_corners_is_the_same_whichever_way_it_is_drawn() {
+        let items = plate_items();
+        let bulge = std::f64::consts::FRAC_PI_8.tan();
+        let ccw_bulges = vec![
+            ((400.0, 0.0), 0.0),
+            ((400.0, 270.0), bulge),
+            ((370.0, 300.0), 0.0),
+            ((30.0, 300.0), bulge),
+            ((0.0, 270.0), 0.0),
+            ((0.0, 30.0), bulge),
+            ((30.0, 0.0), 0.0),
+        ];
+        let cw_bulges = vec![
+            ((400.0, 0.0), 0.0),
+            ((30.0, 0.0), -bulge),
+            ((0.0, 30.0), 0.0),
+            ((0.0, 270.0), -bulge),
+            ((30.0, 300.0), 0.0),
+            ((370.0, 300.0), -bulge),
+            ((400.0, 270.0), 0.0),
+        ];
+        let cases: Vec<(&str, Vec<String>)> = vec![
+            ("counter-clockwise, starting with a line", walk_fwd(&items)),
+            ("clockwise, starting with a line", walk_back(&items)),
+            ("counter-clockwise, starting with an arc", walk_fwd(&starting_at(&items, 1))),
+            ("clockwise, starting with an arc", walk_back(&starting_at(&items, 3))),
+        ];
+        for (how, entities) in &cases {
+            assert_plate_ring(&outline_ring(entities), how);
+        }
+        let lw = |pts: &[((f64, f64), f64)]| vec![dxf_bulged("OUTLINE", pts)];
+        assert_plate_ring(&outline_ring(&lw(&ccw_bulges)), "LWPOLYLINE, positive bulges");
+        assert_plate_ring(&outline_ring(&lw(&cw_bulges)), "LWPOLYLINE, negative bulges");
+    }
+
+    #[test]
+    fn an_l_with_an_inner_fillet_is_the_same_whichever_way_it_is_drawn() {
+        let items = vec![
+            Walk::Line((0.0, 0.0), (300.0, 0.0)),
+            Walk::Line((300.0, 0.0), (300.0, 100.0)),
+            Walk::Line((300.0, 100.0), (120.0, 100.0)),
+            Walk::Arc((120.0, 120.0), 20.0, 180.0, 270.0),
+            Walk::Line((100.0, 120.0), (100.0, 200.0)),
+            Walk::Line((100.0, 200.0), (0.0, 200.0)),
+            Walk::Line((0.0, 200.0), (0.0, 0.0)),
+        ];
+        // The L is 40 000 mm2; the fillet adds the corner square less its quarter disk.
+        let area = 40000.0 + 400.0 - 100.0 * std::f64::consts::PI;
+        let cases: Vec<(&str, Vec<String>)> = vec![
+            ("as drawn", walk_fwd(&items)),
+            ("reversed", walk_back(&items)),
+            ("starting with the arc", walk_fwd(&starting_at(&items, 3))),
+            ("reversed, starting with the arc", walk_back(&starting_at(&items, 3))),
+        ];
+        for (how, entities) in &cases {
+            let ring = outline_ring(entities);
+            assert!((ring.area - area).abs() <= area * 0.001, "{how}: area {} mm2, want {area} mm2", ring.area);
+            assert!(ring.min == [0.0, 0.0] && ring.max[0] == 300.0 && ring.max[1] == 200.0, "{how}: box {:?} to {:?}", ring.min, ring.max);
+            assert!(!crosses_itself(&ring), "{how}: the ring crosses itself");
+            assert!(ring.contains_point((105.0, 105.0)), "{how}: a point 1.2 mm inside the fillet is inside");
+            assert!(!ring.contains_point((107.0, 107.0)), "{how}: a point 1.6 mm outside the fillet is outside");
+        }
+    }
+
+    #[test]
+    fn the_plate_takes_two_screws_whichever_way_it_is_drawn() {
+        let (k, holes) = plate_holes();
+        let items = plate_items();
+        let screw = ScrewSettings { screw_diameter: 4.826, head_diameter: 9.906, min_positions: 2, large_when: None, safety_margin: 3.048 };
+        for (how, outline) in [("counter-clockwise", walk_fwd(&items)), ("clockwise", walk_back(&items))] {
+            let mut entities = outline;
+            entities.extend(holes.iter().cloned());
+            let answer = json!({
+                "tools": [],
+                "chains": [
+                    chain("sketch_chain:stock", "STOCK", [-1219.2, -609.6], [1219.2, 609.6], 4, 7315.2),
+                    chain("sketch_chain:outline", "OUTLINE", [0.0, 0.0], [400.0, 300.0], 8, 1000.0),
+                    circle("sketch_chain:h1", "THROUGH", 30.0 - k, 30.0 - k, 8.0),
+                    circle("sketch_chain:h2", "THROUGH", 370.0 + k, 270.0 + k, 8.0),
+                ],
+            });
+            let mut f = Features::from_answer(&answer, &SHEET).unwrap();
+            f.match_dxf_contours(&dxf_doc(&entities));
+            let outline = f.chains.iter().find(|c| c.id == "sketch_chain:outline").unwrap();
+            let ps = part_screw(outline, &f, &screw, Some(9.525));
+            assert!(ps.screwed, "{how}: {:?}", ps.why);
+            assert_eq!(ps.positions.len(), 2, "{how}: two positions");
+        }
+    }
+
+    #[test]
+    fn the_distance_to_a_round_corner_is_the_distance_to_its_arc_whichever_way_it_is_drawn() {
+        let (k, _) = plate_holes();
+        let items = plate_items();
+        let centre = (370.0 + k, 270.0 + k);
+        // The hole centre is 15 mm inside the arc of its corner (centre 370, 270, R30).
+        for (how, entities) in [("counter-clockwise", walk_fwd(&items)), ("clockwise", walk_back(&items))] {
+            let ring = outline_ring(&entities);
+            let d = ring.distance(centre);
+            assert!((d - 15.0).abs() <= FLAT_SAG + 1e-9, "{how}: {d} mm, want 15 mm within {FLAT_SAG} mm");
+        }
     }
 }

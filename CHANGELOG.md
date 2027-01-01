@@ -48,6 +48,9 @@ Foundry PDM server. Dates are UTC.
   A form that the nest cannot read right is now refused with a message: an arc or a circle in a
   block with two different scales, a block with rows or columns, a tilted extrusion, and a mesh. An open `POLYLINE`
   is no longer closed. Run each nest again that has a part file with such forms.
+- **The agent's hold-down check measures with the right outline.** When an arc of a sheet outline ran
+  against the direction of the others, two wrong lines crossed the part. A part could then lose its
+  screw positions and get tabs or vacuum.
 - **Portal dialogs fit a phone screen.** A dialog window was at least 400 px wide, so on a screen
   under about 425 px both of its sides were cut, and a long title could push the close button out of
   view. Now the window keeps 12 px on each side of a narrow screen. A wide table scrolls in the
