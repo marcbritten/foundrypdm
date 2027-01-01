@@ -941,8 +941,12 @@ children), with a `manifest.json` naming every file's part number, revision, ver
   `via` (the parent version that pulled the item in, when it came in as a child), `files`,
   `queued` and `missing`. A **file** entry is `format`, `file` (its ZIP path), `sha256`,
   `size_bytes`, and — when it came from the outputs registry (issue #86) — `output_id` and
-  `origin`. Two formats that resolve to the same blob share one file (a checked-in STEP
-  packaged as STEP is its own STEP, noted as such); the manifest still lists both formats.
+  `origin`. A `dxf` entry of a generated flat pattern whose texts name a changed body (see Generated
+  outputs) also has `rebuilt_differently` and `rebuilt_bodies`, the texts of that output. A
+  hand-attached DXF, a flat pattern with no texts or with texts about sketches only, and the
+  other formats have neither key. Two formats that resolve to the same blob share one file (a
+  checked-in STEP packaged as STEP is its own STEP, noted as such); the manifest still lists both
+  formats.
 - What each format resolves to, per packaged version:
   - `native` — the version's checked-in bytes.
   - `step` — the checked-in bytes when the file is already STEP; else the newest recorded

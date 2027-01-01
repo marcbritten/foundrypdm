@@ -11530,6 +11530,23 @@ struct PackageVia {
     version_seq: i32,
 }
 
+/// SolidCraft's texts of a packaged flat pattern: (all texts, texts about a changed body).
+/// Only a generated flat pattern whose texts name a changed body gives them. A hand-attached
+/// DXF, a flat pattern with no texts and one with texts about sketches only give none.
+fn package_rebuilt_texts(
+    origin: &str,
+    inputs: &serde_json::Value,
+) -> Option<(Vec<String>, Vec<String>)> {
+    if origin != "generated" {
+        return None;
+    }
+    let (all, bodies) = pdm_core::rebuilt_texts(inputs);
+    if bodies.is_empty() {
+        return None;
+    }
+    Some((all, bodies))
+}
+
 /// What became of one format of one packaged item.
 enum PackageOutcome {
     /// A file going into the ZIP: its blob, the name it gets and where it came
@@ -11542,6 +11559,9 @@ enum PackageOutcome {
         output_id: Option<Uuid>,
         origin: Option<String>,
         note: Option<String>,
+        /// SolidCraft's texts (all, about a changed body) of a generated flat pattern
+        /// that it rebuilt with another shape. None for every other file.
+        rebuilt: Option<(Vec<String>, Vec<String>)>,
     },
     /// Generation queued for this format — or already running for this exact
     /// version, reported rather than queued a second time.
@@ -11892,6 +11912,7 @@ async fn package_resolve_format(
                 output_id: None,
                 origin: None,
                 note: None,
+                rebuilt: None,
             }),
             Err(e) => Ok(PackageOutcome::Missing {
                 format,
@@ -11911,6 +11932,7 @@ async fn package_resolve_format(
                         output_id: None,
                         origin: None,
                         note: Some("the checked-in file is already STEP".into()),
+                        rebuilt: None,
                     }),
                     Err(e) => Ok(PackageOutcome::Missing {
                         format,
@@ -11937,6 +11959,7 @@ async fn package_resolve_format(
                             output_id: Some(o.id),
                             origin: Some(o.origin.clone()),
                             note: None,
+                            rebuilt: None,
                         })
                     }
                     Err(BlobRead::Tampered) => tampered = true,
@@ -11956,6 +11979,7 @@ async fn package_resolve_format(
                     output_id: None,
                     origin: Some("generated".into()),
                     note: Some("the version's converted STEP".into()),
+                    rebuilt: None,
                 });
             }
             // A tampered conversion cannot queue its way out: the generator is
@@ -12031,6 +12055,7 @@ async fn package_resolve_format(
                             output_id: Some(o.id),
                             origin: Some(o.origin.clone()),
                             note,
+                            rebuilt: package_rebuilt_texts(&o.origin, &o.inputs),
                         })
                     }
                     Err(BlobRead::Tampered) => tampered = true,
@@ -12067,6 +12092,7 @@ async fn package_resolve_format(
                     output_id: None,
                     origin: None,
                     note: Some(note),
+                    rebuilt: None,
                 });
             }
             if tampered {
@@ -12127,6 +12153,7 @@ async fn package_resolve_format(
                             output_id: Some(o.id),
                             origin: Some(o.origin.clone()),
                             note: None,
+                            rebuilt: None,
                         })
                     }
                     Err(BlobRead::Tampered) => tampered = true,
@@ -12292,6 +12319,7 @@ pub async fn create_package(
                     output_id,
                     origin,
                     note,
+                    rebuilt,
                 } => {
                     let (path, is_new) = match written.get(sha256) {
                         // The same bytes under another format: the file
@@ -12341,6 +12369,10 @@ pub async fn create_package(
                     }
                     if let Some(note) = note {
                         file_json["note"] = serde_json::json!(note);
+                    }
+                    if let Some((all, bodies)) = rebuilt {
+                        file_json["rebuilt_differently"] = serde_json::json!(all);
+                        file_json["rebuilt_bodies"] = serde_json::json!(bodies);
                     }
                     files_json.push(file_json);
                     // One entry per resolved format; a format folded onto
@@ -15765,6 +15797,37 @@ mod sso_admin_tests {
         };
         assert!(err.contains("stp"), "the message names the format: {err}");
         assert!(super::package_formats(&s(&[""])).is_err());
+    }
+
+    #[test]
+    fn package_rebuilt_texts_only_for_a_generated_flat_pattern_with_a_changed_body() {
+        let both = serde_json::json!({
+            "rebuilt_differently": ["Panel moved", "Sketch1 moved"],
+            "rebuilt_bodies": ["Panel moved"]
+        });
+        assert_eq!(
+            super::package_rebuilt_texts("generated", &both),
+            Some((
+                vec!["Panel moved".to_string(), "Sketch1 moved".to_string()],
+                vec!["Panel moved".to_string()]
+            ))
+        );
+        // A hand-attached DXF never carries the texts.
+        assert_eq!(super::package_rebuilt_texts("uploaded", &both), None);
+        // Texts about sketches only: no changed body.
+        let sketch_only = serde_json::json!({
+            "rebuilt_differently": ["Sketch1 moved"],
+            "rebuilt_bodies": []
+        });
+        assert_eq!(
+            super::package_rebuilt_texts("generated", &sketch_only),
+            None
+        );
+        // No texts at all.
+        assert_eq!(
+            super::package_rebuilt_texts("generated", &serde_json::json!({})),
+            None
+        );
     }
 
     #[test]

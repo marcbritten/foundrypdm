@@ -714,6 +714,135 @@ async fn e2e_package_step_dxf_and_generation() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_package_dxf_of_a_rebuilt_design_names_solidcraft_texts() {
+    if std::env::var("PDM_E2E").ok().as_deref() != Some("1") {
+        eprintln!("PDM_E2E not set; skipping");
+        return;
+    }
+    let c = client();
+    let key = uuid::Uuid::new_v4().to_string();
+    let ed = user_with_role(&c, &key, "editor").await;
+    let project = new_project(&c, &ed, &key).await;
+
+    // The design of item 1 holds REBUILT-TEST, so the fake CLI reports a rebuilt
+    // body for it. Item 2 is a plain design with no rebuilt texts.
+    let (rebuilt_item, rebuilt_pn) = new_item(&c, &ed, &project, "Package rebuilt plate").await;
+    checkin(
+        &c,
+        &ed,
+        &rebuilt_item,
+        b"design v1 REBUILT-TEST plate",
+        "rebuilt-plate.sc",
+    )
+    .await;
+    let (plain_item, plain_pn) = new_item(&c, &ed, &project, "Package plain plate").await;
+    checkin(
+        &c,
+        &ed,
+        &plain_item,
+        b"design plain plate",
+        "plain-plate.sc",
+    )
+    .await;
+
+    // Generate both flat patterns; each job must finish and its output must appear.
+    for item in [&rebuilt_item, &plain_item] {
+        let (s, v) = send(
+            &c,
+            Method::POST,
+            &format!("/items/{item}/flat-pattern/generate"),
+            &ed,
+            Some(json!({})),
+        )
+        .await;
+        assert!(s.is_success(), "generate: {s} {v}");
+        let job_id = v["job"]["id"].as_str().expect("job id").to_string();
+        let job = wait_job(&c, &ed, &job_id).await;
+        assert_eq!(job["status"], "done", "the generation job: {job}");
+        wait_output(&c, &ed, item, |o| o["kind"] == "flat_pattern_dxf").await;
+    }
+
+    // The generated DXF of item 1 names SolidCraft's rebuilt texts; item 2 names none.
+    let pkg = build_package(
+        &c,
+        &ed,
+        json!({ "items": [rebuilt_item, plain_item], "formats": ["dxf"] }),
+    )
+    .await;
+    assert_eq!(pkg.status, StatusCode::OK, "package: {}", pkg.body);
+    let (_, manifest) = unzip(&pkg.zip);
+    let entry = &manifest_item(&manifest, &rebuilt_pn)["files"][0];
+    assert_eq!(entry["format"], "dxf", "the flat pattern: {entry}");
+    assert_eq!(
+        entry["origin"], "generated",
+        "the generated flat pattern: {entry}"
+    );
+    let all = entry["rebuilt_differently"]
+        .as_array()
+        .unwrap_or_else(|| panic!("rebuilt_differently is an array: {entry}"));
+    assert_eq!(all.len(), 1, "one rebuilt text: {entry}");
+    assert!(
+        all[0]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Panel came out differently"),
+        "the SolidCraft text: {entry}"
+    );
+    let bodies = entry["rebuilt_bodies"]
+        .as_array()
+        .unwrap_or_else(|| panic!("rebuilt_bodies is an array: {entry}"));
+    assert_eq!(bodies.len(), 1, "one text about a changed body: {entry}");
+    assert!(bodies[0].is_string(), "the body text is a string: {entry}");
+
+    let plain = &manifest_item(&manifest, &plain_pn)["files"][0];
+    assert_eq!(plain["format"], "dxf", "the plain flat pattern: {plain}");
+    assert!(
+        plain.get("rebuilt_differently").is_none(),
+        "no texts: {plain}"
+    );
+    assert!(plain.get("rebuilt_bodies").is_none(), "no texts: {plain}");
+
+    // A hand-attached DXF on item 1 replaces the generated one as the newest output.
+    // It packages as uploaded and names no SolidCraft texts.
+    let dxf: &[u8] =
+        b"0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n50\n21\n0\n0\nENDSEC\n0\nEOF\n";
+    let r = c
+        .post(format!("{}/items/{rebuilt_item}/flat-pattern", base()))
+        .bearer_auth(&ed)
+        .header("Content-Type", "application/octet-stream")
+        .body(dxf.to_vec())
+        .send()
+        .await
+        .expect("POST /items/{id}/flat-pattern");
+    assert!(
+        r.status().is_success(),
+        "attach the DXF by hand: {}",
+        r.status()
+    );
+
+    let pkg = build_package(
+        &c,
+        &ed,
+        json!({ "items": [rebuilt_item], "formats": ["dxf"] }),
+    )
+    .await;
+    assert_eq!(pkg.status, StatusCode::OK, "package: {}", pkg.body);
+    let (_, manifest) = unzip(&pkg.zip);
+    let entry = &manifest_item(&manifest, &rebuilt_pn)["files"][0];
+    assert_eq!(entry["format"], "dxf", "the flat pattern: {entry}");
+    assert_eq!(
+        entry["origin"], "uploaded",
+        "the hand-attached DXF: {entry}"
+    );
+    assert!(
+        entry.get("rebuilt_differently").is_none(),
+        "no texts: {entry}"
+    );
+    assert!(entry.get("rebuilt_bodies").is_none(), "no texts: {entry}");
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_package_request_validation() {
     if std::env::var("PDM_E2E").ok().as_deref() != Some("1") {
         eprintln!("PDM_E2E not set; skipping");
