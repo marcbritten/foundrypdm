@@ -248,6 +248,21 @@ pub enum DxfError {
     InsertRecursion { block: String },
     #[error("non-finite coordinate in entity on layer '{layer}'")]
     NonFinite { layer: String },
+    #[error("block '{block}' is inserted with two different scales, so its arcs are no circles any more")]
+    MixedScales { block: String },
+    #[error("{}", extrusion_message(kind, layer, block.as_deref()))]
+    UnsupportedExtrusion {
+        kind: String,
+        layer: String,
+        block: Option<String>,
+    },
+}
+
+fn extrusion_message(kind: &str, layer: &str, block: Option<&str>) -> String {
+    let within = block.map_or(String::new(), |b| format!(" in block '{b}'"));
+    format!(
+        "{kind} on layer '{layer}'{within} has an extrusion that is not 0,0,1 or 0,0,-1, so it is not flat on the drawing"
+    )
 }
 
 type Result<T> = std::result::Result<T, DxfError>;
@@ -471,11 +486,20 @@ pub fn parse(input: &str) -> Result<Dxf> {
                 }
             }
             // 230 is the extrusion direction's z: -1 mirrors an ELLIPSE's sweep.
-            30 | 11 | 21 | 31 | 12 | 22 | 32 | 13 | 23 | 33 | 230 => {
+            30 | 11 | 21 | 31 | 12 | 22 | 32 | 13 | 23 | 33 | 210 | 220 | 230 => {
                 if let Some(r) = raw.as_mut()
                     && let Ok(n) = value.parse::<f64>()
                 {
                     r.nums.insert(*code, n);
+                }
+            }
+            // INSERT rows (71) and columns (70) above 1 are refused at expansion.
+            71 => {
+                if let Some(r) = raw.as_mut()
+                    && r.kind == "INSERT"
+                    && let Ok(n) = value.parse::<f64>()
+                {
+                    r.nums.insert(71, n);
                 }
             }
             40 | 41 | 42 | 43 | 44 | 50 | 51 | 52 => {
@@ -555,24 +579,47 @@ fn expand(
         match ent.kind.as_str() {
             "POLYLINE" => {
                 let layer = ent.layer.clone();
+                // Group 70 flags: 1 closed, 8 three-dimensional, 16 and 64 meshes.
+                let flags = ent.n_def(70, 0.0) as i32;
+                if flags & (16 | 64) != 0 {
+                    return Err(DxfError::UnsupportedEntity {
+                        kind: "POLYLINE".into(),
+                        layer,
+                    });
+                }
                 let mut pts: Vec<Point> = Vec::new();
+                let mut bulges: Vec<Option<f64>> = Vec::new();
                 let mut j = idx + 1;
                 while j < entities.len() && entities[j].kind == "VERTEX" {
                     let e = &entities[j];
-                    if let (Some(x), Some(y)) = (e.n(10), e.n(20)) {
-                        pts.push(Point::new(x, y));
-                    }
                     j += 1;
+                    let (Some(x), Some(y)) = (e.n(10), e.n(20)) else {
+                        // Refused, so that no vertex is left out without a sign.
+                        return Err(DxfError::UnsupportedEntity {
+                            kind: "VERTEX".into(),
+                            layer,
+                        });
+                    };
+                    // A control point of a fitted spline is no point of the curve.
+                    if e.n_def(70, 0.0) as i32 & 16 != 0 {
+                        continue;
+                    }
+                    pts.push(Point::new(x, y));
+                    // A three-dimensional polyline has no bulges.
+                    bulges.push(if flags & 8 != 0 { None } else { e.n(42) });
                 }
                 if pts.len() < 2 {
                     return Err(DxfError::PolylineTooShort { layer });
                 }
-                out.push(Primitive::Polyline {
+                let closed = flags & 1 != 0;
+                let flip = flat_sign(ent, "POLYLINE", stack.last().map(String::as_str))?;
+                let prim = Primitive::Polyline {
                     layer,
                     points: pts,
-                    bulges: vec![None; 0],
-                    closed: true,
-                });
+                    bulges,
+                    closed,
+                };
+                out.push(orient(prim, flip)?);
                 idx = j;
                 continue;
             }
@@ -593,11 +640,13 @@ fn expand(
                 if radius <= 0.0 {
                     return Err(DxfError::BadCircleRadius { layer });
                 }
-                out.push(Primitive::Circle {
+                let flip = flat_sign(ent, "CIRCLE", stack.last().map(String::as_str))?;
+                let prim = Primitive::Circle {
                     layer,
                     center,
                     radius,
-                });
+                };
+                out.push(orient(prim, flip)?);
             }
             "ARC" => {
                 let layer = ent.layer.clone();
@@ -608,13 +657,15 @@ fn expand(
                 }
                 let start_deg = ent.n(50).ok_or(DxfError::Eof)?;
                 let end_deg = ent.n(51).ok_or(DxfError::Eof)?;
-                out.push(Primitive::Arc {
+                let flip = flat_sign(ent, "ARC", stack.last().map(String::as_str))?;
+                let prim = Primitive::Arc {
                     layer,
                     center,
                     radius,
                     start_deg,
                     end_deg,
-                });
+                };
+                out.push(orient(prim, flip)?);
             }
             "LWPOLYLINE" => {
                 let layer = ent.layer.clone();
@@ -628,12 +679,14 @@ fn expand(
                     .collect::<Vec<_>>();
                 let bulges: Vec<Option<f64>> = ent.verts.iter().map(|(_, _, b)| *b).collect();
                 let closed = matches!(ent.n(70), Some(f) if (f as i32 & 1) != 0);
-                out.push(Primitive::Polyline {
+                let flip = flat_sign(ent, "LWPOLYLINE", stack.last().map(String::as_str))?;
+                let prim = Primitive::Polyline {
                     layer,
                     points,
                     bulges,
                     closed,
-                });
+                };
+                out.push(orient(prim, flip)?);
             }
             "POINT" => {
                 let layer = ent.layer.clone();
@@ -665,36 +718,59 @@ fn expand(
                 let members = blocks.get(&block).ok_or_else(|| DxfError::MissingBlock {
                     block: block.clone(),
                 })?;
+                // Rows and columns above 1 place more than one copy. Refused, never cut as one copy.
+                if ent.n_def(70, 1.0) > 1.0 || ent.n_def(71, 1.0) > 1.0 {
+                    return Err(DxfError::UnsupportedEntity {
+                        kind: "INSERT".into(),
+                        layer: ent.layer.clone(),
+                    });
+                }
+                let outer = stack.last().cloned();
+                // The INSERT's own extrusion mirrors the whole placed block in x.
+                let flip = flat_sign(ent, "INSERT", outer.as_deref())?;
                 let pos = point2(ent, 10, 20, 30, &ent.layer)?;
                 let sx = ent.n_def(41, 1.0);
                 let sy = ent.n_def(42, 1.0);
-                let rot = ent.n_def(51, 0.0);
+                // The turn is group 50. Group 51 is not a turn of an INSERT.
                 if sx == 0.0 || sy == 0.0 {
                     return Err(DxfError::BadArcRadius {
                         layer: ent.layer.clone(),
                     });
                 }
-                let r = rot.to_radians();
-                let (cr, sr) = (r.cos(), r.sin());
-                let map = move |p: Point| -> Point {
-                    let x = p.x * sx;
-                    let y = p.y * sy;
-                    Point::new(cr * x - sr * y + pos.x, sr * x + cr * y + pos.y)
+                // The block's base point is the BLOCK row's codes 10 and 20.
+                let base = members
+                    .iter()
+                    .find(|m| m.kind == "BLOCK")
+                    .map_or(Point::new(0.0, 0.0), |b| {
+                        Point::new(b.n_def(10, 0.0), b.n_def(20, 0.0))
+                    });
+                let turn = ent.n_def(50, 0.0).to_radians();
+                let mut pl = Placement {
+                    cos: turn.cos(),
+                    sin: turn.sin(),
+                    sx,
+                    sy,
+                    base,
+                    pos,
                 };
+                if flip < 0.0 {
+                    pl = pl.then_mirror_x();
+                }
                 stack.push(block.clone());
                 let mut member_prims: Vec<Primitive> = Vec::new();
-                expand(
+                let expanded = expand(
                     members.clone(),
                     blocks,
                     &mut member_prims,
                     depth + 1,
                     stack,
                     curve_tol,
-                )?;
-                for p in member_prims {
-                    out.push(transform_primitive(p, &map));
-                }
+                );
                 stack.pop();
+                expanded?;
+                for p in member_prims {
+                    out.push(place(p, &pl, &block)?);
+                }
             }
             "SPLINE" => {
                 match spline_polyline(ent, curve_tol) {
@@ -708,6 +784,8 @@ fn expand(
                 }
             }
             "ELLIPSE" => {
+                // `ellipse_polyline` reads the sign of the extrusion. A tilted one is refused here.
+                flat_sign(ent, "ELLIPSE", stack.last().map(String::as_str))?;
                 match ellipse_polyline(ent, curve_tol) {
                     Some(polyline) => out.push(polyline),
                     None => {
@@ -927,48 +1005,185 @@ fn point2(ent: &Raw, cx: i32, cy: i32, cz: i32, layer: &str) -> Result<Point> {
     Ok(p)
 }
 
-fn transform_primitive(mut prim: Primitive, f: &impl Fn(Point) -> Point) -> Primitive {
-    match &mut prim {
-        Primitive::Line { start, end, .. } => {
-            *start = f(*start);
-            *end = f(*end);
+/// A block placement: p' = R * S * (p - base) + pos, with R a turn and S the signed
+/// scales. A mirror is one negative scale. Both negative is a half turn.
+#[derive(Debug, Clone, Copy)]
+struct Placement {
+    cos: f64,
+    sin: f64,
+    sx: f64,
+    sy: f64,
+    base: Point,
+    pos: Point,
+}
+
+impl Placement {
+    fn mirror_x() -> Self {
+        Self {
+            cos: 1.0,
+            sin: 0.0,
+            sx: -1.0,
+            sy: 1.0,
+            base: Point::new(0.0, 0.0),
+            pos: Point::new(0.0, 0.0),
         }
-        Primitive::Circle { center, radius, .. } => {
-            let c = f(*center);
-            let p1 = f(Point::new(center.x + *radius, center.y));
-            let r = (p1.x - c.x).hypot(p1.y - c.y);
-            *center = c;
-            *radius = if r > 0.0 { r } else { *radius };
+    }
+
+    fn map(&self, p: Point) -> Point {
+        let x = (p.x - self.base.x) * self.sx;
+        let y = (p.y - self.base.y) * self.sy;
+        Point::new(
+            self.cos * x - self.sin * y + self.pos.x,
+            self.sin * x + self.cos * y + self.pos.y,
+        )
+    }
+
+    /// The same placement with its result mirrored in x (F * P, F = x mirror).
+    fn then_mirror_x(self) -> Self {
+        Self {
+            cos: self.cos,
+            sin: -self.sin,
+            sx: -self.sx,
+            sy: self.sy,
+            base: self.base,
+            pos: Point::new(-self.pos.x, self.pos.y),
+        }
+    }
+
+    /// Both scales have the same size, so a circle stays a circle.
+    fn is_uniform(&self) -> bool {
+        let k = self.sx.abs();
+        (self.sy.abs() - k).abs() <= 1e-9 * k
+    }
+
+    /// One negative scale: the placement reverses the sense of the arcs.
+    fn mirrored(&self) -> bool {
+        self.sx * self.sy < 0.0
+    }
+}
+
+/// The sign of the extrusion's z of a flat entity. The extrusion must be 0,0,1 or
+/// 0,0,-1, so the entity lies flat on the drawing. Codes 210 and 220 are 0 when
+/// missing, and 230 is 1 when missing.
+fn flat_sign(ent: &Raw, kind: &str, block: Option<&str>) -> Result<f64> {
+    let (ex, ey, ez) = (ent.n_def(210, 0.0), ent.n_def(220, 0.0), ent.n_def(230, 1.0));
+    if ex.abs() > 1e-9 || ey.abs() > 1e-9 || (ez.abs() - 1.0).abs() > 1e-9 {
+        return Err(DxfError::UnsupportedExtrusion {
+            kind: kind.into(),
+            layer: ent.layer.clone(),
+            block: block.map(str::to_string),
+        });
+    }
+    Ok(ez.signum())
+}
+
+/// An entity drawn from below (extrusion -Z) is mirrored in x on the drawing.
+fn orient(prim: Primitive, flip: f64) -> Result<Primitive> {
+    if flip < 0.0 {
+        // A mirror of a uniform placement cannot refuse, so the block name is not read.
+        place(prim, &Placement::mirror_x(), "")
+    } else {
+        Ok(prim)
+    }
+}
+
+/// Place a primitive with `pl`. `block` names the block for the refusal of two
+/// scales on an arc, a circle or a polyline with a bulge.
+fn place(prim: Primitive, pl: &Placement, block: &str) -> Result<Primitive> {
+    let refuse = || DxfError::MixedScales {
+        block: block.to_string(),
+    };
+    let k = pl.sx.abs();
+    Ok(match prim {
+        Primitive::Line { layer, start, end } => Primitive::Line {
+            layer,
+            start: pl.map(start),
+            end: pl.map(end),
+        },
+        Primitive::Point { layer, pos } => Primitive::Point {
+            layer,
+            pos: pl.map(pos),
+        },
+        Primitive::Text {
+            layer,
+            pos,
+            height,
+            content,
+        } => Primitive::Text {
+            layer,
+            pos: pl.map(pos),
+            height,
+            content,
+        },
+        Primitive::Circle {
+            layer,
+            center,
+            radius,
+        } => {
+            if !pl.is_uniform() {
+                return Err(refuse());
+            }
+            Primitive::Circle {
+                layer,
+                center: pl.map(center),
+                radius: radius * k,
+            }
         }
         Primitive::Arc {
+            layer,
             center,
             radius,
             start_deg,
             end_deg,
-            ..
         } => {
-            let c = f(*center);
-            let p1 = f(Point::new(center.x + *radius, center.y));
-            let r = (p1.x - c.x).hypot(p1.y - c.y);
-            // Shift the angular range by the transform's rotation, read from the
-            // image of the local x-axis.
-            let o = f(Point::new(0.0, 0.0));
-            let ex = f(Point::new(1.0, 0.0));
-            let shift = (ex.x - o.x).atan2(ex.y - o.y) * 180.0 / std::f64::consts::PI;
-            *center = c;
-            *radius = if r > 0.0 { r } else { *radius };
-            *start_deg += shift;
-            *end_deg += shift;
-        }
-        Primitive::Polyline { points, .. } => {
-            for p in points.iter_mut() {
-                *p = f(*p);
+            if !pl.is_uniform() {
+                return Err(refuse());
+            }
+            // The image of the unit vector at angle a is at phi + a (turned), or at
+            // phi - a when mirrored. A mirrored arc runs from phi - end to phi - start
+            // counter-clockwise. The sweep stays end - start.
+            let phi = pl.sin.atan2(pl.cos) + if pl.sx < 0.0 { std::f64::consts::PI } else { 0.0 };
+            let start = if pl.mirrored() {
+                phi - end_deg.to_radians()
+            } else {
+                phi + start_deg.to_radians()
+            };
+            let new_start = start.to_degrees().rem_euclid(360.0);
+            // The sweep is in (0, 360], so the end never lies below the start.
+            let sweep = (end_deg - start_deg).rem_euclid(360.0);
+            let sweep = if sweep <= 1e-9 { 360.0 } else { sweep };
+            Primitive::Arc {
+                layer,
+                center: pl.map(center),
+                radius: radius * k,
+                start_deg: new_start,
+                end_deg: new_start + sweep,
             }
         }
-        Primitive::Point { pos, .. } => *pos = f(*pos),
-        Primitive::Text { pos, .. } => *pos = f(*pos),
-    }
-    prim
+        Primitive::Polyline {
+            layer,
+            points,
+            bulges,
+            closed,
+        } => {
+            let has_bulge = bulges.iter().any(|b| b.is_some_and(|v| v != 0.0));
+            if has_bulge && !pl.is_uniform() {
+                return Err(refuse());
+            }
+            // A bulge is the tangent of a quarter of the sweep. A mirror reverses the sweep.
+            let bulges = if pl.mirrored() {
+                bulges.into_iter().map(|b| b.map(|v| -v)).collect()
+            } else {
+                bulges
+            };
+            Primitive::Polyline {
+                layer,
+                points: points.into_iter().map(|p| pl.map(p)).collect(),
+                bulges,
+                closed,
+            }
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1711,7 +1926,7 @@ mod tests {
              0\nLINE\n8\ncut\n10\n0.0\n20\n0.0\n30\n0.0\n11\n5.0\n21\n0.0\n31\n0.0\n\
              0\nENDBLK\n0\nENDSEC\n\
              0\nSECTION\n2\nENTITIES\n\
-             0\nINSERT\n2\nB1\n10\n10.0\n20\n20.0\n51\n0.0\n41\n1.0\n42\n1.0\n\
+             0\nINSERT\n2\nB1\n10\n10.0\n20\n20.0\n50\n0.0\n41\n1.0\n42\n1.0\n\
              0\nENDSEC\n0\nEOF\n",
         )
         .unwrap();

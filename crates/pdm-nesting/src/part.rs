@@ -908,7 +908,8 @@ fn primitive_to_edges(p: &Primitive) -> (Vec<Edge>, bool) {
                 let b = points[(i + 1) % n];
                 let bulge = bulges.get(i).copied().flatten();
                 if let Some(k) = bulge {
-                    if k.abs() > 1e-9 {
+                    // A point that is written twice has no arc to itself, whatever its bulge says.
+                    if k.abs() > 1e-9 && (b.x - a.x).hypot(b.y - a.y) > 1e-9 {
                         let (center, radius, s, e) = bulge_to_arc(a, b, k);
                         edges.push(Edge::Arc {
                             center,

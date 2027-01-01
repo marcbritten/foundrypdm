@@ -37,6 +37,17 @@ Foundry PDM server. Dates are UTC.
   than 180 degrees were also read wrong. The nest then placed the part, and checked its spacing,
   with a wrong outline, so parts could be too close. The fault is in each version since the first
   nest. Run each nest again that has a part with such arcs, and build its programs again.
+- **The nest reads blocks, mirrored geometry and older polylines of a part DXF right.** Before, these
+  forms gave a wrong shape with no message:
+  - The turn and the base point of a block (`INSERT`) were ignored, and an arc in a block was turned
+    by 90 degrees. A mirrored block was wrong too.
+  - Mirrored geometry with the extrusion 0,0,-1 was read without the mirror, so a hole could be on
+    the wrong side.
+  - The older `POLYLINE` (DXF R12) lost its arcs and was always closed.
+
+  A form that the nest cannot read right is now refused with a message: an arc or a circle in a
+  block with two different scales, a block with rows or columns, a tilted extrusion, and a mesh. An open `POLYLINE`
+  is no longer closed. Run each nest again that has a part file with such forms.
 - **Portal dialogs fit a phone screen.** A dialog window was at least 400 px wide, so on a screen
   under about 425 px both of its sides were cut, and a long title could push the close button out of
   view. Now the window keeps 12 px on each side of a narrow screen. A wide table scrolls in the
