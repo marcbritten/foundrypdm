@@ -13397,6 +13397,15 @@ async function restoreVersion(vv){
 // ── revisions tab / release ──
 // The kind of a release. Releases from older servers have none and are production releases.
 function releaseKindOf(r){ return r && r.kind === "preliminary" ? "preliminary" : "production"; }
+// The warning of the release dialog for a flat pattern that SolidCraft rebuilt with another shape.
+// Only the newest generated flat pattern of the released version counts: a hand-attached DXF gives
+// no texts, and texts about sketches only give no warning. "" when there is nothing to say.
+function releaseRebuiltHTML(outputs, version){
+  const row = (outputs || []).find(o => o && o.kind === "flat_pattern_dxf" && o.origin === "generated" && o.source_version_id === (version && version.id));
+  if (!version || !row || !Array.isArray(row.rebuilt_bodies) || !row.rebuilt_bodies.length) return "";
+  const texts = Array.isArray(row.rebuilt_differently) && row.rebuilt_differently.length ? row.rebuilt_differently : row.rebuilt_bodies;
+  return "<div class='modal-note' style='margin-bottom:10px;color:var(--warn)'><b>Rebuilt by SolidCraft.</b> SolidCraft rebuilt this design with another shape than the one saved in it, so the flat pattern of v" + esc(version.seq) + " has the rebuilt shape. If this release makes a PDF of a drawing, the PDF shows the shape that was saved. SolidCraft said: " + esc(texts.join(" | ")) + ". " + esc(REBUILT_WHAT_TO_DO) + "</div>";
+}
 // The server picks the next label (A to Z, then AA, after the latest release). A version can have one
 // preliminary release and one production release. The dialog asks for both kinds and stops early only
 // for a version with a production release.
@@ -13456,6 +13465,9 @@ async function releaseItemNow(){
     "No value for these required properties: " + esc(reqMissing.join(", ")) + "." + reqStrictNote + "</div>" : "") +
     (reqProps && reqProps.kind_assumed ? "<div class='modal-note' style='margin-bottom:10px'>The PDM cannot tell if this design is a part or an assembly, " +
     "because its client did not report the designs that it uses. The rule for parts applies.</div>" : "");
+  // The flat pattern of the version, when SolidCraft rebuilt it with another shape. A failed read shows nothing, and the release goes ahead.
+  const outputsDoc = await api("GET", "/items/" + id + "/outputs").catch(() => null);
+  const rebuiltWarn = releaseRebuiltHTML(outputsDoc && Array.isArray(outputsDoc.outputs) ? outputsDoc.outputs : [], head);
   // The documents the release also pins (issue #83): every document of the part at its head
   // version now. The server pins them in the same transaction as the revision.
   const docs = DETAIL.docs || [];
@@ -13470,7 +13482,7 @@ async function releaseItemNow(){
   const kindNote = (prelim ? "<br>v" + esc(head.seq) + " has preliminary release " + esc(prelim.label) +
     ". A production release of v" + esc(head.seq) + " is possible." : "") +
     "<br>A preliminary release sends v" + esc(head.seq) + " out for approval. It gets the next P label and does not mark the item released.";
-  const note = unresolved + bomWarn + reqWarn + docsNote + "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
+  const note = unresolved + bomWarn + reqWarn + rebuiltWarn + docsNote + "<div class='modal-note' style='margin-bottom:10px'>Releases v" + head.seq + ", checked in by " +
     esc(head.author_name || "someone") + " at " + clockTime(head.committed_at) + "." +
     (lock ? "<br><span style='color:var(--warn)'>This item is " + esc(lockSummary(lock)) +
       ". If a newer version is checked in first, this release stops so you can look at it.</span>" : "") +

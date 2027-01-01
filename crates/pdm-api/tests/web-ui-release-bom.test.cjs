@@ -139,7 +139,7 @@ test("bomBoxHTML escapes a part number with a tag", () => {
 
 function dialogHarness(bomReply){
   const modals = [];
-  const ctx = loadFunctions(["esc", "releaseKindOf", "releaseItem", "releaseItemNow", "unresolvedWarningHTML", "lockSummary", "clockTime"], {
+  const ctx = loadFunctions(["esc", "releaseKindOf", "releaseItem", "releaseItemNow", "releaseRebuiltHTML", "unresolvedWarningHTML", "lockSummary", "clockTime"], {
     DETAIL: { id: "item", revs: [], data: { head_version: { id: "v27", seq: 27, author_name: "Ana", committed_at: "2026-11-20T14:05:00Z" }, lock: null } },
     openModal: async (title, fields, opt, extra) => { modals.push({ title, fields, extra }); return null; },
     api: async (method, url) => {
@@ -192,7 +192,7 @@ test("the portal wires the BOM column, the BOM box and the release dialog", () =
 
   const dialog = app.slice(app.indexOf("async function releaseItemNow("), app.indexOf("async function releaseItemNow(") + 8000);
   assert.match(dialog, /"\/versions\/" \+ head\.id \+ "\/bom\?limit=500"/);
-  assert.match(dialog, /unresolved \+ bomWarn \+ reqWarn \+ docsNote/);
+  assert.match(dialog, /unresolved \+ bomWarn \+ reqWarn \+ rebuiltWarn \+ docsNote/);
 });
 
 test("bomBoxHTML gives an Open button only to a line with children, a model line too", () => {

@@ -37,7 +37,7 @@ test("releaseKindOf: a missing kind and production are production, preliminary i
 // The release dialog runs with a fake server: `answer` is what the dialog returns, `revs` the item's releases.
 function releaseHarness(opts){
   const o = opts || {}, posts = [], notices = [], modals = [];
-  const ctx = loadFunctions(["releaseKindOf", "releaseItem", "releaseItemNow", "unresolvedWarningHTML", "lockSummary", "clockTime"], {
+  const ctx = loadFunctions(["releaseKindOf", "releaseItem", "releaseItemNow", "releaseRebuiltHTML", "unresolvedWarningHTML", "lockSummary", "clockTime"], {
     DETAIL: { id: "item", revs: o.revs || [], data: { head_version: { id: "v27", seq: 27, author_name: "Ana", committed_at: "2026-11-20T14:05:00Z" }, lock: null } },
     openModal: async (title, fields, opt, extra) => {
       modals.push({ title, fields, extra });
