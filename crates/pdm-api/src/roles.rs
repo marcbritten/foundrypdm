@@ -169,6 +169,7 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     ("POST", "/items/{item_id}/sheet-metal", Editor),
     ("POST", "/items/{item_id}/flat-pattern", Editor),
     ("POST", "/items/{item_id}/flat-pattern/generate", Editor),
+    ("POST", "/items/{item_id}/router-part", Editor),
     ("POST", "/items/{item_id}/outputs/regenerate", Editor),
     // A production package. The route itself is a read that any signed-in caller may run (a
     // viewer packages the outputs that already exist); the handler only lets an editor or admin
@@ -231,6 +232,8 @@ pub const POLICY: &[(&str, &str, Need)] = &[
     // Agent jobs: queue, claim, report progress, and finish. The agent of an editor runs them.
     ("POST", "/jobs", Editor),
     ("POST", "/jobs/claim", Editor),
+    ("POST", "/runners/report", Editor),
+    ("GET", "/runners", Editor),
     ("POST", "/jobs/{id}/progress", Editor),
     ("POST", "/jobs/{id}/finish", Editor),
     // Users, tokens and settings. Host-wide settings need a host admin, as the handler checks.

@@ -201,7 +201,7 @@ fn hole_slots(layout: &SheetLayout, lines: &[NestLine], parts: &[Part]) -> Vec<H
     v
 }
 
-fn collision_ring<'a>(part: &'a Part, line: &NestLine) -> Cow<'a, [Point]> {
+pub(crate) fn collision_ring<'a>(part: &'a Part, line: &NestLine) -> Cow<'a, [Point]> {
     if line.use_bounding_box {
         let bb = part.outer.bbox;
         Cow::Owned(vec![

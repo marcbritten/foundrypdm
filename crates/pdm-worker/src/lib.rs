@@ -1079,29 +1079,54 @@ async fn cli_results(
     serde_json::from_str(&stdout).map_err(|e| format!("bad eval output: {e}"))
 }
 
-/// The `sheet.recognize` parameters a design needs before `sheet.export_dxf`,
-/// or `None` when the design already has a sheet-metal body (the probe
-/// `sheet.flat_pattern` succeeds on it).
+/// What `sheet_recognize_params` decides about a design that needs (or does
+/// not need) `sheet.recognize` before `sheet.export_dxf`.
+enum RecognizeDecision {
+    /// The design already has a sheet-metal body: export as-is. The thickness
+    /// is whatever `sheet.measure_body` reported, when it reported one.
+    AlreadySheetMetal { thickness_mm: Option<f64> },
+    /// Recognize the single body as sheet metal, machining from the face at
+    /// `face_point`. `thickness_mm` is the body's thickness from
+    /// `sheet.measure_body`, or the chosen pair of sheet faces' separation.
+    Recognize {
+        body: String,
+        face_point: [f64; 3],
+        thickness_mm: Option<f64>,
+    },
+}
+
+/// The `sheet.recognize` parameters a design needs before `sheet.export_dxf`.
 ///
 /// A design restated from a neutral format has geometry but no sheet metal:
 /// its single body is recognized as sheet metal — the sheet's thickness comes
 /// from the geometry, the pockets and cut-outs from the model. The face is a
-/// point on the body's largest top-facing (+Z) plane, the face the router
-/// machines from; `model.faces` reports a point that lies on the face itself
-/// (a bounding-box centre can fall inside a pocket opening, and the CLI
-/// refuses a point that is not on a face). A design that is not one flat body
-/// is refused with what to fix.
+/// point on one of the body's two large parallel sheet faces, chosen by
+/// [`select_up_face`]: the face the pockets open from, or a positive-axis
+/// sheet face when the part has no pockets. `model.faces` reports a point
+/// that lies on the face itself (a bounding-box centre can fall inside a
+/// pocket opening, and the CLI refuses a point that is not on a face). A
+/// design that is not one flat body, or whose pockets open from both sheet
+/// faces, is refused with what to fix.
 async fn sheet_recognize_params(
     cli: &str,
     design: &std::path::Path,
     cpu_cores: u32,
     cancel: &mut Cancel,
-) -> Result<Option<(String, [f64; 3])>, String> {
+) -> Result<RecognizeDecision, String> {
     let probe =
         serde_json::json!({"commands": [{"command": "sheet.flat_pattern", "params": {}}]});
     match cli_results(cli, design, &probe, cpu_cores, cancel).await {
-        Ok(_) => return Ok(None),
-        // The CLI's words for "this design has no sheet metal body".
+        Ok(_) => {
+            // Already sheet metal: only the thickness is worth asking for, and
+            // only so the flat pattern's generation can record it. Naming the
+            // body needs a measurement first; a refusal there just leaves the
+            // thickness unknown.
+            let thickness_mm = match body_name_from_measure(cli, design, cpu_cores, cancel).await {
+                Some(body) => measure_body_thickness(cli, design, &body, cpu_cores, cancel).await,
+                None => None,
+            };
+            return Ok(RecognizeDecision::AlreadySheetMetal { thickness_mm });
+        }
         Err(text) if text.contains("no sheet metal body") => {}
         Err(text) => return Err(format!("sheet metal probe failed: {text}")),
     }
@@ -1127,13 +1152,14 @@ async fn sheet_recognize_params(
     let Some(body) = bodies[0].get("name").and_then(|v| v.as_str()) else {
         return Err("the design's body has no name".into());
     };
+    let thickness_mm = measure_body_thickness(cli, design, body, cpu_cores, cancel).await;
     let faces = serde_json::json!({
         "commands": [{"command": "model.faces", "params": {"body": body}}]
     });
     let face_report = cli_results(cli, design, &faces, cpu_cores, cancel)
         .await
         .map_err(|e| format!("reading the design's faces failed: {e}"))?;
-    let mut best: Option<(f64, [f64; 3])> = None;
+    let mut faces_info = Vec::new();
     for group in face_report.as_array().into_iter().flatten() {
         for face in group
             .get("faces")
@@ -1144,30 +1170,216 @@ async fn sheet_recognize_params(
             if face.get("surface_type").and_then(|v| v.as_str()) != Some("plane") {
                 continue;
             }
-            let Some(normal) = face.get("plane_normal").and_then(point3) else {
-                continue;
-            };
-            // Up-facing: the normal is +Z within a few degrees.
-            if !(normal[2] > 0.99 && normal[0].abs() < 0.05 && normal[1].abs() < 0.05) {
-                continue;
-            }
-            let Some(point) = face.get("point").and_then(point3) else {
+            let (Some(normal), Some(point)) =
+                (face.get("plane_normal").and_then(point3), face.get("point").and_then(point3))
+            else {
                 continue;
             };
             let area = face.get("area").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            if best.as_ref().is_none_or(|(bigger, _)| area > *bigger) {
-                best = Some((area, point));
+            faces_info.push(FaceInfo { normal, point, area });
+        }
+    }
+    match select_up_face(&faces_info, thickness_mm) {
+        Ok(UpFaceChoice::Face(point, thickness)) => Ok(RecognizeDecision::Recognize {
+            body: body.to_string(),
+            face_point: point,
+            thickness_mm: thickness.or(thickness_mm),
+        }),
+        Ok(UpFaceChoice::BothSides) => Err(
+            "pockets open from both sheet faces of this part: it needs two setups, so a single router flat pattern cannot be made — send the part as two single-sided parts".into(),
+        ),
+        Err(e) => Err(e),
+    }
+}
+
+/// A face as `model.faces` lists it, reduced to what the up-face choice
+/// needs: its outward normal, a point on it, and its area.
+struct FaceInfo {
+    normal: [f64; 3],
+    point: [f64; 3],
+    area: f64,
+}
+
+enum UpFaceChoice {
+    /// A point on the face the router machines from, and the sheet faces'
+    /// separation when a pair was found (the thickness).
+    Face([f64; 3], Option<f64>),
+    /// Pocket floors face both sheet faces.
+    BothSides,
+}
+
+fn select_up_face(
+    faces: &[FaceInfo],
+    thickness_mm: Option<f64>,
+) -> Result<UpFaceChoice, String> {
+    let planar: Vec<&FaceInfo> = faces
+        .iter()
+        .filter(|f| f.normal.iter().all(|v| v.is_finite()) && f.point.iter().all(|v| v.is_finite()))
+        .collect();
+    if planar.is_empty() {
+        return Err(
+            "no flat face on this part: the router machines from a sheet face, so this design cannot be made into a router flat pattern".into(),
+        );
+    }
+    // The sheet faces: the pair of parallel, opposite planar faces with the
+    // largest combined area, thickness apart when the thickness is known.
+    let pair = find_sheet_face_pair(&planar, thickness_mm).or_else(|| find_sheet_face_pair(&planar, None));
+    let Some((f, g)) = pair else {
+        if planar.len() == 1 {
+            // A report naming one planar face only: it is the sheet face the
+            // export was asked about.
+            return Ok(UpFaceChoice::Face(planar[0].point, None));
+        }
+        return Err(
+            "no pair of parallel sheet faces on this part: it is not a flat panel, so a router flat pattern cannot be made".into(),
+        );
+    };
+    let (f_face, g_face) = (f, g);
+    let n_f = unit(f_face.normal);
+    // Pocket floors: planar faces parallel to the sheet faces, strictly
+    // between their planes. A floor's normal points toward the face its
+    // pocket opens from.
+    let mut toward_f = false;
+    let mut toward_g = false;
+    for h in planar.iter().copied() {
+        if std::ptr::eq(h, f_face) || std::ptr::eq(h, g_face) {
+            continue;
+        }
+        let nh = unit(h.normal);
+        if nh.dot(n_f).abs() <= 1.0 - 1e-6 {
+            continue;
+        }
+        let d = nh.dot(n_f);
+        if plane_between(h.point, n_f, f_face.point, g_face.point) {
+            if d > 0.0 {
+                toward_f = true;
+            } else {
+                toward_g = true;
             }
         }
     }
-    let Some((_, point)) = best else {
-        return Err(
-            "no flat top face on this part: the router machines from the top (+Z); orient the \
-             part top-face-up in the model and send it again"
-                .into(),
-        );
+    if toward_f && toward_g {
+        return Ok(UpFaceChoice::BothSides);
+    }
+    let separation = f_face.point.dot(n_f) - g_face.point.dot(n_f);
+    let thickness = Some(separation.abs());
+    if toward_f {
+        return Ok(UpFaceChoice::Face(f_face.point, thickness));
+    }
+    if toward_g {
+        return Ok(UpFaceChoice::Face(g_face.point, thickness));
+    }
+    // No pockets: take the sheet face pointing along a positive axis (+Z,
+    // then +X, then +Y), so the same part gives the same DXF in any pose.
+    let chosen = if n_f[2] > 0.5 || n_f[0] > 0.5 || n_f[1] > 0.5 {
+        f_face
+    } else {
+        g_face
     };
-    Ok(Some((body.to_string(), point)))
+    Ok(UpFaceChoice::Face(chosen.point, thickness))
+}
+
+fn find_sheet_face_pair<'a>(
+    planar: &[&'a FaceInfo],
+    thickness_mm: Option<f64>,
+) -> Option<(&'a FaceInfo, &'a FaceInfo)> {
+    let mut best: Option<(&FaceInfo, &FaceInfo, f64)> = None;
+    for (i, f) in planar.iter().enumerate() {
+        for (j, g) in planar.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let nf = unit(f.normal);
+            let ng = unit(g.normal);
+            if nf.dot(ng) > -1.0 + 1e-6 {
+                continue;
+            }
+            let separation = (f.point.dot(nf) - g.point.dot(nf)).abs();
+            if let Some(t) = thickness_mm
+                && (separation - t).abs() > 0.01
+            {
+                continue;
+            }
+            let area = f.area + g.area;
+            if best.is_none_or(|(_, _, best_area)| area > best_area) {
+                best = Some((f, g, area));
+            }
+        }
+    }
+    best.map(|(f, g, _)| (f, g))
+}
+
+trait Dot3 {
+    fn dot(self, other: [f64; 3]) -> f64;
+}
+
+impl Dot3 for [f64; 3] {
+    fn dot(self, other: [f64; 3]) -> f64 {
+        self[0] * other[0] + self[1] * other[1] + self[2] * other[2]
+    }
+}
+
+fn unit(v: [f64; 3]) -> [f64; 3] {
+    let len = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if len > 0.0 && v.iter().all(|x| x.is_finite()) {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        v
+    }
+}
+
+fn plane_between(p: [f64; 3], n: [f64; 3], a: [f64; 3], b: [f64; 3]) -> bool {
+    let d = p.dot(n);
+    let lo = a.dot(n).min(b.dot(n));
+    let hi = a.dot(n).max(b.dot(n));
+    d > lo + 1e-3 && d < hi - 1e-3
+}
+
+async fn measure_body_thickness(
+    cli: &str,
+    design: &std::path::Path,
+    body: &str,
+    cpu_cores: u32,
+    cancel: &mut Cancel,
+) -> Option<f64> {
+    if body.is_empty() {
+        return None;
+    }
+    let probe = serde_json::json!({
+        "commands": [{"command": "sheet.measure_body", "params": {"body": body}}]
+    });
+    cli_results(cli, design, &probe, cpu_cores, cancel)
+        .await
+        .ok()
+        .and_then(|r| {
+            r.get(0)
+                .and_then(|v| v.get("thickness_mm"))
+                .and_then(serde_json::Value::as_f64)
+                .filter(|t| t.is_finite() && *t > 0.0)
+        })
+}
+
+async fn body_name_from_measure(
+    cli: &str,
+    design: &std::path::Path,
+    cpu_cores: u32,
+    cancel: &mut Cancel,
+) -> Option<String> {
+    let measure = serde_json::json!({
+        "commands": [{"command": "inspect.measure", "params": {"summary": true}}]
+    });
+    cli_results(cli, design, &measure, cpu_cores, cancel)
+        .await
+        .ok()
+        .and_then(|r| {
+            r.get(0)
+                .and_then(|v| v.get("bodies"))
+                .and_then(serde_json::Value::as_array)
+                .filter(|bodies| bodies.len() == 1)
+                .and_then(|bodies| bodies[0].get("name"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
 }
 
 /// The `solidcraft-cli run` of a flat-pattern export. With `report`, the run also
@@ -1351,26 +1563,31 @@ async fn generate_flat_pattern(
     // first — the sheet's thickness comes from the geometry, the pockets and
     // cut-outs from the model — so the export sees the flat pattern.
     let mut commands = Vec::new();
-    let recognition = if onshape_router {
-        sheet_recognize_params(cli, &design, cfg.cpu_cores, cancel).await
-    } else {
-        Ok(None)
-    };
-    let recognized = match recognition {
-        Ok(Some((body, face))) => {
-            commands.push(serde_json::json!({
-                "command": "sheet.recognize",
-                "params": { "body": body, "face": face, "new_rule": "router-part" }
-            }));
-            true
+    let mut recognized_thickness = None;
+    if onshape_router {
+        match sheet_recognize_params(cli, &design, cfg.cpu_cores, cancel).await {
+            Ok(RecognizeDecision::Recognize {
+                body,
+                face_point,
+                thickness_mm,
+            }) => {
+                commands.push(serde_json::json!({
+                    "command": "sheet.recognize",
+                    "params": { "body": body, "face": face_point, "new_rule": "router-part" }
+                }));
+                recognized_thickness = thickness_mm;
+            }
+            Ok(RecognizeDecision::AlreadySheetMetal { thickness_mm }) => {
+                recognized_thickness = thickness_mm;
+            }
+            Err(e) => {
+                return Err(PdmError::Internal(format!(
+                    "flat pattern: sheet metal probe failed: {e}"
+                )));
+            }
         }
-        Ok(None) => false,
-        Err(e) => {
-            return Err(PdmError::Internal(format!(
-                "flat pattern: sheet metal probe failed: {e}"
-            )));
-        }
-    };
+    }
+    let recognized = !commands.is_empty();
     commands.push(serde_json::json!({
         "command": "sheet.export_dxf",
         "params": { "path": out.to_str().unwrap_or_default() }
@@ -1514,6 +1731,18 @@ async fn generate_flat_pattern(
         &notes,
     )
     .await?;
+    // The recognized thickness fills the spec only when it is empty; a
+    // hand-entered thickness stands.
+    if let Some(thickness) = recognized_thickness {
+        let _ = pdm_db::fill_sheet_metal_spec_missing(
+            pool,
+            job.org_id,
+            source.item_id,
+            None,
+            Some(thickness),
+        )
+        .await;
+    }
     if router_item {
         pdm_db::attach_onshape_router_pattern(pool, job.org_id, source.item_id, version_id, &sha)
             .await?;
@@ -1571,6 +1800,9 @@ async fn generate_flat_pattern(
     Ok(())
 }
 
+/// The most time the filler copies of a nest may take, after its last solve.
+const FILLER_TIME_LIMIT: Duration = Duration::from_secs(60);
+
 /// `laser.nest`: run the pinned Sparrow engine to nest a stored laser nest,
 /// validate the layout, and persist per-sheet DXF + preview + manifest blobs and
 /// the placement rows. Idempotent: a terminal nest is not re-run.
@@ -1595,10 +1827,14 @@ async fn run_laser_nest(
     let router_layers = router_layers_on(cfg.router_layers, org_defaults.as_ref())
         || pdm_db::nest_includes_onshape_router_part(pool, org, nest_id).await?;
     // The sheet's mounting (hold-down) holes: the org's shop values, when it set them and the
-    // nest keeps router layers. A nest with no complete set places no holes and says nothing.
+    // nest keeps router layers. A nest with no complete set places no holes; the refusal is
+    // recorded on each sheet's manifest entry so the nest detail can say why.
     let mut mount_settings: Option<pdm_nesting::mount::MountHoleSettings> = None;
     if router_layers
-        && let Some(v) = org_defaults.as_ref().and_then(|d| d.mount_holes.as_ref())
+        && let Some(v) = org_defaults
+            .as_ref()
+            .and_then(|d| d.mount_holes.as_ref())
+            .and_then(|inner| inner.as_ref())
     {
         match serde_json::from_value::<pdm_nesting::mount::MountHoleSettings>(v.clone()) {
             Ok(s) if s.validate().is_empty() => mount_settings = Some(s),
@@ -1620,6 +1856,7 @@ async fn run_laser_nest(
     let part_rows = pdm_db::list_laser_nest_parts(pool, nest_id, org).await?;
     let mut geom_parts: Vec<pdm_nesting::part::Part> = Vec::new();
     let mut lines: Vec<pdm_nesting::batch::NestLine> = Vec::new();
+    let mut fillers: Vec<pdm_nesting::filler::FillerDemand> = Vec::new();
     let mut item_by_index: Vec<(Uuid, Uuid)> = Vec::new();
     let mut resolved_layers: Vec<(String, Vec<String>, Vec<String>, Vec<String>)> = Vec::new();
     for row in &part_rows {
@@ -1769,9 +2006,20 @@ async fn run_laser_nest(
             "along_width" => pdm_nesting::GrainDir::AlongWidth,
             _ => pdm_nesting::GrainDir::Any,
         };
+        // A filler part is no demand: all its copies are filler copies.
+        let (quantity, filler) = if row.filler {
+            (0, row.quantity)
+        } else {
+            (row.quantity.max(1), row.filler_qty)
+        };
+        fillers.push(pdm_nesting::filler::FillerDemand {
+            line: lines.len(),
+            most: filler.max(0) as usize,
+            first_copy: quantity as usize,
+        });
         lines.push(pdm_nesting::batch::NestLine {
             part: geom_parts.len(),
-            quantity: row.quantity.max(1) as u64,
+            quantity: quantity as u64,
             allow_mirror: row.allow_mirror && !blind,
             grain,
             step_angle: row.step_angle,
@@ -1870,10 +2118,11 @@ async fn run_laser_nest(
     // The end flag, so the blocking solver can stop between sheet sizes and
     // kill its sparrow process mid-solve.
     let solve_cancel = cancel.flag.clone();
+    let solve_mounts = mount_settings.clone();
     let solve = tokio::task::spawn_blocking(move || {
         // Every log line of the solve names the nest.
         let _nest_span = tracing::info_span!("laser.nest", nest = %nest_id).entered();
-        let mut remaining: Vec<u64> = solve_lines0.iter().map(|l| l.quantity.max(1)).collect();
+        let mut remaining: Vec<u64> = solve_lines0.iter().map(|l| l.quantity).collect();
         // (sheet, its stock width/length) — sheets may come from different
         // definitions.
         let mut all_sheets: Vec<(pdm_nesting::batch::BatchSheet, (f64, f64))> = Vec::new();
@@ -1954,44 +2203,82 @@ async fn run_laser_nest(
                 placed,
             });
         }
-        Ok(all_sheets)
+        // Mounting holes: placed clear of every part's outside cut, before the filler copies, so
+        // that fillers never take the room the hold-down screws need.
+        let mut mounts: Vec<Option<pdm_nesting::mount::MountPlacement>> = all_sheets
+            .iter()
+            .map(|(sheet, dims)| match &solve_mounts {
+                Some(ms) => Some(pdm_nesting::mount::place_mount_holes(&sheet.layout, &solve_parts, *dims, ms)),
+                // A router sheet with no usable mounting-hole settings gets a refusal entry, so
+                // the nest detail says why no holes were placed.
+                None if router_layers => Some(pdm_nesting::mount::MountPlacement {
+                    holes: Vec::new(),
+                    achieved_clearance: None,
+                    enough_room: false,
+                    note: Some(
+                        "mounting holes were not placed: no complete mounting-hole settings are set for this organization (Settings › Nesting defaults)".into(),
+                    ),
+                }),
+                None => None,
+            })
+            .collect();
+        // Filler copies take what is left. They are optional: the time limit only ends the fill.
+        let deadline = std::time::Instant::now() + FILLER_TIME_LIMIT;
+        let clearance = solve_mounts.as_ref().map_or(0.0, |ms| ms.clearance());
+        let mut fill: Vec<pdm_nesting::filler::FillSheet<'_>> = all_sheets
+            .iter_mut()
+            .zip(&mounts)
+            .map(|((sheet, dims), m)| pdm_nesting::filler::FillSheet {
+                sheet,
+                stock: *dims,
+                mounts: m.as_ref().map(|m| (m, clearance)),
+            })
+            .collect();
+        let filled = pdm_nesting::filler::fill_sheets(
+            &mut fill,
+            &fillers,
+            &solve_lines0,
+            &solve_parts,
+            &base_cfg,
+            &|| solve_cancel.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline,
+        )?;
+        if filled > 0 {
+            info!(copies = filled, "filler copies placed");
+            for ((sheet, _), m) in all_sheets.iter().zip(mounts.iter_mut()) {
+                if let Some(m) = m {
+                    pdm_nesting::mount::remeasure_clearance(m, &sheet.layout, &solve_parts);
+                }
+            }
+        }
+        Ok((all_sheets, mounts))
     })
     .await
     .map_err(|e| PdmError::Internal(format!("nest spawn_blocking: {e}")))?;
     if cancel.is_set() {
         return Err(PdmError::Cancelled);
     }
-    let solve = solve.map_err(|e| PdmError::Internal(e.to_string()))?;
+    let (solve, sheet_mounts) = solve.map_err(|e| PdmError::Internal(e.to_string()))?;
     let _ = pdm_db::set_job_progress(pool, job.id, 75, "Writing sheets").await;
 
     // Per-line labels (part_index = line order = part_rows order).
     let labels: Vec<String> = part_rows.iter().map(|r| r.label.clone()).collect();
     let mut sheet_rows = Vec::new();
-    let mut sheet_mounts: Vec<Option<pdm_nesting::mount::MountPlacement>> = Vec::new();
     for (idx, (sheet, (sw, sh))) in solve.iter().enumerate() {
         let nsheet = pdm_db::create_laser_nest_sheet(pool, org, nest_id, idx as i32).await?;
         // Export with this sheet's own stock size (definitions may differ).
         let mut sheet_cfg = ncfg.clone();
         sheet_cfg.stock_width = *sw;
         sheet_cfg.stock_height = *sh;
-        // Mounting holes: placed clear of every part's outside cut, written on the MOUNT layer.
-        let mounts = match &mount_settings {
-            Some(ms) => {
-                let mounts = pdm_nesting::mount::place_mount_holes(&sheet.layout, &parts, (*sw, *sh), ms);
-                if !mounts.enough_room {
-                    debug!(nest = %nest_id, sheet = idx, "mounting holes: {}", mounts.note.as_deref().unwrap_or("no room"));
-                }
-                Some(mounts)
-            }
-            None => None,
-        };
-        let dxf_text = match &mounts {
+        // The mounting holes go on the MOUNT layer.
+        let dxf_text = match &sheet_mounts[idx] {
             Some(m) => {
+                if !m.enough_room {
+                    debug!(nest = %nest_id, sheet = idx, "mounting holes: {}", m.note.as_deref().unwrap_or("no room"));
+                }
                 pdm_nesting::sheet::export_sheet_dxf_mounted(&sheet.layout, &parts, &labels, &sheet_cfg, Some(m))
             }
             None => pdm_nesting::sheet::export_sheet_dxf(&sheet.layout, &parts, &labels, &sheet_cfg),
         };
-        sheet_mounts.push(mounts.clone());
         let (dxf_sha, dxf_size) = put_bytes(store, pool, org, dxf_text.as_bytes()).await?;
         let svg_text =
             pdm_nesting::sheet::export_sheet_svg(&sheet.layout, &parts, &labels, &sheet_cfg);
@@ -2302,6 +2589,7 @@ fn nest_manifest(
                 "common_edge": p.common_edge,
                 "min_qty": p.min_qty,
                 "filler_qty": p.filler_qty,
+                "filler": p.filler,
             })
         }).collect::<Vec<_>>(),
         "sheet_defs": nest.sheet_defs,
@@ -5545,5 +5833,84 @@ exit 0
             ),
             other => panic!("PDM_LIVE_REBUILT_EXPECT must be rebuilt or same, not {other}"),
         }
+    }
+
+    fn face(normal: [f64; 3], point: [f64; 3], area: f64) -> FaceInfo {
+        FaceInfo {
+            normal,
+            point,
+            area,
+        }
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn up_face_is_the_pocket_side_in_every_pose() {
+        // Flat: pockets open from the +Z face.
+        let faces = vec![
+            face([0.0, 0.0, 1.0], [0.0, 0.0, 19.0], 10000.0),
+            face([0.0, 0.0, -1.0], [0.0, 0.0, 0.0], 10000.0),
+            face([0.0, 0.0, 1.0], [0.0, 0.0, 12.65], 100.0),
+        ];
+        match select_up_face(&faces, Some(19.0)) {
+            Ok(UpFaceChoice::Face(p, t)) => {
+                assert_eq!(p, [0.0, 0.0, 19.0]);
+                assert_eq!(t, Some(19.0));
+            }
+            _ => panic!("pocket side up"),
+        }
+        // On edge: the sheet faces point along ±X, pockets open from +X.
+        let faces = vec![
+            face([1.0, 0.0, 0.0], [19.0, 0.0, 0.0], 10000.0),
+            face([-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], 10000.0),
+            face([1.0, 0.0, 0.0], [12.65, 0.0, 0.0], 100.0),
+        ];
+        match select_up_face(&faces, Some(19.0)) {
+            Ok(UpFaceChoice::Face(p, _)) => assert_eq!(p, [19.0, 0.0, 0.0]),
+            _ => panic!("pocket side up on edge"),
+        }
+        // Upside down: pockets open from the -Z face.
+        let faces = vec![
+            face([0.0, 0.0, -1.0], [0.0, 0.0, 0.0], 10000.0),
+            face([0.0, 0.0, 1.0], [0.0, 0.0, 19.0], 10000.0),
+            face([0.0, 0.0, -1.0], [0.0, 0.0, 6.35], 100.0),
+        ];
+        match select_up_face(&faces, Some(19.0)) {
+            Ok(UpFaceChoice::Face(p, _)) => assert_eq!(p, [0.0, 0.0, 0.0]),
+            _ => panic!("pocket side up upside down"),
+        }
+        // Pockets from both sheet faces: two setups.
+        let faces = vec![
+            face([0.0, 0.0, 1.0], [0.0, 0.0, 19.0], 10000.0),
+            face([0.0, 0.0, -1.0], [0.0, 0.0, 0.0], 10000.0),
+            face([0.0, 0.0, 1.0], [0.0, 0.0, 12.65], 100.0),
+            face([0.0, 0.0, -1.0], [0.0, 0.0, 6.35], 100.0),
+        ];
+        assert!(matches!(
+            select_up_face(&faces, Some(19.0)),
+            Ok(UpFaceChoice::BothSides)
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn up_face_without_pockets_is_the_positive_axis_sheet_face() {
+        let faces = vec![
+            face([-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], 10000.0),
+            face([1.0, 0.0, 0.0], [19.0, 0.0, 0.0], 10000.0),
+        ];
+        match select_up_face(&faces, Some(19.0)) {
+            Ok(UpFaceChoice::Face(p, _)) => assert_eq!(p, [19.0, 0.0, 0.0]),
+            _ => panic!("positive-axis sheet face"),
+        }
+    }
+
+    #[test]
+    fn up_face_refuses_a_body_with_no_sheet_face_pair() {
+        let faces = vec![
+            face([1.0, 0.0, 0.0], [10.0, 0.0, 0.0], 100.0),
+            face([0.0, 1.0, 0.0], [0.0, 10.0, 0.0], 100.0),
+        ];
+        assert!(select_up_face(&faces, None).is_err());
     }
 }

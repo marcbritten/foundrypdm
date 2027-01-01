@@ -106,7 +106,7 @@ const SETTINGS_FNS = ["viewSettings", "setSectionState", "wireDirty", "unsavedEd
   "markPicked", "wireThemePicker", "gpuPickerHTML", "wireGpuPicker", "mailWarning", "mailWarnHTML", "myPasswordAllowed",
   "mailSettingsRead", "mailCardHTML", "wireMail", "mailNeedsConnection", "mailOAuthStatus", "mailOAuthStatusHTML",
   "mailOAuthHTML", "syncMailMode", "mailFormBody", "mailOrigin", "mailRefusedText", "takeMailFragment",
-  "mailConnectErrorText", "mailTakeSecret"];
+  "mailConnectErrorText", "mailTakeSecret", "mountHoleDisplay"];
 
 async function settingsHarness(mailGet, putError){
   const { $ } = stubDom();
@@ -118,7 +118,7 @@ async function settingsHarness(mailGet, putError){
     location:{ origin:"http://pdm.test" }, localStorage:{ getItem: () => null },
     esc: s => String(s ?? ""), isRole: () => true, myName: () => "Admin", currentTheme: () => "dark",
     THEMES: constValue("THEMES"), GPU_POLICIES: constValue("GPU_POLICIES"),
-    NEST_LEN_FIELDS: constValue("NEST_LEN_FIELDS"),
+    NEST_LEN_FIELDS: constValue("NEST_LEN_FIELDS"), MOUNT_HOLE_FIELDS: constValue("MOUNT_HOLE_FIELDS"),
     toast: (m, k) => notes.push([m, k]), render: () => { renders++; },
     addPrefix(){}, changePassword(){}, editPrefix(){}, deletePrefix(){}, applyTheme(){},
     releaseApprovalCard(){}, releaseDrawingPdfCard(){}, revisionSchemeCard(){}, retentionCard(){}, // other Settings cards, loaded on their own
@@ -172,6 +172,43 @@ test("saving one Settings section does not redraw the page", async () => {
   const nd = h.calls.find(c => c.url === "/settings/nest-defaults" && c.method === "PUT").body;
   assert.equal(nd.partUnit, "mm");
   assert.equal(h.$("mail-stat").textContent, "Status: configured");
+});
+
+test("mounting holes save in millimetres, and clearing them sends null", async () => {
+  const h = await settingsHarness();
+  h.$("nd-units").value = "mm";
+  const set = (id, v) => { h.$(id).value = v; };
+  set("mh-hole", "8"); set("mh-head", "20"); set("mh-tool", "9.525"); set("mh-safety", "1");
+  set("mh-edge", "20"); set("mh-spacing", "100"); set("mh-min", "2"); set("mh-max", "8");
+  await h.$("nd-save").onclick(); await flush();
+  const put = h.calls.find(c => c.url === "/settings/nest-defaults" && c.method === "PUT");
+  assert(put, "the nest defaults were saved");
+  assert.equal(put.body.mountHoles.holeDiameter, 8.0);
+  assert.equal(put.body.mountHoles.screwHeadDiameter, 20.0);
+  assert.equal(put.body.mountHoles.outsideToolDiameter, 9.525);
+  assert.equal(put.body.mountHoles.safetyMargin, 1.0);
+  assert.equal(put.body.mountHoles.edgeMargin, 20.0);
+  assert.equal(put.body.mountHoles.targetSpacing, 100.0);
+  assert.equal(put.body.mountHoles.minHoles, 2);
+  assert.equal(put.body.mountHoles.maxHoles, 8);
+  // Clearing every field removes the saved values.
+  for (const id of ["mh-hole", "mh-head", "mh-tool", "mh-safety", "mh-edge", "mh-spacing", "mh-min", "mh-max"]) {
+    h.$(id).value = "";
+  }
+  await h.$("nd-save").onclick(); await flush();
+  const clear = h.calls.filter(c => c.url === "/settings/nest-defaults" && c.method === "PUT").at(-1);
+  assert.equal(clear.body.mountHoles, null);
+});
+
+test("a mounting-hole value out of range is flagged, not saved", async () => {
+  const h = await settingsHarness();
+  h.$("nd-units").value = "mm";
+  h.$("mh-hole").value = "8"; h.$("mh-head").value = "20"; h.$("mh-tool").value = "9.525";
+  h.$("mh-safety").value = "1"; h.$("mh-edge").value = "20"; h.$("mh-spacing").value = "100";
+  h.$("mh-min").value = "5"; h.$("mh-max").value = "2";
+  await h.$("nd-save").onclick(); await flush();
+  assert.equal(h.calls.filter(c => c.url === "/settings/nest-defaults" && c.method === "PUT").length, 0);
+  assert.equal(h.$("mh-max").attrs["aria-invalid"], "true");
 });
 
 test("an invalid mail port is reported instead of being replaced with 587", async () => {
