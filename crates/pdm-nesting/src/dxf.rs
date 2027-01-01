@@ -261,6 +261,15 @@ pub enum DxfError {
     NonFinite { layer: String },
     #[error("block '{block}' is inserted with two different scales, so its arcs are no circles any more")]
     MixedScales { block: String },
+    #[error(
+        "block '{block}' is inserted on layer '{layer}' with {columns} columns and {rows} rows: insert each copy on its own"
+    )]
+    BlockArray {
+        block: String,
+        layer: String,
+        columns: u32,
+        rows: u32,
+    },
     #[error("{}", extrusion_message(kind, layer, block.as_deref()))]
     UnsupportedExtrusion {
         kind: String,
@@ -736,10 +745,13 @@ fn expand(
                     block: block.clone(),
                 })?;
                 // Rows and columns above 1 place more than one copy. Refused, never cut as one copy.
-                if ent.n_def(70, 1.0) > 1.0 || ent.n_def(71, 1.0) > 1.0 {
-                    return Err(DxfError::UnsupportedEntity {
-                        kind: "INSERT".into(),
+                let (columns, rows) = (ent.n_def(70, 1.0), ent.n_def(71, 1.0));
+                if columns > 1.0 || rows > 1.0 {
+                    return Err(DxfError::BlockArray {
+                        block,
                         layer: ent.layer.clone(),
+                        columns: columns as u32,
+                        rows: rows as u32,
                     });
                 }
                 let outer = stack.last().cloned();

@@ -650,17 +650,26 @@ fn two_scales_in_an_inner_block_name_the_inner_block() {
 
 #[test]
 fn rows_or_columns_above_one_are_refused() {
-    for extra in ["71\n2\n", "70\n2\n"] {
-        let blocks = block_def("B", (0.0, 0.0), &shape("line"));
-        let ents = insert("B", (0.0, 0.0), 0.0, 1.0, 1.0, extra);
+    for (extra, columns, rows) in [
+        ("71\n2\n", 1, 2),
+        ("70\n3\n", 3, 1),
+        ("70\n3\n71\n2\n", 3, 2),
+    ] {
+        let blocks = block_def("TAB", (0.0, 0.0), &shape("line"));
+        let ents = insert("TAB", (0.0, 0.0), 0.0, 1.0, 1.0, extra);
         let err = dxf::parse(&file(&blocks, &ents)).unwrap_err();
+        let want = DxfError::BlockArray {
+            block: "TAB".into(),
+            layer: "0".into(),
+            columns,
+            rows,
+        };
+        assert_eq!(err, want, "{extra}");
         assert_eq!(
-            err,
-            DxfError::UnsupportedEntity {
-                kind: "INSERT".into(),
-                layer: "0".into()
-            },
-            "{extra}"
+            err.to_string(),
+            format!(
+                "block 'TAB' is inserted on layer '0' with {columns} columns and {rows} rows: insert each copy on its own"
+            )
         );
     }
 }
