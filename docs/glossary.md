@@ -349,7 +349,7 @@ Not: unfold, blank, DXF (alone).
 
 ### Rebuilt by SolidCraft
 
-The mark on a flat pattern that SolidCraft made from a design that it rebuilt with another body shape than the one saved in the design. SolidCraft 0.77.0 and later say this in their report, and the server keeps their texts with the flat pattern. The Outputs tab, the nests and the release dialog of a router NC program show the mark. The server warns and does not refuse. The mark goes away when a user saves the design in the current SolidCraft, checks it in and makes the flat pattern again.
+The mark on a flat pattern that SolidCraft made from a design that it rebuilt with another body shape than the one saved in the design. SolidCraft 0.77.0 and later say this in their report, and the server keeps their texts with the flat pattern. The Outputs tab, the release dialog of the item, the nests, the release dialog of a router NC program and the manifest of a production package show the mark. A release PDF of a drawing shows the shape that was saved, not the rebuilt shape. The server warns and does not refuse. The mark goes away when a user saves the design in the current SolidCraft, checks it in and makes the flat pattern again.
 
 Not: changed, modified, stale (a stale output has a newer source version, which is another thing).
 

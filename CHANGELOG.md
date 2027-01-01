@@ -60,6 +60,12 @@ Foundry PDM server. Dates are UTC.
   - Before a nest with such a part is queued, the nest panel names the part and asks.
   - The nest list, the nest detail and the release dialog of a router NC program from that nest name
     each such part with SolidCraft's texts.
+  - The release dialog of the item names SolidCraft's texts of the newest generated flat pattern of the
+    version that it releases. It also says that a release PDF of a drawing shows the shape that was
+    saved. The release is not refused.
+  - In a production package (`POST /packages`), the `dxf` entry of such a generated flat pattern in
+    `manifest.json` has the texts in `rebuilt_differently` and `rebuilt_bodies`. A hand-attached DXF
+    has neither key.
   - The API gives the texts: `rebuilt_differently` and `rebuilt_bodies` on each output and nest part,
     and `rebuilt_parts` on the nest answers (validate, create, rerun, detail and list).
   - A nest finds the texts by the part's item, version and DXF hash together. So after the user saves

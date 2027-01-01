@@ -185,7 +185,7 @@ const STRICT_SENTENCE = "This organization refuses a production release while a 
 
 function dialogHarness(setting, warnings){
   const modals = [];
-  const ctx = loadFunctions(["esc", "releaseKindOf", "releaseItem", "releaseItemNow", "unresolvedWarningHTML", "lockSummary", "clockTime"], {
+  const ctx = loadFunctions(["esc", "releaseKindOf", "releaseItem", "releaseItemNow", "releaseRebuiltHTML", "unresolvedWarningHTML", "lockSummary", "clockTime"], {
     DETAIL: { id: "item", revs: [], data: { head_version: { id: "v27", seq: 27, author_name: "Ana", committed_at: "2026-11-20T14:05:00Z" }, lock: null } },
     openModal: async (title, fields, opt, extra) => { modals.push({ title, fields, extra }); return null; },
     api: async (method, url) => {
