@@ -596,7 +596,7 @@ fn transform_edge_to_primitive(
             start,
             end,
         } => {
-            // A full turn exports as a circle (its start/end coincide).
+            // A full turn exports as a circle.
             if full_turn(*start, *end) {
                 let c2 = t.apply(*center);
                 let p1 = t.apply(Point::new(center.x + radius, center.y));
@@ -607,65 +607,56 @@ fn transform_edge_to_primitive(
                     radius: r,
                 };
             }
-            // Apply the transform to the center and two points on the arc to
-            // recover the transformed center/radius/angles.
+            // The centre and the first point go through the transform. The radius stays: the
+            // transform turns, shifts and maybe mirrors, so it keeps every length.
             let c2 = t.apply(*center);
-            let p0 = crate::part::edge_point_on_arc(*center, *radius, *start);
-            let p1 = crate::part::edge_point_on_arc(*center, *radius, *end);
-            let p02 = t.apply(p0);
-            let p12 = t.apply(p1);
-            let mid = crate::part::edge_point_on_arc(*center, *radius, (*start + *end) / 2.0);
-            let mid2 = t.apply(mid);
-            // Reconstruct the circle through the three transformed points.
-            match circle_from_three(c2, p02, p12) {
-                Some((cc, r)) => {
-                    let s = angle_of(cc, p02);
-                    let e2 = angle_of(cc, p12);
-                    let _ = mid2;
-                    // Determine sweep direction (CCW) via the mid point.
-                    let m_ang = angle_of(cc, mid2);
-                    let (s, e2, _) = orient_arc(s, e2, m_ang);
-                    dxf::Primitive::Arc {
-                        layer: layer.to_string(),
-                        center: cc,
-                        radius: r,
-                        start_deg: s,
-                        end_deg: e2,
-                    }
-                }
-                None => {
-                    // Degenerate (very small arc) -> treat as a polyline of the
-                    // arc's points.
-                    dxf::Primitive::Line {
-                        layer: layer.to_string(),
-                        start: p02,
-                        end: p12,
-                    }
-                }
+            let first = t.apply(crate::part::edge_point_on_arc(*center, *radius, *start));
+            // A mirror reverses the sweep.
+            let sweep = if t.reflected {
+                -(*end - *start)
+            } else {
+                *end - *start
+            };
+            if *radius <= 1e-9 || sweep.abs() <= 1e-9 {
+                // A length of 0 is a point.
+                return dxf::Primitive::Line {
+                    layer: layer.to_string(),
+                    start: first,
+                    end: first,
+                };
+            }
+            // A DXF arc runs counter-clockwise from its start to its end. The start is from 0 to
+            // below 360 and the end from 0 to 360, as CAD programs write them: an arc over 0
+            // degrees ends at a smaller angle.
+            let first_deg = angle_of(c2, first);
+            let ccw_start = if sweep > 0.0 {
+                first_deg
+            } else {
+                first_deg + sweep
+            };
+            let mut start_deg = ccw_start.rem_euclid(360.0);
+            if start_deg >= 360.0 {
+                // `rem_euclid` rounds a tiny negative angle up to 360 itself.
+                start_deg = 0.0;
+            }
+            let mut end_deg = start_deg + sweep.abs();
+            if end_deg > 360.0 {
+                end_deg -= 360.0;
+            }
+            dxf::Primitive::Arc {
+                layer: layer.to_string(),
+                center: c2,
+                radius: *radius,
+                start_deg,
+                end_deg,
             }
         }
     }
 }
 
-/// Whether an arc from `start` to `end` (CCW) is a full turn. The representation
-/// keeps `end - start` equal to the sweep, so a full turn reads as ~360.
+/// Whether an arc is a full turn. Its signed sweep is +360 or -360.
 fn full_turn(start: f64, end: f64) -> bool {
-    end - start >= 360.0 - 1e-6
-}
-
-fn circle_from_three(a: Point, b: Point, c: Point) -> Option<(Point, f64)> {
-    let d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
-    if d.abs() < 1e-12 {
-        return None;
-    }
-    let a2 = a.x * a.x + a.y * a.y;
-    let b2 = b.x * b.x + b.y * b.y;
-    let c2 = c.x * c.x + c.y * c.y;
-    let ux = (a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d;
-    let uy = (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d;
-    let center = Point::new(ux, uy);
-    let r = center.minus(a).len();
-    Some((center, r))
+    (end - start).abs() >= 360.0 - 1e-6
 }
 
 fn angle_of(center: Point, p: Point) -> f64 {
@@ -673,28 +664,6 @@ fn angle_of(center: Point, p: Point) -> f64 {
         .atan2(p.x - center.x)
         .to_degrees()
         .rem_euclid(360.0)
-}
-
-/// Given start, end, and a mid angle (all CCW from start), normalize to a
-/// counter-clockwise (start, end) pair with the mid lying on the sweep.
-fn orient_arc(start: f64, end: f64, mid: f64) -> (f64, f64, bool) {
-    let norm = |a: f64| a.rem_euclid(360.0);
-    let s = norm(start);
-    let e = norm(end);
-    let m = norm(mid);
-    // The CCW sweep from s to e is (e - s) mod 360 (0 -> 360 treated as full).
-    let sweep = if e >= s { e - s } else { e - s + 360.0 };
-    // mid should be within (s, s+sweep).
-    let rel = norm(m - s);
-    if sweep <= 1e-9 {
-        return (s, s + 360.0, true);
-    }
-    if rel <= sweep + 1e-6 {
-        (s, s + sweep, true)
-    } else {
-        // mid is on the other side: the arc actually goes the long way.
-        (s, s + (360.0 - sweep), false)
-    }
 }
 
 /// Render the full sheet as a DXF string (mm, $INSUNITS=4) with a stock outline.
@@ -1359,5 +1328,24 @@ mod tests {
         assert!(!SheetError::QuantityMismatch(0, 1, 2).is_bad_layout());
         assert!(!SheetError::UnknownItem(7).is_bad_layout());
         assert!(!SheetError::Mapping("bad".into()).is_bad_layout());
+    }
+
+    #[test]
+    fn an_arc_that_starts_at_zero_never_starts_at_360() {
+        // Clockwise from 45 to 0 degrees. Here the start comes out a rounding step below 0, and
+        // `rem_euclid` rounds that to 360 itself.
+        let e = crate::part::Edge::Arc {
+            center: Point::new(-4.794106479908578, -6.484051751870453),
+            radius: 40.735264480290965,
+            start: 45.0,
+            end: 0.0,
+        };
+        match transform_edge_to_primitive(&e, &Transform::default(), "cut") {
+            dxf::Primitive::Arc { start_deg, end_deg, .. } => {
+                assert_eq!(start_deg, 0.0);
+                assert!((end_deg - 45.0).abs() < 1e-9, "{end_deg}");
+            }
+            other => panic!("expected an arc, got {other:?}"),
+        }
     }
 }
